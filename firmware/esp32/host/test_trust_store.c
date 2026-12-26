@@ -16,6 +16,8 @@
 #endif
 #include <wolfssl/wolfcrypt/sha512.h>
 #include <wolfssl/wolfcrypt/hash.h>
+#include <wolfssl/wolfcrypt/error-crypt.h>
+#include <wolfssl/wolfcrypt/wc_mldsa.h>
 
 static unsigned digit(char c)
 {
@@ -41,12 +43,25 @@ static uint8_t *read_hex(FILE *f, size_t *len)
 
 static uint8_t test_bound[65536], test_record[NOVA_TRUST_RECORD_MAX];
 static size_t test_bound_len, test_record_len;
-static int test_writes, test_fail, test_load_error, test_bound_error;
+static int test_writes, test_fail, test_load_error, test_bound_error, test_corrupt;
+static int fail_crypto;
+
+int __real_wc_MlDsaKey_Init(wc_MlDsaKey *key, void *heap, int dev_id);
+int __wrap_wc_MlDsaKey_Init(wc_MlDsaKey *key, void *heap, int dev_id)
+{
+    if (fail_crypto) {
+        return MEMORY_E;
+    }
+    return __real_wc_MlDsaKey_Init(key, heap, dev_id);
+}
 static uint64_t test_minor = 17;
 static char sent[512];
 
 int identity_store_load(unsigned type, uint8_t *out, size_t cap, size_t *len)
 {
+    if (type == IDENTITY_TRUST && test_corrupt) {
+        return IDENTITY_CORRUPT;
+    }
     if ((type == IDENTITY_TRUST && test_load_error) ||
         (type == RECORD_BOUND && test_bound_error)) {
         return IDENTITY_ERROR;
@@ -178,6 +193,11 @@ int main(void)
     buffer[used - 1] ^= 1;
     assert(nova_trust_anchors(v[0], len[0], buffer, used, now, anchors, &count) == 0);
     assert(count == 1);
+    size_t repaired_len = 0;
+    assert(nova_trust_prepare(v[0], len[0], buffer, used, v[1], len[1], v[5], len[5],
+        now, prepared, NOVA_TRUST_RECORD_MAX, &repaired_len) == NOVA_TRUST_REPLACE);
+    assert(nova_trust_prepare(v[0], len[0], buffer, used, v[1], len[1], v[6], len[6],
+        now, prepared, NOVA_TRUST_RECORD_MAX, &repaired_len) == NOVA_TRUST_INVALID);
     buffer[used - 1] ^= 1;
     buffer[0] ^= 1;
     assert(nova_trust_anchors(v[0], len[0], buffer, used, now, anchors, &count) == 0);
@@ -256,6 +276,18 @@ int main(void)
     trust_step(link, NOVA_LINK_CONNECTED, 1);
     assert(test_writes == 2 && strstr(sent, "\"reason\":\"storage\""));
     test_bound_error = 0;
+    test_corrupt = 1;
+    sent[0] = 0;
+    char *bad_offer = message(v[1], len[1], v[6], len[6]);
+    assert(trust_message(NOVA_WS_TEXT, (const uint8_t *)bad_offer, strlen(bad_offer)) == 1);
+    trust_step(link, NOVA_LINK_CONNECTED, 1);
+    assert(test_writes == 2 && strstr(sent, "\"reason\":\"invalid\""));
+    free(bad_offer);
+    sent[0] = 0;
+    assert(trust_message(NOVA_WS_TEXT, (const uint8_t *)offer, strlen(offer)) == 1);
+    trust_step(link, NOVA_LINK_CONNECTED, 1);
+    assert(test_writes == 3 && strstr(sent, "\"ok\":true"));
+    test_corrupt = 0;
     assert(nova_trust_message(offer, strlen(offer), v[0], len[0], NULL, 0, 1, now, &env,
         replace, &store, scratch, NOVA_TRUST_SCRATCH_SIZE, reply, 1) < 0 && store.calls == 0);
     assert(nova_trust_message(offer, strlen(offer), v[0], len[0], NULL, 0, 1, now, &env,
@@ -268,6 +300,11 @@ int main(void)
         snprintf(expected + i * 2, 3, "%02x", digest[i]);
     }
     assert(strstr(reply, expected) && strstr(reply, "\"ref\":\"request\""));
+    fail_crypto = 1;
+    assert(nova_trust_message(offer, strlen(offer), v[0], len[0], NULL, 0, 1, now, &env,
+        replace, &store, scratch, NOVA_TRUST_SCRATCH_SIZE, reply, sizeof(reply)) > 0);
+    assert(strstr(reply, "\"reason\":\"storage\"") && store.calls == 1);
+    fail_crypto = 0;
     assert(nova_trust_message(offer, strlen(offer), v[0], len[0], buffer, used, 1, now, &env,
         replace, &store, scratch, NOVA_TRUST_SCRATCH_SIZE, reply, sizeof(reply)) > 0);
     assert(strstr(reply, "\"ok\":true") && store.calls == 1);
@@ -309,7 +346,7 @@ int main(void)
     v[22][0] ^= 1;
     buffer[16 + len[0]] ^= 1;
     assert(nova_trust_prepare(v[0], len[0], buffer, used, v[21], len[21], v[23], len[23],
-        now + 86400, prepared, NOVA_TRUST_RECORD_MAX, &prepared_len) == NOVA_TRUST_DEFER);
+        now + 86400, prepared, NOVA_TRUST_RECORD_MAX, &prepared_len) == NOVA_TRUST_REPLACE);
     buffer[16 + len[0]] ^= 1;
     /* A single B -> C record cannot retain B while the bound CA remains A. */
     assert(nova_trust_offer_check(v[1], len[1], v[21], len[21], v[22], len[22],

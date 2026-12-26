@@ -34,8 +34,8 @@ static int trust_space(size_t length)
 {
     nvs_stats_t stats;
     return nvs_get_stats(NULL, &stats) == ESP_OK &&
-        stats.free_entries >= blob_entries(length + RECORD_HEADER_SIZE) +
-            blob_entries(IDENTITY_RENEW_LIMIT + RECORD_HEADER_SIZE);
+        stats.available_entries >= blob_entries(length + RECORD_HEADER_SIZE) +
+            2 * blob_entries(IDENTITY_RENEW_LIMIT + RECORD_HEADER_SIZE);
 }
 
 static void log_stats(void)
@@ -66,6 +66,7 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
     const char *name = record_name(type);
     nvs_handle_t handle;
     size_t size = 0;
+    size_t blob_capacity = 0;
     uint8_t *blob = NULL;
     const uint8_t *payload = NULL;
     size_t payload_size = 0;
@@ -79,19 +80,26 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
     error = nvs_get_blob(handle, name, NULL, &size);
     if (error == ESP_ERR_NVS_NOT_FOUND) {
         result = IDENTITY_ABSENT;
-    } else if (error == ESP_OK && size >= RECORD_HEADER_SIZE && size <= RECORD_MAX) {
-        blob = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (blob && nvs_get_blob(handle, name, blob, &size) == ESP_OK &&
-            record_decode(blob, size, encoded_type(type), &payload, &payload_size) &&
-            payload_size <= capacity &&
-            (type != IDENTITY_TRUST || payload_size <= IDENTITY_TRUST_LIMIT)) {
-            memcpy(out, payload, payload_size);
-            *length = payload_size;
-            result = IDENTITY_OK;
+    } else if (error == ESP_OK) {
+        if (size < RECORD_HEADER_SIZE || size > RECORD_MAX ||
+            (type == IDENTITY_TRUST && size > IDENTITY_TRUST_LIMIT + RECORD_HEADER_SIZE)) {
+            result = type == IDENTITY_TRUST ? IDENTITY_CORRUPT : IDENTITY_ERROR;
+        } else {
+            blob_capacity = size;
+            blob = heap_caps_malloc(blob_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (blob && nvs_get_blob(handle, name, blob, &size) == ESP_OK) {
+                if (!record_decode(blob, size, encoded_type(type), &payload, &payload_size)) {
+                    result = type == IDENTITY_TRUST ? IDENTITY_CORRUPT : IDENTITY_ERROR;
+                } else if (payload_size <= capacity) {
+                    memcpy(out, payload, payload_size);
+                    *length = payload_size;
+                    result = IDENTITY_OK;
+                }
+            }
         }
     }
     if (blob) {
-        clear(blob, size);
+        clear(blob, blob_capacity);
         free(blob);
     }
     nvs_close(handle);

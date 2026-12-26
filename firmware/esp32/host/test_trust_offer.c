@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "nova/trust_offer.h"
+#include "nova/trust_store.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -9,9 +10,21 @@
 #include <wolfssl/options.h>
 #endif
 #include <wolfssl/ssl.h>
+#include <wolfssl/wolfcrypt/error-crypt.h>
+#include <wolfssl/wolfcrypt/wc_mldsa.h>
 
 static size_t allocs, fail_at, live;
 static int did_fail;
+static int fail_key_init;
+
+int __real_wc_MlDsaKey_Init(wc_MlDsaKey *key, void *heap, int dev_id);
+int __wrap_wc_MlDsaKey_Init(wc_MlDsaKey *key, void *heap, int dev_id)
+{
+    if (fail_key_init) {
+        return MEMORY_E;
+    }
+    return __real_wc_MlDsaKey_Init(key, heap, dev_id);
+}
 
 static void *tracked_malloc(size_t n)
 {
@@ -90,7 +103,36 @@ int main(void)
     baseline = live;
 #define CHECK(a, b, s) nova_trust_offer_check(v[a], len[a], v[b], len[b], v[s], len[s], now)
     assert(CHECK(0, 1, 5) == 0);
-    assert(CHECK(0, 1, 6) != 0);
+    assert(CHECK(0, 1, 6) == NOVA_TRUST_OFFER_INVALID);
+    allocs = 0;
+    fail_at = 1;
+    assert(CHECK(0, 1, 5) == NOVA_TRUST_OFFER_RESOURCE);
+    fail_at = 0;
+    assert(live == baseline);
+    fail_key_init = 1;
+    assert(CHECK(0, 1, 5) == NOVA_TRUST_OFFER_RESOURCE);
+    fail_key_init = 0;
+    assert(live == baseline);
+    uint8_t *record = malloc(NOVA_TRUST_RECORD_MAX);
+    size_t written = 0;
+    assert(record);
+    allocs = 0;
+    fail_at = 1;
+    assert(nova_trust_prepare(v[0], len[0], NULL, 0, v[1], len[1], v[5], len[5], now,
+        record, NOVA_TRUST_RECORD_MAX, &written) == NOVA_TRUST_DEFER);
+    fail_at = 0;
+    assert(live == baseline && written == 0);
+    assert(nova_trust_record_build(record, NOVA_TRUST_RECORD_MAX, &written, v[0], len[0],
+        v[1], len[1], v[5], len[5]) == 0);
+    nova_trust_anchor anchors[3];
+    size_t count = 0;
+    fail_key_init = 1;
+    assert(nova_trust_anchors(v[0], len[0], record, written, now, anchors, &count) ==
+        NOVA_TRUST_OFFER_RESOURCE);
+    assert(count == 1);
+    fail_key_init = 0;
+    assert(live == baseline);
+    free(record);
     assert(CHECK(0, 0, 7) != 0);
     assert(CHECK(0, 2, 8) != 0);
     assert(CHECK(3, 1, 9) != 0);
@@ -171,6 +213,12 @@ int main(void)
                 v[5][len[5] / 2] ^= 1;
             }
             assert(live == baseline);
+            if (scenario == 0 && did_fail && result != 0) {
+                if (result != NOVA_TRUST_OFFER_RESOURCE) {
+                    fprintf(stderr, "allocation %zu misclassified as invalid\n", i);
+                }
+                assert(result == NOVA_TRUST_OFFER_RESOURCE);
+            }
             if (scenario != 0 && result == 0) {
                 fprintf(stderr, "invalid scenario %zu accepted at allocation %zu\n", scenario, i);
                 assert(result != 0);

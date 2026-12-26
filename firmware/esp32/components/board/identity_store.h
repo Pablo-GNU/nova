@@ -2,7 +2,13 @@
 #define BOARD_IDENTITY_STORE_H
 #include <stddef.h>
 #include <stdint.h>
-enum { IDENTITY_OK = 0, IDENTITY_ABSENT = 1, IDENTITY_ERROR = -1, IDENTITY_EXISTS = -2 };
+enum {
+    IDENTITY_OK = 0,
+    IDENTITY_ABSENT = 1,
+    IDENTITY_ERROR = -1,
+    IDENTITY_EXISTS = -2,
+    IDENTITY_CORRUPT = -3
+};
 #define IDENTITY_PENDING 256u
 #define IDENTITY_RENEW_LIMIT 18000u
 #define IDENTITY_TRUST 257u

@@ -59,6 +59,11 @@ int main(void) {
         assert(nova_parse_trust_update(input, strlen(input), ca, sizeof(ca), &ca_len,
             sig, sizeof(sig), &sig_len) == 0);
         assert(ca_len == 2 && ca[0] == 0xaa && ca[1] == 0 && sig_len == 1 && sig[0] == 0xff);
+        memset(&msg, 0, sizeof(msg));
+        assert(nova_parse_trust_update_scratch(input, strlen(input), &msg, ca, sizeof(ca),
+            &ca_len, sig, sizeof(sig), &sig_len) == 0);
+        assert(msg.kind == NOVA_MSG_TRUST_UPDATE && !strcmp(msg.id, "id") && ca_len == 2 &&
+            ca[0] == 0xaa && ca[1] == 0 && sig_len == 1 && sig[0] == 0xff);
         assert(nova_parse_trust_update(input, strlen(input), ca, 1, &ca_len,
             sig, sizeof(sig), &sig_len) < 0);
     }

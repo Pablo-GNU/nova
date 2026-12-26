@@ -27,6 +27,7 @@ int nova_trust_record_build(uint8_t *out, size_t cap, size_t *written,
     const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len,
     const uint8_t *signature, size_t signature_len);
 int nova_trust_record_parse(const uint8_t *data, size_t len, nova_trust_record *out);
+/* A transient verification failure returns NOVA_TRUST_OFFER_RESOURCE. */
 int nova_trust_anchors(const uint8_t *bound_ca, size_t bound_len, const uint8_t *record,
     size_t record_len, int64_t now, nova_trust_anchor anchors_out[3], size_t *count);
 

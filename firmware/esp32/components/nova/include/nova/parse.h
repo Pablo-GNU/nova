@@ -40,4 +40,7 @@ int nova_parse(const char *json, size_t len, nova_msg_t *out);
 /* Decode a validated trust.update into caller-owned buffers. */
 int nova_parse_trust_update(const char *json, size_t len, uint8_t *ca, size_t ca_cap,
     size_t *ca_len, uint8_t *signature, size_t signature_cap, size_t *signature_len);
+int nova_parse_trust_update_scratch(const char *json, size_t len, nova_msg_t *scratch,
+    uint8_t *ca, size_t ca_cap, size_t *ca_len, uint8_t *signature, size_t signature_cap,
+    size_t *signature_len);
 #endif

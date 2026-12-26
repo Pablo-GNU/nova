@@ -22,6 +22,7 @@
 #include "identity_store.h"
 #include "identity.h"
 #include "renew_store.h"
+#include "trust_cache.h"
 #include "lwip/inet.h"
 #include "lwip/tcp.h"
 #include "nova/identity.h"
@@ -41,6 +42,7 @@ static char renewal_node[BOUND_MAX_TEXT + 1];
 static uint8_t *key_data;
 static uint8_t *record_data;
 static uint8_t *trust_data;
+static size_t trust_len;
 static nova_session_anchor session_anchors[NOVA_SESSION_MAX_ANCHORS];
 static char node[BOUND_MAX_TEXT + 1];
 static char addresses[BOUND_MAX_ADDRS][BOUND_MAX_TEXT + 1];
@@ -122,16 +124,21 @@ static int board_anchors(void *ctx, const uint8_t *bound, size_t bound_len, int6
 {
     nova_trust_anchor result[3];
     size_t result_count = 0;
-    size_t record_len = 0;
     (void)ctx;
     if (!trust_data) {
         trust_data = heap_caps_malloc(NOVA_TRUST_RECORD_MAX, PSRAM);
     }
-    if (trust_data && identity_store_load(IDENTITY_TRUST, trust_data, NOVA_TRUST_RECORD_MAX,
-            &record_len) != IDENTITY_OK) {
-        record_len = 0;
+    uint8_t *scratch = heap_caps_malloc(NOVA_TRUST_RECORD_MAX, PSRAM);
+    int loaded = IDENTITY_ERROR;
+    if (trust_data && scratch) {
+        loaded = trust_cache_refresh(trust_data, NOVA_TRUST_RECORD_MAX, &trust_len, scratch,
+            identity_store_load);
     }
-    if (nova_trust_anchors(bound, bound_len, trust_data, record_len, at, result,
+    free(scratch);
+    if (loaded != IDENTITY_OK && loaded != IDENTITY_ABSENT) {
+        ESP_LOGW("nova-net", "trust record load error %d", loaded);
+    }
+    if (nova_trust_anchors(bound, bound_len, trust_data, trust_len, at, result,
             &result_count)) {
         return -1;
     }
@@ -153,20 +160,24 @@ static void free_session_anchors(void)
 static int set_session_anchors(nova_session_config *session)
 {
     nova_renewal_anchor anchors[NOVA_RENEWAL_MAX_ANCHORS];
+    nova_session_anchor staged[NOVA_SESSION_MAX_ANCHORS] = {0};
     size_t count = 0;
     if (board_anchors(NULL, session->ca_der, session->ca_len, now(NULL), anchors, &count)) {
         return -1;
     }
-    free_session_anchors();
     for (size_t i = 0; i < count; i++) {
         uint8_t *copy = heap_caps_malloc(anchors[i].len, PSRAM);
         if (!copy) {
-            free_session_anchors();
+            for (size_t j = 0; j < i; j++) {
+                free((void *)staged[j].der);
+            }
             return -1;
         }
         memcpy(copy, anchors[i].der, anchors[i].len);
-        session_anchors[i] = (nova_session_anchor){copy, anchors[i].len};
+        staged[i] = (nova_session_anchor){copy, anchors[i].len};
     }
+    free_session_anchors();
+    memcpy(session_anchors, staged, sizeof(session_anchors));
     session->anchors = session_anchors;
     session->anchor_count = count;
     return 0;

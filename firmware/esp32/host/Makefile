@@ -189,7 +189,8 @@ build/test_quiet: test_quiet.c ../components/nova/quiet.c ../components/nova/par
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -lm -o $@
 
-test: build/test_trust_store build/test_identity_trust build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_trust_cache build/test_trust_store build/test_identity_trust build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_trust_cache
 	./build/test_trust_store
 	./build/test_identity_trust
 	./build/test_trust_offer
@@ -259,19 +260,25 @@ build/trust-cases.txt: interop/src/bin/trust_fixture.rs interop/Cargo.lock
 	mkdir -p build
 	cargo run --offline --locked --quiet --manifest-path interop/Cargo.toml --bin trust_fixture > $@
 
+build/test_trust_cache: test_trust_cache.c ../components/board/trust_cache.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../components/board $^ -o $@
+
 build/test_identity_trust: test_identity_trust.c ../components/board/identity_store.c ../components/ui/record.c
 	mkdir -p build
-	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/ui/include $^ -o $@
+	$(CC) $(CFLAGS) -DHOST_HEAP_TEST -Istubs -I../components/board -I../components/ui/include $^ -o $@
 
 build/test_trust_store: test_trust_store.c ../components/board/trust_service.c ../components/ui/bound_record.c ../components/nova/trust_store.c ../components/nova/trust_message.c ../components/nova/trust_offer.c ../components/nova/proto.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c build/trust-cases.txt
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -Istubs -I../components/board -I../components/ui/include -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $(filter %.c,$^) \
-		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+		-L$(WOLFSSL_BUILD) -Wl,--wrap=wc_MlDsaKey_Init \
+		-Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
-build/test_trust_offer: test_trust_offer.c ../components/nova/trust_offer.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+build/test_trust_offer: test_trust_offer.c ../components/nova/trust_offer.c ../components/nova/trust_store.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
-		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+		-L$(WOLFSSL_BUILD) -Wl,--wrap=wc_MlDsaKey_Init \
+		-Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
 build/test_server_cert: test_server_cert.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build

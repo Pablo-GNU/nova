@@ -3,7 +3,9 @@
 #include <stddef.h>
 #include "esp_err.h"
 typedef int nvs_handle_t;
-typedef struct { size_t used_entries, free_entries, total_entries, namespace_count; } nvs_stats_t;
+typedef struct {
+    size_t used_entries, free_entries, available_entries, total_entries, namespace_count;
+} nvs_stats_t;
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
 #define ESP_ERR_NVS_NOT_FOUND 0x1102

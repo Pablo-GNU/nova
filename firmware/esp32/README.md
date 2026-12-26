@@ -23,6 +23,14 @@ repeated offers are acknowledged without rewriting. A further rotation is deferr
 until the identity has moved to the successor and the older CA has expired. Pairing
 clears the trust record; a full NVS erase also removes it.
 
+The 0x13000-byte NVS partition has 19 pages of 126 entries; one page is reserved,
+leaving at most 2,268 available entries. The conservative blob budget is 828 entries
+for a maximum trust record and 574 for each of two maximum renewal blobs (1,976 total).
+A maximum 7,520-byte identity key adds 241, leaving 51 for namespaces, Wi-Fi, UI and
+other settings. A maximum 2,048-byte quiet configuration alone is budgeted at 67, so
+all maxima cannot be guaranteed to fit together; fragmentation can further reduce space.
+The board defers a trust write unless its available entries cover the two renewals.
+
 ## Board voice controls
 
 Once paired and connected, touch **Hablar** to start a voice turn. The screen shows

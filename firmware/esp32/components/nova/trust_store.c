@@ -4,6 +4,7 @@
 
 #include <limits.h>
 #include <string.h>
+#include <wolfssl/wolfcrypt/error-crypt.h>
 #include <wolfssl/wolfcrypt/memory.h>
 
 #define TEMP DYNAMIC_TYPE_TMP_BUFFER
@@ -73,65 +74,117 @@ int nova_trust_record_parse(const uint8_t *data, size_t len, nova_trust_record *
 static int dates(const uint8_t *der, size_t len, int64_t *before, int64_t *after)
 {
     DecodedCert *cert = XMALLOC(sizeof(*cert), NULL, TEMP);
-    int result = -1;
+    int result;
     if (!cert) {
-        return -1;
+        return NOVA_TRUST_OFFER_RESOURCE;
     }
-    if (!nova_cert_parse(cert, der, len) &&
-        !nova_cert_date_seconds(cert->beforeDate, cert->beforeDateLen, before) &&
-        !nova_cert_date_seconds(cert->afterDate, cert->afterDateLen, after)) {
-        result = 0;
+    result = nova_cert_parse(cert, der, len);
+    if (result == MEMORY_E) {
+        result = NOVA_TRUST_OFFER_RESOURCE;
+    } else if (result || nova_cert_date_seconds(cert->beforeDate, cert->beforeDateLen, before) ||
+        nova_cert_date_seconds(cert->afterDate, cert->afterDateLen, after)) {
+        result = NOVA_TRUST_OFFER_INVALID;
     }
     wc_FreeDecodedCert(cert);
     XFREE(cert, NULL, TEMP);
     return result;
 }
 
+typedef struct {
+    nova_trust_record record;
+    const uint8_t *other;
+    size_t other_len;
+    int64_t other_before;
+    int64_t other_after;
+} verified_record;
+
+static int verify_record(const uint8_t *bound, size_t bound_len, const uint8_t *data,
+    size_t len, verified_record *out)
+{
+    int64_t from_before, from_after, to_before, to_after, verify_at;
+    int result;
+    if (nova_trust_record_parse(data, len, &out->record)) {
+        return NOVA_TRUST_OFFER_INVALID;
+    }
+    if (out->record.from_len == bound_len && !memcmp(out->record.from, bound, bound_len)) {
+        out->other = out->record.to;
+        out->other_len = out->record.to_len;
+    } else if (out->record.to_len == bound_len && !memcmp(out->record.to, bound, bound_len)) {
+        out->other = out->record.from;
+        out->other_len = out->record.from_len;
+    } else {
+        return NOVA_TRUST_OFFER_INVALID;
+    }
+    result = dates(out->record.from, out->record.from_len, &from_before, &from_after);
+    if (result) {
+        return result;
+    }
+    result = dates(out->record.to, out->record.to_len, &to_before, &to_after);
+    if (result) {
+        return result;
+    }
+    verify_at = from_before > to_before ? from_before : to_before;
+    if (verify_at == INT64_MAX) {
+        return NOVA_TRUST_OFFER_INVALID;
+    }
+    result = nova_trust_offer_check(out->record.from, out->record.from_len, out->record.to,
+        out->record.to_len, out->record.signature, out->record.signature_len, verify_at + 1);
+    if (result) {
+        return result;
+    }
+    if (out->other == out->record.from) {
+        out->other_before = from_before;
+        out->other_after = from_after;
+    } else {
+        out->other_before = to_before;
+        out->other_after = to_after;
+    }
+    return 0;
+}
+
 int nova_trust_prepare(const uint8_t *bound, size_t bound_len, const uint8_t *record,
     size_t record_len, const uint8_t *next, size_t next_len, const uint8_t *signature,
     size_t signature_len, int64_t now, uint8_t *out, size_t cap, size_t *written)
 {
-    nova_trust_record existing;
-    nova_trust_anchor anchors[3];
-    size_t count = 0;
+    verified_record existing;
+    nova_trust_anchor anchors[2];
+    size_t count = 1;
     size_t signer;
+    int resource = 0;
+    int record_result;
     if (!bound || !bound_len || !next || !next_len || !signature || !signature_len ||
         !out || !written) {
         return NOVA_TRUST_INVALID;
     }
     *written = 0;
-    if (!nova_trust_record_parse(record, record_len, &existing) &&
-        existing.to_len == next_len && !memcmp(existing.to, next, next_len) &&
-        ((existing.from_len == bound_len && !memcmp(existing.from, bound, bound_len)) ||
-         (existing.to_len == bound_len && !memcmp(existing.to, bound, bound_len)))) {
-        return NOVA_TRUST_SAME;
+    anchors[0] = (nova_trust_anchor){bound, bound_len};
+    record_result = verify_record(bound, bound_len, record, record_len, &existing);
+    if (record_result == NOVA_TRUST_OFFER_RESOURCE) {
+        return NOVA_TRUST_DEFER;
     }
-    if (nova_trust_anchors(bound, bound_len, record, record_len, now, anchors, &count)) {
-        return NOVA_TRUST_INVALID;
+    if (record_result == 0) {
+        if (existing.record.to_len == next_len && !memcmp(existing.record.to, next, next_len)) {
+            return NOVA_TRUST_SAME;
+        }
+        if (now >= existing.other_before && now <= existing.other_after) {
+            anchors[count++] = (nova_trust_anchor){existing.other, existing.other_len};
+        }
     }
     for (signer = 0; signer < count; signer++) {
-        if (!nova_trust_offer_check(anchors[signer].der, anchors[signer].len, next, next_len,
-                signature, signature_len, now)) {
+        int result = nova_trust_offer_check(anchors[signer].der, anchors[signer].len, next,
+            next_len, signature, signature_len, now);
+        if (!result) {
             break;
+        }
+        if (result == NOVA_TRUST_OFFER_RESOURCE) {
+            resource = 1;
         }
     }
     if (signer == count) {
-        return NOVA_TRUST_INVALID;
+        return resource ? NOVA_TRUST_DEFER : NOVA_TRUST_INVALID;
     }
-    if (!nova_trust_record_parse(record, record_len, &existing)) {
-        const uint8_t *other = NULL;
-        size_t other_len = 0;
-        int64_t before, after;
-        if (existing.from_len == bound_len && !memcmp(existing.from, bound, bound_len)) {
-            other = existing.to;
-            other_len = existing.to_len;
-        } else if (existing.to_len == bound_len && !memcmp(existing.to, bound, bound_len)) {
-            other = existing.from;
-            other_len = existing.from_len;
-        }
-        if (other && (dates(other, other_len, &before, &after) || now <= after)) {
-            return NOVA_TRUST_DEFER;
-        }
+    if (record_result == 0 && now <= existing.other_after) {
+        return NOVA_TRUST_DEFER;
     }
     if (nova_trust_record_build(out, cap, written, anchors[signer].der, anchors[signer].len,
             next, next_len, signature, signature_len)) {
@@ -143,46 +196,20 @@ int nova_trust_prepare(const uint8_t *bound, size_t bound_len, const uint8_t *re
 int nova_trust_anchors(const uint8_t *bound_ca, size_t bound_len, const uint8_t *record,
     size_t record_len, int64_t now, nova_trust_anchor anchors_out[3], size_t *count)
 {
-    nova_trust_record parsed;
-    const uint8_t *added;
-    size_t added_len;
-    int64_t from_before, from_after, to_before, to_after, verify_at;
-    int add_from;
+    verified_record existing;
+    int result;
     if (!bound_ca || !bound_len || !anchors_out || !count) {
         return -1;
     }
     anchors_out[0] = (nova_trust_anchor){bound_ca, bound_len};
     *count = 1;
-    if (nova_trust_record_parse(record, record_len, &parsed)) {
-        return 0;
+    result = verify_record(bound_ca, bound_len, record, record_len, &existing);
+    if (result == NOVA_TRUST_OFFER_RESOURCE) {
+        return result;
     }
-    if (parsed.from_len == bound_len && !memcmp(parsed.from, bound_ca, bound_len)) {
-        add_from = 0;
-        added = parsed.to;
-        added_len = parsed.to_len;
-    } else if (parsed.to_len == bound_len && !memcmp(parsed.to, bound_ca, bound_len)) {
-        add_from = 1;
-        added = parsed.from;
-        added_len = parsed.from_len;
-    } else {
-        return 0;
+    if (!result && now >= existing.other_before && now <= existing.other_after) {
+        anchors_out[1] = (nova_trust_anchor){existing.other, existing.other_len};
+        *count = 2;
     }
-    if (dates(parsed.from, parsed.from_len, &from_before, &from_after) ||
-        dates(parsed.to, parsed.to_len, &to_before, &to_after)) {
-        return 0;
-    }
-    verify_at = from_before > to_before ? from_before : to_before;
-    if (verify_at == INT64_MAX) {
-        return 0;
-    }
-    verify_at++;
-    if (nova_trust_offer_check(parsed.from, parsed.from_len, parsed.to, parsed.to_len,
-            parsed.signature, parsed.signature_len, verify_at) ||
-        (add_from && (now < from_before || now > from_after)) ||
-        (!add_from && (now < to_before || now > to_after))) {
-        return 0;
-    }
-    anchors_out[1] = (nova_trust_anchor){added, added_len};
-    *count = 2;
     return 0;
 }

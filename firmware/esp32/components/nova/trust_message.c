@@ -25,15 +25,14 @@ int nova_trust_message(const char *json, size_t len, const uint8_t *bound, size_
     const char *reason = NULL;
     nova_env_t response;
     if (!scratch || scratch_len < NOVA_TRUST_SCRATCH_SIZE || !env || !replace ||
-        !bound || !bound_len || !reply || nova_parse(json, len, parsed) ||
-        parsed->kind != NOVA_MSG_TRUST_UPDATE) {
+        !bound || !bound_len || !reply) {
         return -1;
     }
     next = (uint8_t *)(parsed + 1);
     signature = next + NOVA_TRUST_CA_MAX;
     encoded = signature + NOVA_TRUST_SIGNATURE_MAX;
-    if (nova_parse_trust_update(json, len, next, NOVA_TRUST_CA_MAX, &next_len, signature,
-            NOVA_TRUST_SIGNATURE_MAX, &signature_len) ||
+    if (nova_parse_trust_update_scratch(json, len, parsed, next, NOVA_TRUST_CA_MAX, &next_len,
+            signature, NOVA_TRUST_SIGNATURE_MAX, &signature_len) ||
         wc_Sha384Hash(next, (word32)next_len, digest)) {
         return -1;
     }

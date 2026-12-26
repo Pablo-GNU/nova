@@ -199,7 +199,7 @@ void trust_step(nova_link *link, nova_link_state state, int quiet)
         int loaded = identity_store_load(IDENTITY_TRUST, record, NOVA_TRUST_RECORD_MAX,
             &record_len);
         if (loaded != IDENTITY_OK) {
-            storage_ok = loaded == IDENTITY_ABSENT;
+            storage_ok = loaded == IDENTITY_ABSENT || loaded == IDENTITY_CORRUPT;
             record_len = 0;
         }
     }
