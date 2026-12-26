@@ -246,6 +246,28 @@ impl Ca {
         server_key: &PkiKey,
         now: i64,
     ) -> Result<IssuedCert, Error> {
+        self.issue_server_with_start(names, server_key, now, None)
+    }
+
+    /// Renew a verified leaf, retaining its original not-before time.
+    pub fn renew_server(
+        &self,
+        old_der: &[u8],
+        server_key: &PkiKey,
+        now: i64,
+    ) -> Result<IssuedCert, Error> {
+        let names = self.server_names_verified(old_der, server_key, now, true)?;
+        let (not_before, _) = crate::cert_validity(old_der)?;
+        self.issue_server_with_start(&names, server_key, now, Some(not_before))
+    }
+
+    fn issue_server_with_start(
+        &self,
+        names: &[String],
+        server_key: &PkiKey,
+        now: i64,
+        not_before: Option<i64>,
+    ) -> Result<IssuedCert, Error> {
         if names.is_empty() {
             return Err(Error::InvalidMaterial("no server names".into()));
         }
@@ -254,7 +276,7 @@ impl Ca {
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let spki = Ml87PublicKey(server_key.kp.public_key_raw().to_vec());
-        self.sign(p, &spki, now, SERVER_CERT_DAYS)
+        self.sign_with_start(p, &spki, now, SERVER_CERT_DAYS, not_before)
     }
 
     /// Reissue a verified server leaf with all existing DNS/IP SANs and the supplied additions.
@@ -339,10 +361,21 @@ impl Ca {
 
     fn sign(
         &self,
+        p: CertificateParams,
+        spki: &Ml87PublicKey,
+        now: i64,
+        days: i64,
+    ) -> Result<IssuedCert, Error> {
+        self.sign_with_start(p, spki, now, days, None)
+    }
+
+    fn sign_with_start(
+        &self,
         mut p: CertificateParams,
         spki: &Ml87PublicKey,
         now: i64,
         days: i64,
+        not_before: Option<i64>,
     ) -> Result<IssuedCert, Error> {
         let (sn, serial) = serial()?;
         p.serial_number = Some(sn);
@@ -351,9 +384,12 @@ impl Ca {
         if now < ca_nb || now > ca_na {
             return Err(Error::CaNotValid);
         }
+        if not_before.is_some_and(|start| start < ca_nb || start > now) {
+            return Err(Error::InvalidMaterial("server not-before outside CA window".into()));
+        }
         // Never outlive the CA: not_after is clamped to the CA's not_after (not refused).
         let (nb, na) = (
-            (now - CLOCK_SKEW_SECS).max(ca_nb),
+            not_before.unwrap_or_else(|| (now - CLOCK_SKEW_SECS).max(ca_nb)),
             (now + days * 86_400).min(ca_na),
         );
         p.not_before = ts(nb)?;

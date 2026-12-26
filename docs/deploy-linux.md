@@ -28,9 +28,10 @@ The core unit has no systemd filesystem sandbox: user-unit mount sandboxing uses
 ## Server certificate renewal
 
 Core automatically renews its server certificate 30 days before expiry without interrupting
-existing connections. The previous leaf is kept in `server/server.crt.bak`, rotating the prior
-backup. The manual `nova-core cert reissue` command remains useful for adding names or recovery;
-stop the daemon first and archive any existing backup before using it.
+existing connections. The previous leaf is kept in `server/server.crt.auto.bak`, rotating the
+prior automatic backup. The manual `nova-core cert reissue` command remains useful for adding
+names or recovery; stop the daemon first and archive any existing `server/server.crt.bak` before
+using it.
 The CA rotation is described in odd/tasks/ca-rotation.md.
 
 ## Speech services (voice)

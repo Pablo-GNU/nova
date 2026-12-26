@@ -40,7 +40,10 @@ pub(crate) fn lock(state_dir: &Path, wait: bool) -> Result<fs::File, Error> {
 }
 
 pub fn load(state_dir: &Path) -> Result<Loaded, Error> {
-    let path = state_dir.join("server/server.crt");
+    load_path(&state_dir.join("server/server.crt"))
+}
+
+fn load_path(path: &Path) -> Result<Loaded, Error> {
     let invalid = || {
         nova_pki::Error::InvalidMaterial("server certificate is not a regular file".into())
     };
@@ -115,16 +118,16 @@ where
     let mut held = None;
     loop {
         let current = load(state_dir)?;
+        let (not_before, _) = nova_pki::cert_validity(&current.der)?;
+        if now < not_before {
+            return Ok(Outcome::ClockNotCredible);
+        }
         if current.der != loaded.der {
             let ca = Ca::load(&state_dir.join("ca"))?;
             let key = PkiKey::load(&server.join("server.key"))?;
             ca.server_names_verified(&current.der, &key, now, false)?;
             tls_config(state_dir, &current)?;
             return Ok(Outcome::ChangedOnDisk(current));
-        }
-        let (not_before, _) = nova_pki::cert_validity(&current.der)?;
-        if now < not_before {
-            return Ok(Outcome::ClockNotCredible);
         }
         if !server_cert_due(&current.der, now) {
             return Ok(Outcome::NotDue);
@@ -141,7 +144,7 @@ where
         let ca = Ca::load(&state_dir.join("ca"))?;
         let key = PkiKey::load(&server.join("server.key"))?;
         let names = ca.server_names_verified(&current.der, &key, now, true)?;
-        let issued = ca.issue_server(&names, &key, now)?;
+        let issued = ca.renew_server(&current.der, &key, now)?;
         let new_names = ca.server_names_verified(&issued.der, &key, now, false)?;
         if names != new_names || issued.not_after <= current.not_after {
             return Err(nova_pki::Error::InvalidMaterial(
@@ -158,7 +161,7 @@ where
         let new = pem::encode(&pem::Pem::new("CERTIFICATE", renewed.der.clone()));
         nova_pki::rotate_certificate_with_backup(
             &path,
-            &server.join("server.crt.bak"),
+            &server.join("server.crt.auto.bak"),
             &old,
             new.as_bytes(),
         )?;

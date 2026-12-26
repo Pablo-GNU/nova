@@ -57,11 +57,17 @@ fn outcomes_and_repeated_rotation() {
     for _ in 0..3 {
         let at = previous.not_after - 30 * DAY;
         let old_pem = fs::read(dir.join("server/server.crt")).unwrap();
-        let next = match server_cert::renew_if_due(&dir, &previous, at).unwrap() {
-            Outcome::Renewed(next) => next,
-            _ => panic!("expected renewal"),
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let next = loop {
+            match server_cert::renew_if_due(&dir, &previous, at) {
+                Ok(Outcome::Renewed(next)) => break next,
+                Err(init::Error::RenewalBusy) if std::time::Instant::now() < deadline => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => panic!("expected renewal: {result:?}"),
+            }
         };
-        assert_eq!(fs::read(dir.join("server/server.crt.bak")).unwrap(), old_pem);
+        assert_eq!(fs::read(dir.join("server/server.crt.auto.bak")).unwrap(), old_pem);
         assert!(next.not_after > previous.not_after);
         assert_eq!(nova_pki::cert_spki_fingerprint(&next.der).unwrap(), nova_pki::cert_spki_fingerprint(&previous.der).unwrap());
         assert_eq!(ca.server_names_verified(&next.der, &key, at, false).unwrap(), vec!["localhost", "127.0.0.1"]);
@@ -87,7 +93,73 @@ fn tls_build_failure_after_write_restores_old_leaf() {
     assert!(result.is_err());
     assert_eq!(fs::read(dir.join("server/server.crt")).unwrap(), before);
     assert_eq!(server_cert::load(&dir).unwrap().der, old.der);
-    assert_eq!(fs::read(dir.join("server/server.crt.bak")).unwrap(), before);
+    assert_eq!(fs::read(dir.join("server/server.crt.auto.bak")).unwrap(), before);
+}
+
+#[test]
+fn future_clock_renewals_remain_valid_when_clock_is_corrected() {
+    use rustls_pki_types::{CertificateDer, UnixTime};
+    use std::time::Duration;
+    for days in [335, 9 * 365] {
+        let (_tmp, dir) = setup();
+        let old = server_cert::load(&dir).unwrap();
+        let next = match server_cert::renew_if_due(&dir, &old, NOW + days * DAY).unwrap() {
+            Outcome::Renewed(next) => next,
+            other => panic!("expected renewal, got {other:?}"),
+        };
+        let (old_start, _) = nova_pki::cert_validity(&old.der).unwrap();
+        let (new_start, _) = nova_pki::cert_validity(&next.der).unwrap();
+        assert_eq!(new_start, old_start);
+        let ca = Ca::load(&dir.join("ca")).unwrap();
+        let ca_der = CertificateDer::from(ca.cert_der().to_vec());
+        let leaf_der = CertificateDer::from(next.der.clone());
+        let leaf = webpki::EndEntityCert::try_from(&leaf_der).unwrap();
+        let anchor = webpki::anchor_from_trusted_cert(&ca_der).unwrap();
+        leaf.verify_for_usage(
+            &[webpki::aws_lc_rs::ML_DSA_87], &[anchor], &[],
+            UnixTime::since_unix_epoch(Duration::from_secs(NOW as u64)),
+            webpki::KeyUsage::server_auth(), None, None,
+        ).unwrap();
+        assert!(matches!(server_cert::renew_if_due(&dir, &next, NOW).unwrap(), Outcome::NotDue));
+    }
+}
+
+#[test]
+fn automatic_backup_never_touches_manual_backup() {
+    let (_tmp, dir) = setup();
+    let old = server_cert::load(&dir).unwrap();
+    let manual = dir.join("server/server.crt.bak");
+    fs::write(&manual, b"manual backup").unwrap();
+    let outcome = server_cert::renew_if_due(&dir, &old, old.not_after - 30 * DAY).unwrap();
+    assert!(matches!(outcome, Outcome::Renewed(_)));
+    assert_eq!(fs::read(&manual).unwrap(), b"manual backup");
+    assert!(dir.join("server/server.crt.auto.bak").exists());
+    assert!(init::reissue_server(&dir, &[], old.not_after - 30 * DAY + 1).is_err());
+}
+
+#[test]
+fn behind_clock_keeps_manually_reissued_certificate() {
+    let (_tmp, dir) = setup();
+    let old = server_cert::load(&dir).unwrap();
+    let now = NOW + 336 * DAY;
+    assert!(matches!(server_cert::renew_if_due(&dir, &old, now).unwrap(), Outcome::Renewed(_)));
+    init::reissue_server(&dir, &["new.example".into()], now + 1).unwrap();
+    let manual = server_cert::load(&dir).unwrap();
+    let before = fs::read(dir.join("server/server.crt")).unwrap();
+    assert!(matches!(server_cert::renew_if_due(&dir, &manual, now - 1_000).unwrap(),
+        Outcome::ClockNotCredible));
+    assert_eq!(fs::read(dir.join("server/server.crt")).unwrap(), before);
+}
+
+#[test]
+fn automatic_renewal_does_not_prevent_later_manual_reissue() {
+    let (_tmp, dir) = setup();
+    let old = server_cert::load(&dir).unwrap();
+    let now = old.not_after - 30 * DAY;
+    assert!(matches!(server_cert::renew_if_due(&dir, &old, now).unwrap(), Outcome::Renewed(_)));
+    init::reissue_server(&dir, &[], now + 1).unwrap();
+    assert!(dir.join("server/server.crt.bak").exists());
+    assert!(dir.join("server/server.crt.auto.bak").exists());
 }
 
 #[test]
@@ -110,7 +182,7 @@ fn failed_backup_publication_preserves_leaf() {
     let loaded = server_cert::load(&dir).unwrap();
     let path = dir.join("server/server.crt");
     let before = fs::read(&path).unwrap();
-    fs::create_dir(dir.join("server/server.crt.bak")).unwrap();
+    fs::create_dir(dir.join("server/server.crt.auto.bak")).unwrap();
     assert!(server_cert::renew_if_due(&dir, &loaded, loaded.not_after - 30 * DAY).is_err());
     assert_eq!(fs::read(path).unwrap(), before);
 }

@@ -2,6 +2,35 @@ use nova_core::daemon::{init, server_cert, serve::{self, Config}};
 use std::{sync::{Arc, atomic::{AtomicI64, Ordering}}, time::Duration};
 
 #[tokio::test]
+async fn clients_accept_future_clock_renewals_after_clock_correction() {
+    let now = chrono::Utc::now().timestamp();
+    for days in [335, 9 * 365] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let old = server_cert::load(&dir).unwrap();
+        assert!(matches!(
+            server_cert::renew_if_due(&dir, &old, now + days * 86_400).unwrap(),
+            server_cert::Outcome::Renewed(_)
+        ));
+        let ca = nova_pki::Ca::load(&dir.join("ca")).unwrap();
+        let key = nova_pki::PkiKey::generate().unwrap();
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "control", nova_pki::Role::Control, now)
+            .unwrap();
+        let tls = Arc::new(nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key)
+            .unwrap());
+        let server = serve::start_with_server_cert_clock(
+            Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+            Arc::new(move || now), Duration::from_secs(60),
+        ).await.unwrap();
+        let tcp = tokio::net::TcpStream::connect(server.local_addr).await.unwrap();
+        let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        tokio_rustls::TlsConnector::from(tls).connect(name, tcp).await.unwrap();
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn startup_renews_a_near_expiry_server_certificate() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
@@ -104,7 +133,7 @@ async fn failed_renewal_notice_is_unique_across_restart_and_resolves() {
     let now = chrono::Utc::now().timestamp();
     init::init(&dir, &["127.0.0.1".into()], now - 360 * 86_400).unwrap();
     let leaf = server_cert::load(&dir).unwrap();
-    std::fs::create_dir(dir.join("server/server.crt.bak")).unwrap();
+    std::fs::create_dir(dir.join("server/server.crt.auto.bak")).unwrap();
     let start = || serve::start_with_server_cert_clock(
         Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
         Arc::new(move || now), Duration::from_millis(50),
@@ -130,7 +159,7 @@ async fn failed_renewal_notice_is_unique_across_restart_and_resolves() {
     tokio::time::sleep(Duration::from_millis(160)).await;
     assert_eq!(store.list_attention(false).unwrap().len(), 1);
     assert_eq!(store.list_attention(true).unwrap()[0].id, id);
-    std::fs::rename(dir.join("server/server.crt.bak"), dir.join("server/blocked-backup"))
+    std::fs::rename(dir.join("server/server.crt.auto.bak"), dir.join("server/blocked-backup"))
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -148,7 +177,7 @@ async fn manual_recovery_clears_notice_on_restart() {
     let dir = tmp.path().join("core");
     let now = chrono::Utc::now().timestamp();
     init::init(&dir, &["127.0.0.1".into()], now - 360 * 86_400).unwrap();
-    std::fs::create_dir(dir.join("server/server.crt.bak")).unwrap();
+    std::fs::create_dir(dir.join("server/server.crt.auto.bak")).unwrap();
     let start = || serve::start_with_server_cert_clock(
         Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
         Arc::new(move || now), Duration::from_millis(50));
@@ -156,7 +185,7 @@ async fn manual_recovery_clears_notice_on_restart() {
     let server = start().await.unwrap();
     let item = store.open_attention("core", "nova.server.cert", "failed").unwrap().unwrap();
     server.shutdown().await;
-    std::fs::rename(dir.join("server/server.crt.bak"), dir.join("server/blocked")).unwrap();
+    std::fs::rename(dir.join("server/server.crt.auto.bak"), dir.join("server/blocked")).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nova-core"))
         .args(["cert", "reissue", "--state-dir"]).arg(&dir)
         .args(["--name", "127.0.0.1"]).output().unwrap();
@@ -273,7 +302,7 @@ async fn startup_keeps_current_leaf_when_renewal_fails() {
     let now = chrono::Utc::now().timestamp();
     init::init(&dir, &["127.0.0.1".into()], now - 340 * 86_400).unwrap();
     let old = server_cert::load(&dir).unwrap();
-    std::fs::create_dir(dir.join("server/server.crt.bak")).unwrap();
+    std::fs::create_dir(dir.join("server/server.crt.auto.bak")).unwrap();
     let server = serve::start_with_server_cert_clock(
         Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
         Arc::new(move || now),
