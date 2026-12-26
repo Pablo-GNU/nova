@@ -46,7 +46,15 @@ async fn sends_requested_files() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = Arc::new(PkiKey::generate().unwrap());
         let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-        let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+        let credentials = BoundCredentials {
+            node_id: "node".into(),
+            role: "node".into(),
+            ca_cert_der: ca.cert_der().to_vec(),
+            ca_certs: vec![ca.cert_der().to_vec()],
+            core_addrs: vec![listener.local_addr().unwrap().to_string()],
+            client_cert_chain: vec![cert.der],
+            key,
+        };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
         let (socket, _) = listener.accept().await.unwrap();
@@ -96,7 +104,15 @@ async fn receives_and_rejects_files() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = Arc::new(PkiKey::generate().unwrap());
         let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-        let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+        let credentials = BoundCredentials {
+            node_id: "node".into(),
+            role: "node".into(),
+            ca_cert_der: ca.cert_der().to_vec(),
+            ca_certs: vec![ca.cert_der().to_vec()],
+            core_addrs: vec![listener.local_addr().unwrap().to_string()],
+            client_cert_chain: vec![cert.der],
+            key,
+        };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = stopped.await; }));
         let (socket, _) = listener.accept().await.unwrap();

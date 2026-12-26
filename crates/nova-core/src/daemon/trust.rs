@@ -41,22 +41,15 @@ impl TrustState {
         Self { offer: Some(offer), fingerprint }
     }
 
-    pub(super) fn offer_for(&self, store: &Store, minor: u64, node: &Node) -> Option<Message> {
+    pub(super) fn offer_for(&self, minor: u64, node: &Node) -> Option<Message> {
         let offer = self.offer.as_ref()?;
         if minor < 17 || node.parent_id.is_some() || node.status == NodeStatus::Revoked {
             return None;
         }
-        match store.trust_confirmed(&node.id, &self.fingerprint) {
-            Ok(false) => Some(Message::TrustUpdate(TrustUpdate {
-                next_ca: nova_pair::hex(&offer.next_ca),
-                signature: nova_pair::hex(&offer.signature),
-            })),
-            Ok(true) => None,
-            Err(error) => {
-                eprintln!("trust offer for {}: {error}", node.id);
-                None
-            }
-        }
+        Some(Message::TrustUpdate(TrustUpdate {
+            next_ca: nova_pair::hex(&offer.next_ca),
+            signature: nova_pair::hex(&offer.signature),
+        }))
     }
 
     pub(super) fn handle_result(&self, store: &Store, node: &Node,
@@ -82,8 +75,11 @@ impl TrustState {
             outcome: "ok".into(),
         };
         if let Err(error) = store.transaction(|store| {
+            let confirmed = store.trust_confirmed(&node.id, &self.fingerprint)?;
             store.confirm_trust(&node.id, &self.fingerprint, now)?;
-            store.append_audit(&entry)?;
+            if !confirmed {
+                store.append_audit(&entry)?;
+            }
             Ok(())
         }) {
             eprintln!("trust confirmation for {}: {error}", node.id);
@@ -109,8 +105,14 @@ mod tests {
         let state = TrustState::with_offer(TrustOffer {
             next_ca: vec![1, 2, 3], signature: vec![4, 5],
         });
-        assert!(state.offer_for(&store, 16, &node).is_none());
-        assert!(state.offer_for(&store, 17, &node).is_some());
+        assert!(state.offer_for(16, &node).is_none());
+        assert!(state.offer_for(17, &node).is_some());
+        let mut child = node.clone();
+        child.parent_id = Some("parent".into());
+        assert!(state.offer_for(17, &child).is_none());
+        let mut revoked = node.clone();
+        revoked.status = NodeStatus::Revoked;
+        assert!(state.offer_for(17, &revoked).is_none());
         state.handle_result(&store, &node, &TrustUpdateResult {
             fingerprint: state.fingerprint.clone(), ok: false,
             reason: Some(nova_proto::TrustRefusal::Storage),
@@ -120,11 +122,21 @@ mod tests {
         }, 41);
         assert!(!store.trust_confirmed(&node.id, &state.fingerprint).unwrap());
         assert!(store.list_audit().unwrap().is_empty());
-        assert!(state.offer_for(&store, 17, &node).is_some());
+        assert!(state.offer_for(17, &node).is_some());
         state.handle_result(&store, &node, &TrustUpdateResult {
             fingerprint: state.fingerprint.clone(), ok: true, reason: None,
         }, 42);
-        assert!(state.offer_for(&store, 17, &node).is_none());
+        assert!(state.offer_for(17, &node).is_some());
         assert_eq!(store.list_audit().unwrap()[0].action, "trust.confirmed");
+        let confirmed_at = || store.conn.query_row(
+            "SELECT confirmed_at FROM trust_confirmations WHERE node_id = ?1",
+            [&node.id], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(confirmed_at(), 42);
+        state.handle_result(&store, &node, &TrustUpdateResult {
+            fingerprint: state.fingerprint.clone(), ok: true, reason: None,
+        }, 43);
+        assert_eq!(confirmed_at(), 43);
+        assert_eq!(store.list_audit().unwrap().len(), 1);
     }
 }

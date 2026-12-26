@@ -144,6 +144,46 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn successor_offer_allows_renewal_and_survives_promotion() {
+    let f = Fixture::new(now() - 3600).await;
+    let next = Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let req = f.client.renewal_request().unwrap();
+    let bundle = f.bundle(&req, &next, &req.csr, "node", "node", now());
+    let signed = bundle.sign(&next).unwrap();
+    assert!(f.client.store_renewal(&signed, &req.nonce).is_err());
+    let key = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    assert_eq!(
+        nova_pair::trusted_cas(f.dir.path(), &key, f.ca.cert_der(), now()),
+        vec![f.ca.cert_der().to_vec(), next.cert_der().to_vec()]
+    );
+    assert_eq!(
+        f.client.bound_credentials().unwrap().unwrap().ca_certs,
+        vec![f.ca.cert_der().to_vec(), next.cert_der().to_vec()]
+    );
+    f.client.store_renewal(&signed, &req.nonce).unwrap();
+    let pending = f.read("renewal.json");
+    let dial = f.client.dial_credentials().unwrap().unwrap();
+    assert_eq!(dial.credentials.ca_certs, vec![f.ca.cert_der(), next.cert_der()]);
+    assert_eq!(hex(&dial.credentials.client_cert_chain[0]), bundle.client_cert);
+    let token = dial.pending.unwrap();
+    assert!(f.client.promote_renewal(&token).unwrap());
+    assert_eq!(f.read("bound.json"), pending);
+    assert_eq!(f.client.bound_credentials().unwrap().unwrap().ca_cert_der, next.cert_der());
+    assert_eq!(
+        f.client.bound_credentials().unwrap().unwrap().ca_certs,
+        vec![next.cert_der().to_vec(), f.ca.cert_der().to_vec()]
+    );
+    assert_eq!(
+        nova_pair::trusted_cas(f.dir.path(), &key, next.cert_der(), now()),
+        vec![next.cert_der().to_vec(), f.ca.cert_der().to_vec()]
+    );
+}
+
+#[tokio::test]
 async fn store_rejects_invalid_bundles_without_changing_files() {
     let f = Fixture::new(now() - 3600).await;
     f.stage();
@@ -375,7 +415,9 @@ async fn reset_removes_pending_and_unbound_renewal_operations_are_safe() {
         .bundle(&req, &f.ca, &req.csr, "node", "node", now())
         .sign(&f.ca)
         .unwrap();
+    std::fs::write(f.dir.path().join("trust.json"), b"test").unwrap();
     f.client.reset().unwrap();
+    assert!(!f.dir.path().join("trust.json").exists());
     assert!(!f.dir.path().join("renewal.json").exists());
     assert!(f.client.renewal_request().is_err());
     assert!(f.client.store_renewal(&bundle, &req.nonce).is_err());

@@ -26,12 +26,18 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(revoked: bool) -> Self {
+        Self::with_next(revoked, false).await
+    }
+    async fn with_next(revoked: bool, with_next: bool) -> Self {
         let t = now();
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("core");
         let dir = tmp.path().join("client");
         init::init(&state, &["127.0.0.1".into()], t - 28 * DAY).unwrap();
         let ca = nova_pki::Ca::load(&state.join("ca")).unwrap();
+        if with_next {
+            nova_pki::Ca::generate_next(t, &ca).unwrap().save_next(&state.join("ca")).unwrap();
+        }
         let store = Store::open(state.join("core.db")).unwrap();
         let pairing = PairingClient::open(&dir, App::Control, info()).unwrap();
         let listener = pairing.start(Arc::new(Mdns), "127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -66,6 +72,35 @@ async fn connected(client: &ControlClient) -> tokio::sync::watch::Receiver<ConnS
         while *state.borrow_and_update() != ConnState::Connected { state.changed().await.unwrap(); }
     }).await.expect("client must connect to real core");
     state
+}
+
+#[tokio::test]
+async fn real_core_confirms_control_trust_offer() {
+    let f = Fixture::with_next(false, true).await;
+    let next = nova_pki::Ca::load_next(&f._tmp.path().join("core/ca")).unwrap();
+    let fingerprint = nova_pki::sha384_hex(next.cert_der());
+    let client = ControlClient::connect(&f.dir).await.unwrap();
+    let _state = connected(&client).await;
+    wait_until("control must confirm the successor", || {
+        f.store.trust_confirmed(ID, &fingerprint).unwrap()
+    }).await;
+    assert!(f.dir.join("trust.json").exists());
+    assert!(f.store.trust_missing(&fingerprint).unwrap().is_empty());
+    tokio::time::timeout(WAIT, client.settings_get()).await.unwrap().unwrap();
+    drop(client);
+    drop(_state);
+    wait_until("control must disconnect", || {
+        f.store.get_node(ID).unwrap().status == NodeStatus::Offline
+    }).await;
+    let client = ControlClient::connect(&f.dir).await.unwrap();
+    let state = connected(&client).await;
+    tokio::time::timeout(WAIT, client.settings_get()).await.unwrap().unwrap();
+    assert_eq!(f.store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "trust.confirmed").count(), 1);
+    assert!(f.store.trust_missing(&fingerprint).unwrap().is_empty());
+    drop(client);
+    drop(state);
+    f.server.shutdown().await;
 }
 
 #[tokio::test]

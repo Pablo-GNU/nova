@@ -57,6 +57,17 @@ impl PkiKey {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.kp.serialize_der()))
     }
 
+    pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        use rcgen::SigningKey;
+        Ok(self.kp.sign(message)?)
+    }
+
+    pub fn verify_message(&self, message: &[u8], signature: &[u8]) -> bool {
+        aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ML_DSA_87, self.kp.public_key_raw(),
+        ).verify(message, signature).is_ok()
+    }
+
     /// DER SubjectPublicKeyInfo.
     pub fn spki_der(&self) -> Vec<u8> {
         self.kp.subject_public_key_info()

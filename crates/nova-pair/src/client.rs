@@ -97,6 +97,7 @@ pub struct BoundCredentials {
     pub node_id: String,
     pub role: String,
     pub ca_cert_der: Vec<u8>,
+    pub ca_certs: Vec<Vec<u8>>,
     pub core_addrs: Vec<String>,
     pub client_cert_chain: Vec<Vec<u8>>,
     pub key: Arc<PkiKey>,
@@ -108,6 +109,7 @@ impl std::fmt::Debug for BoundCredentials {
             .field("node_id", &self.node_id)
             .field("role", &self.role)
             .field("ca_cert_der", &self.ca_cert_der)
+            .field("ca_certs", &self.ca_certs)
             .field("core_addrs", &self.core_addrs)
             .field("client_cert_chain", &self.client_cert_chain)
             .field("key", &"[REDACTED]")
@@ -167,7 +169,7 @@ struct Inner {
 /// when the last handle in this process is dropped) plus a gate that serializes every
 /// read-modify-write of the state files inside this process (OS file locks do not separate two
 /// handles of one process).
-struct DirLock {
+pub(crate) struct DirLock {
     _file: std::fs::File,
     gate: Mutex<()>,
     listening: AtomicBool,
@@ -192,7 +194,7 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<DirLock>>> {
 
 /// One lock per directory per process (handles share it); another process holding the
 /// directory is an error, never a second owner.
-fn lock_dir(dir: &Path) -> Result<Arc<DirLock>, PairError> {
+pub(crate) fn lock_dir(dir: &Path) -> Result<Arc<DirLock>, PairError> {
     let canon = dir.canonicalize()?;
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.retain(|_, w| w.strong_count() > 0);
@@ -339,11 +341,14 @@ fn expiry(b: &Bundle) -> Result<i64, PairError> {
     Ok(nova_pki::cert_validity(&unhex(&b.client_cert)?)?.1)
 }
 
-fn credentials(b: &Bundle, key: &Arc<PkiKey>) -> Result<BoundCredentials, PairError> {
+fn credentials(
+    b: &Bundle, key: &Arc<PkiKey>, ca_certs: Vec<Vec<u8>>,
+) -> Result<BoundCredentials, PairError> {
     Ok(BoundCredentials {
         node_id: b.node_id.clone(),
         role: b.role.clone(),
         ca_cert_der: unhex(&b.ca_cert)?,
+        ca_certs,
         core_addrs: b.core_addrs.clone(),
         client_cert_chain: vec![unhex(&b.client_cert)?],
         key: Arc::clone(key),
@@ -364,7 +369,8 @@ fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle) -> Option<(Vec<u8
         .ok()?;
     let t = now();
     let (start, end) = nova_pki::cert_validity(&unhex(&b.client_cert).ok()?).ok()?;
-    if b.ca_cert != bound.ca_cert
+    if !crate::trusted_cas(dir, key, &unhex(&bound.ca_cert).ok()?, t)
+        .contains(&unhex(&b.ca_cert).ok()?)
         || b.node_id != bound.node_id
         || b.role != bound.role
         || end <= expiry(bound).ok()?
@@ -548,14 +554,9 @@ impl PairingClient {
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         self.reload(&mut g)?;
         match &g.phase {
-            Phase::Bound(b) => Ok(Some(BoundCredentials {
-                node_id: b.node_id.clone(),
-                role: b.role.clone(),
-                ca_cert_der: unhex(&b.ca_cert)?,
-                core_addrs: b.core_addrs.clone(),
-                client_cert_chain: vec![unhex(&b.client_cert)?],
-                key: Arc::clone(&g.key),
-            })),
+            Phase::Bound(b) => Ok(Some(credentials(
+                b, &g.key, crate::trusted_cas(&self.0.dir, &g.key, &unhex(&b.ca_cert)?, now()),
+            )?)),
             _ => Ok(None),
         }
     }
@@ -584,7 +585,8 @@ impl PairingClient {
         };
         let t = now();
         let b = signed.verify(Some(nonce), &g.key.spki_fingerprint(), self.0.app, t)?;
-        if b.ca_cert != bound.ca_cert
+        if !crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, t)
+            .contains(&unhex(&b.ca_cert)?)
             || b.node_id != bound.node_id
             || b.role != bound.role
             || expiry(&b)? <= expiry(bound)?
@@ -610,15 +612,16 @@ impl PairingClient {
         let Phase::Bound(bound) = &g.phase else {
             return Ok(None);
         };
+        let ca_certs = crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now());
         if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound) {
             return Ok(Some(DialCredentials {
-                credentials: credentials(&b, &g.key)?,
+                credentials: credentials(&b, &g.key, ca_certs)?,
                 not_after: expiry(&b)?,
                 pending: Some(RenewalToken(nova_pki::sha384_hex(&raw))),
             }));
         }
         Ok(Some(DialCredentials {
-            credentials: credentials(bound, &g.key)?,
+            credentials: credentials(bound, &g.key, ca_certs)?,
             not_after: expiry(bound)?,
             pending: None,
         }))
@@ -655,7 +658,10 @@ impl PairingClient {
         let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound) else { return Ok(None) };
         if nova_pki::sha384_hex(&raw) != token.0 { return Ok(None) }
         Ok(Some(DialCredentials {
-            credentials: credentials(bound, &g.key)?,
+            credentials: credentials(
+                bound, &g.key,
+                crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now()),
+            )?,
             not_after: expiry(bound)?,
             pending: None,
         }))
@@ -926,6 +932,7 @@ impl PairingClient {
             signed: signed.clone(),
         })
         .map_err(|e| PairError::State(e.to_string()))?;
+        remove_trust(&self.0.dir)?;
         publish_new(&self.0.dir.join(BOUND_FILE), &raw)?;
         g.phase = Phase::Bound(Box::new(bundle));
         Ok(())
@@ -937,6 +944,7 @@ impl PairingClient {
         let lock = lock_dir(dir)?;
         let _gate = gate(&lock);
         remove_pending(dir)?;
+        remove_trust(dir)?;
         let old = PkiKey::load(&dir.join(KEY_FILE)).ok();
         if let Some(key) = &old {
             if matches!(read_pin(dir, key, app), Ok(None)) {
@@ -958,6 +966,7 @@ impl PairingClient {
         let _gate = gate(&self.0.lock);
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         remove_pending(&self.0.dir)?;
+        remove_trust(&self.0.dir)?;
         if self.reload(&mut g).is_ok() && !matches!(g.phase, Phase::Bound(_)) {
             return Ok(());
         }
@@ -965,6 +974,14 @@ impl PairingClient {
         g.key = Arc::new(fresh);
         g.phase = Phase::Unpaired;
         Ok(())
+    }
+}
+
+fn remove_trust(dir: &Path) -> Result<(), PairError> {
+    match std::fs::remove_file(dir.join("trust.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -998,7 +1015,7 @@ fn reset_files(dir: &Path, old: Option<&PkiKey>) -> Result<PkiKey, PairError> {
     Ok(fresh)
 }
 
-fn gate(l: &DirLock) -> MutexGuard<'_, ()> {
+pub(crate) fn gate(l: &DirLock) -> MutexGuard<'_, ()> {
     l.gate.lock().unwrap_or_else(|e| e.into_inner())
 }
 

@@ -36,7 +36,7 @@ async fn fixture(status: CertStatus) -> (TcpListener, Acceptor, BoundCredentials
     let credentials = BoundCredentials {
         node_id: "node".into(),
         role: "node".into(),
-        ca_cert_der: ca.cert_der().to_vec(),
+        ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()],
         core_addrs: vec![listener.local_addr().unwrap().to_string()],
         client_cert_chain: vec![cert.der],
         key,
@@ -276,7 +276,15 @@ async fn bound_client_serves_and_reconnects() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = Arc::new(PkiKey::generate().unwrap());
         let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-        let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+        let credentials = BoundCredentials {
+            node_id: "node".into(),
+            role: "node".into(),
+            ca_cert_der: ca.cert_der().to_vec(),
+            ca_certs: vec![ca.cert_der().to_vec()],
+            core_addrs: vec![listener.local_addr().unwrap().to_string()],
+            client_cert_chain: vec![cert.der],
+            key,
+        };
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(nova_client::run::serve(credentials, Config::new("node"), async { let _ = shutdown_rx.await; }));
         for attempt in 0..2 {

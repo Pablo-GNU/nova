@@ -10,6 +10,7 @@
 mod client;
 mod core;
 mod wire;
+mod trust;
 pub mod renewal;
 
 pub use crate::core::{connect, dial, Contact, Dialed};
@@ -17,7 +18,8 @@ pub use client::{
     Announcement, Announcer, BoundCredentials, ClientInfo, DialCredentials, Listening,
     PairingClient, Peer, RenewalRequest, RenewalToken, Served, State, Status,
 };
-pub use wire::{hex, is_lan, is_lan_via, Bundle, Hello, SignedBundle};
+pub use wire::{hex, is_lan, is_lan_via, unhex, Bundle, Hello, SignedBundle};
+pub use trust::{accept_trust_offer, trusted_cas, TrustError};
 
 /// mDNS service type shared by clients and controls (nova-control §4.1).
 pub const SERVICE_TYPE: &str = "_nova-client._tcp";

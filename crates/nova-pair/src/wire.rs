@@ -20,7 +20,7 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-pub(crate) fn unhex(s: &str) -> Result<Vec<u8>, PairError> {
+pub fn unhex(s: &str) -> Result<Vec<u8>, PairError> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return Err(PairError::Protocol("bad hex".into()));
     }

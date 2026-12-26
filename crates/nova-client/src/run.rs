@@ -290,14 +290,19 @@ async fn forward_child_output(
     }
 }
 
-fn dialers_for_renewal(credentials: &BoundCredentials, config: &nova_link::Config) -> Result<Vec<Dialer>, String> {
+#[doc(hidden)]
+pub fn dialers_for_renewal(
+    credentials: &BoundCredentials,
+    config: &nova_link::Config,
+) -> Result<Vec<Dialer>, String> {
     if credentials.core_addrs.is_empty() {
         return Err("no core address".into());
     }
     let chain = credentials.client_cert_chain.iter().cloned()
         .map(rustls::pki_types::CertificateDer::from).collect();
+    let all: Vec<&[u8]> = credentials.ca_certs.iter().map(Vec::as_slice).collect();
     let tls = Arc::new(nova_pki::client_config_with(
-        &[&credentials.ca_cert_der], chain, &credentials.key, None,
+        &all, chain, &credentials.key, None,
     ).map_err(|e| e.to_string())?);
     let result = credentials.core_addrs.iter().filter_map(|addr| match address_host(addr) {
         Some(name) => Some(Dialer::new(addr, name, tls.clone(), config.clone())),
@@ -328,6 +333,9 @@ where
     let mut dialers = dialers_for_renewal(&credentials, &config)?;
     let mut dial_chain = credentials.client_cert_chain.clone();
     let mut dial_addrs = credentials.core_addrs.clone();
+    let mut dial_ca = credentials.ca_cert_der.clone();
+    let mut dial_cas = credentials.ca_certs.iter().cloned()
+        .collect::<std::collections::BTreeSet<_>>();
     let (tx, mut rx) = mpsc::channel(outbound_capacity);
     let ipc = if let Some(dir) = state_dir {
         #[cfg(any(unix, windows))]
@@ -383,13 +391,19 @@ where
             if let Some(renewer) = renewer.as_mut() {
                 match renewer.dial() {
                     Ok(Some(selected)) => {
-                        if selected.credentials.client_cert_chain != dial_chain || selected.credentials.core_addrs != dial_addrs {
+                        let cas = selected.credentials.ca_certs.iter().cloned()
+                            .collect::<std::collections::BTreeSet<_>>();
+                        if selected.credentials.client_cert_chain != dial_chain
+                            || selected.credentials.core_addrs != dial_addrs || cas != dial_cas
+                        {
                             match dialers_for_renewal(&selected.credentials, &config) {
                                 Ok(rebuilt) => {
                                     dialers = rebuilt;
                                     diagnostics = vec![(None, 0u32); dialers.len()];
                                     dial_chain = selected.credentials.client_cert_chain.clone();
                                     dial_addrs = selected.credentials.core_addrs.clone();
+                                    dial_ca = selected.credentials.ca_cert_der.clone();
+                                    dial_cas = cas;
                                     renewal_pending = selected.pending;
                                 }
                                 Err(error) => eprintln!("renewal dialer rebuild failed: {error}"),
@@ -574,6 +588,48 @@ where
                 // nova-link retains partial reads when next() is cancelled.
                 event = session.next() => match event {
                     Ok(Event::Message(envelope)) => {
+                        if let Message::TrustUpdate(update) = &envelope.message {
+                            if accepted_minor >= nova_proto::TRUST_MINOR
+                                && envelope.node == credentials.node_id
+                            {
+                                let ca = nova_pair::unhex(&update.next_ca).unwrap_or_default();
+                                let signature = nova_pair::unhex(&update.signature)
+                                    .unwrap_or_default();
+                                let fingerprint = nova_pki::sha384_hex(&ca);
+                                let dir = state_dir.map(std::path::Path::to_path_buf);
+                                let bound = dial_ca.clone();
+                                let key = credentials.key.clone();
+                                let result = tokio::task::spawn_blocking(move || {
+                                    let dir = dir.ok_or(nova_pair::TrustError::Storage)?;
+                                    nova_pair::accept_trust_offer(
+                                        &dir, &key, &bound, &ca, &signature,
+                                        SystemTime::now().duration_since(UNIX_EPOCH)
+                                            .unwrap_or_default().as_secs() as i64,
+                                    ).map(|_| ())
+                                }).await.unwrap_or(Err(nova_pair::TrustError::Storage));
+                                let reason = match result {
+                                    Ok(()) => None,
+                                    Err(nova_pair::TrustError::Invalid) => {
+                                        Some(nova_proto::TrustRefusal::Invalid)
+                                    }
+                                    Err(nova_pair::TrustError::Storage) => {
+                                        Some(nova_proto::TrustRefusal::Storage)
+                                    }
+                                };
+                                let reply = nova_proto::Envelope::new(
+                                    format!("trust-result-{}", envelope.id), &credentials.node_id,
+                                    Some(envelope.id.clone()), Message::TrustUpdateResult(
+                                        nova_proto::TrustUpdateResult {
+                                            fingerprint, ok: reason.is_none(), reason,
+                                        },
+                                    ),
+                                );
+                                if session.send(&reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         if matches!(envelope.message, Message::CertRenewResult(_)) ||
                             (matches!(envelope.message, Message::Error(_)) && renewal_id.as_deref().is_some_and(|id| envelope.r#ref.as_deref() == Some(id))) {
                             if let (Some(renewer), Some(id)) = (renewer.as_mut(), envelope.r#ref.as_deref()) {
@@ -721,7 +777,15 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let key = Arc::new(PkiKey::generate().unwrap());
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let credentials = BoundCredentials {
+                node_id: "node".into(),
+                role: "node".into(),
+                ca_cert_der: ca.cert_der().to_vec(),
+                ca_certs: vec![ca.cert_der().to_vec()],
+                core_addrs: vec![listener.local_addr().unwrap().to_string()],
+                client_cert_chain: vec![cert.der],
+                key,
+            };
             let attempts = Arc::new(AtomicUsize::new(0));
             let calls = attempts.clone();
             let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -767,7 +831,15 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let key = Arc::new(PkiKey::generate().unwrap());
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let credentials = BoundCredentials {
+                node_id: "node".into(),
+                role: "node".into(),
+                ca_cert_der: ca.cert_der().to_vec(),
+                ca_certs: vec![ca.cert_der().to_vec()],
+                core_addrs: vec![listener.local_addr().unwrap().to_string()],
+                client_cert_chain: vec![cert.der],
+                key,
+            };
             let fake = crate::desktop::Fake::default();
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(fake.clone())), None, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
@@ -809,7 +881,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = Arc::new(PkiKey::generate().unwrap());
         let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-        let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+        let credentials = BoundCredentials {
+            node_id: "node".into(),
+            role: "node".into(),
+            ca_cert_der: ca.cert_der().to_vec(),
+            ca_certs: vec![ca.cert_der().to_vec()],
+            core_addrs: vec![listener.local_addr().unwrap().to_string()],
+            client_cert_chain: vec![cert.der],
+            key,
+        };
         let fake = crate::desktop::Fake::default();
         fake.set_release_blocked(!panic_release);
         fake.set_release_panics(panic_release);
@@ -867,7 +947,15 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let key = Arc::new(PkiKey::generate().unwrap());
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let credentials = BoundCredentials {
+                node_id: "node".into(),
+                role: "node".into(),
+                ca_cert_der: ca.cert_der().to_vec(),
+                ca_certs: vec![ca.cert_der().to_vec()],
+                core_addrs: vec![listener.local_addr().unwrap().to_string()],
+                client_cert_chain: vec![cert.der],
+                key,
+            };
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::Fake::default())), None, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();

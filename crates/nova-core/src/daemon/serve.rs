@@ -2545,7 +2545,7 @@ async fn connection(
     let mut pending = VecDeque::new();
     if let Ok(guard) = shared.lock() {
         if let Ok(node) = guard.0.get_node(&id) {
-            if let Some(message) = trust.offer_for(&guard.0, accepted_minor, &node) {
+            if let Some(message) = trust.offer_for(accepted_minor, &node) {
                 pending.push_back(Envelope::new("trust-update", id.clone(), None, message));
             }
         }
@@ -3146,7 +3146,7 @@ async fn control_connection(
         let Ok(mut guard) = shared.lock() else { return };
         changes = guard.8.subscribe();
         if let Ok(node) = guard.0.get_node(&id) {
-            if let Some(message) = trust.offer_for(&guard.0, minor, &node) {
+            if let Some(message) = trust.offer_for(minor, &node) {
                 let _ = sender.try_send(Envelope::new("trust-update", id.clone(), None, message));
             }
         }

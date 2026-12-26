@@ -527,6 +527,10 @@ impl ControlClient {
             dialers,
             creds.client_cert_chain.clone(),
             creds.core_addrs.clone(),
+            creds.ca_cert_der.clone(),
+            creds.ca_certs.clone(),
+            creds.key.clone(),
+            dir.to_path_buf(),
             config.alternative.clone(),
             hello,
             rx,
@@ -1690,8 +1694,9 @@ fn renewal_now() -> i64 {
 
 fn build_dialers(creds: &nova_pair::BoundCredentials, alternative: Option<&str>) -> Result<Vec<Dialer>, ClientError> {
     let chain = creds.client_cert_chain.iter().cloned().map(Into::into).collect();
+    let all: Vec<&[u8]> = creds.ca_certs.iter().map(Vec::as_slice).collect();
     let tls = Arc::new(nova_pki::client_config_with(
-        &[&creds.ca_cert_der], chain, &creds.key, None,
+        &all, chain, &creds.key, None,
     ).map_err(|e| ClientError::Protocol(e.to_string()))?);
     let addresses = ordered_core_addresses(&creds.core_addrs, alternative)?;
     let dialers: Vec<_> = addresses.iter().filter_map(|addr| {
@@ -1707,6 +1712,10 @@ async fn run(
     mut dialers: Vec<Dialer>,
     mut dial_chain: Vec<Vec<u8>>,
     mut dial_addrs: Vec<String>,
+    mut dial_ca: Vec<u8>,
+    initial_cas: Vec<Vec<u8>>,
+    key: Arc<nova_pki::PkiKey>,
+    state_dir: std::path::PathBuf,
     alternative: Option<String>,
     hello: Hello,
     mut rx: mpsc::Receiver<Request>,
@@ -1735,6 +1744,7 @@ async fn run(
     ),
 ) {
     let (attention, desktop, schedule, email, mcp, secrets, outgoing, chat_push, turns, conversation, settings, style, quiet, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let mut dial_cas = initial_cas.into_iter().collect::<std::collections::BTreeSet<_>>();
     let mut epoch = 0u64;
     let mut attempt = 0u32;
     loop {
@@ -1745,12 +1755,18 @@ async fn run(
         let mut renewal_pending = None;
         match renewer.dial() {
             Ok(Some(selected)) => {
-                if selected.credentials.client_cert_chain != dial_chain || selected.credentials.core_addrs != dial_addrs {
+                let cas = selected.credentials.ca_certs.iter().cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                if selected.credentials.client_cert_chain != dial_chain
+                    || selected.credentials.core_addrs != dial_addrs || cas != dial_cas
+                {
                     match build_dialers(&selected.credentials, alternative.as_deref()) {
                         Ok(rebuilt) => {
                             dialers = rebuilt;
                             dial_chain = selected.credentials.client_cert_chain.clone();
                             dial_addrs = selected.credentials.core_addrs.clone();
+                            dial_ca = selected.credentials.ca_cert_der.clone();
+                            dial_cas = cas;
                             renewal_pending = selected.pending;
                         }
                         Err(error) => eprintln!("renewal dialer rebuild failed: {error}"),
@@ -1965,6 +1981,50 @@ async fn run(
                         },
                         event = session.next() => match event {
                             Ok(Event::Message(env)) => {
+                                if let Message::TrustUpdate(update) = &env.message {
+                                    if accepted_minor >= nova_proto::TRUST_MINOR
+                                        && env.node == hello.node_id
+                                    {
+                                        let ca = nova_pair::unhex(&update.next_ca)
+                                            .unwrap_or_default();
+                                        let signature = nova_pair::unhex(&update.signature)
+                                            .unwrap_or_default();
+                                        let fingerprint = nova_pki::sha384_hex(&ca);
+                                        let dir = state_dir.clone();
+                                        let bound = dial_ca.clone();
+                                        let key = key.clone();
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            nova_pair::accept_trust_offer(
+                                                &dir, &key, &bound, &ca, &signature, renewal_now(),
+                                            ).map(|_| ())
+                                        }).await.unwrap_or(Err(nova_pair::TrustError::Storage));
+                                        let reason = match result {
+                                            Ok(()) => None,
+                                            Err(nova_pair::TrustError::Invalid) => {
+                                                Some(nova_proto::TrustRefusal::Invalid)
+                                            }
+                                            Err(nova_pair::TrustError::Storage) => {
+                                                Some(nova_proto::TrustRefusal::Storage)
+                                            }
+                                        };
+                                        let id = match next_id() {
+                                            Ok(id) => id,
+                                            Err(_) => break,
+                                        };
+                                        let reply = Envelope::new(
+                                            id, &hello.node_id, Some(env.id.clone()),
+                                            Message::TrustUpdateResult(
+                                                nova_proto::TrustUpdateResult {
+                                                    fingerprint, ok: reason.is_none(), reason,
+                                                },
+                                            ),
+                                        );
+                                        if session.send(&reply).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if matches!(env.message, Message::CertRenewResult(_)) || (matches!(env.message, Message::Error(_)) && renewal_id.as_deref().is_some_and(|id| env.r#ref.as_deref() == Some(id))) {
                                     if let Some(id) = env.r#ref.as_deref() {
                                         use nova_pair::renewal::{RetryReason, RenewalReply, RenewalOutcome};

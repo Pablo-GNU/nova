@@ -55,10 +55,112 @@ impl Fixture {
         let task = tokio::spawn(nova_client::run::pair_then_serve_with_child(self.client.clone(), "127.0.0.1:0".parse().unwrap(), Arc::new(Mdns), async { let _ = stopped.await; }, None));
         (stop, task)
     }
+    fn spawn_with_state(
+        &self,
+    ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<Result<(), String>>) {
+        let (stop, stopped) = oneshot::channel();
+        let client = self.client.clone();
+        let dir = self.dir.path().to_owned();
+        let task = tokio::spawn(async move {
+            nova_client::run::pair_then_serve_with_state_dir(
+                client, "127.0.0.1:0".parse().unwrap(), Arc::new(Mdns),
+                async {
+                    let _ = stopped.await;
+                }, None, &dir,
+            ).await
+        });
+        (stop, task)
+    }
     async fn accept(&self) -> nova_link::Session {
         let (socket, _) = tokio::time::timeout(Duration::from_secs(8), self.listener.accept()).await.unwrap().unwrap();
         self.acceptor.accept(socket).await.unwrap()
     }
+}
+
+async fn send_offer(
+    session: &mut nova_link::Session,
+    offer: &nova_pki::TrustOffer,
+) -> nova_proto::TrustUpdateResult {
+    session.send(&nova_proto::Envelope::new(
+        "offer", "node", None, Message::TrustUpdate(nova_proto::TrustUpdate {
+            next_ca: hex(&offer.next_ca), signature: hex(&offer.signature),
+        }),
+    )).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(envelope) = session.next().await.unwrap() {
+                if let Message::TrustUpdateResult(result) = envelope.message {
+                    assert_eq!(envelope.r#ref.as_deref(), Some("offer"));
+                    return result;
+                }
+            }
+        }
+    }).await.unwrap()
+}
+
+async fn session_barrier(session: &mut nova_link::Session) {
+    session.send(&nova_proto::Envelope::new(
+        "fs", "node", None, Message::FsList(nova_proto::FsList { path: ".".into() }),
+    )).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(envelope) = session.next().await.unwrap() {
+                if envelope.r#ref.as_deref() == Some("fs") {
+                    assert!(matches!(envelope.message, Message::FsResult(_)));
+                    break;
+                }
+            }
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn damaged_offer_is_refused_and_the_session_goes_on() {
+    let f = Fixture::new().await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let mut offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    offer.signature[0] ^= 1;
+    let (stop, task) = f.spawn_with_state();
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    let result = send_offer(&mut session, &offer).await;
+    assert!(!result.ok);
+    assert_eq!(result.reason, Some(nova_proto::TrustRefusal::Invalid));
+    assert_eq!(result.fingerprint, nova_pki::sha384_hex(next.cert_der()));
+    session_barrier(&mut session).await;
+    assert!(!f.dir.path().join("trust.json").exists());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_state_answers_storage() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping read-only state test as root");
+        return;
+    }
+    let f = Fixture::new().await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let (stop, task) = f.spawn_with_state();
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = send_offer(&mut session, &offer).await;
+    assert!(!result.ok);
+    assert_eq!(result.reason, Some(nova_proto::TrustRefusal::Storage));
+    session_barrier(&mut session).await;
+    assert!(!f.dir.path().join("trust.json").exists());
+    std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = send_offer(&mut session, &offer).await;
+    assert!(result.ok);
+    assert_eq!(result.reason, None);
+    assert!(f.dir.path().join("trust.json").exists());
+    session_barrier(&mut session).await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
