@@ -31,7 +31,8 @@ pub fn reconcile(store: &Store, now: i64) -> storage::Result<Reconciled> {
                 }
                 continue;
             }
-            let since = expiry.saturating_sub(WARN_SECS);
+            let early_since = expiry.saturating_sub(WARN_SECS);
+            let since = if expiry <= now { expiry } else { early_since };
             let name = if node.display_name.is_empty() { &node.id } else { &node.display_name };
             let date = DateTime::from_timestamp(expiry, 0)
                 .ok_or_else(|| storage::Error::InvalidState("invalid certificate expiry timestamp".into()))?
@@ -43,7 +44,15 @@ pub fn reconcile(store: &Store, now: i64) -> storage::Result<Reconciled> {
             };
             if let Some(old) = &open {
                 if old.title == title && old.detail.as_deref() == Some(&detail) && old.since == since { continue; }
-            } else if store.resolved_attention_since(&node.id, SESSION, KIND, since)? { continue; }
+            } else {
+                if store.resolved_attention_since(&node.id, SESSION, KIND, since)? { continue; }
+                // Older versions stored expired notices with the early warning's timestamp.
+                if expiry <= now && store.list_attention(false)?.iter().any(|item| {
+                    item.node == node.id && item.session == SESSION && item.kind == KIND
+                        && item.since == early_since && item.resolved_at.is_some()
+                        && item.title.starts_with("Certificado caducado: ")
+                }) { continue; }
+            }
             let item = Attention { id: 0, node: node.id, session: SESSION.into(), kind: KIND.into(), title, cwd: String::new(), detail: Some(detail), question_id: None, options: None, since, created_at: now, updated_at: now, resolved_at: None, resolution: None };
             let (item, _) = store.upsert_attention(&item)?;
             audit_attention(store, &item, "core", "attention.create", None, now)?;

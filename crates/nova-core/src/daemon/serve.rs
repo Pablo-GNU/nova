@@ -2291,7 +2291,6 @@ async fn connection(
             result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
                 let (request_id, _) = renewal.take().expect("renewal");
                 let reply = result.unwrap_or_else(|_| super::cert_renew::busy(accepted_minor, &request_id));
-                super::cert_renew::notify_success(&renewal_issuer, &reply);
                 pending.push_back(reply);
             },
             Some(result) = desktop_calls.join_next_with_id(), if !desktop_calls.is_empty() => {
@@ -2993,7 +2992,6 @@ async fn control_connection(
             result = async { (&mut renewal.as_mut().expect("renewal").1).await }, if renewal.is_some() => {
                 let (request_id, _) = renewal.take().expect("renewal");
                 let reply = result.unwrap_or_else(|_| super::cert_renew::busy(minor, &request_id));
-                super::cert_renew::notify_success(&renewal_issuer, &reply);
                 if priority_sender.try_send(reply).is_err() { break "renewal reply delivery failed"; }
             },
             _ = notice_quiet_changes.recv() => { notice_check = true; },

@@ -106,6 +106,80 @@ fn dismissed_only_for_same_certificate() {
     assert!(reconcile(&s, NOW + 2).unwrap().raised.is_empty()); let b = raised(&s, NOW + 10); assert_ne!(a.id, b.id);
 }
 #[test]
+fn dismissed_warning_still_raises_expired_once_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("core.db");
+    let s = Store::open(&path).unwrap();
+    s.insert_node(&Node { id: "node".into(), display_name: "Equipo".into(), parent_id: None, os: "test".into(), user: "test".into(), host: "test".into(), fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline, bound_at: NOW, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+    cert(&s, "old", NOW + 10, Role::Node);
+    let early = raised(&s, NOW);
+    s.resolve_attention(early.id, "dismissed", NOW + 1).unwrap();
+    let expired = raised(&s, NOW + 10);
+    assert_ne!(early.id, expired.id);
+    assert_eq!(expired.title, "Certificado caducado: Equipo");
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert!(reconcile(&s, NOW + 11).unwrap().raised.is_empty());
+    assert_eq!(s.list_attention(true).unwrap().len(), 1);
+    s.resolve_attention(expired.id, "dismissed", NOW + 12).unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert!(reconcile(&s, NOW + 13).unwrap().raised.is_empty());
+    assert!(s.list_attention(true).unwrap().is_empty());
+}
+#[test]
+fn legacy_notices_are_not_duplicated() {
+    for state in ["open", "early dismissed", "expired dismissed"] {
+        let s = setup(Role::Node);
+        let expiry = NOW + 10;
+        cert(&s, "old", expiry, Role::Node);
+        let early = raised(&s, NOW);
+        if state == "early dismissed" {
+            s.resolve_attention(early.id, "dismissed", NOW + 1).unwrap();
+        } else if state == "expired dismissed" {
+            let mut legacy = early.clone();
+            legacy.title = "Certificado caducado: Equipo".into();
+            s.upsert_attention(&legacy).unwrap();
+            s.resolve_attention(early.id, "dismissed", NOW + 1).unwrap();
+        }
+        let result = reconcile(&s, expiry).unwrap();
+        if state == "expired dismissed" {
+            assert!(result.raised.is_empty());
+            assert!(s.list_attention(true).unwrap().is_empty());
+        } else {
+            assert_eq!(result.raised.len(), 1);
+            assert_eq!(result.raised[0].title, "Certificado caducado: Equipo");
+            assert_eq!(s.list_attention(true).unwrap().len(), 1);
+        }
+        assert!(reconcile(&s, expiry + 1).unwrap().raised.is_empty());
+        assert_eq!(s.list_attention(false).unwrap().len(), if state == "early dismissed" { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn renewal_and_revocation_clear_either_notice() {
+    for expired in [false, true] {
+        for revoke in [false, true] {
+            let s = setup(Role::Node);
+            cert(&s, "old", NOW + 10, Role::Node);
+            let early = raised(&s, NOW);
+            let current = if expired { raised(&s, NOW + 10) } else { early };
+            if revoke {
+                s.set_node_status("node", NodeStatus::Revoked).unwrap();
+            } else {
+                cert(&s, "new", NOW + WEEK + 100, Role::Node);
+            }
+            let result = reconcile(&s, NOW + 11).unwrap();
+            assert_eq!(result.resolved.len(), 1);
+            assert_eq!(result.resolved[0].id, current.id);
+            assert_eq!(result.resolved[0].resolution.as_deref(), Some("cleared"));
+            assert!(s.list_attention(true).unwrap().is_empty());
+            assert!(reconcile(&s, NOW + 12).unwrap().raised.is_empty());
+        }
+    }
+}
+
+#[test]
 fn expiration_updates_same_row() {
     let s = setup(Role::Node); cert(&s, "old", NOW + 10, Role::Node); let a = raised(&s, NOW); let b = raised(&s, NOW + 10);
     assert_eq!(a.id, b.id); assert_eq!(b.title, "Certificado caducado: Equipo"); assert_eq!(b.detail.as_deref(), Some("El certificado de Equipo caducó el 01/01/2024. Hay que emparejar el equipo de nuevo.")); assert_eq!(s.list_attention(false).unwrap().len(), 1);
