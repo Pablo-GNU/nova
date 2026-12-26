@@ -1592,6 +1592,15 @@ impl Store {
         })
     }
 
+    /// Check for an audit action with exact parameters without loading the audit log.
+    pub fn has_audit(&self, action: &str, params_json: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_log WHERE action = ?1 AND params_json = ?2)",
+            params![action, params_json],
+            |row| row.get(0),
+        )?)
+    }
+
     /// All audit entries in seq order.
     pub fn list_audit(&self) -> Result<Vec<AuditEntry>> {
         collect(

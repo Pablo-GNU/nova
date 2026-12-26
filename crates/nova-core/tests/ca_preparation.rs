@@ -110,6 +110,16 @@ async fn connected_peer_receives_new_offer() {
     }).await.expect("connected peer did not receive an offer");
     let next = nova_pki::Ca::load_next(&dir.join("ca")).unwrap();
     assert_eq!(message.next_ca, nova_pair::hex(next.cert_der()));
+    let duplicate = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if let Event::Message(envelope) = session.next().await.unwrap() {
+                if matches!(envelope.message, Message::TrustUpdate(_)) {
+                    break;
+                }
+            }
+        }
+    }).await;
+    assert!(duplicate.is_err(), "offer repeated on the same connection");
     let entries = store.list_audit().unwrap();
     assert_eq!(entries.iter().filter(|entry| entry.action == "ca.next.created").count(), 1);
     server.shutdown().await;

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use nova_pki::{Ca, TrustOffer};
 use nova_proto::{Message, TrustUpdate, TrustUpdateResult};
@@ -9,6 +9,7 @@ use crate::storage::{NewAuditEntry, Node, NodeStatus, Store};
 pub(super) struct TrustState {
     offer: Option<TrustOffer>,
     fingerprint: String,
+    offered: HashMap<String, String>,
 }
 
 impl TrustState {
@@ -38,7 +39,25 @@ impl TrustState {
 
     pub(super) fn with_offer(offer: TrustOffer) -> Self {
         let fingerprint = nova_pki::sha384_hex(&offer.next_ca);
-        Self { offer: Some(offer), fingerprint }
+        Self { offer: Some(offer), fingerprint, offered: HashMap::new() }
+    }
+
+    pub(super) fn update(&mut self, state: Self) {
+        self.offer = state.offer;
+        self.fingerprint = state.fingerprint;
+    }
+
+    pub(super) fn reset_session(&mut self, node_id: &str) {
+        self.offered.remove(node_id);
+    }
+
+    pub(super) fn offer_once(&mut self, minor: u64, node: &Node) -> Option<Message> {
+        if self.offered.get(&node.id) == Some(&self.fingerprint) {
+            return None;
+        }
+        let message = self.offer_for(minor, node)?;
+        self.offered.insert(node.id.clone(), self.fingerprint.clone());
+        Some(message)
     }
 
     pub(super) fn offer_for(&self, minor: u64, node: &Node) -> Option<Message> {
@@ -102,9 +121,13 @@ mod tests {
             bound_at: 1, last_seen: None, client_version: None, inventory_json: None,
         };
         store.insert_node(&node).unwrap();
-        let state = TrustState::with_offer(TrustOffer {
+        let mut state = TrustState::with_offer(TrustOffer {
             next_ca: vec![1, 2, 3], signature: vec![4, 5],
         });
+        assert!(state.offer_once(17, &node).is_some());
+        assert!(state.offer_once(17, &node).is_none());
+        state.reset_session(&node.id);
+        assert!(state.offer_once(17, &node).is_some());
         assert!(state.offer_for(16, &node).is_none());
         assert!(state.offer_for(17, &node).is_some());
         let mut child = node.clone();

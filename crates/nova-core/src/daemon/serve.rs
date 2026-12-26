@@ -1434,6 +1434,25 @@ async fn prepare_ca(
         let current = nova_pki::Ca::load(&dir.join("ca"))?;
         let offer = current.sign_offer(next.cert_der())?;
         nova_pki::verify_offer(current.cert_der(), &offer, at)?;
+        let entry = storage::NewAuditEntry {
+            ts: at, actor: "core".into(), action: "ca.next.created".into(),
+            target_node: None,
+            params_json: serde_json::json!({
+                "fingerprint": nova_pki::sha384_hex(&offer.next_ca)
+            }).to_string(),
+            outcome: "ok".into(),
+        };
+        let audit = Store::open(dir.join("core.db")).and_then(|store| {
+            store.transaction(|store| {
+                if !store.has_audit(&entry.action, &entry.params_json)? {
+                    store.append_audit(&entry)?;
+                }
+                Ok(())
+            })
+        });
+        if let Err(error) = audit {
+            eprintln!("next CA audit failed: {error}");
+        }
         Ok::<_, super::init::Error>(Some((offer, created)))
     }).await;
     match result {
@@ -1442,33 +1461,16 @@ async fn prepare_ca(
             let state = super::trust::TrustState::with_offer(offer);
             let Ok(guard) = shared.lock() else { return };
             let Ok(mut active) = trust.lock() else { return };
-            *active = state;
-            let entry = storage::NewAuditEntry {
-                ts: at, actor: "core".into(), action: "ca.next.created".into(),
-                target_node: None,
-                params_json: serde_json::json!({"fingerprint": fingerprint}).to_string(),
-                outcome: "ok".into(),
-            };
-            let audit = guard.0.transaction(|store| {
-                let already_recorded = store.list_audit()?.iter().any(|existing| {
-                    existing.action == entry.action && existing.params_json == entry.params_json
-                });
-                if !already_recorded {
-                    store.append_audit(&entry)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = audit {
-                eprintln!("next CA audit failed: {error}");
-            }
+            active.update(state);
             for (id, session) in &guard.1 {
                 if guard.0.trust_confirmed(id, &fingerprint).unwrap_or(false) {
                     continue;
                 }
                 if let Ok(node) = guard.0.get_node(id) {
-                    if let Some(message) = active.offer_for(session.minor, &node) {
+                    if let Some(message) = active.offer_once(session.minor, &node) {
                         let envelope = Envelope::new("trust-update", id.clone(), None, message);
                         if session.sender.try_send(envelope).is_err() {
+                            active.reset_session(id);
                             eprintln!("next CA offer to {id} could not be queued");
                         }
                     }
@@ -1479,9 +1481,10 @@ async fn prepare_ca(
                     continue;
                 }
                 if let Ok(node) = guard.0.get_node(id) {
-                    if let Some(message) = active.offer_for(session.minor, &node) {
+                    if let Some(message) = active.offer_once(session.minor, &node) {
                         let envelope = Envelope::new("trust-update", id.clone(), None, message);
                         if session.sender.try_send(envelope).is_err() {
+                            active.reset_session(id);
                             eprintln!("next CA offer to {id} could not be queued");
                         }
                     }
@@ -1489,6 +1492,9 @@ async fn prepare_ca(
             }
         }
         Ok(Ok(None)) => (),
+        Ok(Err(super::init::Error::RenewalBusy)) => {
+            eprintln!("next CA preparation busy; retrying at the next check");
+        }
         Ok(Err(error)) => {
             let kind = match &error {
                 super::init::Error::Io(error) => format!("{:?}", error.kind()),
@@ -2614,6 +2620,9 @@ async fn connection(
         if let Some(old) = guard.1.get(&id) {
             old.replaced.notify_one();
         }
+        if let Ok(mut state) = trust.lock() {
+            state.reset_session(&id);
+        }
         guard.1.insert(
             id.clone(),
             SessionEntry {
@@ -2637,7 +2646,9 @@ async fn connection(
     let mut pending = VecDeque::new();
     if let Ok(guard) = shared.lock() {
         if let Ok(node) = guard.0.get_node(&id) {
-            if let Some(message) = trust.lock().ok().and_then(|state| state.offer_for(accepted_minor, &node)) {
+            if let Some(message) = trust.lock().ok().and_then(|mut state| {
+                state.offer_once(accepted_minor, &node)
+            }) {
                 pending.push_back(Envelope::new("trust-update", id.clone(), None, message));
             }
         }
@@ -3240,7 +3251,10 @@ async fn control_connection(
         let Ok(mut guard) = shared.lock() else { return };
         changes = guard.8.subscribe();
         if let Ok(node) = guard.0.get_node(&id) {
-            if let Some(message) = trust.lock().ok().and_then(|state| state.offer_for(minor, &node)) {
+            if let Some(message) = trust.lock().ok().and_then(|mut state| {
+                state.reset_session(&id);
+                state.offer_once(minor, &node)
+            }) {
                 let _ = sender.try_send(Envelope::new("trust-update", id.clone(), None, message));
             }
         }
