@@ -11,7 +11,8 @@ const source = modules.map(name => fs.readFileSync(path.join(root, `${name}.js`)
   fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/^import .*;\n/gm, '');
 
 function harness(hash, search = '') {
-  const calls = [], timers = new Map(), events = {}, windowEvents = {};
+  const calls = [], timers = new Map(), events = {}, windowEvents = {}, statuses = {};
+  const handlers = {};
   let timerId = 0, document;
   class Node {
     constructor(tag = 'div') {
@@ -79,7 +80,9 @@ function harness(hash, search = '') {
     },
     createElement: tag => new Node(tag), createTextNode: () => new Node(),
     querySelector: selector => selector === '.frame' ? frame : speech,
-    querySelectorAll: () => [], addEventListener: (type, fn) => { events[type] = fn; }
+    querySelectorAll: selector => selector === 'input' ?
+      [nodes.user, nodes.password, ...nodes.page.querySelectorAll('input')] : [],
+    addEventListener: (type, fn) => { events[type] = fn; }
   };
   const location = { hash, search };
   const data = {
@@ -90,10 +93,11 @@ function harness(hash, search = '') {
     '/api/brain': { versions: { nova: '1', brain: '1', extensions: '1' }, job: null }
   };
   const fetch = async (url, options) => {
-    calls.push({ url, method: options?.method || 'GET' });
+    calls.push({ url, method: options?.method || 'GET', body: options?.body });
+    if (handlers[url]) return handlers[url](options);
     const accepted = url === '/api/devices/pair' ||
       (url === '/api/restart' && options?.method === 'POST');
-    return { status: accepted ? 202 : 200, json: async () => data[url] };
+    return { status: statuses[url] ?? (accepted ? 202 : 200), json: async () => data[url] };
   };
   const setTimeout = (fn, delay) => {
     const id = ++timerId;
@@ -113,7 +117,8 @@ function harness(hash, search = '') {
     await item[1].fn();
     await flush();
   }
-  return { calls, timers, document, nodes, data, events, location, windowEvents, flush, fire };
+  return { calls, timers, document, nodes, data, statuses, handlers, events, location, windowEvents,
+    flush, fire };
 }
 
 test('query parameters never cause a POST on startup', async () => {
@@ -166,6 +171,113 @@ test('fingerprint confirmation focuses its heading, not its approval button', as
   assert.equal(h.document.activeElement.tagName, 'H2');
   assert.equal(h.document.activeElement.textContent, 'Equipo');
 });
+test('confirmation screens focus their headings and repeated keys are ignored', async () => {
+  const restart = harness('#reiniciar');
+  await restart.flush();
+  assert.equal(restart.document.activeElement.tagName, 'H2');
+  const button = restart.nodes.page.querySelector('button');
+  let prevented = false;
+  restart.events.keydown({ key: 'Enter', repeat: true, target: button,
+    preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+
+  const devices = harness('#dispositivos');
+  devices.data['/api/devices'].devices.push({ id: 'a', name: 'PC' });
+  await devices.flush();
+  devices.nodes.page.querySelectorAll('button')[1].listeners.click();
+  assert.equal(devices.document.activeElement.tagName, 'H2');
+
+  const provider = harness('#cerebro');
+  provider.data['/api/providers'] = { providers: [{ id: 'a', name: 'A', connected: true }],
+    login: null };
+  await provider.flush();
+  provider.document.getElementById('provider-card').querySelector('button').listeners.click();
+  assert.equal(provider.document.activeElement.tagName, 'H2');
+});
+test('visibility does not discard local provider forms', async () => {
+  const h = harness('#cerebro');
+  h.data['/api/providers'] = { providers: [{ id: 'a', name: 'A', api_key: true }], login: null };
+  await h.flush();
+  h.document.getElementById('provider-card').querySelector('button').listeners.click();
+  const input = h.document.getElementById('provider-card').querySelector('input');
+  input.value = 'secret';
+  h.document.hidden = true;
+  h.events.visibilitychange();
+  h.document.hidden = false;
+  h.events.visibilitychange();
+  await h.flush();
+  assert.equal(h.document.getElementById('provider-card').querySelector('input'), input);
+  assert.equal(input.value, 'secret');
+});
+test('failed pairing preserves the entered address', async () => {
+  const h = harness('#dispositivos');
+  h.statuses['/api/devices/pair'] = 422;
+  h.data['/api/devices/pair'] = { error: 'invalid' };
+  await h.flush();
+  h.nodes.page.querySelector('button').listeners.click();
+  const form = h.nodes.page.querySelector('form');
+  form.querySelector('input').value = 'bad-address';
+  form.listeners.submit({ preventDefault() {} });
+  await h.flush();
+  assert.equal(h.nodes.page.querySelector('input').value, 'bad-address');
+});
+test('provider key is sent and cleared, and sign-out clears page and inputs', async () => {
+  const h = harness('#cerebro');
+  h.data['/api/providers'] = { providers: [{ id: 'a', name: 'A', api_key: true }], login: null };
+  await h.flush();
+  h.document.getElementById('provider-card').querySelector('button').listeners.click();
+  const form = h.nodes.page.querySelector('form');
+  const input = form.querySelector('input');
+  input.value = 'secret';
+  form.listeners.submit({ preventDefault() {} });
+  assert.equal(input.value, '');
+  await h.flush();
+  const post = h.calls.find(call => call.url === '/api/providers/login');
+  assert.equal(JSON.parse(post.body).key, 'secret');
+  h.nodes.user.value = 'person';
+  h.nodes.password.value = 'password';
+  const remaining = h.document.createElement('input');
+  remaining.value = 'private';
+  h.nodes.page.append(remaining);
+  h.nodes.logout.listeners.click();
+  await h.flush();
+  assert.equal(h.nodes.page.children.length, 0);
+  assert.equal(h.nodes.user.value, '');
+  assert.equal(h.nodes.password.value, '');
+  assert.equal(remaining.value, '');
+});
+test('each page returns to sign-in on 401', async () => {
+  for (const [hash, url] of [['#inicio', '/api/home'], ['#cerebro', '/api/brain'],
+    ['#cerebro', '/api/providers'], ['#dispositivos', '/api/devices'],
+    ['#actividad', '/api/activity'], ['#reiniciar', '/api/restart']]) {
+    const h = harness(hash);
+    h.statuses[url] = 401;
+    await h.flush();
+    assert.equal(h.nodes.scene.hidden, true, hash);
+    assert.equal(h.nodes.page.children.length, 0, hash);
+  }
+});
+test('code remains until an in-flight poll completes and it is sent', async () => {
+  const h = harness('#cerebro');
+  await h.flush();
+  let release;
+  h.handlers['/api/providers'] = () => new Promise(resolve => { release = resolve; });
+  const firing = h.fire(2000);
+  await h.flush();
+  const form = h.nodes.page.querySelector('form');
+  const input = form.querySelector('input');
+  input.value = 'code';
+  form.listeners.submit({ preventDefault() {} });
+  assert.equal(input.value, 'code');
+  assert.equal(h.calls.filter(call => call.url === '/api/providers/answer').length, 0);
+  delete h.handlers['/api/providers'];
+  release({ status: 200, json: async () => h.data['/api/providers'] });
+  await firing;
+  await h.flush();
+  assert.equal(input.value, '');
+  const post = h.calls.find(call => call.url === '/api/providers/answer');
+  assert.equal(JSON.parse(post.body).value, 'code');
+});
 test('focused provider stays mounted while brain content updates', async () => {
   const h = harness('#cerebro');
   await h.flush();
@@ -173,9 +285,11 @@ test('focused provider stays mounted while brain content updates', async () => {
   const input = provider.querySelector('input');
   assert.ok(input);
   input.focus();
+  const message = h.nodes['speech-title'].textContent;
   h.data['/api/brain'].versions.nova = '2';
   await h.fire(10000);
   assert.equal(h.document.getElementById('provider-card'), provider);
   assert.equal(h.document.activeElement, input);
+  assert.equal(h.nodes['speech-title'].textContent, message);
   assert.match(h.nodes.page.children[0].children[1].textContent, /Nova 2/);
 });

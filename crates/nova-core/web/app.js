@@ -52,6 +52,14 @@ const controller = createLogin({
       poller.pause(); clearTimeout(deviceTimer); deviceRouteActive = false;
       restartFlow.stop(); restartActive = false; activityActive = false;
       clearTimeout(providerTimer); providerActive = false;
+      providerFlow.reset();
+      providerView = null;
+      providerSignature = '';
+      providerLastState = undefined;
+      pairAddress = '';
+      document.querySelectorAll('input').forEach(input => { input.value = ''; });
+      byId('page').replaceChildren();
+      speech({ title: '', detail: '' });
     }
   }
 });
@@ -102,13 +110,14 @@ function renderHome(data) {
 function renderBrain(data) {
   const page = byId('page');
   const existing = byId('provider-card');
-  const keep = existing?.contains(document.activeElement) &&
+  const keep = existing && (existing.contains(document.activeElement) ||
+    ['method', 'confirm-disconnect'].includes(providerView?.state)) &&
     providerSignature === JSON.stringify(providerView);
   if (keep) {
     for (const child of [...page.children]) if (child !== existing) child.remove();
   } else page.replaceChildren();
   page.classList.remove('offline');
-  speech(brainMessage(data.job));
+  speech(keep && providerView?.state !== 'list' ? providerView.message : brainMessage(data.job));
   const versions = card('Cerebro', `Nova ${data.versions.nova} · Cerebro ${data.versions.brain} · ` +
     `Extensiones ${data.versions.extensions}`);
   if (keep) page.insertBefore(versions, existing);
@@ -148,6 +157,7 @@ function renderBrain(data) {
 }
 let deviceTimer;
 let deviceView;
+let pairAddress = '';
 let deviceRouteActive = false;
 const deviceFlow = createDevices({ api, csrf: () => controller.getCsrf(),
   expire: () => controller.expire(), render: renderDevices });
@@ -163,6 +173,7 @@ function renderDevices(view) {
   const previousDeviceView = deviceView;
   const changed = deviceView !== view.state;
   deviceView = view.state;
+  if (view.state === 'list') pairAddress = '';
   const page = byId('page');
   const focused = !changed && page.contains(document.activeElement) ?
     [...page.querySelectorAll('button')].indexOf(document.activeElement) : -1;
@@ -202,11 +213,16 @@ function renderDevices(view) {
     const label = element('label', 'Dirección del equipo (IP:puerto)', 'field');
     const input = element('input'); input.required = true; input.placeholder = '192.0.2.50:7000';
     input.autocomplete = 'off'; input.disabled = view.state === 'pair-sending';
+    input.value = pairAddress;
     label.append(input);
     const submit = element('button', view.state === 'pair-sending' ? 'Buscando…' : 'Continuar');
     submit.type = 'submit'; submit.disabled = view.state === 'pair-sending';
     form.append(label, submit, deviceButton('Cancelar', () => deviceFlow.back()));
-    form.addEventListener('submit', event => { event.preventDefault(); deviceFlow.pair(input.value); });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      pairAddress = input.value;
+      deviceFlow.pair(pairAddress);
+    });
     row.append(form); page.append(row);
   } else if (view.state === 'pair-fingerprint') {
     const row = card(view.pair.name || 'Equipo', '¿Es la misma que ves en el equipo?');
@@ -224,7 +240,8 @@ function renderDevices(view) {
     row.append(deviceButton('Reintentar', () => deviceFlow.retry())); page.append(row);
   }
   if (changed && !(deviceView === 'list' && previousDeviceView === undefined)) {
-    const target = deviceView === 'pair-fingerprint' ? page.querySelector('h2') :
+    const target = ['pair-fingerprint', 'confirm-remove'].includes(deviceView) ?
+      page.querySelector('h2') :
       page.querySelector('input:not(:disabled), button:not(:disabled), h2');
     if (target) { if (target.tagName === 'H2') target.tabIndex = -1; target.focus(); }
   } else if (focused >= 0) {
@@ -257,7 +274,7 @@ function renderProvider(view) {
   const changed = providerLastState !== view.state;
   providerLastState = view.state; providerSignature = signature;
   node.replaceChildren(element('h2', 'Proveedor'));
-  if (view.state !== 'list') speech(view.message);
+  if (view.state !== 'list' || view.message.title === 'No ha salido bien.') speech(view.message);
   if (view.state === 'list') {
     if (!view.providers.length) node.append(element('p', 'No hay proveedores disponibles.'));
     for (const item of view.providers) {
@@ -312,7 +329,9 @@ function renderProvider(view) {
       const submit = element('button', 'Continuar'); submit.type = 'submit';
       form.append(label, submit);
       form.addEventListener('submit', event => {
-        event.preventDefault(); const value = input.value; input.value = ''; providerFlow.answer(value);
+        event.preventDefault();
+        const value = input.value;
+        providerFlow.answer(value, () => { if (input.value === value) input.value = ''; });
       });
       node.append(form);
     }
@@ -321,7 +340,9 @@ function renderProvider(view) {
       ['done', 'failed'].includes(view.state) ? 'Volver' : 'Cancelar', () => providerFlow.cancel()));
   }
   if (changed && !['list', 'working'].includes(view.state)) {
-    const target = node.querySelector('input, button, a');
+    const target = view.state === 'confirm-disconnect' ? node.querySelector('h2') :
+      node.querySelector('input, button, a');
+    if (target?.tagName === 'H2') target.tabIndex = -1;
     target?.focus();
   }
 }
@@ -375,7 +396,8 @@ const restartFlow = createRestart({ api, csrf: () => controller.getCsrf(),
       page.append(card(view.message.title, view.message.detail));
     }
     if (changed) {
-      const target = page.querySelector('button, h2');
+      const target = view.state === 'confirm' ? page.querySelector('h2') :
+        page.querySelector('button, h2');
       if (target) { if (target.tagName === 'H2') target.tabIndex = -1; target.focus(); }
     }
   } });
@@ -468,13 +490,17 @@ document.querySelectorAll('.menu-toggle').forEach(button => button.addEventListe
   document.querySelectorAll('.menu-toggle').forEach(item =>
     item.setAttribute('aria-expanded', String(!byId('menu').hidden)));
 }));
-document.addEventListener('keydown', event => closeMenuOnEscape(event, byId('menu'), menuTrigger,
-  document.querySelectorAll('.menu-toggle')));
+document.addEventListener('keydown', event => {
+  if (event.repeat && event.target?.tagName === 'BUTTON' &&
+      (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+  closeMenuOnEscape(event, byId('menu'), menuTrigger, document.querySelectorAll('.menu-toggle'));
+});
 byId('logout').addEventListener('click', () => { byId('menu').hidden = true; controller.logout(); });
 window.addEventListener('hashchange', navigate);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
-    if (providerActive) providerFlow.refresh();
+    if (providerActive && ['list', 'working', 'open', 'code', 'device', 'choose']
+      .includes(providerView?.state)) providerFlow.refresh();
     if (deviceRouteActive && deviceFlow.getState() === 'list') deviceFlow.start();
     else refresh();
   } else { poller.pause(); clearTimeout(deviceTimer); }

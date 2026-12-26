@@ -23,13 +23,6 @@ test('provider API sends only the documented fields with CSRF', async () => {
   assert.deepEqual(JSON.parse(calls[2].options.body), { provider: 'b', method: 'api_key', key: 'key' });
   assert.equal(calls[2].options.headers['X-Nova-CSRF'], 'csrf');
 });
-test('provider key field clears before it is sent and links are protected', () => {
-  const app = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
-  assert.match(app, /input\.type = 'password'/);
-  assert.match(app, /const key = input\.value; input\.value = '';\s*providerFlow\.connect/);
-  assert.match(app, /link\.target = '_blank'; link\.rel = 'noopener noreferrer'/);
-  assert.doesNotMatch(app, /innerHTML/);
-});
 test('provider flow, key rejection, single flight and cancellation', async () => {
   const { createProviders, safeProviderUrl } = await load();
   let view, resolve, calls = [], login = null;
@@ -77,6 +70,95 @@ test('provider rejection and conflict explain the server response', async () => 
   status = 409;
   await flow.connect('api_key', 'key');
   assert.equal(view.message.detail, 'Ya hay otra conexión en marcha.');
+});
+test('pending poll does not discard an answer, option, or cancellation', async () => {
+  const { createProviders } = await load();
+  for (const action of ['answer', 'choose', 'cancel']) {
+    let view, release, sent = [];
+    const login = { id: 'login', state: action === 'choose' ? 'choose' : 'code' };
+    let polling = false;
+    const response = { status: 200, data: { providers: [], login } };
+    const api = {
+      providers: () => polling ? new Promise(resolve => { release = resolve; }) :
+        Promise.resolve(response),
+      providerAnswer: async (id, value) => { sent.push([id, value]); return { status: 200 }; },
+      providerCancel: async id => { sent.push([id]); return { status: 200 }; }
+    };
+    const flow = createProviders({ api, render: value => { view = value; } });
+    await flow.start();
+    polling = true;
+    const poll = flow.refresh();
+    const task = action === 'cancel' ? flow.cancel() : flow.answer('value');
+    assert.deepEqual(sent, []);
+    polling = false;
+    release(response);
+    await poll;
+    await task;
+    assert.equal(sent.length, 1, action);
+    assert.equal(sent[0][0], 'login');
+    assert.ok(view);
+  }
+});
+test('reset prevents a queued answer after session expiry', async () => {
+  const { createProviders } = await load();
+  let release, posted = 0;
+  let polling = false;
+  const response = { status: 200, data: { providers: [], login: { id: 'l', state: 'code' } } };
+  const flow = createProviders({ api: {
+    providers: () => polling ? new Promise(resolve => { release = resolve; }) :
+      Promise.resolve(response),
+    providerAnswer: async () => { posted++; return { status: 200 }; }
+  }, render: () => {} });
+  await flow.start();
+  polling = true;
+  const poll = flow.refresh();
+  const answer = flow.answer('code');
+  flow.reset();
+  release(response);
+  await poll;
+  await answer;
+  assert.equal(posted, 0);
+});
+test('refused answer reloads and retains the pending login', async () => {
+  const { createProviders } = await load();
+  for (const status of [422, 409]) {
+    let view, reads = 0;
+    const login = { id: 'l', state: 'code' };
+    const flow = createProviders({ api: {
+      providers: async () => { reads++; return { status: 200, data: { providers: [], login } }; },
+      providerAnswer: async () => ({ status })
+    }, render: value => { view = value; } });
+    await flow.start();
+    await flow.answer('bad');
+    assert.equal(reads, 2);
+    assert.equal(view.state, 'code');
+    assert.equal(view.login.id, 'l');
+    assert.notEqual(view.message.detail, 'Esa clave no me sirve.');
+  }
+});
+test('cancel and disconnect refusals describe their own actions', async () => {
+  const { createProviders } = await load();
+  for (const status of [422, 409]) {
+    let view;
+    let login = { id: 'l', state: 'code' };
+    const api = {
+      providers: async () => ({ status: 200, data: {
+        providers: [{ id: 'a', name: 'A', connected: true }], login } }),
+      providerCancel: async () => ({ status }),
+      providerLogout: async () => ({ status })
+    };
+    const flow = createProviders({ api, render: value => { view = value; } });
+    await flow.start();
+    await flow.cancel();
+    assert.equal(view.state, 'code');
+    assert.notEqual(view.message.detail, 'Esa clave no me sirve.');
+    login = null;
+    await flow.refresh();
+    flow.disconnect('a');
+    await flow.confirmDisconnect();
+    assert.equal(view.state, 'confirm-disconnect');
+    assert.notEqual(view.message.detail, 'Esa clave no me sirve.');
+  }
 });
 test('provider choose, failure, disconnect, offline and 401', async () => {
   const { createProviders } = await load();

@@ -63,10 +63,13 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
       if (busy || state !== 'pair-address') return;
       show('pair-sending', { title: 'Estoy buscando el equipo…', detail: 'Un momento.', thinking: true });
       await run(() => api.pair(address, csrf()), result => {
-        if (result.status === 202 && result.data?.request) {
+        if (result.status === 202 && result.data?.request &&
+            typeof result.data.fingerprint === 'string' && result.data.fingerprint.trim()) {
           pair = result.data;
           show('pair-fingerprint', { title: 'Compara la huella.',
             detail: '¿Es la misma que ves en el equipo?' });
+        } else if (result.status === 202) {
+          show('pair-address', problem('El equipo no ha enviado una huella válida.'));
         } else if (result.status === 422) {
           const detail = { unreachable: 'No puedo conectar con ese equipo.',
             invalid: 'La dirección no es válida.', already: 'Ese equipo ya está vinculado.'

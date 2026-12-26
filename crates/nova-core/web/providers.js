@@ -7,7 +7,7 @@ export function safeProviderUrl(value) {
 }
 export function createProviders({ api, render, csrf = () => null, expire = () => {} }) {
   let providers = [], login = null, selected = null, state = 'list', busy = false;
-  let message;
+  let message, poll, queued = false, generation = 0;
   function show(next, text) {
     state = next;
     message = text || ({
@@ -25,34 +25,69 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
     }[next]);
     render({ state, providers, login, selected, message, url: safeProviderUrl(login?.url) });
   }
-  async function fetchState() {
+  async function fetchState(current, text) {
     const result = await api.providers();
+    if (current !== generation) return;
     if (result.status === 401) { expire(); return; }
     if (result.status !== 200 || !Array.isArray(result.data?.providers)) throw Error('unavailable');
     providers = result.data.providers; login = result.data.login;
     const next = login?.state;
     show(['working', 'open', 'code', 'device', 'choose', 'done', 'failed'].includes(next) ?
-      next : 'list');
+      next : 'list', text);
   }
   async function run(action) {
     if (busy) return;
     busy = true;
-    try { await action(); } catch { show('error'); } finally { busy = false; }
+    const current = generation;
+    try { await action(current); } catch { if (current === generation) show('error'); }
+    finally { if (current === generation) busy = false; }
   }
-  async function post(action) {
+  function refresh() {
+    if (busy) return poll;
+    const current = generation;
+    const pending = run(fetchState);
+    poll = pending;
+    pending.finally(() => { if (current === generation && poll === pending) poll = null; });
+    return pending;
+  }
+  async function afterPoll(action) {
+    if (queued || (busy && !poll)) return;
+    const current = generation;
+    if (poll) {
+      queued = true;
+      await poll;
+      if (current !== generation) return;
+      queued = false;
+    }
+    return run(action);
+  }
+  async function post(action, kind, current) {
     const result = await action();
+    if (current !== generation) return;
     if (result.status === 401) { expire(); return; }
     if (result.status === 422 || result.status === 409) {
-      const detail = result.status === 422 ? 'Esa clave no me sirve.' :
-        'Ya hay otra conexión en marcha.';
-      show(selected ? 'method' : 'failed', { title: 'No ha salido bien.', detail });
+      const details = {
+        connect: ['Esa clave no me sirve.', 'Ya hay otra conexión en marcha.'],
+        answer: ['Ese código no me sirve.', 'La conexión ha cambiado.'],
+        cancel: ['No he podido cancelar la conexión.', 'La conexión ha cambiado.'],
+        logout: ['No he podido desconectar el proveedor.', 'No puedo desconectarlo ahora.']
+      };
+      const text = { title: 'No ha salido bien.',
+        detail: details[kind][result.status === 422 ? 0 : 1] };
+      if (kind === 'answer' || kind === 'cancel') await fetchState(current, text);
+      else show(kind === 'connect' ? 'method' : 'confirm-disconnect', text);
       return;
     }
     if (result.status < 200 || result.status >= 300) throw Error('unavailable');
-    await fetchState();
+    await fetchState(current);
   }
   return {
-    start: () => run(fetchState), refresh: () => run(fetchState),
+    start: refresh, refresh,
+    reset() {
+      generation++;
+      providers = []; login = null; selected = null; state = 'list';
+      message = undefined; busy = false; poll = null; queued = false;
+    },
     select(id) {
       if (busy || login && !['done', 'failed'].includes(login.state)) return;
       selected = providers.find(provider => provider.id === id);
@@ -65,21 +100,28 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
         show('method', { title: 'No ha salido bien.', detail: 'Esa clave no es válida.' }); return;
       }
       const id = selected.id;
-      await run(async () => {
+      await run(async current => {
         show('working');
-        await post(() => api.providerLogin(id, method, method === 'api_key' ? key : undefined, csrf()));
+        await post(() => api.providerLogin(id, method, method === 'api_key' ? key : undefined, csrf()),
+          'connect', current);
       });
     },
-    answer(value) {
-      if (busy || !login || !['open', 'code', 'choose'].includes(state)) return;
+    answer(value, onSent = () => {}) {
+      if (!login || !['open', 'code', 'choose'].includes(state)) return;
       const id = login.id;
-      return run(async () => { show('working'); await post(() => api.providerAnswer(id, value, csrf())); });
+      return afterPoll(async current => {
+        onSent();
+        show('working');
+        await post(() => api.providerAnswer(id, value, csrf()), 'answer', current);
+      });
     },
     cancel() {
-      if (busy) return;
-      if (!login || ['done', 'failed'].includes(state)) { login = null; show('list'); return; }
+      if (!login || ['done', 'failed'].includes(state)) {
+        if (!busy) { login = null; show('list'); }
+        return;
+      }
       const id = login.id;
-      return run(() => post(() => api.providerCancel(id, csrf())));
+      return afterPoll(current => post(() => api.providerCancel(id, csrf()), 'cancel', current));
     },
     disconnect(id) {
       if (busy || login && !['done', 'failed'].includes(login.state)) return;
@@ -88,7 +130,7 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
     },
     confirmDisconnect() {
       if (busy || state !== 'confirm-disconnect') return;
-      return run(() => post(() => api.providerLogout(selected.id, csrf())));
+      return run(current => post(() => api.providerLogout(selected.id, csrf()), 'logout', current));
     },
     back() { if (!busy) { login = null; show('list'); } }
   };

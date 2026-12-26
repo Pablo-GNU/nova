@@ -71,6 +71,27 @@ test('device flow: errors, retry and session expiry', async () => {
   await flow.start(); assert.equal(view.state, 'error');
   assert.equal(view.message.title, 'No puedo hablar con Nova.');
 });
+test('pairing requires a non-empty fingerprint', async () => {
+  const { createDevices } = await load();
+  let view, confirms = 0;
+  let fingerprint;
+  const flow = createDevices({ api: {
+    devices: async () => ({ status: 200, data: { devices: [] } }),
+    pair: async () => ({ status: 202, data: { request: 'r', fingerprint } }),
+    pairConfirm: async () => { confirms++; return { status: 200 }; }
+  }, render: value => { view = value; } });
+  await flow.start();
+  flow.beginPair();
+  for (const value of [undefined, '', '  ']) {
+    fingerprint = value;
+    await flow.pair('address');
+    assert.notEqual(view.state, 'pair-fingerprint');
+    await flow.confirmPair();
+    assert.equal(confirms, 0);
+    if (view.state === 'error') await flow.retry();
+    if (view.state === 'list') flow.beginPair();
+  }
+});
 test('removal and confirmation errors are explained', async () => {
   const { createDevices } = await load();
   let response;
