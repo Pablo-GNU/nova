@@ -75,16 +75,44 @@ fn load_path(path: &Path) -> Result<Loaded, Error> {
     Ok(Loaded { der, not_after })
 }
 
-pub fn tls_config(state_dir: &Path, loaded: &Loaded) -> Result<Arc<ServerConfig>, Error> {
-    let ca = pem::parse(fs::read(state_dir.join("ca/ca.crt"))?)
-        .map_err(|e| nova_pki::Error::InvalidMaterial(format!("CA certificate PEM: {e}")))?
-        .into_contents();
+/// Derive the client trust anchors from the current and valid successor authorities.
+pub(crate) fn client_roots(
+    state_dir: &Path, loaded: &Loaded, now: i64,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let dir = state_dir.join("ca");
+    let current = Ca::load(&dir)?;
+    let mut roots = vec![current.cert_der().to_vec()];
+    let next = match Ca::load_next(&dir) {
+        Ok(next) => next,
+        Err(_) => return Ok(roots),
+    };
+    let (start, end) = nova_pki::cert_validity(next.cert_der())?;
+    if now < start || now > end {
+        return Ok(roots);
+    }
+    let endorsed = current.sign_offer(next.cert_der())
+        .and_then(|offer| nova_pki::verify_offer(current.cert_der(), &offer, now)).is_ok();
     let key = PkiKey::load(&state_dir.join("server/server.key"))?;
-    Ok(Arc::new(nova_pki::server_config(
-        &ca,
-        vec![loaded.der.clone().into()],
-        &key,
+    let switched = next.server_names_verified(&loaded.der, &key, now, true).is_ok();
+    if endorsed || switched {
+        roots.push(next.cert_der().to_vec());
+    }
+    Ok(roots)
+}
+
+pub(crate) fn tls_config_with_roots(
+    state_dir: &Path, loaded: &Loaded, roots: &[Vec<u8>],
+) -> Result<Arc<ServerConfig>, Error> {
+    let key = PkiKey::load(&state_dir.join("server/server.key"))?;
+    let roots: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
+    Ok(Arc::new(nova_pki::server_config_with(
+        &roots, vec![loaded.der.clone().into()], &key, None,
     )?))
+}
+
+pub fn tls_config(state_dir: &Path, loaded: &Loaded) -> Result<Arc<ServerConfig>, Error> {
+    let roots = client_roots(state_dir, loaded, chrono::Utc::now().timestamp())?;
+    tls_config_with_roots(state_dir, loaded, &roots)
 }
 
 /// Switch the server leaf to the prepared successor under the renewal lock.

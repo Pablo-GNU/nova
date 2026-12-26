@@ -726,7 +726,7 @@ async fn start_with_cert_options(
             eprintln!("server certificate renewal failed: {error}");
         }
     }
-    let (selected, tls) = match renewed_tls {
+    let (selected, _tls) = match renewed_tls {
         Some(tls) => (loaded.clone(), tls),
         None => select_startup_server_tls(&previous, &loaded, |candidate| {
             super::server_cert::tls_config(&config.state_dir, candidate)
@@ -858,9 +858,13 @@ async fn start_with_cert_options(
             }
         };
         match guard.0.cert_status(&id.serial) {
-            Ok(storage::CertStatus::Valid) => match guard.0.get_node(&id.id) {
-                Ok(node)
-                    if node.status != storage::NodeStatus::Revoked && matches!(
+            Ok(storage::CertStatus::Valid) => match (guard.0.get_node(&id.id),
+                guard.0.get_certificate(&id.serial)) {
+                (Ok(node), Ok(cert))
+                    if cert.node_id == id.id
+                        && (cert.fingerprint == id.fingerprint
+                            || cert.fingerprint == id.key_fingerprint)
+                        && node.status != storage::NodeStatus::Revoked && matches!(
                         (node.role, id.role),
                         (storage::Role::Node, nova_pki::Role::Node)
                             | (storage::Role::Control, nova_pki::Role::Control)
@@ -868,11 +872,8 @@ async fn start_with_cert_options(
                 {
                     CertStatus::Valid
                 }
-                Ok(_) => CertStatus::Revoked,
-                Err(e) => {
-                    eprintln!("revocation node lookup: {e}");
-                    CertStatus::Unknown
-                }
+                (Ok(_), Ok(_)) => CertStatus::Revoked,
+                _ => CertStatus::Unknown,
             },
             Ok(storage::CertStatus::Unknown) => CertStatus::Unknown,
             Ok(storage::CertStatus::Revoked) => CertStatus::Revoked,
@@ -887,8 +888,10 @@ async fn start_with_cert_options(
     if cert_period.is_zero() {
         return Err("server certificate check period must be positive".into());
     }
-    let acceptor = Arc::new(Acceptor::new(
-        (*tls).clone(), ca.clone(), link_config.clone(), revocation.clone(),
+    let roots = super::server_cert::client_roots(&config.state_dir, &loaded, cert_now)?;
+    let tls = super::server_cert::tls_config_with_roots(&config.state_dir, &loaded, &roots)?;
+    let acceptor = Arc::new(Acceptor::with_trust(
+        (*tls).clone(), roots.clone(), link_config.clone(), revocation.clone(), Arc::new(now),
     ));
     let (acceptor_tx, acceptor_rx) = watch::channel(acceptor);
     let (stop, mut shutdown) = watch::channel(false);
@@ -980,7 +983,7 @@ async fn start_with_cert_options(
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
-            trust.clone(), ca_gate, cert_start,
+            trust.clone(), ca_gate, cert_start, roots,
         ));
         #[cfg(unix)]
         {
@@ -1450,6 +1453,7 @@ async fn server_cert_worker(
     trust: Arc<Mutex<super::trust::TrustState>>,
     mut ca_gate: super::ca_preparation::DueGate,
     cert_start: Arc<AtomicI64>,
+    mut roots: Vec<Vec<u8>>,
 ) {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
@@ -1463,17 +1467,20 @@ async fn server_cert_worker(
         let result = tokio::task::spawn_blocking(move || -> Result<_, super::init::Error> {
             let mut renewed_tls = None;
             let outcome = super::server_cert::renew_if_due_with(&dir, &previous, at, |next| {
-                renewed_tls = Some(super::server_cert::tls_config(&dir, next)?);
+                let roots = super::server_cert::client_roots(&dir, next, at)?;
+                let tls = super::server_cert::tls_config_with_roots(&dir, next, &roots)?;
+                renewed_tls = Some((tls, roots));
                 Ok(())
             })?;
             match outcome {
                 super::server_cert::Outcome::Renewed(next) => {
-                    let tls = renewed_tls.expect("renewed TLS was built under the lock");
-                    Ok((Some((next, tls, false)), false))
+                    let (tls, roots) = renewed_tls.expect("renewed TLS was built under the lock");
+                    Ok((Some((next, tls, false, roots)), false))
                 }
                 super::server_cert::Outcome::ChangedOnDisk(next) => {
-                    let tls = super::server_cert::tls_config(&dir, &next)?;
-                    Ok((Some((next, tls, true)), false))
+                    let roots = super::server_cert::client_roots(&dir, &next, at)?;
+                    let tls = super::server_cert::tls_config_with_roots(&dir, &next, &roots)?;
+                    Ok((Some((next, tls, true, roots)), false))
                 }
                 super::server_cert::Outcome::ClockNotCredible => Ok((None, true)),
                 super::server_cert::Outcome::NotDue => Ok((None, false)),
@@ -1482,11 +1489,13 @@ async fn server_cert_worker(
         let mut failed = false;
         let mut clock_invalid = false;
         match result {
-            Ok(Ok((Some((next, tls, changed)), _))) => {
-                let acceptor = Acceptor::new(
-                    (*tls).clone(), ca.clone(), link_config.clone(), revocation.clone(),
+            Ok(Ok((Some((next, tls, changed, next_roots)), _))) => {
+                let acceptor = Acceptor::with_trust(
+                    (*tls).clone(), next_roots.clone(), link_config.clone(), revocation.clone(),
+                    Arc::new(now),
                 );
                 sender.send_replace(Arc::new(acceptor));
+                roots = next_roots;
                 loaded = next;
                 let start = nova_pki::cert_validity(&loaded.der).map_or(i64::MAX, |v| v.0);
                 cert_start.store(start, Ordering::Release);
@@ -1536,6 +1545,30 @@ async fn server_cert_worker(
         });
         let may_create = ca_gate.check(due, at, monotonic);
         prepare_ca(&state_dir, at, credible, may_create, &trust, &shared).await;
+        let dir = state_dir.clone();
+        let current = loaded.clone();
+        let old_roots = roots.clone();
+        let rebuilt = tokio::task::spawn_blocking(move || {
+            let next_roots = super::server_cert::client_roots(&dir, &current, at)?;
+            if next_roots == old_roots {
+                return Ok(None);
+            }
+            let tls = super::server_cert::tls_config_with_roots(&dir, &current, &next_roots)?;
+            Ok::<_, super::init::Error>(Some((tls, next_roots)))
+        }).await;
+        match rebuilt {
+            Ok(Ok(Some((tls, next_roots)))) => {
+                let acceptor = Acceptor::with_trust(
+                    (*tls).clone(), next_roots.clone(), link_config.clone(), revocation.clone(),
+                    Arc::new(now),
+                );
+                sender.send_replace(Arc::new(acceptor));
+                roots = next_roots;
+            }
+            Ok(Ok(None)) => (),
+            Ok(Err(error)) => eprintln!("client trust reload failed: {error}"),
+            Err(error) => eprintln!("client trust reload task failed: {error}"),
+        }
         if let Some(failed) = notice_state(loaded.not_after, credible, at, failed) {
             server_cert_notice(&shared, loaded.not_after, at, failed);
         }
