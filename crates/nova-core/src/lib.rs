@@ -98,4 +98,5 @@ pub mod runtime;
 mod services;
 pub use services::secret_store;
 pub use services::attention_voice;
+pub use services::provider_login;
 pub mod storage;
