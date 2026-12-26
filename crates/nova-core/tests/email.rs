@@ -4,6 +4,10 @@ use nova_core::storage::{EmailAccount, EmailInput, EmailStore, Store};
 #[path = "common/fake_bwrap.rs"]
 mod fake_bwrap;
 
+fn fixture_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
 fn input() -> EmailInput {
     EmailInput { account: EmailAccount {
         id: "one".into(), name: "Principal".into(), address: "a@example.com".into(),
@@ -39,11 +43,11 @@ async fn operator_socket_lists_attention_and_rejects_untrusted_email_requests() 
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let mut account = input(); account.account.can_send = true;
     EmailStore::new(&store, &dir).create(&account).unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let now = fixture_now();
     let pending = nova_core::storage::Attention { id: 0, node: "core".into(), session: "nova.email.confirm:legacy".into(), kind: "needs_you".into(), title: "private".into(), cwd: "nova.email.confirm:legacy".into(), detail: Some("private message".into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
     let (pending, _) = store.upsert_attention(&pending).unwrap();
     let visible = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "normal".into(), cwd: "/".into(), detail: Some("ordinary detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
@@ -66,6 +70,7 @@ async fn operator_socket_lists_attention_and_rejects_untrusted_email_requests() 
     for all in [false, true] {
         let response = request(&dir, json!({"id":1,"op":"attention","action":"list","all":all})).await;
         let items = response["items"].as_array().unwrap();
+        assert!(!items.iter().any(|item| item["session"] == "nova.server.cert"), "{items:?}");
         assert_eq!(items.len(), 2);
         assert!(items.contains(&json!(visible)));
         assert!(items.contains(&json!(pending)));
@@ -93,7 +98,7 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
     };
     fake_bwrap::install();
     let dir = std::path::PathBuf::from(base).join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let account = input(); EmailStore::new(&store, &dir).create(&account).unwrap();
     let env = BrainEnv::new(&dir);

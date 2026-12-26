@@ -64,8 +64,12 @@ async fn wait_for_marker(store: &Store, key: &str) {
     panic!("marker not persisted: {key}");
 }
 
+fn fixture_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
 fn item(kind: &str, session: &str, detail: &str) -> Attention {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let now = fixture_now();
     Attention { id: 0, node: "homelab".into(), session: session.into(), kind: kind.into(), title: "Session".into(), cwd: "/".into(), detail: Some(detail.into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None }
 }
 
@@ -87,7 +91,7 @@ async fn quiet_held_notices() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node {
         id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -105,6 +109,8 @@ async fn quiet_held_notices() {
     let (one, _) = store.upsert_attention(&item("finished", "one", "one detail")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
         .await.unwrap();
+    let notices = store.list_attention(true).unwrap();
+    assert!(!notices.iter().any(|item| item.session == "nova.server.cert"), "{notices:?}");
     assert_no_request(&listener, Duration::from_secs(1), "quiet notice escaped").await;
     assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", one.id, one.since))
         .unwrap().is_none());
@@ -163,7 +169,7 @@ async fn quiet_reminder_and_interrupted_retry() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node {
         id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -206,7 +212,7 @@ async fn quiet_manual_wakes_held_notice() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node {
         id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -252,7 +258,7 @@ async fn quiet_interrupts_retry() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node {
         id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -303,7 +309,7 @@ async fn quiet_interrupts_summary() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node {
         id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -361,7 +367,7 @@ async fn quiet_held_survives_restart() {
     let tmp = tempfile::tempdir().unwrap();
     for (count, resolve) in [(2, false), (1, false), (2, true)] {
         let dir = tmp.path().join(format!("{count}-{resolve}"));
-        init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+        init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         store.insert_node(&Node {
             id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -435,7 +441,7 @@ async fn quiet_held_fail_open() {
     let tmp = tempfile::tempdir().unwrap();
     for case in ["no_phone", "mixed", "corrupt"] {
         let dir = tmp.path().join(case);
-        init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+        init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         if case != "no_phone" {
             for id in if case == "mixed" { vec!["one", "two"] } else { vec!["one"] } {
@@ -487,7 +493,7 @@ async fn quiet_permission_is_silent() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node {
         id: "phone".into(), display_name: "phone".into(), parent_id: None, os: "ios".into(),
@@ -522,7 +528,9 @@ async fn secret_proposal_publishes_title_without_private_url() {
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::env::set_var("NOVA_NTFY_URL",format!("http://{}",listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC","nova-private"); std::env::set_var("NOVA_NTFY_TOKEN","test-token");
-    let tmp=tempfile::tempdir().unwrap(); let dir=tmp.path().join("state"); init::init(&dir,&["127.0.0.1".into()],1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store=Store::open(dir.join("core.db")).unwrap();
     let mut proposal=item("needs_you","nova.secret.confirm:0123456789abcdef0123456789abcdef","URL: https://private.example/path"); proposal.title="Solicitud de secreto".into(); store.upsert_attention(&proposal).unwrap();
     let server=serve::start(Config{state_dir:dir,listen:"127.0.0.1:0".parse().unwrap()}).await.unwrap();
@@ -545,7 +553,7 @@ async fn publishes_visible_pending_once_across_restart() {
     std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.upsert_attention(&item("needs_you", "a", "What now?")).unwrap();
     store.upsert_attention(&item("notice", "b", "Hidden")).unwrap();
@@ -576,7 +584,7 @@ async fn legacy_sent_marker_prevents_republication() {
     std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let mut question = item("needs_you", "legacy", "already sent");
     let (row, _) = store.upsert_attention(&question).unwrap();
@@ -602,7 +610,7 @@ async fn old_pending_is_not_published() {
     std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let mut old = item("needs_you", "old", "old question"); old.created_at -= 601;
     store.upsert_attention(&old).unwrap();
@@ -624,7 +632,7 @@ async fn final_failure_defers_retry_and_publishes_other_items() {
     std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let (row, _) = store.upsert_attention(&item("failed", "first", "first failure")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
@@ -669,7 +677,7 @@ async fn failed_publish_retries_without_blocking_and_logs() {
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
     std::env::set_var("NOVA_NTFY_TOKEN", "private-test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let (row, _) = store.upsert_attention(&item("failed", "a", "failed summary")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
@@ -693,7 +701,9 @@ async fn resolved_item_is_not_retried() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
-    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state"); init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap(); let (row, _) = store.upsert_attention(&item("finished", "a", "summary")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
@@ -716,7 +726,9 @@ async fn events_publish_once_in_sequence() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
-    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state"); init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let (question, _) = store.upsert_attention(&item("needs_you", "session", "first question")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
@@ -744,7 +756,9 @@ async fn enrichment_waits_then_uses_summary_or_fallback() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
     std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
-    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state"); init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let mut pending = item("finished", "one", "Session terminó"); store.upsert_attention(&pending).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
@@ -772,7 +786,7 @@ async fn unconfigured_does_not_publish() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("ntfy")); return;
     }
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 1).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap(); store.upsert_attention(&item("needs_you", "a", "question")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;

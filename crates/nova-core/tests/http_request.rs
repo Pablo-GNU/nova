@@ -13,6 +13,10 @@ use tokio::{
     net::{TcpListener, UnixStream},
 };
 
+fn fixture_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
 async fn pending_action_request(dir: &std::path::Path, socket: &str, request: &Value, listener: &TcpListener, sent: bool) -> Value {
     use std::time::Duration;
     let mut client = UnixStream::connect(dir.join(socket)).await.unwrap();
@@ -35,7 +39,7 @@ async fn pending_action_request(dir: &std::path::Path, socket: &str, request: &V
 async fn pending_action_http_classification_dedup_and_limit() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -46,6 +50,7 @@ async fn pending_action_http_classification_dedup_and_limit() {
     let reply = pending_action_request(&dir, "brain/ipc/operator.sock", &request, &listener, false).await;
     assert_eq!(reply, json!({"id":1,"ok":true,"pending_approval":true,"message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."}));
     let items = db.list_attention(true).unwrap();
+    assert!(!items.iter().any(|item| item.session == "nova.server.cert"), "{items:?}");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].options, Some(vec!["Permitir".into(), "Rechazar".into()]));
     assert_eq!(db.list_pending_actions().unwrap().len(), 1);
@@ -94,7 +99,7 @@ async fn pending_action_storage_failure_returns_safe_error() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -127,7 +132,7 @@ async fn pending_action_cover_device_class_checks() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("state");
-        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         let db = Store::open(dir.join("core.db")).unwrap();
@@ -175,7 +180,7 @@ async fn pending_action_cover_device_class_checks() {
 async fn pending_action_rejects_plaintext_secret_without_storing_or_sending() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -204,7 +209,7 @@ async fn pending_action_rejects_plaintext_secret_without_storing_or_sending() {
 async fn pending_action_notice_details_hide_sensitive_body_strings() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -234,7 +239,7 @@ async fn pending_action_notice_details_hide_sensitive_body_strings() {
 async fn pending_action_notice_body_and_unreadable_vault() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -274,7 +279,7 @@ async fn pending_action_restart_recovers_and_expires() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let db = Store::open(dir.join("core.db")).unwrap();
     let mut ids = Vec::new();
@@ -307,7 +312,7 @@ fn missing_key_http_logs_safe_category() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("state");
-            init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+            init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
             let db = Store::open(dir.join("core.db")).unwrap();
             SecretStore::new(&db, &dir).create("TOKEN", "private-value", vec![Destination::parse("https://example.com").unwrap()], "test", 1).unwrap();
             std::fs::rename(dir.join("secrets.key"), dir.join("saved.key")).unwrap();
@@ -336,7 +341,7 @@ fn missing_key_http_logs_safe_category() {
 async fn brain_and_full_socket_success_and_denial() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://localhost:{port}");
@@ -455,7 +460,7 @@ async fn extra_input_and_failed_audit_do_not_prevent_reply() {
     for fail_audit in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("state");
-        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         let db = Store::open(dir.join("core.db")).unwrap();
@@ -487,7 +492,7 @@ async fn shared_limit_disconnect_and_shutdown() {
     use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://localhost:{port}");
@@ -608,7 +613,7 @@ fn abandoned_reply_logs_only_shutdown_reason() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("state");
-            init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+            init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
             let db = Store::open(dir.join("core.db")).unwrap();
@@ -641,7 +646,7 @@ async fn unread_large_replies_do_not_hold_request_permits_or_shutdown() {
     use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -677,7 +682,7 @@ async fn unread_large_replies_do_not_hold_request_permits_or_shutdown() {
 async fn compressed_response_reports_and_audits_status() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -701,7 +706,7 @@ async fn cancelled_tls_handshake_does_not_mark_used() {
     use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -728,7 +733,7 @@ async fn cancelled_tls_handshake_does_not_mark_used() {
 async fn closed_tls_handshake_is_a_connection_failure() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -753,7 +758,7 @@ async fn closed_tls_handshake_is_a_connection_failure() {
 async fn tls_failure_and_timeout_are_distinguished() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
     let db = Store::open(dir.join("core.db")).unwrap();
@@ -780,7 +785,7 @@ async fn tls_failure_and_timeout_are_distinguished() {
 async fn connection_failure_does_not_mark_used() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://localhost:{port}");
