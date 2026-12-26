@@ -1,17 +1,87 @@
 //! Windows desktop implementation. All overlay windows belong to the overlay thread.
-use super::{encode_screenshot, helpers::{frame_bars, parse_key, button_index, typing_plan, NamedKey, TypeAction}, DesktopBackend, Result};
+use super::{
+    encode_screenshot,
+    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input, choose_new_window,
+        NamedKey, TypeAction},
+    DesktopBackend, Result,
+};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
 use std::{os::windows::process::CommandExt, process::Command, sync::mpsc, thread};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{CreateSolidBrush, DeleteObject},
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
+    UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE},
     UI::WindowsAndMessaging::*,
 };
 
 fn internal(e: impl std::fmt::Display) -> (ErrorCode, String) { (ErrorCode::Internal, e.to_string()) }
 fn invalid(s: &str) -> (ErrorCode, String) { (ErrorCode::Invalid, s.into()) }
+
+fn send_unicode(c: char) -> Result<()> {
+    // KEYEVENTF_UNICODE sends each UTF-16 unit as a key-down followed by its key-up.
+    let inputs: Vec<INPUT> = unicode_input(c).into_iter().map(|(unit, key_up)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT {
+            wVk: 0,
+            wScan: unit,
+            dwFlags: KEYEVENTF_UNICODE | if key_up { KEYEVENTF_KEYUP } else { 0 },
+            time: 0,
+            dwExtraInfo: 0,
+        } },
+    }).collect();
+    // SAFETY: The input array is valid for the duration of the call and has the stated size.
+    let sent = unsafe {
+        SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+    };
+    if sent != inputs.len() as u32 {
+        return Err(internal(format!("SendInput sent {sent} of {} events", inputs.len())));
+    }
+    Ok(())
+}
+
+fn visible_windows() -> Vec<(usize, u32)> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        if IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0
+            && GetWindow(hwnd, GW_OWNER).is_null()
+        {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let windows = &mut *(data as *mut Vec<(usize, u32)>);
+            windows.push((hwnd as usize, pid));
+        }
+        1
+    }
+    let mut windows = Vec::new();
+    // SAFETY: EnumWindows calls synchronously, and the callback receives this valid vector.
+    unsafe { EnumWindows(Some(collect), &mut windows as *mut Vec<(usize, u32)> as LPARAM); }
+    windows
+}
+
+fn foreground_window(hwnd: HWND) {
+    // SAFETY: Window handles are used only with Win32 APIs; thread input is always detached.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        let foreground = GetForegroundWindow();
+        let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+        let current_thread = GetCurrentThreadId();
+        if foreground_thread != 0 && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, 1) != 0
+        {
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(current_thread, foreground_thread, 0);
+        }
+        let _raised = GetForegroundWindow() == hwnd;
+    }
+}
 
 pub(super) struct WindowsBackend {
     input: Option<Enigo>,
@@ -94,13 +164,14 @@ impl DesktopBackend for WindowsBackend {
     }
     fn type_text(&mut self, text: &str) -> Result<()> {
         for action in typing_plan(text) {
-            let key = match action {
-                TypeAction::Character(c) => Key::Unicode(c),
-                TypeAction::Return => Key::Return,
-                TypeAction::Tab => Key::Tab,
+            let result = match action {
+                TypeAction::Character(c) => send_unicode(c),
+                TypeAction::Return => self.press_key(Key::Return)
+                    .and_then(|()| self.release_key(Key::Return)),
+                TypeAction::Tab => self.press_key(Key::Tab)
+                    .and_then(|()| self.release_key(Key::Tab)),
                 TypeAction::Pause(duration) => { thread::sleep(duration); continue; }
             };
-            let result = self.press_key(key).and_then(|()| self.release_key(key));
             if result.is_err() { let _ = self.release_all(); }
             result?;
         }
@@ -109,7 +180,19 @@ impl DesktopBackend for WindowsBackend {
     fn launch(&mut self, program: &str, args: &[String]) -> Result<()> {
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        Command::new(program).args(args).creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map_err(internal)?;
+        let before = visible_windows();
+        let child = Command::new(program).args(args)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map_err(internal)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(hwnd) = choose_new_window(&before, &visible_windows(), child.id()) {
+                foreground_window(hwnd as HWND);
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { break; }
+            thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+        }
         Ok(())
     }
     fn border(&mut self, show: bool) -> Result<()> {
@@ -133,7 +216,36 @@ impl Drop for WindowsBackend { fn drop(&mut self) { let _ = self.release_all(); 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+
+    #[test]
+    #[ignore = "launches Notepad on an interactive Windows desktop"]
+    fn live_launch_foregrounds_new_window() {
+        let before = visible_windows();
+        WindowsBackend::new().launch("notepad.exe", &[]).unwrap();
+        // SAFETY: The foreground handle is checked against the pre-launch window list before close.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let after = visible_windows();
+            assert!(after.iter().any(|&(handle, _)| handle == hwnd as usize));
+            assert!(!before.iter().any(|&(handle, _)| handle == hwnd as usize));
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            assert!(!process.is_null(), "could not inspect foreground process");
+            let mut path = [0u16; 32768];
+            let mut len = path.len() as u32;
+            let result = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            assert_ne!(result, 0, "could not inspect foreground process image");
+            let path = String::from_utf16_lossy(&path[..len as usize]);
+            assert!(path.to_ascii_lowercase().ends_with("\\notepad.exe"));
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
@@ -151,7 +263,9 @@ mod tests {
             assert_ne!(SetForegroundWindow(hwnd), 0, "could not foreground test edit");
             SetFocus(hwnd);
             assert_eq!(GetFocus(), hwnd, "test edit did not receive focus");
-            WindowsBackend::new().type_text("hola que tal").unwrap();
+            let mut backend = WindowsBackend::new();
+            backend.type_text("hola que tal").unwrap();
+            backend.type_text("¡Hola, qué tal! ¿Año €5? 🦀").unwrap();
             let mut msg = std::mem::zeroed();
             while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);
@@ -159,7 +273,8 @@ mod tests {
             }
             let mut buffer = [0u16; 64];
             let len = SendMessageW(hwnd, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as LPARAM) as usize;
-            assert_eq!(String::from_utf16(&buffer[..len]).unwrap(), "hola que tal");
+            assert_eq!(String::from_utf16(&buffer[..len]).unwrap(),
+                "hola que tal¡Hola, qué tal! ¿Año €5? 🦀");
         }
     }
 }

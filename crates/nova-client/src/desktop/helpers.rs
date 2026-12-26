@@ -50,9 +50,50 @@ pub(super) fn typing_plan(text: &str) -> Vec<TypeAction> {
     actions
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn choose_new_window(
+    before: &[(usize, u32)], after: &[(usize, u32)], pid: u32,
+) -> Option<usize> {
+    let new = |&&(handle, _): &&(usize, u32)| !before.iter().any(|&(old, _)| old == handle);
+    after.iter().filter(new).find(|&&(_, owner)| owner == pid)
+        .or_else(|| after.iter().find(new))
+        .map(|&(handle, _)| handle)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn unicode_input(c: char) -> Vec<(u16, bool)> {
+    let mut buffer = [0; 2];
+    let mut events = Vec::new();
+    for &unit in c.encode_utf16(&mut buffer).iter() {
+        events.push((unit, false));
+        events.push((unit, true));
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_window_prefers_child_and_ignores_existing_windows() {
+        let before = [(1, 10), (2, 20)];
+        let after = [(1, 10), (3, 30), (2, 20), (4, 40)];
+        assert_eq!(choose_new_window(&before, &after, 40), Some(4));
+        assert_eq!(choose_new_window(&before, &after, 50), Some(3));
+        assert_eq!(choose_new_window(&before, &before, 10), None);
+    }
+
+    #[test]
+    fn unicode_input_pairs_each_utf16_unit() {
+        assert_eq!(unicode_input('H'), vec![(0x0048, false), (0x0048, true)]);
+        assert_eq!(unicode_input('á'), vec![(0x00e1, false), (0x00e1, true)]);
+        assert_eq!(unicode_input('¿'), vec![(0x00bf, false), (0x00bf, true)]);
+        assert_eq!(unicode_input('€'), vec![(0x20ac, false), (0x20ac, true)]);
+        assert_eq!(unicode_input('🦀'), vec![
+            (0xd83e, false), (0xd83e, true), (0xdd80, false), (0xdd80, true),
+        ]);
+    }
 
     #[test]
     fn typing_plan_splits_unicode_and_paces_only_between_characters() {
