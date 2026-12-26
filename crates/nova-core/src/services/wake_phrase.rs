@@ -176,12 +176,16 @@ fn analyze_inner(text: &str, check_similarity: bool)
             _ => None,
         }
     };
-    let similarity = if check_similarity && normalized.iter().take(4)
-        .any(|word| matches!(word.as_str(), "nova" | "oyenova")) {
+    let similarity = if check_similarity && (normalized.iter()
+        .any(|word| matches!(word.as_str(), "nova" | "oyenova"))
+        || normalized.windows(2).any(|pair| {
+            matches!(format!("{}{}", pair[0], pair[1]).as_str(), "nova" | "oyenova")
+        })) {
         Similarity::Exact
     } else if check_similarity && normalized.iter().take(4).enumerate().any(|(index, word)| {
-        let pair = normalized.get(index + 1).filter(|_| index < 3)
-            .map(|next| format!("{word}{next}"));
+        let pair = normalized.get(index + 1).filter(|next| {
+            index < 3 && (word != "oye" || near(next, "nova", 1))
+        }).map(|next| format!("{word}{next}"));
         [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
             near(word, target, *limit)
                 || pair.as_deref().is_some_and(|pair| near(pair, target, *limit))
@@ -249,6 +253,43 @@ mod tests {
         assert!(facts.line("control", 1).contains("similarity=exact"));
     }
 
+    fn assert_rejected_classes(cases: &[(&str, super::Similarity)]) {
+        for (text, expected) in cases {
+            let (rest, _, index, similarity) = super::analyze(text);
+            assert_eq!(rest, None, "{text}");
+            assert_eq!(index, None, "{text}");
+            assert_eq!(similarity, *expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_similarity_full_exact() {
+        use super::Similarity::{Exact, Far};
+        assert_rejected_classes(&[
+            ("Maple Magnet Maple Magnet Nova", Exact),
+            ("Maple Magnet Maple Magnet Oyenova", Exact),
+            ("Maple Magnet Maple Magnet nora", Far),
+        ]);
+    }
+
+    #[test]
+    fn diagnostics_similarity_joined_exact() {
+        use super::Similarity::Exact;
+        assert_rejected_classes(&[
+            ("Maple Magnet no va", Exact),
+            ("Maple oye no va", Exact),
+            ("Maple Magnet Maple Magnet no va", Exact),
+        ]);
+    }
+
+    #[test]
+    fn diagnostics_similarity_oye_pairs() {
+        use super::Similarity::{Far, Near};
+        assert_rejected_classes(&[
+            ("oye hola", Far), ("oye nada", Far), ("oye nora", Near),
+        ]);
+    }
+
     #[test]
     fn diagnostics_classify_and_keep_transcript_out_of_line() {
         use super::{analyze, AudioStats, Similarity, WakeDiagnostics, WakeOutcome};
@@ -256,7 +297,7 @@ mod tests {
         assert_eq!(rest, None);
         assert_eq!((words, index, similarity), (3, None, Similarity::Near));
         assert_eq!(analyze("Maple Magnet").3, Similarity::Far);
-        assert_eq!(analyze("Maple oye no va").3, Similarity::Near);
+        assert_eq!(analyze("Maple oye no va").3, Similarity::Exact);
         assert_eq!(analyze("Maple Magnet Maple Magnet Nora").3, Similarity::Far);
         assert_eq!(analyze("Maple Óye Nóva Magnet").2, Some(1));
         let facts = WakeDiagnostics {
