@@ -1,5 +1,3 @@
-const NOVA_SUFFIX_EXCLUSIONS: &[&str] = &["casanova", "innova", "renova", "bossanova"];
-
 /// Remove a recognized wake phrase and up to three preceding words.
 pub fn strip(text: &str) -> Option<String> {
     let mut words = Vec::new();
@@ -45,10 +43,9 @@ pub fn strip(text: &str) -> Option<String> {
         }
     };
     let mut end = (0..=3).find_map(phrase_end).or_else(|| {
-        normalized.iter().take(3).position(|word| {
-            !NOVA_SUFFIX_EXCLUSIONS.contains(&word.as_str())
-                && ["nova", "noba", "nuova"].iter().any(|suffix| word.ends_with(suffix))
-        }).map(|index| index + 1)
+        normalized.iter().take(3)
+            .position(|word| matches!(word.as_str(), "nova" | "noba" | "nuova"))
+            .map(|index| index + 1)
     })?;
     while end <= 3 {
         match phrase_end(end) {
@@ -91,7 +88,10 @@ mod tests {
             ("Hoy en Nova, ¿qué hora es?", Some("qué hora es?")),
             ("Hoy de Nova. Pon música", Some("Pon música")),
             ("Toge Nova. Pon música tranquila", Some("Pon música tranquila")),
-            ("Dolinoba. Enciende la luz", Some("Enciende la luz")),
+            ("Dolinoba. Enciende la luz", None),
+            ("Vamos a Génova mañana", None),
+            ("Terranova es una isla", None),
+            ("Una supernova enorme", None),
             ("Oye, no, Nova. Enciende la luz", Some("Enciende la luz")),
             ("Poden Nova. ¿Qué hora es?", Some("Qué hora es?")),
             ("Nova, enciende la luz", Some("enciende la luz")),

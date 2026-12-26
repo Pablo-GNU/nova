@@ -4404,8 +4404,50 @@ async fn listen_start(client: &mut nova_link::Session, id: &str) {
 
 #[tokio::test]
 async fn wake_listen_rejects_family_speech_and_allows_next_listen() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn history(
+        client: &mut nova_link::Session,
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        id: &str,
+    ) -> serde_json::Value {
+        let request = Message::ControlConversationHistory(nova_proto::ControlConversationHistory {});
+        client.send(&Envelope::new(id, "control", None, request)).await.unwrap();
+        for (kind, data) in [
+            ("get_state", serde_json::json!({"sessionId": "active-id", "isStreaming": false})),
+            ("get_messages", serde_json::json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "earlier"}]}
+            ]})),
+        ] {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await.unwrap().unwrap().unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["type"], kind);
+            let response = serde_json::json!({
+                "type": "response", "id": request["id"], "success": true, "data": data
+            });
+            writer.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+        }
+        loop {
+            let Event::Message(reply) = next_reply(client).await else { continue };
+            if reply.r#ref.as_deref() == Some(id) {
+                let Message::ControlConversationHistoryResult(result) = reply.message else {
+                    panic!("expected history: {:?}", reply.message);
+                };
+                return serde_json::to_value(result).unwrap();
+            }
+        }
+    }
+
     let (port, fake) = fake_stt_text("Maple, te quiero mucho".into()).await;
     let (_tmp, _store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
+    let (brain, peer) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
+    let (read, mut write) = tokio::io::split(peer);
+    let mut lines = BufReader::new(read).lines();
+    let before = history(&mut client, &mut lines, &mut write, "history-before").await;
     client.send(&Envelope::new("wake", "control", None,
         Message::ControlListenStart(nova_proto::ControlListenStart {
             format: "pcm16".into(), rate: 16000, channels: 1, max_ms: None, wake: true,
@@ -4418,6 +4460,9 @@ async fn wake_listen_rejects_family_speech_and_allows_next_listen() {
     assert_eq!(reply.r#ref.as_deref(), Some("wake"));
     assert!(matches!(reply.message, Message::ControlListenEnd(end)
         if end.stream_id == accept.stream_id && end.reason == nova_proto::ControlListenEndReason::Cancelled));
+    assert!(tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await.is_err());
+    let after = history(&mut client, &mut lines, &mut write, "history-after").await;
+    assert_eq!(before, after);
     let next = accept_listen(&mut client, "normal").await;
     voice_frame(&mut client, next, 0, true, 640).await;
     let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), next_reply(&mut client))
