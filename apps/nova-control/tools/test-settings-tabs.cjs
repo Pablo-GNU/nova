@@ -9,7 +9,7 @@ assert.doesNotMatch(html, /id="schedules-open"/);
 assert.doesNotMatch(panel('general'), /settings-persona|settings-brain-model/);
 assert.match(panel('brain'), /settings-persona/);
 assert.match(panel('brain'), /settings-brain-model/);
-assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp[\s\S]*settings-tab-secrets/);
+assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-quiet[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp[\s\S]*settings-tab-secrets/);
 assert.match(panel('general'), /settings-core-alternative/);
 assert.match(panel('voice'), /settings-test-tone/);
 assert.match(panel('voice'), /settings-test-microphone/);
@@ -18,7 +18,7 @@ assert.match(panel('mail'), /id="email-form"/);
 assert.match(panel('mcp'), /id="mcp-form"/);
 assert.match(panel('secrets'), /id="secret-form"/);
 assert.match(html, /role="tablist"/);
-for (const name of ['general','brain','voice','schedules','mail','mcp','secrets']) {
+for (const name of ['general','brain','voice','schedules','quiet','mail','mcp','secrets']) {
  assert.match(html, new RegExp(`id="settings-tab-${name}" role="tab" aria-controls="settings-panel-${name}"`));
  assert.match(html, new RegExp(`id="settings-panel-${name}" role="tabpanel" aria-labelledby="settings-tab-${name}"`));
 }
@@ -37,14 +37,14 @@ class Element {
   appendChild(node) { this.children.push(node); }
   focus() { document.activeElement=this; }
 }
-const names=['general','brain','voice','schedules','mail','mcp','secrets'];
+const names=['general','brain','voice','schedules','quiet','mail','mcp','secrets'];
 const ids=['open','dialog','close','widget','voice','autostart','status','core-alternative','core-alternative-save','input','output','refresh-devices','test-tone','tone-diagnostic','test-microphone','microphone-diagnostic','brain-model','brain-level','brain-apply','brain-status','persona-gentleman','persona-neutral','persona-error',...names.flatMap(n=>[`tab-${n}`,`panel-${n}`])];
 const nodes=Object.fromEntries(ids.map(id=>[`settings-${id}`,new Element()]));
 nodes['settings-dialog'].hidden=true;
 for (const id of ['items','status','form','name','value','destinations','save','cancel','value-hint']) nodes['secret-'+id]=new Element();
 const document={getElementById:id=>nodes[id],createElement:tag=>new Element(tag),addEventListener(){},activeElement:nodes['settings-open']};
-let saved=null, opens=0, mcpOpens=0;
-const window={localStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},ComicDropdown:{create(node){node.trigger=node;node.close=()=>{};return node;}},schedulesView:Promise.resolve({open:()=>{opens++;}}),mcpView:Promise.resolve({open:()=>{mcpOpens++;}})};
+let saved=null, opens=0, mcpOpens=0, quietOpens=0;
+const window={localStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},ComicDropdown:{create(node){node.trigger=node;node.close=()=>{};return node;}},schedulesView:Promise.resolve({open:()=>{opens++;}}),quietView:Promise.resolve({open:()=>{quietOpens++;}}),mcpView:Promise.resolve({open:()=>{mcpOpens++;}})};
 vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window,document,String});
 (async()=>{
  const settings=window.Settings.create({invoke:async name=> name==='settings_get'?{widget:false,autostart:{state:'disabled'}}:name==='persona_get'?'gentleman':name==='voice_devices'?{inputs:[],outputs:[],missing_notice:''}:null});
@@ -56,6 +56,9 @@ vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window
  nodes['settings-tab-voice'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
  assert.equal(document.activeElement,nodes['settings-tab-schedules']); assert.equal(nodes['settings-tab-schedules']['aria-selected'],'true');
  await Promise.resolve(); assert.equal(opens,1);
+ nodes['settings-tab-schedules'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
+ assert.equal(document.activeElement,nodes['settings-tab-quiet']);
+ await Promise.resolve(); assert.equal(quietOpens,1);
  await settings.openTab('mail'); assert.equal(nodes['settings-panel-mail'].hidden,false); assert.equal(saved,'mail');
  nodes['settings-tab-mail'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
  assert.equal(document.activeElement,nodes['settings-tab-mcp']); assert.equal(nodes['settings-panel-mcp'].hidden,false); assert.equal(saved,'mcp');

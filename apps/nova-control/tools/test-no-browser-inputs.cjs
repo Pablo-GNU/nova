@@ -24,7 +24,7 @@ for (const file of files.filter(f => f.endsWith('.html'))) {
     if (a['aria-label'] === 'Ruta de destino') assert.equal(a.placeholder, 'Vacío = carpeta Nova/Recibidos');
     else if (a['aria-label'] === 'Nota para el agente') assert.equal(a.placeholder, 'Nota para el agente (opcional)');
     else assert.ok(!('placeholder' in a), `${file}: no visible placeholder`);
-    assert.ok(['Mensaje para Nova', 'Respuesta', 'Dirección alternativa del core', 'Nombre de la tarea', 'Instrucción de la tarea', 'Cron de la tarea', 'Nombre de la cuenta', 'Dirección de correo', 'Servidor IMAP', 'Servidor SMTP', 'Usuario de correo', 'Contraseña de aplicación', 'Nombre del servidor MCP', 'Descripción del servidor MCP', 'Programa MCP', 'Argumentos MCP', 'URL MCP', 'Entrada MCP', 'Valor secreto MCP', 'Nombre del secreto', 'Valor del secreto', 'Destinos del secreto', 'Ruta de destino', 'Nota para el agente'].includes(a['aria-label']), `${file}: accessible text input label`);
+    assert.ok(['Mensaje para Nova', 'Respuesta', 'Dirección alternativa del core', 'Nombre de la tarea', 'Instrucción de la tarea', 'Cron de la tarea', 'Nombre de la cuenta', 'Dirección de correo', 'Servidor IMAP', 'Servidor SMTP', 'Usuario de correo', 'Contraseña de aplicación', 'Nombre del servidor MCP', 'Descripción del servidor MCP', 'Programa MCP', 'Argumentos MCP', 'URL MCP', 'Entrada MCP', 'Valor secreto MCP', 'Nombre del secreto', 'Valor del secreto', 'Destinos del secreto', 'Ruta de destino', 'Nota para el agente', 'Nombre del horario', 'Desde, formato 24 horas', 'Hasta, formato 24 horas'].includes(a['aria-label']), `${file}: accessible text input label`);
   }
 }
 assert.ok(textInputs >= 2, 'both message inputs are scanned');

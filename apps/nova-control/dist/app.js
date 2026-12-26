@@ -501,6 +501,7 @@ function pushEvent(value) { chatEvent({...value, origin: 'push'}); }
 function connection(value) {
   const wasOnline = online;
   online = value.state === 'Conectado';
+  if (window.quietView) void window.quietView.then(view => view.setConnected(online));
   if (online && !wasOnline) void style.connected();
   else if (!online) style.offline();
   if (!online) quietOffline();

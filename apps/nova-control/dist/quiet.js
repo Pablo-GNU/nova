@@ -20,12 +20,12 @@
       && Array.isArray(value.skips) && value.state && typeof value.state.active === 'boolean';
   }
 
-  function matches(target) {
+  function matches(target, kind, deviceId) {
     return target === 'all' || !!target && typeof target === 'object'
-      && (target.kind === options.kind || target.device === options.deviceId);
+      && (target.kind === kind || !!deviceId && target.device === deviceId);
   }
 
-  function parts(now) {
+  function parts(snapshot, now) {
     try {
       const formatter = new Intl.DateTimeFormat('en-GB', {
         timeZone: snapshot.tz,
@@ -51,29 +51,27 @@
     return hour < 24 && minute < 60 ? hour * 60 + minute : NaN;
   }
 
-  function current(now) {
+  function evaluate(snapshot, kind, now = Date.now(), deviceId = '') {
     if (!snapshot) {
       return null;
     }
-    if (options.connected) {
-      return snapshot.state.active ? snapshot.state : null;
-    }
+    const matchesTarget = target => matches(target, kind, deviceId);
     for (let i = snapshot.manual.length - 1; i >= 0; i--) {
       const rule = snapshot.manual[i];
-      if (rule && matches(rule.target)) {
+      if (rule && matchesTarget(rule.target)) {
         if (rule.on) {
           return {source: 'manual'};
         }
         break;
       }
     }
-    const local = parts(now);
+    const local = parts(snapshot, now);
     if (!local) {
       return null;
     }
     for (const schedule of snapshot.schedules) {
       if (!schedule || !schedule.enabled || !Array.isArray(schedule.devices)
-          || !schedule.devices.some(matches) || !Array.isArray(schedule.days)) {
+          || !schedule.devices.some(matchesTarget) || !Array.isArray(schedule.days)) {
         continue;
       }
       const start = minutes(schedule.start);
@@ -85,12 +83,22 @@
           || (local.minute < end && schedule.days.includes(previous))
         : local.minute >= start && local.minute < end && schedule.days.includes(local.day);
       const skipped = snapshot.skips.some(skip => skip && skip.schedule_id === schedule.id
-        && matches(skip.target) && skip.until_ms > now);
+        && matchesTarget(skip.target) && skip.until_ms > now);
       if (inWindow && !skipped) {
         return {source: 'schedule', end: schedule.end};
       }
     }
     return null;
+  }
+
+  function current(now) {
+    if (!snapshot) {
+      return null;
+    }
+    if (options.connected) {
+      return snapshot.state.active ? snapshot.state : null;
+    }
+    return evaluate(snapshot, options.kind, now, options.deviceId);
   }
 
   function isQuiet(now = Date.now()) {
@@ -194,5 +202,5 @@
   }
 
   load();
-  return {apply, load, isQuiet, subscribe, describe};
+  return {apply, load, isQuiet, subscribe, describe, evaluate};
 });

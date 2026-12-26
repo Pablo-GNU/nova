@@ -110,6 +110,16 @@ test('manual precedence, skips, connected state and descriptions', () => {
   assert.equal(api.isQuiet(monday), false);
 });
 
+test('pure evaluation distinguishes device kinds without changing current device', () => {
+  const {api} = setup();
+  const s = snapshot();
+  const monday = time('2026-01-05T06:00:00');
+  api.apply(s, terminal);
+  assert.deepEqual(api.evaluate(s, 'desktop', monday), {source: 'schedule', end: '07:30'});
+  assert.equal(api.evaluate(s, 'phone', monday), null);
+  assert.equal(api.isQuiet(monday), false);
+});
+
 test('storage, corrupt cache and subscriptions', () => {
   const x = setup('{');
   assert.doesNotThrow(() => x.api.load());
