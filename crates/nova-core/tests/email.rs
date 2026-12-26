@@ -140,7 +140,51 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
         let response = brain_request(&dir, json!({"id":7,"op":"email","action":action,"brain_token":first})).await;
         assert_ne!(response["error"]["code"], "forbidden", "{action}: {response}");
     }
-    for (op, actions) in [("email", &["delete", "send_request", "reply_request"][..]), ("file", &["send", "fetch"][..])] {
+    for (action, mut value, title) in [
+        ("delete", json!({"account_id":"one","folder":"INBOX","uid":1}), "Borrar un correo"),
+        ("send_request", json!({"account_id":"one","to":["b@example.com"],
+            "subject":"Hello","body":"Body"}), "Enviar un correo"),
+        ("reply_request", json!({"account_id":"one","folder":"INBOX","uid":1,
+            "body":"Body"}), "Responder a un correo"),
+    ] {
+        let attention = store.list_attention(true).unwrap();
+        let pending = store.list_pending_actions().unwrap();
+        let accounts = EmailStore::new(&store, &dir).list().unwrap();
+        let incomplete = brain_request(&dir, json!({"id":7,"op":"email",
+            "action":action,"brain_token":first})).await;
+        assert_eq!(incomplete["ok"], false);
+        assert_eq!(incomplete["error"]["message"], "El campo account_id es obligatorio");
+        assert_eq!(json!(store.list_attention(true).unwrap()), json!(attention));
+        assert_eq!(store.list_pending_actions().unwrap(), pending);
+        value["id"] = json!(7);
+        value["op"] = json!("email");
+        value["action"] = json!(action);
+        value["brain_token"] = json!("wrong");
+        assert_eq!(brain_request(&dir, value.clone()).await, forbidden);
+        assert_eq!(json!(store.list_attention(true).unwrap()), json!(attention));
+        assert_eq!(store.list_pending_actions().unwrap(), pending);
+        value["brain_token"] = json!(first);
+        let response = brain_request(&dir, value).await;
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["pending_approval"], true);
+        let items = store.list_attention(true).unwrap();
+        assert_eq!(items.len(), attention.len() + 1);
+        let item = items.iter()
+            .find(|item| !attention.iter().any(|old| old.id == item.id)).unwrap();
+        assert!(item.title.starts_with(title));
+        assert!(item.resolved_at.is_none());
+        assert!(!serde_json::to_string(item).unwrap().contains(&first));
+        let actions = store.list_pending_actions().unwrap();
+        assert_eq!(actions.len(), pending.len() + 1);
+        let held = actions.iter().find(|held| held.attention_id == item.id).unwrap();
+        assert!(!format!("{held:?}").contains(&first));
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        let outbox: i64 = db.query_row("SELECT count(*) FROM email_outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox, 0);
+        assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), accounts);
+    }
+    for (op, actions) in [("file", &["send", "fetch"][..])] {
         for action in actions {
             let before = store.list_audit().unwrap().len();
             let accounts = EmailStore::new(&store, &dir).list().unwrap();

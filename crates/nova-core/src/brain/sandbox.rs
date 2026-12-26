@@ -118,15 +118,24 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_sanitizes_errors_and_uses_first_line() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        fn write_script(path: &Path, script: &str) {
+            // A child owns the write descriptor, so concurrent forks cannot retain it at exec time.
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .spawn().unwrap();
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
         let dir = tempfile::tempdir().unwrap();
         let bwrap = dir.path().join("bwrap");
-        std::fs::write(&bwrap, "#!/bin/sh\nprintf 'bwrap: bad\\001message\\nignored\\n' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&bwrap, "#!/bin/sh\nprintf 'bwrap: bad\\001message\\nignored\\n' >&2\nexit 1\n");
         let env = BrainEnv::new(dir.path()).with_bwrap(bwrap.clone());
         std::fs::create_dir_all(&env.root).unwrap();
         assert_eq!(check(&env, &Mounts::default()).await.unwrap_err(), "bubblewrap failed: bwrap: badmessage");
-        std::fs::write(&bwrap, format!("#!/bin/sh\nprintf '%s' '{}' >&2\nexit 1\n", "x".repeat(300))).unwrap();
+        write_script(&bwrap, &format!("#!/bin/sh\nprintf '%s' '{}' >&2\nexit 1\n", "x".repeat(300)));
         let error = check(&env, &Mounts::default()).await.unwrap_err();
         assert_eq!(error.chars().count(), 200);
         assert!(error.starts_with("bubblewrap failed: "));
