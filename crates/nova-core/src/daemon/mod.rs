@@ -1,6 +1,7 @@
 pub mod init;
 pub mod server_cert;
 mod cert_renew;
+mod trust;
 mod file_ops;
 mod file_targets;
 mod attachment_read;

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -95,6 +95,13 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('pending','executing'))
     );",
+    "CREATE TABLE trust_confirmations (
+        node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL, confirmed_at INTEGER NOT NULL
+    );
+    CREATE TRIGGER trust_confirmation_revoke AFTER UPDATE OF status ON nodes
+    WHEN NEW.status = 'revoked'
+    BEGIN DELETE FROM trust_confirmations WHERE node_id = NEW.id; END;",
 ];
 
 const MIGRATION_1: &str = "
@@ -921,6 +928,40 @@ impl Store {
             .query_row("SELECT * FROM nodes WHERE id = ?1", [id], node_row)
             .optional()?
             .ok_or_else(|| not_found("node", id))
+    }
+
+    /// Record the successor CA confirmed by a directly connected node.
+    pub fn confirm_trust(&self, node_id: &str, fingerprint: &str, now: i64) -> Result<()> {
+        self.guard_write()?;
+        let n = self.conn.execute(
+            "INSERT INTO trust_confirmations (node_id, fingerprint, confirmed_at)
+             SELECT id, ?2, ?3 FROM nodes
+             WHERE id = ?1 AND parent_id IS NULL AND status <> 'revoked'
+             ON CONFLICT(node_id) DO UPDATE SET
+                fingerprint = excluded.fingerprint, confirmed_at = excluded.confirmed_at",
+            params![node_id, fingerprint, now],
+        )?;
+        expect_one(n, "node", node_id)
+    }
+
+    pub fn trust_confirmed(&self, node_id: &str, fingerprint: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trust_confirmations
+             WHERE node_id = ?1 AND fingerprint = ?2)",
+            params![node_id, fingerprint],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn trust_missing(&self, fingerprint: &str) -> Result<Vec<Node>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM nodes WHERE parent_id IS NULL AND status <> 'revoked'
+             AND NOT EXISTS (SELECT 1 FROM trust_confirmations
+                 WHERE node_id = nodes.id AND fingerprint = ?1) ORDER BY id",
+            [fingerprint],
+            node_row,
+        )
     }
 
     /// All nodes ordered by id.

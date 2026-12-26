@@ -718,6 +718,8 @@ async fn start_with_cert_options(
     }
     Runtime::new(&store).reset_all_offline(now())?;
     let cert_expiry_wake = Arc::new(Notify::new());
+    let trust_ca = nova_pki::Ca::load(&config.state_dir.join("ca"))?;
+    let trust = Arc::new(super::trust::TrustState::load(&config.state_dir, &trust_ca, now()));
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
@@ -1245,7 +1247,7 @@ async fn start_with_cert_options(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor_rx.borrow().clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor_rx.borrow().clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), trust.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -2407,6 +2409,7 @@ async fn connection(
     handoff: Option<Arc<tokio::sync::Notify>>,
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
+    trust: Arc<super::trust::TrustState>,
     http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
@@ -2421,7 +2424,7 @@ async fn connection(
     let id = peer.id.clone();
     let renewal_peer = super::cert_renew::Peer { id: id.clone(), role: if peer.role == nova_proto::Role::Control { storage::Role::Control } else { storage::Role::Node }, serial: peer.serial.clone().unwrap_or_default() };
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, http_requests, #[cfg(unix)] desktop).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, trust, http_requests, #[cfg(unix)] desktop).await;
         return;
     }
     let replaced = Arc::new(Notify::new());
@@ -2540,6 +2543,13 @@ async fn connection(
         heartbeat
     });
     let mut pending = VecDeque::new();
+    if let Ok(guard) = shared.lock() {
+        if let Ok(node) = guard.0.get_node(&id) {
+            if let Some(message) = trust.offer_for(&guard.0, accepted_minor, &node) {
+                pending.push_back(Envelope::new("trust-update", id.clone(), None, message));
+            }
+        }
+    }
     let mut renewal: Option<(String, JoinHandle<Envelope>)> = None;
     let mut failed = None;
     let mut desktop_calls: JoinSet<Envelope> = JoinSet::new();
@@ -2641,6 +2651,20 @@ async fn connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(e)) => {
+                    if let Message::TrustUpdateResult(result) = &e.message {
+                        if accepted_minor >= 17 && e.node == id && e.refusal().is_none() {
+                            if let Ok(guard) = shared.lock() {
+                                let current = own.upgrade().is_some_and(|sender| guard.1.get(&id)
+                                    .is_some_and(|entry| entry.sender.same_channel(&sender)));
+                                if current {
+                                    if let Ok(node) = guard.0.get_node(&id) {
+                                        trust.handle_result(&guard.0, &node, result, now());
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(e.message, Message::CertRenew(_)) {
                         let current = e.node == id && shared.lock().is_ok_and(|guard| own.upgrade().is_some_and(|sender| guard.1.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender))));
                         if !current { continue; }
@@ -3088,6 +3112,7 @@ async fn control_connection(
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
     renewal_peer: super::cert_renew::Peer,
+    trust: Arc<super::trust::TrustState>,
     http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
@@ -3120,6 +3145,11 @@ async fn control_connection(
     {
         let Ok(mut guard) = shared.lock() else { return };
         changes = guard.8.subscribe();
+        if let Ok(node) = guard.0.get_node(&id) {
+            if let Some(message) = trust.offer_for(&guard.0, minor, &node) {
+                let _ = sender.try_send(Envelope::new("trust-update", id.clone(), None, message));
+            }
+        }
         if let Err(error) = Runtime::new(&guard.0).node_online(&id, now()) {
             eprintln!("control {id}: online: {error}");
             return;
@@ -3503,6 +3533,20 @@ async fn control_connection(
             },
             event = session.next() => match event {
                 Ok(Event::Message(envelope)) if !matches!(envelope.message, Message::Heartbeat(_)) => {
+                    if let Message::TrustUpdateResult(result) = &envelope.message {
+                        if minor >= 17 && envelope.node == id && envelope.refusal().is_none() {
+                            if let Ok(guard) = shared.lock() {
+                                let current = guard.7.get(&id)
+                                    .is_some_and(|entry| entry.sender.same_channel(&sender));
+                                if current {
+                                    if let Ok(node) = guard.0.get_node(&id) {
+                                        trust.handle_result(&guard.0, &node, result, now());
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(envelope.message, Message::CertRenew(_)) {
                         let current = envelope.node == id && shared.lock().is_ok_and(|guard| guard.7.get(&id).is_some_and(|entry| entry.sender.same_channel(&sender)));
                         if !current { continue; }

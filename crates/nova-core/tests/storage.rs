@@ -235,7 +235,8 @@ fn migration_16_preserves_existing_file_transfer() {
     let schema = statement.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     let old_db = Connection::open(&old).unwrap();
     for (name, sql) in schema {
-        if name == "secrets" || name == "pending_secret_proposals" || name == "pending_actions" { continue; }
+        if matches!(name.as_str(), "secrets" | "pending_secret_proposals" | "pending_actions"
+            | "trust_confirmations" | "trust_confirmation_revoke") { continue; }
         let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
@@ -260,13 +261,14 @@ fn pending_action_migrates_v18_and_claims_once() {
     let schema = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     let old_db = Connection::open(&old).unwrap();
     for (name, sql) in schema {
-        if name != "pending_actions" { old_db.execute_batch(&sql).unwrap(); }
+        if !matches!(name.as_str(), "pending_actions" | "trust_confirmations"
+            | "trust_confirmation_revoke") { old_db.execute_batch(&sql).unwrap(); }
     }
     old_db.execute("INSERT INTO settings(key,value) VALUES ('keep','value')", []).unwrap();
     old_db.pragma_update(None, "user_version", 18).unwrap();
     drop(old_db);
     let store = Store::open(&old).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 19);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(store.get_setting("keep").unwrap().as_deref(), Some("value"));
     let item = Attention { id: 0, node: "core".into(), session: "nova.action.test".into(), kind: "needs_you".into(), title: "title".into(), cwd: "".into(), detail: None, question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
     let id = store.upsert_attention(&item).unwrap().0.id;
@@ -284,7 +286,7 @@ fn pending_action_migrates_v18_and_claims_once() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(SCHEMA_VERSION, 20);
 }
 
 #[test]
