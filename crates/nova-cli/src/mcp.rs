@@ -130,7 +130,7 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         let integer = json!({"type":"integer"});
         let strings = json!({"type":"array","items":{"type":"string"}});
         for (name, description, properties, required) in [
-            ("desktop_open", "The user confirms on their control app; this call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
+            ("desktop_open", "The user confirms the first request on their control app; approval lasts 30 minutes for that device and computer. This call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
             ("desktop_wait", "Wait for a queued desktop ticket and return its session token.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
             ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
             ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),

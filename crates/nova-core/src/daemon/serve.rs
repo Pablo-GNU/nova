@@ -206,6 +206,13 @@ impl ServeHandle {
         self.desktop_tick.send_replace(tick);
     }
 
+    /// Test hook for the standing desktop permission limit.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_desktop_permission_limit_for_test(&self, limit: Duration) {
+        self.desktop.lock().unwrap().set_permission_limit(limit);
+    }
+
     /// Test hook for the desktop open acknowledgement deadline.
     #[cfg(unix)]
     #[doc(hidden)]

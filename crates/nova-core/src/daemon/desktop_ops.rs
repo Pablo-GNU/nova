@@ -35,15 +35,24 @@ pub(crate) struct DesktopState {
     waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<crate::services::desktop::Event>>,
     opening: std::collections::HashMap<u64, (u64, Option<nova_proto::DesktopCloseReason>)>,
     attention: std::collections::HashMap<u64, i64>,
+    permissions: crate::services::desktop::Permissions,
+    askers: std::collections::HashMap<u64, (String, String, bool)>,
+    trusted_askers: std::collections::HashSet<String>,
 }
 
 impl Default for DesktopState {
     fn default() -> Self {
-        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default() }
+        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default(), permissions: Default::default(), askers: Default::default(), trusted_askers: Default::default() }
     }
 }
 
 impl DesktopState {
+    pub(crate) fn revoke_device_permissions(&mut self, device: &str) {
+        let approver = format!("control:{device}");
+        self.permissions.revoke_where(|asker, owner| asker == device || owner == approver);
+        self.trusted_askers.remove(device);
+    }
+    pub(crate) fn set_permission_limit(&mut self, limit: std::time::Duration) { self.permissions = crate::services::desktop::Permissions::new(limit); }
     pub(crate) fn set_shutdown(&mut self, shutdown: watch::Receiver<bool>) { self.shutdown = Some(shutdown); }
     pub(crate) fn set_ack_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.ack_timeout = timeout; }
     pub(crate) fn set_grant_timeout(&mut self, timeout: std::time::Duration) { assert!(!timeout.is_zero()); self.grant_timeout = timeout; }
@@ -121,6 +130,48 @@ impl Drop for GrantDelivery {
     }
 }
 
+fn control_device(shared: &Shared, device: &str) -> bool {
+    shared.lock().ok().is_some_and(|guard| guard.0.get_node(device).is_ok_and(|node| {
+        node.role == storage::Role::Control && node.status != NodeStatus::Revoked
+    }))
+}
+
+/// The approver of a still valid standing permission, rechecked live.
+fn standing_approver(shared: &Shared, state: &DesktopState, device: &str, node: &str) -> Option<String> {
+    let approver = state.permissions.valid(device, node, std::time::Instant::now())?;
+    let guard = shared.lock().ok()?;
+    let asker = guard.0.get_node(device).ok()?;
+    if asker.role != storage::Role::Control || asker.status == NodeStatus::Revoked { return None; }
+    if state.trusted_askers.contains(device)
+        && !crate::services::approvals::may_approve(&guard.0, device) { return None; }
+    if approver != "operator" && !approver.strip_prefix("control:").is_some_and(|id| {
+        crate::services::approvals::may_approve(&guard.0, id)
+    }) { return None; }
+    Some(approver.to_owned())
+}
+
+fn accept_standing(shared: &Shared, state: &mut DesktopState, request_id: u64)
+    -> Option<tokio::sync::oneshot::Receiver<crate::services::desktop::Event>>
+{
+    use crate::services::desktop::Event;
+    let (device, node, _) = state.askers.get(&request_id)?;
+    let approver = standing_approver(shared, state, device, node)?;
+    let node = node.clone();
+    let event = state.sessions.answer(request_id, true, std::time::Instant::now()).ok()?;
+    let Event::Accepted { session_id, .. } = &event else { return None; };
+    state.opening.insert(*session_id, (request_id, None));
+    state.askers.remove(&request_id);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(event);
+    desktop_changed(shared, state);
+    let audit = serde_json::json!({"actor":"core"});
+    if let Err(error) = audit_desktop(shared, &audit, "permission", Some(&node),
+        serde_json::json!({"request_id":request_id,"approver":approver,"standing":true})) {
+        eprintln!("desktop permission audit: {error}");
+    }
+    Some(rx)
+}
+
 fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: &mut DesktopState) {
     use crate::services::desktop::Event;
     loop {
@@ -130,7 +181,8 @@ fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: 
         let Event::Requested { node, request_id, controller_label, actor_kind } = event else { continue };
         let asked = state.tickets.get(&request_id).and_then(|slot| slot.asked.clone());
         let origin = state.tickets.get(&request_id).and_then(|slot| slot.origin.clone());
-        let attention = match desktop_attention_create(
+        let standing = accept_standing(shared, state, request_id);
+        let attention = if standing.is_none() { match desktop_attention_create(
             shared, request_id, &node, &controller_label, asked.as_deref(),
         ) {
             Ok(id) => id,
@@ -140,25 +192,35 @@ fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: 
                 let _ = state.sessions.answer(request_id, false, std::time::Instant::now());
                 continue;
             }
-        };
+        }} else { 0 };
         let (reader, writer) = match tokio::net::UnixStream::pair() {
             Ok(pair) => pair,
             Err(error) => {
                 eprintln!("desktop promotion socket: {error}");
-                state.attention.insert(request_id, attention);
+                if attention != 0 { state.attention.insert(request_id, attention); }
+                if standing.is_some() {
+                    if let Some(session_id) = state.opening.iter()
+                        .find_map(|(id, (request, _))| (*request == request_id).then_some(*id)) {
+                        state.opening.remove(&session_id);
+                        let _ = state.sessions.close(&node, None, std::time::Instant::now());
+                    }
+                }
                 desktop_attention_resolve(shared, state, request_id);
                 set_ticket(state, request_id, TicketState::Failed { code: "internal".into(), message: "desktop state unavailable".into() });
                 let _ = state.sessions.answer(request_id, false, std::time::Instant::now());
                 continue;
             }
         };
-        state.attention.insert(request_id, attention);
+        if attention != 0 { state.attention.insert(request_id, attention); }
         let audit = serde_json::json!({"actor":actor_kind});
         if let Err(error) = audit_desktop(shared, &audit, "promote", Some(&node), serde_json::json!({"ticket":request_id})) { eprintln!("desktop promote audit: {error}"); }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        state.waiters.insert(request_id, tx);
+        let rx = if let Some(rx) = standing { rx } else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.waiters.insert(request_id, tx);
+            broadcast_desktop(shared, Message::ControlDesktopRequest(nova_proto::ControlDesktopRequest { request_id, node: node.clone(), controller: controller_label.clone() }));
+            rx
+        };
         set_ticket(state, request_id, TicketState::Pending);
-        broadcast_desktop(shared, Message::ControlDesktopRequest(nova_proto::ControlDesktopRequest { request_id, node: node.clone(), controller: controller_label.clone() }));
         desktop_changed(shared, state);
         let limit = state.sessions.pending_limit();
         let grant_timeout = state.grant_timeout;
@@ -235,6 +297,7 @@ impl Drop for PendingDesktop {
                 if state.sessions.answer(self.id, false, std::time::Instant::now()).is_ok() { desktop_changed(&self.shared, &state); }
             }
             desktop_attention_resolve(&self.shared, &mut state, self.id);
+            state.askers.remove(&self.id);
             state.opening.retain(|_, (request_id, _)| *request_id != self.id);
             start_promotions(&self.shared, &self.state, &mut state);
         }
@@ -340,13 +403,23 @@ pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mut
                 Ok(event) => {
                     desktop_attention_resolve(shared, &mut state, request_id);
                     desktop_changed(shared, &state);
+                    let accepted = matches!(event, Event::Accepted { .. });
+                    if !accepted { state.askers.remove(&request_id); }
                     if matches!(event, Event::TimedOut { .. }) {
                         if let Some(waiter) = state.waiters.remove(&request_id) { let _ = waiter.send(event); }
                         failure("timed_out", "desktop request timed out")
                     } else if let Some(waiter) = state.waiters.remove(&request_id) {
                         if let Event::Accepted { session_id, .. } = &event { state.opening.insert(*session_id, (request_id, None)); }
                         match waiter.send(event) {
-                            Ok(()) => serde_json::json!({"id":id,"ok":true}),
+                            Ok(()) => {
+                                if accepted {
+                                    if let Some((device, node, trusted)) = state.askers.remove(&request_id) {
+                                        if trusted { state.trusted_askers.insert(device.clone()); }
+                                        state.permissions.grant(&device, &node, actor, Instant::now());
+                                    }
+                                }
+                                serde_json::json!({"id":id,"ok":true})
+                            },
                             Err(Event::Accepted { node, token, session_id, .. }) => { state.opening.remove(&session_id); let _ = state.sessions.close(&node, Some(&token), Instant::now()); desktop_changed(shared, &state); failure("no_request", "requester disconnected") },
                             Err(_) => failure("no_request", "requester disconnected"),
                         }
@@ -558,6 +631,9 @@ pub(super) async fn desktop_request(
             if let Some(origin) = origin.filter(|origin| origin.trusted) {
                 state.sessions.set_opener(result.0, &origin.actor_id);
             }
+            if let Some(origin) = origin.filter(|origin| control_device(shared, &origin.actor_id)) {
+                state.askers.insert(result.0, (origin.actor_id.clone(), node.into(), origin.trusted));
+            }
             result
         }) {
             Ok((ticket, Event::Queued { position, .. })) => {
@@ -585,7 +661,9 @@ pub(super) async fn desktop_request(
             },
             Ok((request_id, event)) => {
                 let Event::Requested { node, controller_label, .. } = event else { unreachable!() };
-                match desktop_attention_create(
+                if let Some(rx) = accept_standing(shared, &mut state, request_id) {
+                    Ok((request_id, rx, state.sessions.pending_limit()))
+                } else { match desktop_attention_create(
                     shared, request_id, &node, &controller_label, asked.as_deref(),
                 ) {
                     Ok(id) => {
@@ -596,8 +674,8 @@ pub(super) async fn desktop_request(
                         state.waiters.insert(request_id, tx);
                         Ok((request_id, rx, state.sessions.pending_limit()))
                     }
-                    Err(error) => { eprintln!("desktop attention create: {error}"); let _ = state.sessions.answer(request_id, false, Instant::now()); Err(failure("internal", "desktop attention unavailable")) }
-                }
+                    Err(error) => { eprintln!("desktop attention create: {error}"); let _ = state.sessions.answer(request_id, false, Instant::now()); state.askers.remove(&request_id); Err(failure("internal", "desktop attention unavailable")) }
+                }}
             }
             Err(Error::Busy) => Err(failure("busy", "desktop session already exists")),
             Err(_) => Err(failure("internal", "desktop request failed")),
@@ -747,6 +825,7 @@ fn process_desktop_events(
                 }
             }
             Event::Cancelled { node, request_id } => {
+                state.askers.remove(request_id);
                 desktop_attention_resolve(shared, state, *request_id);
                 set_ticket(state, *request_id, TicketState::Cancelled);
                 if let Some(waiter) = state.waiters.remove(request_id) {
@@ -756,6 +835,7 @@ fn process_desktop_events(
                 }
             }
             Event::TimedOut { node, request_id } => {
+                state.askers.remove(request_id);
                 desktop_attention_resolve(shared, state, *request_id);
                 if let Some(waiter) = state.waiters.remove(request_id) {
                     let _ = waiter.send(Event::TimedOut {
@@ -823,12 +903,24 @@ pub(crate) async fn desktop_expiry_worker(
                 let mut events: Vec<_> = process_desktop_events(
                     &shared, &desktop, &mut state, ended, nova_proto::DesktopCloseReason::Done,
                 ).into_iter().map(|(event, opening)| (event, opening, Some("turn_ended"))).collect();
+                let distrusted: std::collections::HashSet<_> = state.trusted_askers.iter()
+                    .filter(|device| !still_trusted(&shared, device)).cloned().collect();
+                state.trusted_askers.retain(|device| !distrusted.contains(device));
+                state.permissions.revoke_where(|device, approver| {
+                    distrusted.contains(device) || !control_device(&shared, device)
+                        || approver.strip_prefix("control:")
+                            .is_some_and(|id| !still_trusted(&shared, id))
+                });
                 let withdrawn = state.sessions.close_distrusted(|actor| still_trusted(&shared, actor), now);
                 events.extend(process_desktop_events(
                     &shared, &desktop, &mut state, withdrawn, nova_proto::DesktopCloseReason::Done,
                 ).into_iter().map(|(event, opening)| (event, opening, Some("trust_withdrawn"))));
                 if ended_turn.is_none() {
                     prune_terminal(&mut state);
+                    state.permissions.prune(now);
+                    let stale: Vec<_> = state.askers.keys().copied()
+                        .filter(|id| !state.sessions.ticket_owned_by(*id, None)).collect();
+                    for id in stale { state.askers.remove(&id); }
                     let mut expired = state.sessions.expire_pending(now);
                     expired.extend(state.sessions.expire_idle(now));
                     events.extend(process_desktop_events(
@@ -896,13 +988,19 @@ pub(crate) fn desktop_stop(request: &Value, shared: &Shared, desktop: &Arc<Mutex
     if request.get("node").is_some_and(|v| !v.is_null() && node.is_none()) { return fail("invalid", "invalid node"); }
     let events = match desktop.lock() {
         Ok(mut state) => {
+            if let Some(node) = node { state.permissions.revoke_node(node); }
+            else { state.permissions.revoke_where(|_, _| true); }
             let events = state.sessions.emergency_stop(node);
             for event in &events {
                 if let Event::Closed { session_id, .. } = event {
                     if let Some((_, reason)) = state.opening.get_mut(session_id) { *reason = Some(nova_proto::DesktopCloseReason::EmergencyStop); }
                 }
-                if let Event::Cancelled { request_id, .. } = event { set_ticket(&mut state, *request_id, TicketState::Cancelled); }
+                if let Event::Cancelled { request_id, .. } = event {
+                    state.askers.remove(request_id);
+                    set_ticket(&mut state, *request_id, TicketState::Cancelled);
+                }
                 if let Event::Denied { request_id, node } = event {
+                    state.askers.remove(request_id);
                     desktop_attention_resolve(shared, &mut state, *request_id);
                     if let Some(waiter) = state.waiters.remove(request_id) { let _ = waiter.send(Event::Denied { node: node.clone(), request_id: *request_id }); }
                 }
@@ -938,7 +1036,13 @@ async fn desktop_close(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Des
     if node.is_none() { let _ = write_json(writer, &fail("invalid", "missing node")).await; return; }
     let events = desktop.lock().map_err(|_| ()).map(|mut state| {
         let result = state.sessions.close(node.unwrap(), request["token"].as_str(), std::time::Instant::now()).map(|event| vec![event]);
-        if result.is_ok() { desktop_changed(shared, &state); start_promotions(shared, desktop, &mut state); }
+        if result.is_ok() {
+            if request["actor"].as_str().is_some_and(|actor| actor.starts_with("control:")) {
+                state.permissions.revoke_node(node.unwrap());
+            }
+            desktop_changed(shared, &state);
+            start_promotions(shared, desktop, &mut state);
+        }
         result
     });
     let events = match events {
@@ -1078,6 +1182,155 @@ mod race_tests {
             Default::default(), tokio::sync::broadcast::channel(4).0,
             tokio::sync::mpsc::channel(4).0,
         )))
+    }
+
+    struct PermissionFixture {
+        shared: Shared,
+        desktop: Arc<Mutex<DesktopState>>,
+        _receivers: Vec<tokio::sync::mpsc::Receiver<Envelope>>,
+        shutdown: watch::Receiver<bool>,
+        _shutdown_tx: watch::Sender<bool>,
+    }
+
+    impl PermissionFixture {
+        fn new(limit: Duration) -> Self {
+            let shared = shared();
+            let mut receivers = Vec::new();
+            {
+                let mut guard = shared.lock().unwrap();
+                for (id, role) in [("screen", storage::Role::Node),
+                    ("screen2", storage::Role::Node), ("board", storage::Role::Control),
+                    ("board2", storage::Role::Control), ("phone", storage::Role::Control)] {
+                    guard.0.insert_node(&storage::Node {
+                        id: id.into(), display_name: id.into(), parent_id: None,
+                        os: "linux".into(), user: "u".into(), host: "h".into(),
+                        fingerprint: id.into(), role, status: NodeStatus::Online, bound_at: 0,
+                        last_seen: None, client_version: None, inventory_json: None,
+                    }).unwrap();
+                    if id.starts_with("screen") {
+                        let (sender, receiver) = tokio::sync::mpsc::channel(32);
+                        receivers.push(receiver);
+                        guard.1.insert(id.into(), crate::daemon::serve::SessionEntry {
+                            screen: Some(nova_proto::Screen { width: 1, height: 1,
+                                color: "rgba".into(), fps_max: 1 }),
+                            sender, replaced: Arc::new(tokio::sync::Notify::new()),
+                            revoked: Arc::new(tokio::sync::Notify::new()),
+                            announced: Default::default(),
+                            child_online: tokio::sync::mpsc::unbounded_channel().0,
+                        });
+                    }
+                }
+                guard.0.set_setting("approvals.device.phone", "1").unwrap();
+            }
+            let mut state = DesktopState::default();
+            state.set_permission_limit(limit);
+            let (shutdown_tx, shutdown) = watch::channel(false);
+            state.set_shutdown(shutdown.clone());
+            Self { shared, desktop: Arc::new(Mutex::new(state)), _receivers: receivers,
+                shutdown, _shutdown_tx: shutdown_tx }
+        }
+
+        async fn open(&self, device: &str, node: &str, turn: u64, answer: Option<bool>) -> bool {
+            let shared = self.shared.clone();
+            let desktop = self.desktop.clone();
+            let mut shutdown = self.shutdown.clone();
+            let device = device.to_owned();
+            let node = node.to_owned();
+            let (_reader, writer) = tokio::net::UnixStream::pair().unwrap();
+            let (_, mut writer) = writer.into_split();
+            let task = tokio::spawn(async move {
+                let mut origin = crate::services::turn_origin::TurnOrigin::new(device, false);
+                origin.turn = turn;
+                origin.running = true;
+                desktop_request(serde_json::json!({"id":1,"action":"open","node":node}),
+                    Some(&origin), &shared, &desktop, &mut writer, &mut shutdown,
+                    &|| Some(turn)).await;
+            });
+            let notice = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let pending = self.shared.lock().unwrap().0.list_attention(true).unwrap()
+                        .into_iter().find(|item| item.title == "Control remoto solicitado");
+                    if let Some(item) = pending {
+                        let id = item.session.strip_prefix("nova.desktop:").unwrap()
+                            .parse::<u64>().unwrap();
+                        if let Some(accept) = answer {
+                            let reply = desktop_answer(&serde_json::json!({"actor":"control:phone",
+                                "request_id":id,"accept":accept}), &self.shared, &self.desktop);
+                            assert_eq!(reply["ok"], true, "{reply}");
+                        }
+                        break true;
+                    }
+                    if !self.desktop.lock().unwrap().sessions.list().1.is_empty() {
+                        break false;
+                    }
+                    assert!(!task.is_finished(), "open ended before notice or session");
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("open timed out");
+            self.desktop.lock().unwrap().sessions.close_owned(turn, std::time::Instant::now());
+            task.abort();
+            let _ = task.await;
+            notice
+        }
+
+        fn stop(&self, node: Option<&str>) {
+            let result = desktop_stop(&serde_json::json!({"actor":"operator","node":node}),
+                &self.shared, &self.desktop, &self.shutdown);
+            assert_eq!(result["ok"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_reused_then_expires() {
+        let fixture = PermissionFixture::new(Duration::from_millis(300));
+        assert!(fixture.open("board", "screen", 1, Some(true)).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!fixture.open("board", "screen", 2, None).await);
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        assert!(fixture.open("board", "screen", 3, None).await);
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_is_for_one_device_and_node() {
+        let fixture = PermissionFixture::new(Duration::from_secs(30));
+        assert!(fixture.open("board", "screen", 1, Some(true)).await);
+        assert!(fixture.open("board2", "screen", 2, None).await);
+        assert!(fixture.open("board", "screen2", 3, None).await);
+        assert!(!fixture.open("board", "screen", 4, None).await);
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_ends_on_stop() {
+        let fixture = PermissionFixture::new(Duration::from_secs(30));
+        assert!(fixture.open("board", "screen", 1, Some(true)).await);
+        fixture.stop(Some("screen"));
+        assert!(fixture.open("board", "screen", 2, Some(true)).await);
+        fixture.stop(None);
+        assert!(fixture.open("board", "screen", 3, None).await);
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_ends_when_approver_is_withdrawn() {
+        let fixture = PermissionFixture::new(Duration::from_secs(30));
+        assert!(fixture.open("board", "screen", 1, Some(true)).await);
+        fixture.shared.lock().unwrap().0.set_setting("approvals.device.phone", "0").unwrap();
+        assert!(fixture.open("board", "screen", 2, None).await);
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_not_granted_by_denial() {
+        let fixture = PermissionFixture::new(Duration::from_secs(30));
+        assert!(fixture.open("board", "screen", 1, Some(false)).await);
+        assert!(fixture.open("board", "screen", 2, None).await);
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_not_for_pseudo_origins() {
+        let fixture = PermissionFixture::new(Duration::from_secs(30));
+        for (turn, device) in [(1, "schedule"), (3, "unknown")] {
+            assert!(fixture.open(device, "screen", turn, Some(true)).await);
+            assert!(fixture.open(device, "screen", turn + 1, None).await);
+        }
     }
 
     #[tokio::test]

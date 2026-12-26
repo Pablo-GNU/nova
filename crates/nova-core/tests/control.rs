@@ -5493,6 +5493,90 @@ async fn desktop_untrusted_turn_requests_notice_and_ticket() {
         entry.action == "desktop.close" && serde_json::from_str::<Value>(&entry.params_json)
             .unwrap()["reason"] == "turn_ended"
     }));
+    send_turn(&mut control, "desktop-again", None).await;
+    let next: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(next["type"], "prompt");
+    let open_socket = socket.clone();
+    let opened = tokio::spawn(async move {
+        desktop_call(&open_socket, json!({"id":6,"op":"desktop","action":"open",
+            "node":"node","controller":"test"})).await
+    });
+    let envelope = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = node.next().await.unwrap() {
+                if matches!(envelope.message, Message::DesktopOpen(_)) { break envelope; }
+            }
+        }
+    }).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter()
+        .all(|item| item.title != "Control remoto solicitado"));
+    let Message::DesktopOpen(second) = envelope.message else { unreachable!() };
+    node.send(&Envelope::new("second-open-ok", "node", Some(envelope.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: second.session.clone(), ok: true,
+        }))).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), opened).await.unwrap().unwrap();
+    let second_token = response["token"].as_str().unwrap().to_owned();
+    let act_socket = socket.clone();
+    let act = tokio::spawn(async move {
+        desktop_call(&act_socket, json!({"id":7,"op":"desktop","action":"act",
+            "node":"node","token":second_token,"request":{"type":"desktop.type",
+            "payload":{"text":"hi"}}})).await
+    });
+    let envelope = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = node.next().await.unwrap() {
+                if matches!(envelope.message, Message::DesktopType(_)) { break envelope; }
+            }
+        }
+    }).await.unwrap();
+    node.send(&Envelope::new("second-act-ok", "node", Some(envelope.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: second.session, ok: true,
+        }))).await.unwrap();
+    assert_eq!(act.await.unwrap()["ok"], true);
+    let full = tmp.path().join("state/operator.sock");
+    for action in ["deny", "allow"] {
+        let response = desktop_call(&full, json!({"id":8,"op":"approvals",
+            "action":action,"node":"control-b"})).await;
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    writer.write_all(format!("{}\n", json!({"type":"response","id":next["id"],
+        "success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
+    let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    writer.write_all(format!("{}\n", json!({"type":"response","id":last["id"],
+        "success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Event::Message(envelope) = node.next().await.unwrap() {
+                if matches!(envelope.message, Message::DesktopClose(_)) { break envelope; }
+            }
+        }
+    }).await.unwrap();
+    let Message::DesktopClose(close_message) = close.message else { unreachable!() };
+    node.send(&Envelope::new("second-close-ok", "node", Some(close.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: close_message.session, ok: true,
+        }))).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    send_turn(&mut control, "desktop-after-deny", None).await;
+    assert!(lines.next_line().await.unwrap().is_some());
+    let open_socket = socket.clone();
+    let mut pending = tokio::spawn(async move {
+        desktop_call(&open_socket, json!({"id":9,"op":"desktop","action":"open",
+            "node":"node"})).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter()
+                .any(|item| item.title == "Control remoto solicitado") { break; }
+            if pending.is_finished() { panic!("third open: {:?}", (&mut pending).await); }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    pending.abort();
     server.shutdown().await;
 }
 
@@ -5660,13 +5744,9 @@ async fn desktop_queued_grant_is_bound_to_its_turn() {
         desktop_call(&own_socket, json!({"id":10,"op":"desktop","action":"open",
             "node":"node"})).await
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let list = desktop_call(&full, json!({"id":11,"op":"desktop","action":"list"})).await;
-            if !list["pending"].as_array().unwrap().is_empty() { break; }
-            tokio::task::yield_now().await;
-        }
-    }).await.unwrap();
+    let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next())
+        .await.unwrap().unwrap() else { panic!("expected standing open") };
+    assert!(matches!(envelope.message, Message::DesktopOpen(_)));
     let own_queue = desktop_call(&socket, json!({"id":12,"op":"desktop","action":"open",
         "node":"node"})).await;
     assert_eq!(own_queue["ok"], true);

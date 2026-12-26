@@ -5,6 +5,37 @@ use sha2::{Digest, Sha256};
 
 const PENDING_LIMIT: Duration = Duration::from_secs(120);
 const IDLE_LIMIT: Duration = Duration::from_secs(1800);
+pub const PERMISSION_LIMIT: Duration = Duration::from_secs(1800);
+
+pub struct Permissions {
+    entries: HashMap<(String, String), (String, Instant)>,
+    limit: Duration,
+}
+
+impl Default for Permissions {
+    fn default() -> Self { Self::new(PERMISSION_LIMIT) }
+}
+
+impl Permissions {
+    pub fn new(limit: Duration) -> Self { Self { entries: HashMap::new(), limit } }
+    pub fn grant(&mut self, device: &str, node: &str, approver: &str, now: Instant) {
+        self.entries.insert((device.into(), node.into()), (approver.into(), now));
+    }
+    pub fn valid(&self, device: &str, node: &str, now: Instant) -> Option<&str> {
+        self.entries.get(&(device.into(), node.into()))
+            .filter(|(_, granted)| now.saturating_duration_since(*granted) <= self.limit)
+            .map(|(approver, _)| approver.as_str())
+    }
+    pub fn revoke_node(&mut self, node: &str) {
+        self.entries.retain(|(_, entry_node), _| entry_node != node);
+    }
+    pub fn revoke_where(&mut self, predicate: impl Fn(&str, &str) -> bool) {
+        self.entries.retain(|(device, _), (approver, _)| !predicate(device, approver));
+    }
+    pub fn prune(&mut self, now: Instant) {
+        self.entries.retain(|_, (_, granted)| now.saturating_duration_since(*granted) <= self.limit);
+    }
+}
 pub type RequestId = u64;
 pub type SessionId = u64;
 
@@ -306,6 +337,26 @@ impl DesktopSessions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standing_permission_boundaries_and_revocation() {
+        use super::*;
+        let now = Instant::now();
+        let mut permissions = Permissions::new(Duration::from_secs(10));
+        permissions.grant("phone", "pc", "control:owner", now);
+        assert_eq!(permissions.valid("phone", "pc", now), Some("control:owner"));
+        assert_eq!(permissions.valid("other", "pc", now), None);
+        assert_eq!(permissions.valid("phone", "other", now), None);
+        assert_eq!(permissions.valid("phone", "pc", now + Duration::from_secs(10)), Some("control:owner"));
+        assert_eq!(permissions.valid("phone", "pc", now + Duration::from_secs(11)), None);
+        permissions.prune(now + Duration::from_secs(11));
+        assert_eq!(permissions.valid("phone", "pc", now), None);
+        permissions.grant("phone", "pc", "control:owner", now);
+        permissions.revoke_where(|device, approver| device == "phone" && approver == "control:owner");
+        assert_eq!(permissions.valid("phone", "pc", now), None);
+        permissions.grant("phone", "pc", "operator", now);
+        permissions.revoke_node("pc");
+        assert_eq!(permissions.valid("phone", "pc", now), None);
+    }
     use super::*;
     use std::time::{Duration, Instant};
 

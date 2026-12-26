@@ -501,7 +501,7 @@ pub(super) mod server {
                         break;
                     }
                     if op == Some(Op::Approvals) {
-                        let result = approvals_request(&value, &shared);
+                        let result = approvals_request(&value, &shared, &desktop);
                         let _ = write_json(&mut writer, &result).await;
                         break;
                     }
@@ -585,7 +585,7 @@ pub(super) mod server {
             } else {
                 match serde_json::from_slice::<Request>(&line) {
                     Ok(request) => {
-                        tokio::select! { _ = shutdown.changed() => break, response = respond(request, &shared, &pairing) => response }
+                        tokio::select! { _ = shutdown.changed() => break, response = respond(request, &shared, &pairing, &desktop) => response }
                     }
                     Err(e) => failure(Value::Null, "invalid", &e.to_string()),
                 }
@@ -877,13 +877,16 @@ pub(super) mod server {
         quiet_response(id, result.and_then(|_| quiet_state(shared)))
     }
 
-    fn approvals_request(request: &Value, shared: &Shared) -> Value {
+    fn approvals_request(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {
         use crate::services::secret_store::Destination;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let fail = |code: &str, message: &str| serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}});
         if request["actor"].as_str().unwrap_or("operator") != "operator" { return fail("forbidden", "Solo el operador puede cambiar las aprobaciones"); }
-        let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("internal", "Almacenamiento no disponible") };
         let action = request["action"].as_str().unwrap_or("");
+        let mut desktop_guard = if action == "deny" {
+            match desktop.lock() { Ok(guard) => Some(guard), Err(_) => return fail("internal", "desktop state unavailable") }
+        } else { None };
+        let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("internal", "Almacenamiento no disponible") };
         let result = guard.0.transaction(|store| -> storage::Result<Value> {
             match action {
                 "devices" => {
@@ -911,6 +914,12 @@ pub(super) mod server {
                 _ => Err(storage::Error::InvalidState("Acción desconocida".into())),
             }
         });
+        drop(guard);
+        if result.is_ok() && action == "deny" {
+            if let (Some(state), Some(node)) = (desktop_guard.as_mut(), request["node"].as_str()) {
+                state.revoke_device_permissions(node);
+            }
+        }
         match result {
             Ok(mut value) => { value["id"] = id; value["ok"] = true.into(); value }
             Err(storage::Error::InvalidState(message)) => fail("invalid", &message),
@@ -1481,7 +1490,7 @@ pub(super) mod server {
             }),
         }
     }
-    async fn respond(request: Request, shared: &Shared, state: &PairingState) -> Response {
+    async fn respond(request: Request, shared: &Shared, state: &PairingState, desktop: &Arc<Mutex<DesktopState>>) -> Response {
         let op = serde_json::from_value::<Op>(Value::String(request.op.clone())).ok();
         if matches!(op, Some(Op::NodeAdd | Op::NodeApprove)) {
             let pairing = Pairing::new(&state.store, &state.ca, state.config.clone());
@@ -1674,6 +1683,10 @@ pub(super) mod server {
             let Some(node_id) = request.node_id else {
                 return failure(request.id, "invalid", "missing node_id");
             };
+            let mut desktop_guard = match desktop.lock() {
+                Ok(guard) => guard,
+                Err(_) => return failure(request.id, "internal", "desktop state unavailable"),
+            };
             let mut guard = match shared.lock() {
                 Ok(guard) => guard,
                 Err(e) => {
@@ -1689,31 +1702,31 @@ pub(super) mod server {
                 ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
                     (node.parent_id.as_deref() == Some(node_id.as_str())).then_some(node.id)
                 }));
-                for id in ids {
-                    for cert in store.list_certificates(&id)? {
+                for id in &ids {
+                    for cert in store.list_certificates(id)? {
                         if cert.revoked_at.is_none() {
                             store.revoke_certificate(&cert.serial, at, "operator")?;
                         }
                     }
-                    store.set_node_status(&id, NodeStatus::Revoked)?;
-                    if store.get_node(&id)?.parent_id.is_some() {
-                        let tasks = store.running_interactive_task_ids(&id)?;
-                        crate::runtime::Runtime::new(store).requeue_undelivered(&id, &tasks, at)?;
+                    store.set_node_status(id, NodeStatus::Revoked)?;
+                    if store.get_node(id)?.parent_id.is_some() {
+                        let tasks = store.running_interactive_task_ids(id)?;
+                        crate::runtime::Runtime::new(store).requeue_undelivered(id, &tasks, at)?;
                         failed.extend(tasks);
                     }
                     store.append_audit(&storage::NewAuditEntry {
                         ts: at,
                         actor: "operator".into(),
                         action: "node.revoke".into(),
-                        target_node: Some(id),
+                        target_node: Some(id.clone()),
                         params_json: "{}".into(),
                         outcome: "ok".into(),
                     })?;
                 }
-                Ok(failed)
+                Ok((failed, ids))
             });
             match result {
-                Ok(failed) => {
+                Ok((failed, ids)) => {
                     state.cert_expiry_wake.notify_one();
                     for task in failed {
                         crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
@@ -1724,6 +1737,8 @@ pub(super) mod server {
                     if let Some(control) = guard.7.get(&node_id) {
                         control.revoked.notify_one();
                     }
+                    drop(guard);
+                    for id in ids { desktop_guard.revoke_device_permissions(&id); }
                     return Response {
                         id: request.id,
                         ok: true,
