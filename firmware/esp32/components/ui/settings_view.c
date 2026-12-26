@@ -103,7 +103,8 @@ void settings_view_draw(ui_canvas *c, const settings_view *v)
         v->quiet ? "Activado" : "Desactivado";
     comic_text(c, 17, 379, 180, &comic_font_body, state, t->ink);
     button(c, t, SETTINGS_HIT_QUIET, v->quiet ? "Quitar" : "Activar", v);
-    const char *note = v->style_failed || v->quiet_failed ?
-        "Sin conexión: no se pudo cambiar." : "El avatar cambia en todos tus dispositivos.";
+    const char *note = v->quiet_failed ? "No se pudo cambiar No molestar." :
+        v->style_failed ? "No se pudo cambiar el avatar." :
+        "El avatar cambia en todos tus dispositivos.";
     comic_text_box(c, 17, 420, 286, 2, &comic_font_body, note, t->ink);
 }

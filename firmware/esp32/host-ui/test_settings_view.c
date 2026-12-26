@@ -77,7 +77,7 @@ int main(void)
         for (int i = 0; i < 320 * 480; i++) {
             quiet_failed_hash = quiet_failed_hash * 33 + pixels[i + 1];
         }
-        assert(failed_hash == quiet_failed_hash);
+        assert(failed_hash != quiet_failed_hash);
         assert(failed_hash != hashes[0]);
         view.quiet_failed = 0;
     }

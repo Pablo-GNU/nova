@@ -1,5 +1,6 @@
 #include "nova_service.h"
 #include "nova_service_wants.h"
+#include "nova_quiet_sync.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -41,7 +42,7 @@ static nova_quiet_config quiet;
 static nova_quiet_config quiet_next;
 static uint64_t quiet_stored_revision;
 static int quiet_stored;
-static int quiet_snapshot;
+static nova_quiet_sync quiet_sync;
 static int quiet_value;
 static atomic_int quiet_pending;
 static atomic_int quiet_connected;
@@ -195,17 +196,25 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
         }
         if (style_message.kind == NOVA_MSG_QUIET_RESULT ||
             style_message.kind == NOVA_MSG_QUIET_CHANGED) {
-            if (style_message.kind == NOVA_MSG_QUIET_RESULT && !style_message.data.quiet.ok) {
+            if (style_message.kind == NOVA_MSG_QUIET_RESULT &&
+                nova_quiet_sync_result(&quiet_sync,
+                    style_message.has_ref ? style_message.ref : NULL,
+                    style_message.data.quiet.ok)) {
                 atomic_store(&quiet_failed, 1);
             }
-            if (style_message.data.quiet.has_snapshot &&
-                nova_quiet_from_message(&quiet_next, (const char *)data, length, node_id) == 0) {
-                quiet = quiet_next;
-                quiet_snapshot = 1;
-                if ((!quiet_stored || quiet.revision != quiet_stored_revision) &&
-                    store_save_quiet(&quiet)) {
-                    quiet_stored = 1;
-                    quiet_stored_revision = quiet.revision;
+            if (style_message.data.quiet.has_snapshot) {
+                if (nova_quiet_from_message(&quiet_next, (const char *)data, length, node_id)) {
+                    ESP_LOGW("nova-service", "invalid quiet snapshot");
+                    nova_quiet_sync_snapshot(&quiet_sync, 0);
+                } else {
+                    quiet = quiet_next;
+                    nova_quiet_sync_snapshot(&quiet_sync, 1);
+                    atomic_store(&quiet_failed, 0);
+                    if ((!quiet_stored || quiet.revision != quiet_stored_revision) &&
+                        store_save_quiet(&quiet)) {
+                        quiet_stored = 1;
+                        quiet_stored_revision = quiet.revision;
+                    }
                 }
             }
             return;
@@ -330,6 +339,13 @@ static int send_quiet(int set, int on)
     if (length < 0) {
         return -1;
     }
+    if (set) {
+        char id[27];
+        if (nova_ulid(id, env.now_ms, env.random)) {
+            return -1;
+        }
+        nova_quiet_sync_change(&quiet_sync, id);
+    }
     return nova_link_send(link, NOVA_WS_TEXT, (const uint8_t *)buffer, (size_t)length);
 }
 
@@ -424,12 +440,13 @@ static void service_task(void *arg)
             if (style_ready) {
                 (void)send_style(0, 0);
             }
-            if (quiet_ready) {
-                (void)send_quiet(0, 0);
-            }
+            atomic_store(&quiet_failed, 0);
         }
         if (!now_connected) {
-            quiet_snapshot = 0;
+            nova_quiet_sync_reset(&quiet_sync);
+        }
+        if (nova_quiet_sync_request(&quiet_sync, quiet_ready, ticks_ms(NULL))) {
+            (void)send_quiet(0, 0);
         }
         connected = now_connected;
         int requested_style = atomic_exchange(&style_pending, 0);
@@ -446,14 +463,16 @@ static void service_task(void *arg)
             last_quiet = quiet_tick;
             time_t current = time(NULL);
             struct tm local;
-            if (board_clock_valid() && localtime_r(&current, &local)) {
+            int clock_valid = board_clock_valid() && localtime_r(&current, &local);
+            int local_value = quiet.manual_on;
+            if (clock_valid) {
                 int weekday = local.tm_wday == 0 ? 7 : local.tm_wday;
                 int minute = local.tm_hour * 60 + local.tm_min;
-                quiet_value = nova_quiet_now(&quiet, quiet_ready && quiet_snapshot,
-                                             weekday, minute, (uint64_t)current * 1000);
-            } else {
-                quiet_value = quiet.manual_on;
+                local_value = nova_quiet_now(&quiet, 0, weekday, minute,
+                                             (uint64_t)current * 1000);
             }
+            quiet_value = nova_quiet_sync_value(quiet_ready, quiet_sync.snapshot, clock_valid,
+                                                quiet.state_active, local_value);
         }
         crypto_session_set(connected);
         if (pause_delivery && (!connected || ticks_ms(NULL) - pause_started >= 1000)) {
