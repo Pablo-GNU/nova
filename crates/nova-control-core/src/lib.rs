@@ -220,7 +220,10 @@ where
     if name.trim().is_empty() {
         return Err(PairError::State("name must not be empty".into()));
     }
-    let client = PairingClient::open(dir, App::Control, info(name))?;
+    let dir = dir.to_owned();
+    let info = info(name);
+    let client = tokio::task::spawn_blocking(move || PairingClient::open(&dir, App::Control, info))
+        .await.map_err(|error| PairError::State(format!("pairing open worker failed: {error}")))??;
     if let Some(credentials) = client.bound_credentials()? {
         return Ok(Paired {
             id: credentials.node_id,

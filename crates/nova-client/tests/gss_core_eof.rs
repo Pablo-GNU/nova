@@ -51,6 +51,7 @@ async fn eof_during_dispatch_replies_and_core_link_remains_usable() {
             role: "node".into(),
             ca_cert_der: ca.cert_der().to_vec(),
             ca_certs: vec![ca.cert_der().to_vec()],
+            ca_certs_all: vec![ca.cert_der().to_vec()],
             core_addrs: vec![listener.local_addr().unwrap().to_string()],
             client_cert_chain: vec![cert.der],
             key,

@@ -149,6 +149,26 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn startup_unavailable_trust_logs_bound_fallback_once() {
+    const CHILD: &str = "NOVA_TEST_STARTUP_TRUST_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "startup_unavailable_trust_logs_bound_fallback_once", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("trust unavailable at startup; using bound CA").count(), 1);
+        return;
+    }
+    let f = Fixture::new(now() - 3600).await;
+    std::fs::create_dir(f.dir.path().join("trust.json")).unwrap();
+    let credentials = f.client.bound_credentials().unwrap().unwrap();
+    assert_eq!(credentials.ca_certs, vec![f.ca.cert_der().to_vec()]);
+    let renewer = nova_pair::renewal::Renewer::new(f.client.clone(), &credentials);
+    assert!(renewer.dial().unwrap().is_some());
+}
+
+#[tokio::test]
 async fn damaged_trust_uses_bound_ca_at_start_and_retries_on_dial() {
     let f = Fixture::new(now() - 3600).await;
     let next = Ca::generate_next(now(), &f.ca).unwrap();
@@ -376,7 +396,7 @@ async fn successor_offer_allows_renewal_and_survives_promotion() {
     file["seal"] = "00".into();
     std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     let dial = renewer.dial().unwrap().unwrap();
-    assert!(dial.credentials.ca_certs.contains(&f.ca.cert_der().to_vec()));
+    assert_eq!(dial.credentials.ca_certs, vec![next.cert_der().to_vec()]);
     let restarted = open(f.dir.path()).dial_credentials().unwrap().unwrap();
     assert_eq!(restarted.credentials.ca_certs, vec![next.cert_der().to_vec()]);
 }

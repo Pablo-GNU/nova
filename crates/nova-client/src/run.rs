@@ -613,6 +613,28 @@ where
         let mut renewal_interval = tokio::time::interval(Duration::from_secs(3600));
         renewal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut renewal_id: Option<String> = None;
+        let (trust_jobs, mut trust_job_rx) = mpsc::channel::<(String, Vec<u8>, Vec<u8>)>(16);
+        let (trust_results, mut trust_result_rx) = mpsc::channel(16);
+        let trust_dir = state_dir.map(std::path::Path::to_path_buf);
+        let trust_bound = dial_ca.clone();
+        let trust_key = credentials.key.clone();
+        tokio::spawn(async move {
+            while let Some((id, ca, signature)) = trust_job_rx.recv().await {
+                let fingerprint = nova_pki::sha384_hex(&ca);
+                let dir = trust_dir.clone();
+                let bound = trust_bound.clone();
+                let key = trust_key.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let dir = dir.ok_or(nova_pair::TrustError::Storage)?;
+                    nova_pair::accept_trust_offer(
+                        &dir, &key, &bound, &ca, &signature,
+                        SystemTime::now().duration_since(UNIX_EPOCH)
+                            .unwrap_or_default().as_secs() as i64,
+                    ).map(|_| ())
+                }).await.unwrap_or(Err(nova_pair::TrustError::Storage));
+                if trust_results.send((id, fingerprint, result)).await.is_err() { break; }
+            }
+        });
         let interval = session.heartbeat_interval().unwrap_or(DEFAULT_HEARTBEAT);
         let mut heartbeat =
             tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -705,6 +727,24 @@ where
                         }
                     }
                 },
+                Some((id, fingerprint, result)) = trust_result_rx.recv() => {
+                    let reason = match result {
+                        Ok(()) => None,
+                        Err(nova_pair::TrustError::Invalid) => {
+                            Some(nova_proto::TrustRefusal::Invalid)
+                        }
+                        Err(nova_pair::TrustError::Storage) => {
+                            Some(nova_proto::TrustRefusal::Storage)
+                        }
+                    };
+                    let reply = nova_proto::Envelope::new(
+                        format!("trust-result-{id}"), &credentials.node_id, Some(id),
+                        Message::TrustUpdateResult(nova_proto::TrustUpdateResult {
+                            fingerprint, ok: reason.is_none(), reason,
+                        }),
+                    );
+                    if session.send(&reply).await.is_err() { break; }
+                },
                 message = rx.recv() => { pending = message; },
                 Some(message) = child_rx.recv() => {
                     if accepted_minor < 4 && matches!(message.message, Message::AttentionEvent(_)) { continue; }
@@ -728,37 +768,19 @@ where
                                 let ca = nova_pair::unhex(&update.next_ca).unwrap_or_default();
                                 let signature = nova_pair::unhex(&update.signature)
                                     .unwrap_or_default();
-                                let fingerprint = nova_pki::sha384_hex(&ca);
-                                let dir = state_dir.map(std::path::Path::to_path_buf);
-                                let bound = dial_ca.clone();
-                                let key = credentials.key.clone();
-                                let result = tokio::task::spawn_blocking(move || {
-                                    let dir = dir.ok_or(nova_pair::TrustError::Storage)?;
-                                    nova_pair::accept_trust_offer(
-                                        &dir, &key, &bound, &ca, &signature,
-                                        SystemTime::now().duration_since(UNIX_EPOCH)
-                                            .unwrap_or_default().as_secs() as i64,
-                                    ).map(|_| ())
-                                }).await.unwrap_or(Err(nova_pair::TrustError::Storage));
-                                let reason = match result {
-                                    Ok(()) => None,
-                                    Err(nova_pair::TrustError::Invalid) => {
-                                        Some(nova_proto::TrustRefusal::Invalid)
-                                    }
-                                    Err(nova_pair::TrustError::Storage) => {
-                                        Some(nova_proto::TrustRefusal::Storage)
-                                    }
-                                };
-                                let reply = nova_proto::Envelope::new(
-                                    format!("trust-result-{}", envelope.id), &credentials.node_id,
-                                    Some(envelope.id.clone()), Message::TrustUpdateResult(
-                                        nova_proto::TrustUpdateResult {
-                                            fingerprint, ok: reason.is_none(), reason,
-                                        },
-                                    ),
-                                );
-                                if session.send(&reply).await.is_err() {
-                                    break;
+                                if let Err(error) = trust_jobs.try_send(
+                                    (envelope.id, ca, signature),
+                                ) {
+                                    let (id, ca, _) = error.into_inner();
+                                    let reply = nova_proto::Envelope::new(
+                                        format!("trust-result-{id}"),
+                                        &credentials.node_id, Some(id),
+                                        Message::TrustUpdateResult(nova_proto::TrustUpdateResult {
+                                            fingerprint: nova_pki::sha384_hex(&ca), ok: false,
+                                            reason: Some(nova_proto::TrustRefusal::Storage),
+                                        }),
+                                    );
+                                    if session.send(&reply).await.is_err() { break; }
                                 }
                             }
                             continue;
@@ -920,6 +942,7 @@ mod tests {
                 core_addrs: vec![listener.local_addr().unwrap().to_string()],
                 client_cert_chain: vec![cert.der],
                 key,
+                ca_certs_all: vec![ca.cert_der().to_vec()],
             };
             let attempts = Arc::new(AtomicUsize::new(0));
             let calls = attempts.clone();
@@ -976,7 +999,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let key = Arc::new(PkiKey::generate().unwrap());
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], ca_certs_all: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let fake = crate::desktop::Fake::default();
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(crate::desktop::DesktopSessions::new(Box::new(fake.clone()))), None, Duration::from_millis(100), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
@@ -1215,7 +1238,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let key = Arc::new(PkiKey::generate().unwrap());
             let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
-            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], ca_certs_all: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let fake = crate::desktop::Fake::default();
             let expected = fake.screen();
             let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1276,6 +1299,7 @@ mod tests {
                 core_addrs: vec![listener.local_addr().unwrap().to_string()],
                 client_cert_chain: vec![cert.der],
                 key,
+                ca_certs_all: vec![ca.cert_der().to_vec()],
             };
             let fake = crate::desktop::Fake::default();
             let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -1326,6 +1350,7 @@ mod tests {
             core_addrs: vec![listener.local_addr().unwrap().to_string()],
             client_cert_chain: vec![cert.der],
             key,
+            ca_certs_all: vec![ca.cert_der().to_vec()],
         };
         let fake = crate::desktop::Fake::default();
         fake.set_release_blocked(!panic_release);
@@ -1420,6 +1445,7 @@ mod tests {
                 core_addrs: vec![listener.local_addr().unwrap().to_string()],
                 client_cert_chain: vec![cert.der],
                 key,
+                ca_certs_all: vec![ca.cert_der().to_vec()],
             };
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let client = tokio::spawn(serve_with_capacity(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 1, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(Box::new(crate::desktop::Fake::default())), None, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));

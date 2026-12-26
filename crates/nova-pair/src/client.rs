@@ -98,6 +98,8 @@ pub struct BoundCredentials {
     pub role: String,
     pub ca_cert_der: Vec<u8>,
     pub ca_certs: Vec<Vec<u8>>,
+    /// All authorised CA certificates before local-clock filtering.
+    pub ca_certs_all: Vec<Vec<u8>>,
     pub core_addrs: Vec<String>,
     pub client_cert_chain: Vec<Vec<u8>>,
     pub key: Arc<PkiKey>,
@@ -163,6 +165,7 @@ struct Inner {
     app: App,
     info: ClientInfo,
     lock: Arc<DirLock>,
+    trust_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     guts: Mutex<Guts>,
 }
 
@@ -210,9 +213,7 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Arc<DirLock>, PairError> {
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(PairError::State(
-                "state directory is in use by another process".into(),
-            ))
+            return Err(PairError::State("state directory is in use by another process".into()));
         }
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
     }
@@ -223,6 +224,22 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Arc<DirLock>, PairError> {
     });
     reg.insert(canon, Arc::downgrade(&l));
     Ok(l)
+}
+
+/// Retry transient cross-process lock contention for background work only.
+pub(crate) fn lock_dir_wait(dir: &Path) -> Result<Arc<DirLock>, PairError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock_dir(dir) {
+            Err(PairError::State(message))
+                if message == "state directory is in use by another process"
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The peer of a pairing connection, as far as the transport knows it.
@@ -343,13 +360,14 @@ fn expiry(b: &Bundle) -> Result<i64, PairError> {
 }
 
 fn credentials(
-    b: &Bundle, key: &Arc<PkiKey>, ca_certs: Vec<Vec<u8>>,
+    b: &Bundle, key: &Arc<PkiKey>, ca_certs: Vec<Vec<u8>>, ca_certs_all: Vec<Vec<u8>>,
 ) -> Result<BoundCredentials, PairError> {
     Ok(BoundCredentials {
         node_id: b.node_id.clone(),
         role: b.role.clone(),
         ca_cert_der: unhex(&b.ca_cert)?,
         ca_certs,
+        ca_certs_all,
         core_addrs: b.core_addrs.clone(),
         client_cert_chain: vec![unhex(&b.client_cert)?],
         key: Arc::clone(key),
@@ -391,22 +409,19 @@ pub(crate) struct TrustAnchor {
 
 fn resolve_trust(
     dir: &Path, key: &PkiKey, bound: &[u8], held: &[Vec<u8>],
-    anchor: Option<&TrustAnchor>, now: i64,
+    anchor: Option<&TrustAnchor>,
 ) -> Vec<Vec<u8>> {
     let same_identity = anchor.is_some_and(|anchor| anchor.identity == key.spki_fingerprint());
-    match crate::trust::read_trust(dir, key, bound, now, same_identity) {
+    match crate::trust::read_trust(dir, key, bound) {
         crate::trust::TrustRead::Current(cas) => cas,
         crate::trust::TrustRead::Unavailable(_kind) => {
-            let mut cas = if same_identity && (anchor.is_some_and(|a| a.ca == bound)
+            if same_identity && (anchor.is_some_and(|a| a.ca == bound)
                 || held.iter().any(|ca| ca == bound))
             {
                 held.to_vec()
             } else {
                 vec![bound.to_vec()]
-            };
-            cas.retain(|ca| nova_pki::cert_validity(ca)
-                .is_ok_and(|(start, end)| start <= now && now <= end));
-            cas
+            }
         }
     }
 }
@@ -512,6 +527,14 @@ impl PairingClient {
     /// symlink, a directory, an unreadable file) is an **error**: silently reopening the
     /// listener would let a LAN peer re-bind the client.
     pub fn open(dir: &Path, app: App, info: ClientInfo) -> Result<Self, PairError> {
+        Self::open_with_trust_clock(dir, app, info, Arc::new(now))
+    }
+
+    /// Open with an injectable clock for trust-selection tests. TLS uses its own clock.
+    #[doc(hidden)]
+    pub fn open_with_trust_clock(
+        dir: &Path, app: App, info: ClientInfo, trust_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Result<Self, PairError> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
         std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -527,6 +550,7 @@ impl PairingClient {
             app,
             info,
             lock,
+            trust_clock,
             guts: Mutex::new(Guts {
                 key: Arc::new(identity),
                 phase,
@@ -585,15 +609,16 @@ impl PairingClient {
         match &g.phase {
             Phase::Bound(b) => {
                 let bound = unhex(&b.ca_cert)?;
-                let time = now();
-                let cas = crate::trusted_cas(&self.0.dir, &g.key, &bound, time)
-                    .unwrap_or_else(|_| {
+                let time = (self.0.trust_clock)();
+                let all = match crate::trust::read_trust(&self.0.dir, &g.key, &bound) {
+                    crate::trust::TrustRead::Current(cas) => cas,
+                    crate::trust::TrustRead::Unavailable(_) => {
                         eprintln!("trust unavailable at startup; using bound CA");
-                        vec![bound]
-                    });
-                let cas = cas.into_iter().filter(|ca| nova_pki::cert_validity(ca)
-                    .is_ok_and(|(start, end)| start <= time && time <= end)).collect();
-                Ok(Some(credentials(b, &g.key, cas)?))
+                        vec![bound.clone()]
+                    }
+                };
+                let cas = crate::trust::filter_cas(&self.0.dir, &bound, &all, time);
+                Ok(Some(credentials(b, &g.key, cas, all)?))
             }
             _ => Ok(None),
         }
@@ -660,18 +685,20 @@ impl PairingClient {
             return Ok(None);
         };
         let bound_ca = unhex(&bound.ca_cert)?;
-        let ca_certs = resolve_trust(&self.0.dir, &g.key, &bound_ca, held, anchor, now());
+        let time = (self.0.trust_clock)();
+        let all = resolve_trust(&self.0.dir, &g.key, &bound_ca, held, anchor);
+        let ca_certs = crate::trust::filter_cas(&self.0.dir, &bound_ca, &all, time);
         if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound, &ca_certs) {
             return Ok(Some(DialCredentials {
                 bound_ca,
-                credentials: credentials(&b, &g.key, ca_certs)?,
+                credentials: credentials(&b, &g.key, ca_certs, all)?,
                 not_after: expiry(&b)?,
                 pending: Some(RenewalToken(nova_pki::sha384_hex(&raw))),
             }));
         }
         Ok(Some(DialCredentials {
             bound_ca,
-            credentials: credentials(bound, &g.key, ca_certs)?,
+            credentials: credentials(bound, &g.key, ca_certs, all)?,
             not_after: expiry(bound)?,
             pending: None,
         }))
@@ -693,8 +720,10 @@ impl PairingClient {
             return Ok(false);
         };
         let bound_ca = unhex(&bound.ca_cert)?;
-        let cas = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor, now());
-        held.replace(cas.clone());
+        let time = (self.0.trust_clock)();
+        let all = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor);
+        let cas = crate::trust::filter_cas(&self.0.dir, &bound_ca, &all, time);
+        held.replace(all);
         let Some((raw, bundle)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas) else {
             return Ok(false);
         };
@@ -719,15 +748,17 @@ impl PairingClient {
         self.reload(&mut g)?;
         let Phase::Bound(bound) = &g.phase else { return Ok(None) };
         let bound_ca = unhex(&bound.ca_cert)?;
-        let cas = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor, now());
-        held.replace(cas.clone());
+        let time = (self.0.trust_clock)();
+        let all = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor);
+        let cas = crate::trust::filter_cas(&self.0.dir, &bound_ca, &all, time);
+        held.replace(all.clone());
         let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas) else {
             return Ok(None);
         };
         if nova_pki::sha384_hex(&raw) != token.0 { return Ok(None) }
         Ok(Some(DialCredentials {
             bound_ca,
-            credentials: credentials(bound, &g.key, cas)?,
+            credentials: credentials(bound, &g.key, cas, all)?,
             not_after: expiry(bound)?,
             pending: None,
         }))
@@ -1107,6 +1138,36 @@ mod tests {
     use tokio::time::Instant;
 
     #[test]
+    fn directory_lock_waits_for_brief_external_owner() {
+        use std::io::{BufRead, Write};
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "NOVA_TEST_LOCK_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+                .open(PathBuf::from(dir).join(LOCK_FILE)).unwrap();
+            file.try_lock().unwrap();
+            println!("locked");
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "client::tests::directory_lock_waits_for_brief_external_owner",
+                "--nocapture"])
+            .env(CHILD, dir.path()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        while !lines.next().unwrap().unwrap().contains("locked") {}
+        let started = std::time::Instant::now();
+        let immediate = lock_dir(dir.path());
+        assert!(immediate.is_err(), "interactive lock acquisition must fail immediately");
+        assert!(started.elapsed() < Duration::from_millis(250));
+        let lock = lock_dir_wait(dir.path());
+        assert!(child.wait().unwrap().success());
+        assert!(lock.is_ok(), "brief owner must not cause a permanent error");
+    }
+
+    #[test]
     fn unavailable_trust_drops_expired_held_authorities() {
         let time = crate::now();
         let current = nova_pki::Ca::generate(time - 86400).unwrap();
@@ -1119,19 +1180,37 @@ mod tests {
             ca: current.cert_der().to_vec(), identity: key.spki_fingerprint(),
         };
         let actual = resolve_trust(
-            dir.path(), &key, current.cert_der(), &held, Some(&anchor), time,
+            dir.path(), &key, current.cert_der(), &held, Some(&anchor),
         );
-        assert_eq!(actual.len(), 1);
-        assert_eq!(actual[0], current.cert_der());
+        assert_eq!(actual.len(), 2);
+        let filtered = crate::trust::filter_cas(dir.path(), current.cert_der(), &actual, time);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0], current.cert_der());
         anchor.ca = expired.cert_der().to_vec();
-        let first = resolve_trust(dir.path(), &key, expired.cert_der(), &held, Some(&anchor), time);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0], current.cert_der());
-        let second = resolve_trust(
-            dir.path(), &key, expired.cert_der(), &first, Some(&anchor), time,
-        );
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0], current.cert_der());
+        let all = resolve_trust(dir.path(), &key, expired.cert_der(), &held, Some(&anchor));
+        let filtered = crate::trust::filter_cas(dir.path(), expired.cert_der(), &all, time);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.contains(&expired.cert_der().to_vec()));
+        assert!(filtered.contains(&current.cert_der().to_vec()));
+    }
+
+    #[test]
+    fn unreadable_trust_recovers_after_clock_correction() {
+        let time = crate::now();
+        let current = nova_pki::Ca::generate(time - 86400).unwrap();
+        let next = nova_pki::Ca::generate_next(time, &current).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("trust.json")).unwrap();
+        let held = vec![current.cert_der().to_vec(), next.cert_der().to_vec()];
+        let anchor = TrustAnchor {
+            ca: current.cert_der().to_vec(), identity: key.spki_fingerprint(),
+        };
+        let before = nova_pki::cert_validity(next.cert_der()).unwrap().0 - 1;
+        let all = resolve_trust(dir.path(), &key, current.cert_der(), &held, Some(&anchor));
+        assert_eq!(crate::trust::filter_cas(dir.path(), current.cert_der(), &all, before).len(), 1);
+        let all = resolve_trust(dir.path(), &key, current.cert_der(), &all, Some(&anchor));
+        assert_eq!(crate::trust::filter_cas(dir.path(), current.cert_der(), &all, time).len(), 2);
     }
 
     #[test]

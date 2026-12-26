@@ -459,12 +459,33 @@ impl ControlClient {
     }
 
     async fn connect_with_minor(dir: &Path, config: ClientConfig, protocol_minor: u64) -> Result<Self, ClientError> {
+        Self::connect_with_clock(dir, config, protocol_minor, None).await
+    }
+
+    /// Connect with an injectable trust-selection clock for integration tests.
+    #[doc(hidden)]
+    pub async fn connect_with_trust_clock(
+        dir: &Path, clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Result<Self, ClientError> {
+        Self::connect_with_clock(dir, ClientConfig::default(), PROTOCOL_MINOR, Some(clock)).await
+    }
+
+    async fn connect_with_clock(
+        dir: &Path, config: ClientConfig, protocol_minor: u64,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    ) -> Result<Self, ClientError> {
         // Do not create an identity as a side effect of connect.
         let crate::Status::Paired { id, .. } = crate::status(dir)
             .map_err(|e| ClientError::Protocol(e.to_string()))? else {
             return Err(ClientError::Offline);
         };
-        let identity = PairingClient::open(dir, App::Control, crate::info(&id))
+        let identity_dir = dir.to_owned();
+        let identity = tokio::task::spawn_blocking(move || match clock {
+            Some(clock) => PairingClient::open_with_trust_clock(
+                &identity_dir, App::Control, crate::info(&id), clock,
+            ),
+            None => PairingClient::open(&identity_dir, App::Control, crate::info(&id)),
+        }).await.map_err(|e| ClientError::Protocol(e.to_string()))?
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let creds = identity
             .bound_credentials()
@@ -1864,6 +1885,26 @@ async fn run(
                 let mut renewal_interval = tokio::time::interval(Duration::from_secs(3600));
                 renewal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut renewal_id: Option<String> = None;
+                let (trust_jobs, mut trust_job_rx) =
+                    mpsc::channel::<(String, Vec<u8>, Vec<u8>)>(16);
+                let (trust_results, mut trust_result_rx) = mpsc::channel(16);
+                let trust_dir = state_dir.clone();
+                let trust_bound = dial_ca.clone();
+                let trust_key = key.clone();
+                tokio::spawn(async move {
+                    while let Some((id, ca, signature)) = trust_job_rx.recv().await {
+                        let fingerprint = nova_pki::sha384_hex(&ca);
+                        let dir = trust_dir.clone();
+                        let bound = trust_bound.clone();
+                        let key = trust_key.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            nova_pair::accept_trust_offer(
+                                &dir, &key, &bound, &ca, &signature, renewal_now(),
+                            ).map(|_| ())
+                        }).await.unwrap_or(Err(nova_pair::TrustError::Storage));
+                        if trust_results.send((id, fingerprint, result)).await.is_err() { break; }
+                    }
+                });
                 let mut desktop_refresh = None;
                 let mut desktop_refresh_id: Option<String> = None;
                 loop {
@@ -1875,6 +1916,23 @@ async fn run(
                     }
                     tokio::select! {
                         biased;
+                        Some((reference, fingerprint, result)) = trust_result_rx.recv() => {
+                            let reason = match result {
+                                Ok(()) => None,
+                                Err(nova_pair::TrustError::Invalid) => {
+                                    Some(nova_proto::TrustRefusal::Invalid)
+                                }
+                                Err(nova_pair::TrustError::Storage) => {
+                                    Some(nova_proto::TrustRefusal::Storage)
+                                }
+                            };
+                            let id = match next_id() { Ok(id) => id, Err(_) => break };
+                            let reply = Envelope::new(id, &hello.node_id, Some(reference),
+                                Message::TrustUpdateResult(nova_proto::TrustUpdateResult {
+                                    fingerprint, ok: reason.is_none(), reason,
+                                }));
+                            if session.send(&reply).await.is_err() { break; }
+                        },
                         Some((reference, message)) = file_reply_rx.recv() => {
                             let id = match next_id() { Ok(id) => id, Err(_) => break };
                             if session.send(&Envelope::new(id, &hello.node_id, Some(reference), message)).await.is_err() { break; }
@@ -1995,38 +2053,24 @@ async fn run(
                                             .unwrap_or_default();
                                         let signature = nova_pair::unhex(&update.signature)
                                             .unwrap_or_default();
-                                        let fingerprint = nova_pki::sha384_hex(&ca);
-                                        let dir = state_dir.clone();
-                                        let bound = dial_ca.clone();
-                                        let key = key.clone();
-                                        let result = tokio::task::spawn_blocking(move || {
-                                            nova_pair::accept_trust_offer(
-                                                &dir, &key, &bound, &ca, &signature, renewal_now(),
-                                            ).map(|_| ())
-                                        }).await.unwrap_or(Err(nova_pair::TrustError::Storage));
-                                        let reason = match result {
-                                            Ok(()) => None,
-                                            Err(nova_pair::TrustError::Invalid) => {
-                                                Some(nova_proto::TrustRefusal::Invalid)
-                                            }
-                                            Err(nova_pair::TrustError::Storage) => {
-                                                Some(nova_proto::TrustRefusal::Storage)
-                                            }
-                                        };
-                                        let id = match next_id() {
-                                            Ok(id) => id,
-                                            Err(_) => break,
-                                        };
-                                        let reply = Envelope::new(
-                                            id, &hello.node_id, Some(env.id.clone()),
-                                            Message::TrustUpdateResult(
-                                                nova_proto::TrustUpdateResult {
-                                                    fingerprint, ok: reason.is_none(), reason,
-                                                },
-                                            ),
-                                        );
-                                        if session.send(&reply).await.is_err() {
-                                            break;
+                                        if let Err(error) = trust_jobs.try_send(
+                                            (env.id, ca, signature),
+                                        ) {
+                                            let (reference, ca, _) = error.into_inner();
+                                            let id = match next_id() {
+                                                Ok(id) => id,
+                                                Err(_) => break,
+                                            };
+                                            let result = nova_proto::TrustUpdateResult {
+                                                fingerprint: nova_pki::sha384_hex(&ca),
+                                                ok: false,
+                                                reason: Some(nova_proto::TrustRefusal::Storage),
+                                            };
+                                            let reply = Envelope::new(
+                                                id, &hello.node_id, Some(reference),
+                                                Message::TrustUpdateResult(result),
+                                            );
+                                            if session.send(&reply).await.is_err() { break; }
                                         }
                                     }
                                     continue;

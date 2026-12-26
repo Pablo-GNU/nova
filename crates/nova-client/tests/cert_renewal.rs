@@ -191,6 +191,176 @@ async fn successor_reconnect(unreadable: bool, startup: bool, damaged: bool) {
 }
 
 #[tokio::test]
+async fn node_recovers_successor_after_clock_corrections_with_unreadable_trust() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let f = Fixture::with_age(0).await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let identity = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &identity, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let before = nova_pki::cert_validity(next.cert_der()).unwrap().0 - 1;
+    let clock = Arc::new(AtomicI64::new(before));
+    let test_clock = clock.clone();
+    let node = PairingClient::open_with_trust_clock(
+        f.dir.path(), App::Client,
+        ClientInfo { name: "node".into(), os: "test".into(), user: "test".into() },
+        Arc::new(move || test_clock.load(Ordering::SeqCst)),
+    ).unwrap();
+    let credentials = node.bound_credentials().unwrap().unwrap();
+    assert_eq!(credentials.ca_certs.len(), 1);
+    assert_eq!(credentials.ca_certs_all.len(), 2);
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(nova_client::run::pair_then_serve_with_child(
+        node, "127.0.0.1:0".parse().unwrap(), Arc::new(Mdns),
+        async { let _ = stopped.await; }, None,
+    ));
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    let path = f.dir.path().join("trust.json");
+    std::fs::rename(&path, f.dir.path().join("saved-trust")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    clock.store(now(), Ordering::SeqCst);
+    drop(session);
+    let key = nova_pki::PkiKey::generate().unwrap();
+    let leaf = next.issue_server(&["127.0.0.1".into()], &key, now()).unwrap();
+    let roots = [f.ca.cert_der(), next.cert_der()];
+    let tls = nova_pki::server_config_with(&roots, vec![leaf.der.into()], &key, None).unwrap();
+    let acceptor = Acceptor::with_trust(
+        tls, roots.iter().map(|ca| ca.to_vec()).collect(), Config::new("core"),
+        Arc::new(|_| CertStatus::Valid), Arc::new(now),
+    );
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+        .await.unwrap().unwrap();
+    let mut session = acceptor.accept(socket).await.expect("clock correction restores successor");
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    clock.store(before, Ordering::SeqCst);
+    drop(session);
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+        .await.unwrap().unwrap();
+    clock.store(now(), Ordering::SeqCst);
+    assert!(acceptor.accept(socket).await.is_err(), "in-flight dial used the earlier clock");
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+        .await.unwrap().unwrap();
+    let mut session = acceptor.accept(socket).await.expect("retry restores successor");
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn node_rebuilds_after_reduced_trust_clears_failed_dialers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::with_age(1).await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let identity = f.client.bound_credentials().unwrap().unwrap().key;
+    nova_pair::accept_trust_offer(
+        f.dir.path(), &identity, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+    ).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let test_calls = calls.clone();
+    let node = PairingClient::open_with_trust_clock(
+        f.dir.path(), App::Client,
+        ClientInfo { name: "node".into(), os: "test".into(), user: "test".into() },
+        Arc::new(move || { test_calls.fetch_add(1, Ordering::SeqCst); now() }),
+    ).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(nova_client::run::pair_then_serve_with_child(
+        node, "127.0.0.1:0".parse().unwrap(), Arc::new(Mdns),
+        async { let _ = stopped.await; }, None,
+    ));
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    let req = f.client.renewal_request().unwrap();
+    let cert = f.ca.issue_client(&req.csr, "node", App::Client.role(), now()).unwrap();
+    let bad = Bundle {
+        node_id: "node".into(), role: "node".into(), nonce: req.nonce.clone(),
+        core_addrs: vec!["invalid".into()], ca_cert: hex(f.ca.cert_der()),
+        client_cert: hex(&cert.der),
+    };
+    f.client.store_renewal(&bad.sign(&f.ca).unwrap(), &req.nonce).unwrap();
+    std::fs::remove_file(f.dir.path().join("trust.json")).unwrap();
+    let before = calls.load(Ordering::SeqCst);
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while calls.load(Ordering::SeqCst) < before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("failed rebuild must clear stale dialers and retry");
+    assert!(tokio::time::timeout(Duration::from_millis(250), f.listener.accept()).await.is_err(),
+        "stale dialers must not connect before valid credentials are staged");
+    let serial = f.stage();
+    let mut session = f.accept().await;
+    assert_eq!(session.peer().unwrap().serial.as_deref(), Some(serial.as_str()));
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn node_answers_while_trust_lock_is_held() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "NOVA_TEST_TRUST_LOCK_HOLDER";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(std::path::PathBuf::from(dir).join("state.lock")).unwrap();
+        file.try_lock().unwrap();
+        println!("locked");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        return;
+    }
+    let f = Fixture::with_age(0).await;
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path().to_owned();
+    let client = f.client.clone();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        nova_client::run::pair_then_serve_with_state_dir(
+            client, "127.0.0.1:0".parse().unwrap(), Arc::new(Mdns),
+            async { let _ = stopped.await; }, None, &path,
+        ).await
+    });
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "node_answers_while_trust_lock_is_held", "--nocapture"])
+        .env(CHILD, state.path()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    while !lines.next().unwrap().unwrap().contains("locked") {}
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    session.send(&nova_proto::Envelope::new(
+        "offer", "node", None, Message::TrustUpdate(nova_proto::TrustUpdate {
+            next_ca: hex(&offer.next_ca), signature: hex(&offer.signature),
+        }),
+    )).await.unwrap();
+    let responsive = tokio::time::timeout(Duration::from_millis(500),
+        session_barrier(&mut session)).await;
+    assert!(child.wait().unwrap().success());
+    assert!(responsive.is_ok(), "node must answer while trust lock is held");
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(envelope) = session.next().await.unwrap() {
+                if let Message::TrustUpdateResult(result) = envelope.message { break result; }
+            }
+        }
+    }).await.unwrap();
+    assert!(result.ok, "trust offer must succeed after the lock is released");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn running_node_discards_removed_authority() {
     let f = Fixture::with_age(0).await;
     let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();

@@ -110,7 +110,7 @@ impl Renewer {
     pub fn new(client: PairingClient, credentials: &BoundCredentials) -> Self {
         Self {
             client,
-            trusted: std::cell::RefCell::new(credentials.ca_certs.clone()),
+            trusted: std::cell::RefCell::new(credentials.ca_certs_all.clone()),
             anchor: std::cell::RefCell::new(crate::client::TrustAnchor {
                 ca: credentials.ca_cert_der.clone(),
                 identity: credentials.key.spki_fingerprint(),
@@ -128,7 +128,7 @@ impl Renewer {
             &self.trusted.borrow(), Some(&self.anchor.borrow()),
         )?;
         if let Some(dial) = &selected {
-            self.trusted.replace(dial.credentials.ca_certs.clone());
+            self.trusted.replace(dial.credentials.ca_certs_all.clone());
             self.anchor.replace(crate::client::TrustAnchor {
                 ca: dial.bound_ca.clone(),
                 identity: dial.credentials.key.spki_fingerprint(),
@@ -208,7 +208,7 @@ impl Renewer {
             )? else {
                 return Ok(None);
             };
-            self.trusted.replace(dial.credentials.ca_certs.clone());
+            self.trusted.replace(dial.credentials.ca_certs_all.clone());
             self.anchor.replace(crate::client::TrustAnchor {
                 ca: dial.bound_ca.clone(),
                 identity: dial.credentials.key.spki_fingerprint(),

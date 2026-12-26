@@ -74,6 +74,42 @@ fn offers_are_authenticated_idempotent_and_bidirectional() {
     assert!(!cas.contains(&a.cert_der().to_vec()));
 }
 
+#[test]
+fn expired_non_bound_signer_is_rejected_without_changing_trust() {
+    let t = now();
+    let expired = Ca::generate(t - 11 * 365 * 86400).unwrap();
+    let when = nova_pki::cert_validity(expired.cert_der()).unwrap().1 - 86400;
+    let bound = Ca::generate_next(when, &expired).unwrap();
+    let next = Ca::generate_next(t, &expired).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    offer(dir.path(), &expired, &expired, &bound, when);
+    let before = std::fs::read(dir.path().join("trust.json")).unwrap();
+    let signed = expired.sign_offer(next.cert_der()).unwrap();
+    assert!(matches!(accept_trust_offer(
+        dir.path(), bound.cert_der(), &signed.next_ca, &signed.signature, t,
+    ), Err(TrustError::Invalid)));
+    assert_eq!(std::fs::read(dir.path().join("trust.json")).unwrap(), before);
+}
+
+#[test]
+fn expired_bound_signer_is_refused_until_clock_corrected() {
+    let t = now();
+    let bound = Ca::generate(t).unwrap();
+    let next = Ca::generate_next(t + 86400, &bound).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let signed = bound.sign_offer(next.cert_der()).unwrap();
+    let expired = nova_pki::cert_validity(bound.cert_der()).unwrap().1 + 1;
+    assert!(matches!(accept_trust_offer(
+        dir.path(), bound.cert_der(), &signed.next_ca, &signed.signature, expired,
+    ), Err(TrustError::Invalid)));
+    assert!(!dir.path().join("trust.json").exists());
+    accept_trust_offer(
+        dir.path(), bound.cert_der(), &signed.next_ca, &signed.signature, t + 86400,
+    ).unwrap();
+    assert_eq!(trusted_cas(dir.path(), bound.cert_der(), t + 86400),
+        vec![bound.cert_der().to_vec(), next.cert_der().to_vec()]);
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_write_preserves_previous_trust() {
@@ -195,7 +231,12 @@ fn damaged_store_recovers_only_after_verified_offer() {
         vec![b' '; 256 * 1024 + 1],
     ] {
         std::fs::write(&path, &damaged).unwrap();
-        assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
+        let trust = nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t);
+        if damaged == br#"{"version":1,"links":[],"seal":""}"# {
+            assert_eq!(trust.unwrap(), vec![a.cert_der().to_vec()]);
+        } else {
+            assert!(trust.is_err());
+        }
         assert!(matches!(
             accept_trust_offer(dir.path(), a.cert_der(), &signed.next_ca, &invalid, t),
             Err(TrustError::Invalid)
@@ -273,7 +314,8 @@ fn corrupt_or_unrelated_links_do_not_add_trust() {
         let first = if &value[..1] == "0" { "1" } else { "0" };
         changed["links"][0][field] = format!("{}{}", first, &value[1..]).into();
         std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
+        assert_eq!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).unwrap(),
+            vec![a.cert_der().to_vec()]);
     }
     std::fs::write(&path, &original[..original.len() / 2]).unwrap();
     assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
@@ -288,5 +330,6 @@ fn corrupt_or_unrelated_links_do_not_add_trust() {
         "signature":nova_pair::hex(&xy.signature)
     }]});
     std::fs::write(&path, serde_json::to_vec(&unrelated).unwrap()).unwrap();
-    assert!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).is_err());
+    assert_eq!(nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t).unwrap(),
+        vec![a.cert_der().to_vec()]);
 }
