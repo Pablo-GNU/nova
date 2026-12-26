@@ -1,5 +1,45 @@
 # Wake-word data preparation
 
+## Single-phrase reuse run
+
+Only **oye Nova** is positive. Run these commands from the repository root, in order,
+when ready; none has been run as part of this change. They need the existing accepted
+`target/wake/run/full/clips` and `target/wake/run/oye-extra/clips`, the prepared venv,
+augmentation WAVs in
+`target/wake/run/aug`, MLS parquet in `target/wake/data/mls`, and the microWakeWord
+negative features described below. The destination must not already exist. Reuse requires
+source and destination on the same filesystem. Wait for generation to finish before reuse;
+otherwise only the clips present during scanning will be included. A reused run does not support
+`generate.py --resume`; generate separately instead. Do not modify hard-linked WAVs in place.
+
+```sh
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/reuse.py --from target/wake/run/full target/wake/run/oye-extra --to target/wake/run/oye
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/features.py clips --run target/wake/run/oye
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/features.py speech --run target/wake/run/oye
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/features.py verify --run target/wake/run/oye
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/train.py --run target/wake/run/oye --steps 10000,5000 --learning-rates 0.001,0.0003 --batch-size 64 --seed 42 --ambient-seconds 1800 --experiment wake
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/evaluate.py --run target/wake/run/oye --model target/wake/run/oye/trained_models/wake/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite --output target/wake/run/oye/evaluation.json
+CUDA_VISIBLE_DEVICES=-1 PYTHONDONTWRITEBYTECODE=1 target/wake/venv/bin/python firmware/esp32/wake/evaluate.py --run target/wake/run/oye --compare target/wake/run/oye/trained_models/wake/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite firmware/esp32/components/wake/model/wake.tflite --faph-limit 0.2 --output target/wake/run/oye/comparison.json
+```
+
+Optional real 16 kHz mono PCM16 recordings belong outside git in
+`target/wake/recordings`: `<speaker>_oye-nova_<distance>_<n>.wav` is positive and
+`<speaker>_other_<distance>_<n>.wav` negative. Add `--recordings target/wake/recordings`
+to `features.py clips` before running it and to evaluation. Assignment is deterministic per
+filename; only testing recordings are evaluated and they never enter training. Keep filenames
+stable and don't duplicate audio under different names. Evaluation needs MLS testing parquet;
+comparison uses the same held-out MLS input and selects each model at the same FAPH limit, not
+necessarily identical achieved FAPH. Comparison checks fingerprints of the negative WAVs and
+actual MLS PCM so a changed input cannot silently produce a comparison. Each report also gives
+recall and near-miss rates at the
+board's raw-byte cutoff 250 and five-output window, independent of `--window`; this uses the
+model's raw output bytes, not its dequantized probability scale. The firmware additionally
+requires its model tensor types and quantization to match `model.cc`. Short test durations cannot
+establish a reliable rate.
+
+The sections below describe the older multi-phrase experiments; their historical commands and
+measurements are not the single-phrase workflow above.
+
 The commands below generate synthetic audio, features and a wake-word model.
 Run from the repository root with the prepared `target/wake/tts`, `src/psg`, `voices`,
 and `models` inputs. The English checkpoint must match the pinned official release SHA-256;

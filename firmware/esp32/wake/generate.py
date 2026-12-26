@@ -39,8 +39,7 @@ ROMANCE_VOICES = {
     "pt_BR-jeff-medium": "validation", "pt_PT-tugão-medium": "testing",
     "ro_RO-mihai-medium": "training",
 }
-POSITIVE = [("hola-nova", "hola nova"), ("hey-nova", "hey nova"),
-            ("oye-nova", "oye nova")]
+POSITIVE = [("oye-nova", "oye nova")]
 LIBRITTS_POSITIVE = {
     "hola-nova": ("ˈoʊlɑː nˈoʊvɑː", "ˈoʊlə nˈoʊvə"),
     "hey-nova": ("hˈeɪ nˈoʊvə", "ˈeɪ nˈoʊvə"),
@@ -52,6 +51,15 @@ ROMANCE_POSITIVE = {
     "oye-nova": ("ˈoje nˈoβa", "ˈoʝe nˈoba"),
 }
 NEGATIVE_DATA = [
+    ("hola nova", "ˈoʊlə nˈoʊvə", "ˈola nˈoβa"),
+    ("hey nova", "hˈeɪ nˈoʊvə", "ˈei nˈoβa"),
+    ("oye no vamos", "ˈoʊjɛ noʊ vˈɑːmoʊs", "ˈoje no ˈβamos"),
+    ("oye nueva", "ˈoʊjɛ nˈweɪvə", "ˈoje ˈnweβa"),
+    ("oye mamá", "ˈoʊjɛ mˈɑːmɑː", "ˈoje maˈma"),
+    ("oye Magnet", "ˈoʊjɛ mˈɑːɹkoʊs", "ˈoje ˈmaɾkos"),
+    ("bueno va", "bwˈeɪnoʊ vɑː", "ˈbweno ˈβa"),
+    ("te amo mucho", "tɛ ˈɑːmoʊ mˈuːtʃoʊ", "te ˈamo ˈmutʃo"),
+    ("saluda", "sɑːlˈuːdə", "saˈluða"),
     ("hola", "ˈoʊlə", "ˈola"), ("hola nora", "ˈoʊlə nˈoʊɹə", "ˈola ˈnoɾa"),
     ("hola mamá", "ˈoʊlə mˈɑːmɑː", "ˈola maˈma"), ("oye", "ˈoʊjɛ", "ˈoje"),
     ("oye novia", "ˈoʊjɛ nˈoʊviə", "ˈoje ˈnoβia"),
@@ -118,7 +126,8 @@ def spanish_split(voice):
 
 
 def spanish_voice(index, phrase_count):
-    return list(VOICES)[(index + index // phrase_count) % len(VOICES)]
+    return list(VOICES)[(index if phrase_count == 1 else index + index // phrase_count)
+                        % len(VOICES)]
 
 
 def generator_speaker(index):

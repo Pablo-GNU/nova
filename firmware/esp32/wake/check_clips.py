@@ -13,8 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 WAKE = ROOT / "target/wake"
-TARGETS = {"hola-nova": ("olanoba",), "hey-nova": ("einoba", "jeinoba"),
-           "oye-nova": ("oienoba",)}
+TARGETS = {"oye-nova": ("oienoba",)}
 SOURCES = ("spanish", "romance", "libritts")
 
 

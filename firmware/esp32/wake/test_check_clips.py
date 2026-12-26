@@ -22,11 +22,10 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(edit_distance('', 'abc'), 3)
 
     def test_close_phrases_and_boundary(self):
-        self.assertTrue(close_to_phrase('hola-nova', 'Hola Nova'))
-        self.assertTrue(close_to_phrase('hey-nova', 'Jey Nova'))
         self.assertTrue(close_to_phrase('oye-nova', 'Oye Nova'))
-        self.assertTrue(close_to_phrase('hola-nova', 'ola nora'))
-        self.assertFalse(close_to_phrase('hola-nova', 'we never'))
+        self.assertFalse(close_to_phrase('oye-nova', 'we never'))
+        with self.assertRaises(ValueError):
+            close_to_phrase('hola-nova', 'Hola Nova')
         with self.assertRaises(ValueError):
             close_to_phrase('unknown', 'hello')
 

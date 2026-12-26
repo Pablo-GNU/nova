@@ -6,9 +6,9 @@ from features import classify_transcript, clip_window_ms, source_split
 class FeatureHelpersTests(unittest.TestCase):
     def test_transcripts(self):
         self.assertEqual(classify_transcript("Casanova era famoso"), (True, False))
-        self.assertEqual(classify_transcript("¡HOLA, NOVA!"), (True, True))
+        self.assertEqual(classify_transcript("¡HOLA, NOVA!"), (True, False))
         self.assertEqual(classify_transcript("oye nova ahora"), (True, True))
-        self.assertEqual(classify_transcript("hey nova"), (True, True))
+        self.assertEqual(classify_transcript("hey nova"), (True, False))
         self.assertEqual(classify_transcript("hola nora"), (False, False))
         self.assertEqual(classify_transcript("hola nueva"), (False, False))
 

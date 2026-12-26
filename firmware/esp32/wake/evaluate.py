@@ -2,6 +2,7 @@
 """Evaluate a streaming microWakeWord model on held-out audio."""
 
 import argparse
+import hashlib
 import io
 import json
 import random
@@ -12,13 +13,23 @@ from pathlib import Path
 
 import numpy as np
 
-from features import WAKE, classify_transcript, parquet_rows, read_audio
+from features import WAKE, classify_transcript, parquet_rows, read_audio, recording_split
 from metrics import (detections, false_activations_per_hour, operating_point,
                      parse_recording)
 
 
 TAIL_MS = 500
 TAIL_SAMPLES = 8000
+BOARD_CUTOFF = 250
+BOARD_WINDOW = 5
+
+
+class Scores(list):
+    """Dequantized probabilities with the raw bytes used by the board detector."""
+
+    def __init__(self):
+        super().__init__()
+        self.board_values = []
 
 
 def parse_clip_name(filename):
@@ -75,7 +86,7 @@ class Stream:
 
     def push(self, samples):
         self.audio.extend(np.asarray(samples, dtype="<i2").tobytes())
-        probabilities = []
+        probabilities = Scores()
         while len(self.audio) >= 320:
             result = self.frontend.process_samples(bytes(self.audio[:320]))
             consumed = result.samples_read * 2
@@ -93,6 +104,7 @@ class Stream:
             self.model.invoke()
             output = int(self.model.get_tensor(self.output["index"])[0, 0])
             probabilities.append((output - self.output_zero) * self.output_scale)
+            probabilities.board_values.append(output & 255)
             self.frames.clear()
         return probabilities
 
@@ -128,12 +140,17 @@ def agreement(paths, model):
             "note": "microWakeWord dequantizes by 255; this evaluator uses model output scale"}
 
 
-def group_recall(records, cutoff, window, field):
+def group_recall(records, cutoff, window, field, board=False):
     groups = defaultdict(lambda: [0, 0])
     for record in records:
         key = record[field]
         groups[key][1] += 1
-        groups[key][0] += bool(detections(record["probs"], cutoff, window, 25))
+        scores = record["probs"]
+        if board:
+            scores = getattr(scores, 'board_values', None) or [
+                round(value * 255) for value in scores]
+            cutoff = BOARD_CUTOFF
+        groups[key][0] += bool(detections(scores, cutoff, window, 25))
     return {key: {"hits": value[0], "total": value[1], "recall": value[0] / value[1]}
             for key, value in sorted(groups.items())}
 
@@ -143,6 +160,7 @@ def get_ambient(model, hours):
     warm(stream)
     scores = []
     samples = skipped = 0
+    digest = hashlib.sha256()
     target = int(hours * 3600 * 16000)
     paths = sorted((WAKE / "data/mls").glob("test-*.parquet"))
     if not paths:
@@ -154,11 +172,12 @@ def get_ambient(model, hours):
         data = read_audio(io.BytesIO(row["audio"]["bytes"]))
         data = data[:target - samples]
         pcm = np.clip(data * 32768, -32768, 32767).astype(np.int16)
+        digest.update(pcm.astype('<i2', copy=False).tobytes())
         scores.extend(stream.push(pcm))
         samples += len(pcm)
         if samples >= target:
             break
-    return scores, samples / 16000, skipped
+    return scores, samples / 16000, skipped, digest.hexdigest()
 
 
 def long_wavs(directory, model):
@@ -182,10 +201,23 @@ def long_wavs(directory, model):
     return streams, seconds
 
 
+def input_digest(paths):
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path).encode('utf-8'))
+        digest.update(b'\0')
+        with path.open('rb') as audio:
+            while chunk := audio.read(1024 * 1024):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True)
+    models = parser.add_mutually_exclusive_group(required=True)
+    models.add_argument("--model", type=Path)
+    models.add_argument("--compare", type=Path, nargs=2, metavar=("A", "B"))
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--ambient-hours", type=float, default=1)
     parser.add_argument("--ambient-wavs", type=Path)
@@ -194,7 +226,7 @@ def main():
     parser.add_argument("--noise-dir", type=Path, default=WAKE / "run/aug")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--window", type=int, default=5)
-    parser.add_argument("--limit", type=float, default=0.5)
+    parser.add_argument("--limit", "--faph-limit", type=float, default=0.5)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     run = args.run.resolve()
@@ -205,19 +237,53 @@ def main():
         parser.error("Output must be new and inside the run directory")
     if args.window < 1 or args.ambient_hours <= 0 or args.limit < 0:
         parser.error("Invalid window, ambient duration or false-activation limit")
-    model = args.model.resolve()
+    if args.compare:
+        results = []
+        for model in args.compare:
+            results.append(evaluate_model(args, run, started, model))
+        if (results[0]['mls_seconds'] != results[1]['mls_seconds'] or
+                results[0]['negative_inputs'] != results[1]['negative_inputs']):
+            raise ValueError('Models did not use the same negative audio')
+        result = {'models': results, 'faph_limit': args.limit}
+        output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+        for item in results:
+            print(item['model'], item['recommended'])
+        print('JSON:', output)
+        return
+    result = evaluate_model(args, run, started, args.model)
+    output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+    print('Recommended:', result['recommended'])
+    print('JSON:', output)
+
+
+def evaluate_model(args, run, started, model):
+    model = model.resolve()
     positives = []
     negatives = []
     positive_paths = sorted((run / "clips/positive/testing").glob("*.wav"))
     negative_paths = sorted((run / "clips/near_miss/testing").glob("*.wav"))
     if not positive_paths or not negative_paths:
-        parser.error("Missing positive or near-miss testing clips")
+        raise ValueError("Missing positive or near-miss testing clips")
+    negative_inputs = negative_paths + [
+        path for path in positive_paths if parse_clip_name(path.name)[0] != 'oye-nova']
+    if args.ambient_wavs:
+        negative_inputs += sorted(args.ambient_wavs.glob('*.wav'))
+    if args.recordings:
+        negative_inputs += [path for path in sorted(args.recordings.glob('*.wav'))
+                            if recording_split(path.name) == 'testing'
+                            and parse_recording(path.name)[1] != 'oye nova']
+    negative_digest = input_digest(negative_inputs)
     for paths, destination in ((positive_paths, positives), (negative_paths, negatives)):
         for path in paths:
             phrase, source = parse_clip_name(path.name)
-            destination.append({"phrase": phrase, "source": source,
-                                "probs": classify_clip(path, model)})
-    mls, mls_seconds, skipped = get_ambient(model, args.ambient_hours)
+            actual = destination if phrase == 'oye-nova' or destination is negatives else negatives
+            actual.append({"phrase": phrase, "source": source,
+                           "probs": classify_clip(path, model)})
+    positive_paths = [path for path in positive_paths
+                      if parse_clip_name(path.name)[0] == 'oye-nova']
+    if not positives:
+        raise ValueError('Missing oye-nova testing clips')
+    mls, mls_seconds, skipped, mls_digest = get_ambient(model, args.ambient_hours)
     if not mls_seconds:
         raise ValueError("No MLS ambient audio")
     other = None
@@ -227,8 +293,13 @@ def main():
     if args.recordings:
         for path in sorted(args.recordings.glob("*.wav")):
             speaker, phrase, distance = parse_recording(path.name)
-            real.append({"speaker": speaker, "phrase": phrase, "distance": distance,
-                         "probs": classify_clip(path, model)})
+            if recording_split(path.name) != 'testing':
+                continue
+            record = {"speaker": speaker, "phrase": phrase, "distance": distance,
+                      "probs": classify_clip(path, model)}
+            real.append(record)
+            if phrase != 'oye nova':
+                negatives.append({**record, 'phrase': phrase.replace(' ', '-')})
         if not real:
             raise ValueError("No real recordings")
     snr_records = {}
@@ -261,6 +332,7 @@ def main():
                "recall_by_phrase": group_recall(positives, cutoff, args.window, "phrase"),
                "recall_by_source": group_recall(positives, cutoff, args.window, "source"),
                "near_miss_triggers": dict(sorted(near.items())),
+               "near_miss_rates": group_recall(negatives, cutoff, args.window, "phrase"),
                "mls_faph": false_activations_per_hour(
                    len(detections(mls, cutoff, args.window, 25)), mls_seconds)}
         if other:
@@ -275,19 +347,34 @@ def main():
         rows.append(row)
     point = operating_point([mls], mls_seconds, [r["probs"] for r in positives],
                             args.window, args.limit)
+    selected = rows[round(point['cutoff'] * 100) - 50]
+    for key in ('recall_by_phrase', 'recall_by_source', 'near_miss_rates'):
+        point[key] = selected[key]
+    if input_digest(negative_inputs) != negative_digest:
+        raise ValueError('Negative audio changed during evaluation')
+    board = {"cutoff": BOARD_CUTOFF / 255, "cutoff_integer": BOARD_CUTOFF,
+             "window": BOARD_WINDOW,
+             "recall_by_phrase": group_recall(positives, BOARD_CUTOFF / 255,
+                                              BOARD_WINDOW, "phrase", board=True),
+             "recall_by_source": group_recall(positives, BOARD_CUTOFF / 255,
+                                              BOARD_WINDOW, "source", board=True),
+             "near_miss_rates": group_recall(negatives, BOARD_CUTOFF / 255,
+                                             BOARD_WINDOW, "phrase", board=True)}
     result = {"model": str(model), "window": args.window, "refractory_seconds": 0.75,
+              "board": board,
               "tail_ms": TAIL_MS,
               "mls_seconds": mls_seconds, "mls_wake_transcripts_excluded": skipped,
+              "negative_inputs": {"clips_and_wavs_sha256": negative_digest,
+                                  "mls_pcm_sha256": mls_digest},
               "wav_seconds": other[1] if other else None, "rows": rows, "recommended": point,
               "agreement": agreement(positive_paths, model),
               "elapsed_seconds": time.monotonic() - started,
               "warning": "Smoke figures are not quality evidence"}
-    output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     print("cutoff  MLS FAPH  phrase recall  source recall  near-miss triggers")
     for row in rows:
         print(f"{row['cutoff']:.2f}  {row['mls_faph']:.2f}  "
               f"{row['recall_by_phrase']}  {row['recall_by_source']}  "
-              f"{row['near_miss_triggers']}")
+              f"{row['near_miss_triggers']} rates={row['near_miss_rates']}")
         if 'wav_faph' in row:
             print(f"  long WAV FAPH: {row['wav_faph']:.2f}")
         if 'real' in row:
@@ -295,9 +382,10 @@ def main():
         if 'snr' in row:
             print(f"  SNR recall: {row['snr']}")
     print("Recommended:", point)
+    print("Board:", board)
     print("Agreement:", result["agreement"])
     print(f"Evaluation seconds: {result['elapsed_seconds']:.2f}")
-    print("JSON:", output)
+    return result
 
 
 if __name__ == "__main__":

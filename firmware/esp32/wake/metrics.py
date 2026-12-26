@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 
-PHRASES = {"hola-nova": "hola nova", "hey-nova": "hey nova", "oye-nova": "oye nova"}
+PHRASES = {"oye-nova": "oye nova"}
 
 
 def split_voice(voice):
@@ -18,9 +18,9 @@ def parse_recording(filename):
     path = Path(filename)
     parts = path.stem.split("_")
     if (path.suffix.lower() != ".wav" or len(parts) != 4 or not parts[0]
-            or parts[1] not in PHRASES or not parts[2] or not parts[3].isdigit()):
+            or not parts[1] or not parts[2] or not parts[3].isdigit()):
         raise ValueError(f"Invalid recording name: {path.name}")
-    return parts[0], PHRASES[parts[1]], parts[2]
+    return parts[0], PHRASES.get(parts[1], parts[1].replace("-", " ")), parts[2]
 
 
 def false_activations_per_hour(count, duration_seconds):

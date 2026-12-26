@@ -12,6 +12,8 @@ import unicodedata
 import wave
 from pathlib import Path
 
+from metrics import parse_recording, split_voice
+
 ROOT = Path(__file__).resolve().parents[3]
 WAKE = ROOT / "target/wake"
 RUN = WAKE / "run"
@@ -20,8 +22,13 @@ RUN = WAKE / "run"
 def classify_transcript(text):
     text = unicodedata.normalize("NFKC", text or "").casefold()
     words = re.findall(r"\w+", text)
-    return "nova" in text, any(a in {"hola", "hey", "oye"} and b == "nova"
+    return "nova" in text, any(a == "oye" and b == "nova"
                                for a, b in zip(words, words[1:]))
+
+
+def recording_split(filename):
+    parse_recording(filename)
+    return split_voice(Path(filename).name)
 
 
 def source_split(filename):
@@ -109,8 +116,8 @@ def prepare(args):
 class WavClips:
     """The SpectrogramGeneration audio-generator interface, without torchcodec."""
 
-    def __init__(self, path):
-        self.paths = sorted(path.glob("*.wav"))
+    def __init__(self, path, extra=()):
+        self.paths = sorted(path.glob("*.wav")) + list(extra)
         if not self.paths:
             raise ValueError(f"No clips in {path}")
 
@@ -150,7 +157,25 @@ def clips(args):
     for subdir in ("audioset", "fma", "rir"):
         if not any((aug / subdir).glob("*.wav")):
             raise ValueError(f"Missing prepared augmentation WAVs: {aug / subdir}")
-    stats = duration_summary((work / "clips/positive").glob("*/*.wav"))
+    recordings = {kind: {split: [] for split in ("training", "validation", "testing")}
+                  for kind in ("positive", "near_miss")}
+    if args.recordings:
+        paths = sorted(args.recordings.glob("*.wav"))
+        if not paths:
+            raise ValueError(f"No real recordings: {args.recordings}")
+        for path in paths:
+            _, phrase, _ = parse_recording(path.name)
+            if phrase not in ("oye nova", "other"):
+                raise ValueError(f"Invalid training recording phrase: {path.name}")
+            with wave.open(str(path), "rb") as wav:
+                if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(),
+                        wav.getcomptype()) != (16000, 1, 2, "NONE") or not wav.getnframes():
+                    raise ValueError(f"Expected 16 kHz mono PCM16: {path}")
+            kind = "positive" if phrase == "oye nova" else "near_miss"
+            recordings[kind][recording_split(path.name)].append(path)
+    positives = list((work / "clips/positive").glob("*/*.wav"))
+    positives.extend(path for paths in recordings["positive"].values() for path in paths)
+    stats = duration_summary(positives)
     model_ms = clip_window_ms(stats["max"])
     if model_ms > 3200:
         raise ValueError(f"Positive clip and jitter exceed 3.2 s: {model_ms} ms")
@@ -170,7 +195,7 @@ def clips(args):
     counts = {}
     for kind in ("positive", "near_miss"):
         for split in ("training", "validation", "testing"):
-            src = WavClips(work / "clips" / kind / split)
+            src = WavClips(work / "clips" / kind / split, recordings[kind][split])
             slide = 1 if split == "testing" else 10
             repeat = 2 if split == "training" else 1
             specs = SpectrogramGeneration(src, augmenter, step_ms=10, slide_frames=slide)
@@ -272,6 +297,7 @@ def main():
     p = sub.add_parser("clips", help="Augment generated clips into feature mmaps")
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--aug", type=Path, default=RUN / "aug")
+    p.add_argument("--recordings", type=Path, help="Directory of real PCM16 recordings")
     p.add_argument("--seed", type=int, default=42)
     p.set_defaults(func=clips)
     p = sub.add_parser("speech", help="Stream MLS speech into feature mmaps")
