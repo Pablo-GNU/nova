@@ -17,6 +17,48 @@ fn party(k: String, id: Option<String>) -> rusqlite::Result<FileParty> {
     Ok(FileParty { kind, id })
 }
 pub const FORBIDDEN_OFFER: &str = "Ese equipo no puede enviar archivos a ese destino";
+pub(crate) const FILE_CHANGED: &str =
+    "El archivo ha cambiado desde que se pidió; pídelo otra vez.";
+
+fn read_work_file(work_dir: &Path, path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+    let root = BrainRoot::open(work_dir).map_err(|e| e.to_string())?;
+    let path = path.strip_prefix(work_dir).map_err(|_| "Ruta fuera del espacio de Nova")?;
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => (),
+            Component::ParentDir if relative.pop() => (),
+            _ => return Err("Ruta fuera del espacio de Nova".into()),
+        }
+    }
+    let file = root.open_file(&relative).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return "Ruta fuera del espacio de Nova".to_owned();
+        }
+        error.to_string()
+    })?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || !valid_file_size(metadata.len()) {
+        return Err("Archivo inválido o demasiado grande".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(nova_proto::MAX_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if !valid_file_size(bytes.len() as u64) {
+        return Err("Archivo inválido o demasiado grande".into());
+    }
+    Ok((relative, bytes))
+}
+
+pub(crate) fn work_file_digest(work_dir: &Path, path: &Path)
+    -> Result<(String, u64, String), String>
+{
+    let (relative, bytes) = read_work_file(work_dir, path)?;
+    let name = relative.file_name().and_then(|n| n.to_str())
+        .ok_or("Nombre de archivo inválido")?.to_owned();
+    Ok((name, bytes.len() as u64, format!("{:x}", Sha256::digest(&bytes))))
+}
 #[cfg(test)]
 pub(crate) static VERIFY_HOOK: std::sync::Mutex<Option<Box<dyn Fn(&str) + Send>>> = std::sync::Mutex::new(None);
 impl<'a> FileStore<'a> {
@@ -172,36 +214,26 @@ impl<'a> FileStore<'a> {
         match fs::remove_file(self.path_of(&t.offer.transfer_id)?) { Ok(()) => Ok(()), Err(e) if e.kind()==std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }
     }
     pub fn stage_local(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>) -> Result<String, String> {
-        self.stage_file(path, work_dir, to, dest_path, None, None, None)
+        self.stage_file(path, work_dir, to, dest_path, None, None, None, None)
     }
-    pub(crate) fn stage_local_session(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, session: Option<String>, note: Option<String>) -> Result<String, String> {
-        self.stage_file(path, work_dir, to, dest_path, None, session, note)
+    pub(crate) fn stage_local_session(&self, path: &Path, work_dir: &Path, to: FileParty,
+        dest_path: Option<String>, session: Option<String>, note: Option<String>,
+        expected_sha256: Option<&str>) -> Result<String, String>
+    {
+        self.stage_file(path, work_dir, to, dest_path, None, session, note, expected_sha256)
     }
     pub(crate) fn stage_core_preview(&self, path: &Path, work_dir: &Path, to: FileParty, id: &str, name: &str) -> Result<String, String> {
-        self.stage_file(path, work_dir, to, None, Some((id, name)), None, None)
+        self.stage_file(path, work_dir, to, None, Some((id, name)), None, None, None)
     }
-    fn stage_file(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>, preview: Option<(&str, &str)>, session: Option<String>, note: Option<String>) -> Result<String, String> {
-        let root = BrainRoot::open(work_dir).map_err(|e| e.to_string())?;
-        let path = path.strip_prefix(work_dir).map_err(|_| "Ruta fuera del espacio de Nova")?;
-        let mut relative = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::Normal(name) => relative.push(name),
-                Component::CurDir => (),
-                Component::ParentDir if relative.pop() => (),
-                _ => return Err("Ruta fuera del espacio de Nova".into()),
-            }
+    fn stage_file(&self, path: &Path, work_dir: &Path, to: FileParty, dest_path: Option<String>,
+        preview: Option<(&str, &str)>, session: Option<String>, note: Option<String>,
+        expected_sha256: Option<&str>) -> Result<String, String>
+    {
+        let (relative, bytes) = read_work_file(work_dir, path)?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        if expected_sha256.is_some_and(|expected| expected != sha256) {
+            return Err(FILE_CHANGED.into());
         }
-        let file = root.open_file(&relative).map_err(|error| {
-            #[cfg(unix)]
-            if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) { return "Ruta fuera del espacio de Nova".to_owned(); }
-            error.to_string()
-        })?;
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() || !valid_file_size(metadata.len()) { return Err("Archivo inválido o demasiado grande".into()); }
-        let mut bytes = Vec::new();
-        file.take(nova_proto::MAX_FILE_SIZE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if !valid_file_size(bytes.len() as u64) { return Err("Archivo inválido o demasiado grande".into()); }
         let (id, name, mime) = if let Some((id, name)) = preview {
             (id.to_owned(), name.to_owned(), "application/pdf")
         } else {
@@ -210,7 +242,9 @@ impl<'a> FileStore<'a> {
             (random.iter().map(|b| format!("{b:02x}")).collect(), name, "application/octet-stream")
         };
         let from = FileParty { kind:FilePartyKind::Core, id:None };
-        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256:format!("{:x}",Sha256::digest(&bytes)), mime:mime.into(), from:from.clone(), to, path:dest_path, conversation:None, session, note };
+        let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256,
+            mime:mime.into(), from:from.clone(), to, path:dest_path, conversation:None,
+            session, note };
         self.offer(&offer, from)?;
         for (i, chunk) in bytes.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
             if let Err(error) = self.chunk(&id, (i * MAX_FILE_CHUNK_SIZE) as u64, &STANDARD.encode(chunk)) {
@@ -349,6 +383,25 @@ mod tests {
         for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
         s.done(id).unwrap(); o
     }
+    #[test]
+    fn stage_refuses_changed_file_before_creating_transfer() {
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let path = work.join("file.txt");
+        fs::write(&path, b"changed").unwrap();
+        let db = Store::open_in_memory().unwrap();
+        let store = FileStore::new(&db, d.path());
+        let to = FileParty { kind:FilePartyKind::Control, id:Some("control".into()) };
+        let expected = format!("{:x}", Sha256::digest(b"original"));
+        assert_eq!(store.stage_file(&path, &work, to, None, None, None, None, Some(&expected))
+            .unwrap_err(), "El archivo ha cambiado desde que se pidió; pídelo otra vez.");
+        let rows: u64 = db.conn.query_row("SELECT count(*) FROM file_transfers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(!d.path().join("files").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn stage_rejects_untrusted_paths_without_creating_transfers() {
@@ -358,6 +411,9 @@ mod tests {
         symlink(&secret,work.join("link")).unwrap(); symlink(&outside,work.join("dirlink")).unwrap(); fs::hard_link(&secret,work.join("hard")).unwrap();
         rustix::fs::mknodat(rustix::fs::CWD,work.join("fifo"),rustix::fs::FileType::Fifo,rustix::fs::Mode::from_bits_truncate(0o600),rustix::fs::makedev(0,0)).unwrap();
         for path in [work.join("link"),work.join("dirlink/secret"),work.join("hard"),work.join("fifo"),work.join("../outside/secret")] {
+            if path.file_name().is_none_or(|name| name != "fifo") {
+                assert!(work_file_digest(&work, &path).is_err());
+            }
             let (tx,rx)=mpsc::channel(); let dir=d.path().to_owned(); let work=work.clone();
             std::thread::spawn(move || { let db=Store::open_in_memory().unwrap(); let store=FileStore::new(&db,&dir); let to=FileParty { kind:FilePartyKind::Control,id:Some("control".into()) }; let result=store.stage_local(&path,&work,to,None); let rows=db.conn.query_row("SELECT count(*) FROM file_transfers",[],|r|r.get::<_,u64>(0)).unwrap(); tx.send((result.is_err(),rows)).unwrap(); });
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),(true,0));

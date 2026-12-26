@@ -5159,7 +5159,14 @@ async fn session_fixture_screen() -> (tempfile::TempDir, Store, serve::ServeHand
 async fn session_fixture_with_screen(idle: Duration, minor: u64, screen: bool) -> (
     tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session, nova_link::Session,
 ) {
-    let (tmp, store, server, control) = chat_fixture_with_minor(idle, minor).await;
+    session_fixture_prepared(idle, minor, screen, |_| {}).await
+}
+
+async fn session_fixture_prepared(idle: Duration, minor: u64, screen: bool,
+    prepare: impl FnOnce(&std::path::Path)) -> (
+    tempfile::TempDir, Store, serve::ServeHandle, nova_link::Session, nova_link::Session,
+) {
+    let (tmp, store, server, control) = chat_fixture_prepared(idle, minor, prepare).await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -6296,6 +6303,151 @@ async fn pending_schedule_action_approval() {
     server.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_file_action_send_and_fetch() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "NOVA_PENDING_FILE_CONTROL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executable = tmp.path().join("control-test");
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        std::fs::write(tmp.path().join("nova"), "test executable placeholder").unwrap();
+        let output = std::process::Command::new(executable)
+            .args(["--exact", "pending_file_action_send_and_fetch", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let (tmp, store, server, mut control, mut node) = session_fixture_prepared(
+        Duration::from_secs(60), nova_proto::PROTOCOL_MINOR, true, |dir| {
+            let env = nova_core::brain::BrainEnv::new(dir);
+            std::fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+            std::fs::write(env.launcher(), "#!/bin/sh\nwhile IFS= read -r line; do :; done\n")
+                .unwrap();
+            std::fs::set_permissions(env.launcher(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(runtime.join("engram"), "").unwrap();
+        }).await;
+    let dir = tmp.path().join("state");
+    let config = nova_core::brain::BrainEnv::new(&dir).root.join(".gentle-shell/agent/mcp.json");
+    let token = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(&config) {
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(token) = value["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"]
+                    .as_str() {
+                    break token.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let work = dir.join("brain/root/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("doc.txt"), b"hello").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "file-origin", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let socket = dir.join("brain/ipc/operator.sock");
+    let send = json!({"id":1,"op":"file","action":"send","path":"doc.txt",
+        "to":"control:control-b","brain_token":token});
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    let count = || db.query_row("SELECT count(*) FROM file_transfers", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    let answer = |id, value: &str| Envelope::new("answer", "control-b", None,
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            attention_id:id, value:value.into(),
+        }));
+    let mut invalid = send.clone();
+    invalid["expected_sha256"] = json!("fake");
+    assert_eq!(desktop_call(&socket, invalid).await["error"]["message"],
+        "Campo desconocido: expected_sha256");
+    let mut missing = send.clone();
+    missing["path"] = json!("missing.txt");
+    assert_eq!(desktop_call(&socket, missing).await["ok"], false);
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    assert_eq!(count(), 0);
+    assert_eq!(desktop_call(&socket, send.clone()).await["pending_approval"], true);
+    assert_eq!(count(), 0);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    approver.send(&answer(id, "Rechazar")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !store.list_pending_actions().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(count(), 0);
+    assert_eq!(desktop_call(&socket, send.clone()).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    std::fs::write(work.join("doc.txt"), b"changed").unwrap();
+    approver.send(&answer(id, "Permitir")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter().any(|item| {
+                item.title.starts_with("No se pudo: Enviar el archivo")
+                    && item.detail.as_deref()
+                        .is_some_and(|text| text.contains("El archivo ha cambiado"))
+            }) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(count(), 0);
+    std::fs::write(work.join("doc.txt"), b"hello").unwrap();
+    assert_eq!(desktop_call(&socket, send).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    approver.send(&answer(id, "Permitir")).await.unwrap();
+    let mut bytes = Vec::new();
+    loop {
+        let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(5), approver.next())
+            .await.unwrap().unwrap() else { continue };
+        let reply = match envelope.message {
+            Message::FileOffer(o) => Message::FileAccept(nova_proto::FileAccept {
+                transfer_id:o.transfer_id, offset:0 }),
+            Message::FileChunk(c) => {
+                bytes.extend(STANDARD.decode(&c.data).unwrap());
+                Message::FileAck(nova_proto::FileAck { transfer_id:c.transfer_id,
+                    offset:bytes.len() as u64 })
+            },
+            Message::FileDone(d) => Message::FileResult(nova_proto::FileResult {
+                transfer_id:d.transfer_id, ok:true, path:Some("/inbox/doc.txt".into()),
+                error:None }),
+            _ => continue,
+        };
+        let done = matches!(reply, Message::FileResult(_));
+        approver.send(&Envelope::new("reply", "control-b", Some(envelope.id), reply))
+            .await.unwrap();
+        if done { break; }
+    }
+    assert_eq!(bytes, b"hello");
+    assert_eq!(count(), 1);
+    assert!(store.list_attention(true).unwrap().iter()
+        .any(|item| item.title.starts_with("Hecho: Enviar el archivo")));
+    let fetch = json!({"id":2,"op":"file","action":"fetch","node":"node",
+        "path":"/tmp/source.txt","to":"nova","brain_token":token});
+    assert_eq!(desktop_call(&socket, fetch).await["pending_approval"], true);
+    assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    approver.send(&answer(id, "Permitir")).await.unwrap();
+    let Event::Message(request) = tokio::time::timeout(Duration::from_secs(3), node.next())
+        .await.unwrap().unwrap() else { panic!("expected fetch") };
+    assert!(matches!(request.message, Message::FileFetch(_)));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn pending_session_disconnect_after_dispatch_is_unknown() {
     use serde_json::{json, Value};
@@ -6443,7 +6595,6 @@ async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
         let cases = [
             ("session", "answer", json!({"id":1,"op":"session","action":"answer",
                 "node":"node","session":"s","question":"q"})),
-            ("file", "send", json!({"id":3,"op":"file","action":"send"})),
             ("secret.propose", "", json!({"id":5,"op":"secret.propose","kind":"destination"})),
         ];
         for (op, action, request) in cases {
@@ -6453,6 +6604,8 @@ async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
             assert_eq!(audit.actor, "mcp"); assert_eq!(audit.action, "action.refused"); assert_eq!(audit.outcome, "denied");
             assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap(), json!({"op":op,"action":if action.is_empty() { Value::Null } else { json!(action) },"origin":"control"}));
         }
+        let file = desktop_call(&socket, json!({"id":3,"op":"file","action":"send"})).await;
+        assert_eq!(file["error"]["message"], "Los archivos solo están disponibles para Nova");
         let email = desktop_call(&socket, json!({"id":2,"op":"email","action":"send_request"})).await;
         assert_eq!(email["error"]["message"], "El correo solo está disponible para Nova");
         assert!(store.list_pending_actions().unwrap().is_empty());

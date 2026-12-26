@@ -4727,7 +4727,9 @@ mod tests {
         });
         let work = dir.join("brain/root/work"); std::fs::create_dir_all(&work).unwrap(); std::fs::write(work.join("doc.pdf"),b"hello").unwrap();
         let request = serde_json::json!({"id":1,"action":"send","to":"node:node","path":"doc.pdf","session":"agent"});
-        let response = tokio::time::timeout(Duration::from_secs(2), super::super::file_ops::operator_send_with_wait(&server.shared, &dir, &request, Duration::from_millis(50))).await.expect("operator did not stop waiting");
+        let response = tokio::time::timeout(Duration::from_secs(2),
+            super::super::file_ops::operator_send_with_wait(&server.shared, &dir, &request,
+                Duration::from_millis(50), None)).await.expect("operator did not stop waiting");
         let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
         let transfer_id: String = db.query_row("SELECT id FROM file_transfers WHERE session='agent'", [], |row| row.get(0)).unwrap();
         assert_eq!(response["ok"],false); assert_eq!(response["error"]["message"],format!("La entrega sigue en curso (transferencia {transfer_id})"));

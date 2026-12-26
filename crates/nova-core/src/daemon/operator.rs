@@ -366,14 +366,49 @@ pub(super) mod server {
                             op_name, action, origin.trusted, origin.running,
                         );
                         if decision == crate::services::turn_origin::BrainDecision::Hold {
-                            if op_name == "email" {
-                                if let Some(response) = super::super::email_ops::operator_forbidden(
-                                    &value, &brain_token,
-                                ) {
+                            if matches!(op_name, "email" | "file") {
+                                use super::super::email_ops::operator_forbidden;
+                                if let Some(mut response) = operator_forbidden(&value, &brain_token)
+                                {
+                                    if op_name == "file" {
+                                        response["error"]["message"] = serde_json::json!(
+                                            "Los archivos solo están disponibles para Nova");
+                                    }
                                     let _ = write_json(&mut writer, &response).await;
                                     break;
                                 }
                             }
+                            let digest = if op_name == "file" && action == Some("send") {
+                                let path = match super::super::file_ops::parse_file(&value) {
+                                    Ok(args) => args.path.to_owned(),
+                                    Err(message) => {
+                                        let response = serde_json::json!({"id":value.get("id"),
+                                            "ok":false,"error":{
+                                                "code":"failed","message":message}});
+                                        let _ = write_json(&mut writer, &response).await;
+                                        break;
+                                    }
+                                };
+                                let work = state_dir.join("brain/root/work");
+                                let result = tokio::task::spawn_blocking(move || {
+                                    let path = work.join(path);
+                                    crate::services::file_store::work_file_digest(&work, &path)
+                                }).await;
+                                match result {
+                                    Ok(Ok(digest)) => Some(digest),
+                                    result => {
+                                        let message = match result {
+                                            Ok(Err(message)) => message,
+                                            _ => "No se pudo leer el archivo".into(),
+                                        };
+                                        let response = serde_json::json!({"id":value.get("id"),
+                                            "ok":false,"error":{
+                                                "code":"failed","message":message}});
+                                        let _ = write_json(&mut writer, &response).await;
+                                        break;
+                                    }
+                                }
+                            } else { None };
                             let asked = crate::services::turn_origin::asked_line(&shared, &origin);
                             let result = shared.lock().map_err(|_| "Almacenamiento no disponible".to_owned())
                                 .and_then(|guard| {
@@ -389,6 +424,9 @@ pub(super) mod server {
                                                 &guard.0, &state_dir, &value, &asked, now(),
                                             )?
                                         }
+                                        "file" => super::super::pending_actions::hold_file(
+                                            &guard.0, &state_dir, &value, &asked, now(), digest,
+                                        )?,
                                         _ => return Err("Solicitud inválida".into()),
                                     };
                                     if let Ok(item) = guard.0.get_attention(id) {

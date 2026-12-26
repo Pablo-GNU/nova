@@ -110,7 +110,7 @@ pub fn brain_operation_decision(
     if trusted { return BrainDecision::Allow; }
     if matches!((op, action), ("email", Some("send_request" | "reply_request" | "delete"))
         | ("session", Some("open" | "send" | "close"))
-        | ("schedule", Some("run_now"))) {
+        | ("schedule", Some("run_now")) | ("file", Some("send" | "fetch"))) {
         return BrainDecision::Hold;
     }
     // Starting a configured local MCP server is harmless; its relay checks every call.
@@ -264,6 +264,14 @@ mod tests {
                 BrainDecision::Hold);
             assert_eq!(brain_operation_decision("schedule", Some("run_now"), true, running),
                 BrainDecision::Allow);
+        }
+        for action in ["send", "fetch"] {
+            for running in [false, true] {
+                assert_eq!(brain_operation_decision("file", Some(action), false, running),
+                    BrainDecision::Hold);
+                assert_eq!(brain_operation_decision("file", Some(action), true, running),
+                    BrainDecision::Allow);
+            }
         }
         for action in ["open", "wait", "act", "close"] {
             assert_eq!(brain_operation_decision("desktop", Some(action), false, true), BrainDecision::Allow);

@@ -565,6 +565,44 @@ mod notice_tests {
     }
 
     #[test]
+    fn pending_file_titles_details_and_validation() {
+        use crate::storage::{Node, NodeStatus, Role};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        for (id, name, role) in [("n", "PC", Role::Node), ("c", "Móvil", Role::Control)] {
+            store.insert_node(&Node { id:id.into(), display_name:name.into(), parent_id:None,
+                os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:id.into(), role,
+                status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None,
+                inventory_json:None }).unwrap();
+        }
+        let digest = Some(("doc.txt".into(), 5, "a".repeat(64)));
+        for (to, destination) in [("control", "todos tus dispositivos conectados"),
+            ("control:c", "Móvil"), ("node:n", "PC")]
+        {
+            let request = json!({"op":"file","action":"send","path":"doc.txt","to":to});
+            let id = hold_file(&store, tmp.path(), &request, "Pedido", 1, digest.clone()).unwrap();
+            let item = store.get_attention(id).unwrap();
+            assert_eq!(item.title, format!("Enviar el archivo «doc.txt» a {destination}"));
+            let detail = format!("Pedido\nArchivo: doc.txt\nTamaño: 5 B\nDestino: {destination}");
+            assert!(item.detail.unwrap().contains(&detail));
+        }
+        let fetch = json!({"op":"file","action":"fetch","node":"n",
+            "path":"/tmp/doc.txt","to":"nova"});
+        let id = hold_file(&store, tmp.path(), &fetch, "Pedido", 1, None).unwrap();
+        let item = store.get_attention(id).unwrap();
+        assert_eq!(item.title, "Traer el archivo «doc.txt» de PC");
+        assert!(item.detail.unwrap().contains(concat!("Destino: Nova\n",
+            "Nova no puede comprobar el contenido antes de traerlo.")));
+        let mut bad = json!({"op":"file","action":"send","to":"control","path":"doc.txt"});
+        bad["expected_sha256"] = json!("fake");
+        assert_eq!(hold_file(&store, tmp.path(), &bad, "", 1, digest.clone()).unwrap_err(),
+            "Campo desconocido: expected_sha256");
+        bad.as_object_mut().unwrap().remove("expected_sha256");
+        assert!(hold_file(&store, tmp.path(), &bad, "", 1, None).is_err());
+        assert_eq!(store.list_pending_actions().unwrap().len(), 4);
+    }
+
+    #[test]
     fn pending_schedule_notice_validation_and_hash() {
         use crate::storage::ScheduledTask;
         let tmp = tempfile::tempdir().unwrap();
@@ -1133,6 +1171,77 @@ pub(crate) fn hold_session(store: &Store, dir: &std::path::Path, request: &Value
     })
 }
 
+pub(crate) fn hold_file(store: &Store, dir: &std::path::Path, request: &Value,
+    asked: &str, now: i64, digest: Option<(String, u64, String)>) -> Result<i64, String>
+{
+    let allowed: &[&str] = match (request["op"].as_str(), request["action"].as_str()) {
+        (Some("file"), Some("send")) => &[
+            "op", "action", "to", "path", "dest_path", "session", "note"],
+        (Some("file"), Some("fetch")) => &["op", "action", "node", "path", "to", "dest_path"],
+        _ => return Err("Solicitud inválida".into()),
+    };
+    let (mut request, secrets) = prepare(store, dir, request, allowed, now)?;
+    let args = super::file_ops::parse_file(&request).map_err(str::to_owned)?;
+    if args.session.is_some() && !args.destination.starts_with("node:") {
+        return Err("Destino inválido".into());
+    }
+    let fetch = args.fetch;
+    let path = args.path.to_owned();
+    let destination = args.destination.to_owned();
+    let source_node = args.node.to_owned();
+    let display = |id: &str| -> Result<String, String> {
+        store.get_node(id).ok().filter(|node| node.status != crate::storage::NodeStatus::Revoked)
+            .map(|node| node.display_name).ok_or_else(|| "No conozco ese dispositivo".into())
+    };
+    let target = match destination.as_str() {
+        "control" => "todos tus dispositivos conectados".into(),
+        "nova" => "Nova".into(),
+        _ => display(destination.split_once(':').map(|(_, id)| id).unwrap_or(""))?,
+    };
+    let mut incomplete = false;
+    let target = visible(&target, &secrets, &mut incomplete);
+    let name = if fetch {
+        path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+            .ok_or("Nombre de archivo inválido")?.to_owned()
+    } else {
+        let (name, size, hash) = digest.ok_or("No se pudo leer el archivo")?;
+        request["expected_sha256"] = json!(hash);
+        request["size"] = json!(size);
+        name
+    };
+    let name = visible(&name, &secrets, &mut incomplete);
+    let title = if fetch {
+        let source = visible(&display(&source_node)?, &secrets, &mut incomplete);
+        format!("Traer el archivo «{name}» de {source}")
+    } else { format!("Enviar el archivo «{name}» a {target}") };
+    let mut lines = Vec::new();
+    if !asked.is_empty() { lines.push(visible(asked, &secrets, &mut incomplete)); }
+    lines.push(format!("Archivo: {}", visible(&path, &secrets, &mut incomplete)));
+    if let Some(size) = request["size"].as_u64() {
+        let text = if size < 1000 { format!("{size} B") } else {
+            let (value, unit) = if size < 1_000_000 { (size as f64 / 1000.0, "KB") }
+                else { (size as f64 / 1_000_000.0, "MB") };
+            format!("{value:.1} {unit}").replace('.', ",")
+        };
+        lines.push(format!("Tamaño: {text}"));
+    }
+    lines.push(format!("Destino: {target}"));
+    for (field, label, limit) in [("dest_path", "Se guardará en", 200),
+        ("session", "Sesión", 200), ("note", "Nota", 2000)] {
+        if let Some(value) = request[field].as_str() {
+            let shown = visible_limit(value, &secrets, &mut incomplete, limit);
+            lines.push(format!("{label}: {shown}"));
+        }
+    }
+    if fetch { lines.push("Nova no puede comprobar el contenido antes de traerlo.".into()); }
+    if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
+    hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
+        if error == QUEUE_FULL { error } else {
+            "No se pudo guardar la solicitud de aprobación".into()
+        }
+    })
+}
+
 fn schedule_hash(task: &crate::storage::ScheduledTask) -> String {
     use sha2::{Digest, Sha256};
     let fields = json!([task.id, task.name, task.instruction, task.cron, task.enabled,
@@ -1338,6 +1447,41 @@ fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
     }
 }
 
+async fn run_file(shared: &crate::daemon::serve::Shared, dir: &std::path::Path,
+    mut request: Value) -> Outcome
+{
+    let Some(object) = request.as_object_mut() else { return Outcome::Failed };
+    let expected = object.remove("expected_sha256")
+        .and_then(|value| value.as_str().map(str::to_owned));
+    object.remove("size");
+    if request["action"] == "send" && expected.is_none() {
+        return Outcome::Rejected("Solicitud pendiente inválida".into());
+    }
+    let reply = super::file_ops::approved_send(shared, dir, &request, expected).await;
+    if reply["unknown"] == true { return Outcome::Unknown; }
+    if reply["ok"] != true && reply["errors"].as_array().is_some_and(|errors| {
+        !errors.is_empty() && errors.iter().all(|error|
+            error["error"] == crate::services::file_store::FILE_CHANGED)
+    }) {
+        return Outcome::Rejected(crate::services::file_store::FILE_CHANGED.into());
+    }
+    let errors: Vec<String> = reply["errors"].as_array().into_iter().flatten().map(|error| {
+        format!("{}: {}", error["to"].as_str().unwrap_or("destino"),
+            error["error"].as_str().unwrap_or("Error"))
+    }).collect();
+    if reply["ok"] == true {
+        if errors.is_empty() { return Outcome::Done; }
+        let sent = reply["transfers"].as_array().into_iter().flatten()
+            .filter_map(|transfer| transfer["to"].as_str()).collect::<Vec<_>>().join(", ");
+        let failed = errors.join("; ");
+        return Outcome::Rejected(format!("Solo se envió a: {sent}. Falló: {failed}"));
+    }
+    let message = if errors.is_empty() {
+        reply["error"]["message"].as_str().unwrap_or("No se pudo enviar el archivo").to_owned()
+    } else { errors.join("; ") };
+    Outcome::Rejected(message)
+}
+
 async fn run_with<F: super::email_ops::MailFactory + Send + 'static>(
     shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value,
     attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>, factory: F,
@@ -1351,6 +1495,8 @@ async fn run_with<F: super::email_ops::MailFactory + Send + 'static>(
         run_session(&shared, request).await
     } else if request["op"].as_str() == Some("schedule") {
         run_schedule(&shared, &request, &wake)
+    } else if request["op"].as_str() == Some("file") {
+        run_file(&shared, &dir, request).await
     } else {
     let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator").to_owned();
     async {

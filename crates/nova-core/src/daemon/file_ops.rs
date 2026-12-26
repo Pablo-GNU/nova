@@ -34,33 +34,85 @@ pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services
     Ok(path)
 }
 
-async fn wait_for_session_delivery<F>(delivery: F, wait: Duration, transfer_id: &str) -> Result<Option<String>, String>
+async fn wait_for_session_delivery<F>(delivery: F, wait: Duration, transfer_id: &str,
+    uncertain: &std::sync::atomic::AtomicBool) -> Result<Option<String>, String>
 where F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static {
     let task = tokio::spawn(delivery);
-    tokio::time::timeout(wait, task).await.map_err(|_| format!("La entrega sigue en curso (transferencia {transfer_id})"))?
-        .map_err(|error| format!("Error al entregar el archivo: {error}"))?
+    tokio::time::timeout(wait, task).await.map_err(|_| {
+        uncertain.store(true, std::sync::atomic::Ordering::Relaxed);
+        format!("La entrega sigue en curso (transferencia {transfer_id})")
+    })?.map_err(|error| format!("Error al entregar el archivo: {error}"))?
+}
+
+pub(crate) struct FileArgs<'a> {
+    pub fetch: bool,
+    pub path: &'a str,
+    pub node: &'a str,
+    pub destination: &'a str,
+    pub session: Option<String>,
+    pub dest_path: Option<String>,
+    pub note: Option<String>,
+}
+
+pub(crate) fn parse_file(value: &serde_json::Value) -> Result<FileArgs<'_>, &'static str> {
+    let fetch = match value["action"].as_str() {
+        Some("send") => false,
+        Some("fetch") => true,
+        _ => return Err("Operación de archivo no disponible"),
+    };
+    let path = value["path"].as_str().filter(|s| !s.is_empty()).ok_or("Ruta inválida")?;
+    if !fetch && Path::new(path).is_absolute() { return Err("Ruta fuera del espacio de Nova"); }
+    if fetch && !nova_proto::valid_file_path(path) { return Err("Ruta inválida"); }
+    let node = if fetch {
+        value["node"].as_str().filter(|s| !s.is_empty()).ok_or("Nodo inválido")?
+    } else { "" };
+    if fetch && (value.get("session").is_some() || value.get("note").is_some()) {
+        return Err("Metadatos de sesión inválidos");
+    }
+    let session = if fetch { None } else { match value.get("session") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if nova_proto::valid_file_session(s) => Some(s.clone()),
+        _ => return Err("Sesión inválida"),
+    }};
+    let dest_path = if session.is_some() { None } else { match value.get("dest_path") {
+        None => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        _ => return Err("Ruta de destino inválida"),
+    }};
+    let note = if fetch { None } else { match value.get("note") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if nova_proto::valid_file_note(s) => Some(s.clone()),
+        _ => return Err("Nota inválida"),
+    }};
+    if note.is_some() && session.is_none() { return Err("La nota requiere una sesión"); }
+    let destination = value["to"].as_str().ok_or("Destino inválido")?;
+    if !(fetch && destination == "nova") && destination != "control"
+        && !destination.strip_prefix("control:").is_some_and(|id| !id.is_empty())
+        && !destination.strip_prefix("node:").is_some_and(|id| !id.is_empty()) {
+        return Err("Destino inválido");
+    }
+    Ok(FileArgs { fetch, path, node, destination, session, dest_path, note })
 }
 
 pub(crate) async fn operator_send(shared: &Shared, state_dir: &Path, value: &serde_json::Value) -> serde_json::Value {
-    operator_send_with_wait(shared, state_dir, value, Duration::from_secs(120)).await
+    operator_send_with_wait(shared, state_dir, value, Duration::from_secs(120), None).await
 }
 
-pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path, value: &serde_json::Value, wait: Duration) -> serde_json::Value {
+pub(crate) async fn approved_send(shared: &Shared, state_dir: &Path, value: &serde_json::Value,
+    expected: Option<String>) -> serde_json::Value
+{
+    operator_send_with_wait(shared, state_dir, value, Duration::from_secs(120), expected).await
+}
+
+pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path,
+    value: &serde_json::Value, wait: Duration, expected_sha256: Option<String>) -> serde_json::Value
+{
     use nova_proto::FileParty;
     use serde_json::json;
     let id = value.get("id").cloned().unwrap_or_default();
     let fail = |message: &str| json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}});
-    let fetch = match value["action"].as_str() { Some("send") => false, Some("fetch") => true, _ => return fail("Operación de archivo no disponible") };
-    let Some(path) = value["path"].as_str().filter(|s| !s.is_empty()) else { return fail("Ruta inválida"); };
-    if !fetch && Path::new(path).is_absolute() { return fail("Ruta fuera del espacio de Nova"); }
-    if fetch && !nova_proto::valid_file_path(path) { return fail("Ruta inválida"); }
-    let node = if fetch { match value["node"].as_str().filter(|s| !s.is_empty()) { Some(node) => node, None => return fail("Nodo inválido") } } else { "" };
-    if fetch && (value.get("session").is_some() || value.get("note").is_some()) { return fail("Metadatos de sesión inválidos"); }
-    let session = if fetch { None } else { match value.get("session") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) if nova_proto::valid_file_session(s) => Some(s.clone()), _ => return fail("Sesión inválida") } };
-    let mut dest_path = if session.is_some() { None } else { match value.get("dest_path") { None => None, Some(serde_json::Value::String(s)) => Some(s.clone()), _ => return fail("Ruta de destino inválida") } };
-    let note = if fetch { None } else { match value.get("note") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) if nova_proto::valid_file_note(s) => Some(s.clone()), _ => return fail("Nota inválida") } };
-    if note.is_some() && session.is_none() { return fail("La nota requiere una sesión"); }
-    let Some(destination) = value["to"].as_str() else { return fail("Destino inválido"); };
+    let FileArgs { fetch, path, node, destination, session, mut dest_path, note } =
+        match parse_file(value) { Ok(args) => args, Err(error) => return fail(error) };
     let destinations: Vec<FileParty> = if fetch && destination == "nova" {
         vec![FileParty { kind:FilePartyKind::Core,id:None }]
     } else if destination == "control" {
@@ -108,9 +160,11 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path, v
             continue;
         }
         let dir = state_dir.to_path_buf(); let work = work.clone(); let path = path.clone(); let target = to.clone(); let dest = dest_path.clone(); let staged_session = session.clone(); let note = note.clone();
+        let expected = expected_sha256.clone();
         let staged = tokio::task::spawn_blocking(move || {
             let store = crate::storage::Store::open(dir.join("core.db")).map_err(|e| e.to_string())?;
-            FileStore::new(&store, &dir).stage_local_session(&path, &work, target, dest, staged_session, note)
+            FileStore::new(&store, &dir).stage_local_session(&path, &work, target, dest,
+                staged_session, note, expected.as_deref())
         }).await;
         let transfer_id = match staged {
             Ok(Ok(id)) => id,
@@ -122,9 +176,19 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path, v
         if session.is_some() {
             let shared = shared.clone(); let state_dir = state_dir.to_path_buf();
             let delivery_id = transfer_id.clone();
-            return match wait_for_session_delivery(async move { deliver_to_node(&shared, &state_dir, &delivery_id).await }, wait, &transfer_id).await {
+            let uncertain = std::sync::atomic::AtomicBool::new(false);
+            let result = wait_for_session_delivery(async move {
+                deliver_to_node(&shared, &state_dir, &delivery_id).await
+            }, wait, &transfer_id, &uncertain).await;
+            return match result {
                 Ok(Some(path)) => json!({"id":id,"ok":true,"path":path,"notified":true}),
-                Ok(None) => fail("El envío ya está en curso; comprueba su estado"),
+                Ok(None) => if expected_sha256.is_some() {
+                    json!({"id":id,"ok":false,"unknown":true})
+                } else { fail("El envío ya está en curso; comprueba su estado") },
+                Err(_) if expected_sha256.is_some()
+                    && uncertain.load(std::sync::atomic::Ordering::Relaxed) => {
+                        json!({"id":id,"ok":false,"unknown":true})
+                    },
                 Err(error) => fail(&error),
             };
         }
@@ -274,7 +338,10 @@ mod tests {
             notified.send("delivered and notified").map_err(|_| "receiver closed".to_owned())?;
             Ok(Some("/final/file".to_owned()))
         };
-        let result = wait_for_session_delivery(delivery, Duration::from_millis(10), "transfer-123").await;
+        let uncertain = std::sync::atomic::AtomicBool::new(false);
+        let result = wait_for_session_delivery(delivery, Duration::from_millis(10), "transfer-123",
+            &uncertain).await;
+        assert!(uncertain.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(result.unwrap_err(), "La entrega sigue en curso (transferencia transfer-123)");
         release.send(()).expect("delivery was cancelled");
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), notice).await.unwrap().unwrap(), "delivered and notified");

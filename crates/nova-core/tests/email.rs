@@ -184,17 +184,17 @@ async fn real_operator_accepts_brain_token_and_rotates_on_restart() {
         assert_eq!(outbox, 0);
         assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), accounts);
     }
-    for (op, actions) in [("file", &["send", "fetch"][..])] {
-        for action in actions {
-            let before = store.list_audit().unwrap().len();
-            let accounts = EmailStore::new(&store, &dir).list().unwrap();
-            let response = brain_request(&dir, json!({"id":7,"op":op,"action":action,"brain_token":first})).await;
-            assert_eq!(response, json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
-            let audit = store.list_audit().unwrap(); assert_eq!(audit.len(), before + 1);
-            let entry = audit.last().unwrap(); assert_eq!(entry.actor, "mcp"); assert_eq!(entry.action, "action.refused");
-            assert_eq!(serde_json::from_str::<Value>(&entry.params_json).unwrap(), json!({"op":op,"action":action,"origin":"unknown"}));
-            assert_eq!(EmailStore::new(&store, &dir).list().unwrap(), accounts);
-        }
+    for action in ["send", "fetch"] {
+        let pending = store.list_pending_actions().unwrap();
+        let response = brain_request(&dir, json!({"id":7,"op":"file","action":action,
+            "brain_token":first})).await;
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["message"], "Ruta inválida");
+        assert_eq!(store.list_pending_actions().unwrap(), pending);
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        let transfers: i64 = db.query_row("SELECT count(*) FROM file_transfers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(transfers, 0);
     }
     let audit_before = store.list_audit().unwrap();
     let accounts_before = EmailStore::new(&store, &dir).list().unwrap();
