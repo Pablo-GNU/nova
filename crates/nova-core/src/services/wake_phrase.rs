@@ -1,5 +1,139 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioStats {
+    pub milliseconds: u64,
+    pub peak: u32,
+    pub rms: u32,
+    pub preroll_peak: u32,
+    pub preroll_rms: u32,
+}
+
+pub fn audio_stats(samples: &[i16], rate: u32) -> AudioStats {
+    audio_stats_iter(samples.iter().copied(), samples.len(), rate)
+}
+
+pub fn audio_stats_bytes(bytes: &[u8], rate: u32) -> AudioStats {
+    let samples = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]));
+    audio_stats_iter(samples, bytes.len() / 2, rate)
+}
+
+fn audio_stats_iter(samples: impl Iterator<Item = i16>, len: usize, rate: u32) -> AudioStats {
+    if rate == 0 {
+        return AudioStats::default();
+    }
+    let preroll = (rate as usize).saturating_mul(3) / 2;
+    let mut peak = 0u32;
+    let mut preroll_peak = 0u32;
+    let mut sum = 0u64;
+    let mut preroll_sum = 0u64;
+    for (index, sample) in samples.enumerate() {
+        let magnitude = i32::from(sample).unsigned_abs();
+        let square = u64::from(magnitude) * u64::from(magnitude);
+        peak = peak.max(magnitude);
+        sum += square;
+        if index < preroll {
+            preroll_peak = preroll_peak.max(magnitude);
+            preroll_sum += square;
+        }
+    }
+    let rms = |sum: u64, count: usize| {
+        if count == 0 { 0 } else { ((sum / count as u64) as f64).sqrt() as u32 }
+    };
+    AudioStats {
+        milliseconds: len as u64 * 1000 / u64::from(rate),
+        peak,
+        rms: rms(sum, len),
+        preroll_peak,
+        preroll_rms: rms(preroll_sum, len.min(preroll)),
+    }
+}
+
+pub enum WakeAudio {
+    Pcm(std::sync::Arc<crate::services::speech::Pcm>),
+    Bytes(Vec<u8>),
+}
+
+impl WakeAudio {
+    pub fn stats(&self, rate: u32) -> AudioStats {
+        match self {
+            Self::Pcm(pcm) => audio_stats(&pcm.samples, rate),
+            Self::Bytes(bytes) => audio_stats_bytes(bytes, rate),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeOutcome {
+    Confirmed,
+    NotConfirmed,
+    EmptyTranscript,
+    SttError,
+    CancelledByDevice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Similarity { Exact, Near, Far }
+
+#[derive(Clone, Copy, Debug)]
+pub struct WakeDiagnostics {
+    pub outcome: WakeOutcome,
+    pub audio: AudioStats,
+    pub words: usize,
+    pub word_index: Option<usize>,
+    pub similarity: Option<Similarity>,
+}
+
+impl WakeDiagnostics {
+    pub fn line(&self, node: &str, stream: u32) -> String {
+        let outcome = match self.outcome {
+            WakeOutcome::Confirmed => "confirmed",
+            WakeOutcome::NotConfirmed => "not_confirmed",
+            WakeOutcome::EmptyTranscript => "empty_transcript",
+            WakeOutcome::SttError => "stt_error",
+            WakeOutcome::CancelledByDevice => "cancelled_by_device",
+        };
+        let similarity = match self.similarity {
+            Some(Similarity::Exact) => "exact",
+            Some(Similarity::Near) => "near",
+            Some(Similarity::Far) => "far",
+            None => "none",
+        };
+        let index = self.word_index.map_or_else(|| "none".into(), |value| value.to_string());
+        let a = self.audio;
+        format!("wake node={node:?} stream={stream} outcome={outcome} audio_ms={} peak={} \
+                 rms={} preroll_peak={} preroll_rms={} words={} word_index={} similarity={}",
+            a.milliseconds, a.peak, a.rms, a.preroll_peak, a.preroll_rms, self.words,
+            index, similarity)
+    }
+}
+
+fn near(word: &str, target: &str, max_distance: usize) -> bool {
+    let target: Vec<char> = target.chars().collect();
+    let mut previous: Vec<usize> = (0..=target.len()).collect();
+    let mut length = 0;
+    for ch in word.chars() {
+        length += 1;
+        if length > target.len() + 2 { return false; }
+        let mut current = vec![length];
+        for (index, expected) in target.iter().enumerate() {
+            current.push((previous[index + 1] + 1).min(current[index] + 1)
+                .min(previous[index] + usize::from(ch != *expected)));
+        }
+        previous = current;
+    }
+    (1..=max_distance).contains(&previous[target.len()])
+}
+
 /// Remove a recognized wake phrase and up to three preceding words.
 pub fn strip(text: &str) -> Option<String> {
+    analyze_inner(text, false).0
+}
+
+pub fn analyze(text: &str) -> (Option<String>, usize, Option<usize>, Similarity) {
+    analyze_inner(text, true)
+}
+
+fn analyze_inner(text: &str, check_similarity: bool)
+    -> (Option<String>, usize, Option<usize>, Similarity) {
     let mut words = Vec::new();
     let mut start = None;
     for (index, ch) in text.char_indices() {
@@ -42,24 +176,101 @@ pub fn strip(text: &str) -> Option<String> {
             _ => None,
         }
     };
-    let mut end = (0..=3).find_map(phrase_end).or_else(|| {
-        normalized.iter().take(3)
+    let similarity = if check_similarity && normalized.iter().take(4)
+        .any(|word| matches!(word.as_str(), "nova" | "oyenova")) {
+        Similarity::Exact
+    } else if check_similarity && normalized.iter().take(4).enumerate().any(|(index, word)| {
+        let pair = normalized.get(index + 1).filter(|_| index < 3)
+            .map(|next| format!("{word}{next}"));
+        [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
+            near(word, target, *limit)
+                || pair.as_deref().is_some_and(|pair| near(pair, target, *limit))
+        })
+    }) { Similarity::Near } else { Similarity::Far };
+    let found = (0..=3).find_map(|index| phrase_end(index).map(|end| (index, end)))
+        .or_else(|| normalized.iter().take(3)
             .position(|word| matches!(word.as_str(), "nova" | "noba" | "nuova"))
-            .map(|index| index + 1)
-    })?;
+            .map(|index| (index, index + 1)));
+    let Some((index, mut end)) = found else {
+        return (None, words.len(), None, similarity);
+    };
     while end <= 3 {
         match phrase_end(end) {
             Some(next) => end = next,
             None => break,
         }
     }
-    Some(text[words[end - 1].1..]
-        .trim_start_matches(|ch: char| !ch.is_alphanumeric()).to_owned())
+    let rest = text[words[end - 1].1..]
+        .trim_start_matches(|ch: char| !ch.is_alphanumeric()).to_owned();
+    (Some(rest), words.len(), Some(index), similarity)
 }
 
 #[cfg(test)]
 mod tests {
     use super::strip;
+
+    #[test]
+    fn audio_statistics_measure_known_and_empty_samples() {
+        let audio = super::audio_stats(&[3, -4, 0, 0], 16000);
+        assert_eq!((audio.peak, audio.rms), (4, 2));
+        let empty = super::audio_stats(&[], 16000);
+        assert_eq!((empty.peak, empty.rms), (0, 0));
+        let split = super::audio_stats(&[0, 0, 0, -8], 2);
+        assert_eq!((split.milliseconds, split.peak, split.rms), (2000, 8, 4));
+        assert_eq!((split.preroll_peak, split.preroll_rms), (0, 0));
+        let bytes = [0, 0, 0, 0, 0, 0, 248, 255];
+        assert_eq!(super::audio_stats_bytes(&bytes, 2), split);
+        let extreme = super::audio_stats(&[i16::MIN], 16000);
+        assert_eq!((extreme.peak, extreme.rms), (32768, 32768));
+    }
+
+    #[test]
+    fn diagnostics_similarity_rejected_boundaries() {
+        for (word, expected) in [
+            ("nova", "Exact"), ("noba", "Near"), ("nueva", "Far"), ("nora", "Near"),
+            ("hola", "Far"), ("no", "Far"), ("va", "Far"), ("nada", "Far"),
+            ("toda", "Far"), ("cosa", "Far"),
+        ] {
+            let input = format!("Maple Magnet Maple {word}");
+            let (rest, _, _, similarity) = super::analyze(&input);
+            assert_eq!(rest, None, "{word}");
+            assert_eq!(format!("{similarity:?}"), expected, "{word}");
+        }
+        for word in ["oyenoba", "oyena"] {
+            let input = format!("Maple Magnet Maple {word}");
+            assert_eq!(format!("{:?}", super::analyze(&input).3), "Near");
+        }
+        assert_eq!(format!("{:?}", super::analyze("Nora Maple Magnet Nova").3), "Exact");
+        let facts = super::WakeDiagnostics {
+            outcome: super::WakeOutcome::NotConfirmed,
+            audio: super::AudioStats::default(), words: 4, word_index: None,
+            similarity: Some(super::analyze("Maple Magnet Maple Nova").3),
+        };
+        assert!(facts.line("control", 1).contains("similarity=exact"));
+    }
+
+    #[test]
+    fn diagnostics_classify_and_keep_transcript_out_of_line() {
+        use super::{analyze, AudioStats, Similarity, WakeDiagnostics, WakeOutcome};
+        let (rest, words, index, similarity) = analyze("Maple Oye Nora");
+        assert_eq!(rest, None);
+        assert_eq!((words, index, similarity), (3, None, Similarity::Near));
+        assert_eq!(analyze("Maple Magnet").3, Similarity::Far);
+        assert_eq!(analyze("Maple oye no va").3, Similarity::Near);
+        assert_eq!(analyze("Maple Magnet Maple Magnet Nora").3, Similarity::Far);
+        assert_eq!(analyze("Maple Óye Nóva Magnet").2, Some(1));
+        let facts = WakeDiagnostics {
+            outcome: WakeOutcome::NotConfirmed,
+            audio: AudioStats::default(),
+            words,
+            word_index: index,
+            similarity: Some(similarity),
+        };
+        let line = facts.line("control", 7);
+        assert!(!line.contains("Maple"));
+        assert!(!line.contains("Nora"));
+        assert!(line.contains("similarity=near"));
+    }
 
     #[test]
     fn wake_phrase_examples() {

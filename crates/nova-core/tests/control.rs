@@ -4714,6 +4714,93 @@ async fn wake_test_start(client: &mut nova_link::Session, id: &str, max_ms: Opti
 }
 
 #[tokio::test]
+async fn wake_test_diagnostics_outcomes() {
+    const CHILD: &str = "NOVA_TEST_WAKE_DIAGNOSTICS";
+    if let Ok(outcome) = std::env::var(CHILD) {
+        let text = if outcome == "confirmed" { "Oye Nova Magnet" } else { "Maple Nora" };
+        let (port, fake) = fake_stt_text(text.into()).await;
+        let (_tmp, _store, server, mut client) = chat_fixture_esp(port, 16).await;
+        let stream = wake_test_start(&mut client, "wake", None).await;
+        if outcome == "cancelled_by_device" {
+            voice_frame(&mut client, stream, 0, false, 640).await;
+            let cancel = nova_proto::ControlListenCancel { stream_id: stream };
+            let request = Envelope::new("cancel", "control", None, Message::ControlListenCancel(cancel));
+            client.send(&request).await.unwrap();
+        } else {
+            if outcome == "stt_error" {
+                fake.abort();
+            }
+            let size = if outcome == "empty_transcript" { 0 } else { 640 };
+            voice_frame(&mut client, stream, 0, true, size).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Event::Message(reply) = next_reply(&mut client).await else { continue };
+                match reply.message {
+                    Message::ControlTranscript(_) if outcome == "confirmed" => break,
+                    Message::ControlListenEnd(end)
+                        if end.reason == nova_proto::ControlListenEndReason::Cancelled
+                            || end.reason == nova_proto::ControlListenEndReason::Error => break,
+                    _ => {},
+                }
+            }
+        }).await.unwrap();
+        tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+        }).await.unwrap();
+        fake.abort();
+        server.shutdown().await;
+        return;
+    }
+    for outcome in ["confirmed", "not_confirmed", "empty_transcript", "stt_error",
+        "cancelled_by_device"] {
+        use std::io::{BufRead, Write};
+        use std::process::Stdio;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "wake_test_diagnostics_outcomes", "--nocapture"])
+            .env(CHILD, outcome).stdin(Stdio::piped()).stderr(Stdio::piped())
+            .stdout(Stdio::null()).spawn().unwrap();
+        let (seen, received) = std::sync::mpsc::channel();
+        let stderr = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut output = String::new();
+            for line in std::io::BufReader::new(stderr).lines() {
+                let line = line.unwrap();
+                if line.starts_with("wake node=") { let _ = seen.send(()); }
+                output.push_str(&line);
+                output.push('\n');
+            }
+            output
+        });
+        let observed = received.recv_timeout(Duration::from_secs(5));
+        writeln!(child.stdin.take().unwrap()).unwrap();
+        let status = child.wait().unwrap();
+        let stderr = reader.join().unwrap();
+        assert!(status.success(), "{outcome}: {stderr}");
+        assert!(observed.is_ok(), "timed out waiting for {outcome}: {stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|line| line.starts_with("wake node=")).collect();
+        assert_eq!(lines.len(), 1, "{outcome}: {stderr}");
+        let line = lines[0];
+        assert!(line.contains(&format!("outcome={outcome}")), "{line}");
+        let (ms, words, index, similarity) = match outcome {
+            "confirmed" => (20, 3, "0", "none"),
+            "not_confirmed" => (20, 2, "none", "near"),
+            "empty_transcript" => (0, 0, "none", "none"),
+            "stt_error" | "cancelled_by_device" => (20, 0, "none", "none"),
+            _ => unreachable!(),
+        };
+        let expected = format!("wake node=\"control\" stream=1 outcome={outcome} \
+            audio_ms={ms} peak=0 rms=0 preroll_peak=0 preroll_rms=0 \
+            words={words} word_index={index} similarity={similarity}");
+        assert_eq!(line, expected);
+        println!("{line}");
+        assert!(!line.contains("Maple"));
+        assert!(!line.contains("Magnet"));
+    }
+}
+
+#[tokio::test]
 async fn wake_test_transcript_and_brain() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     for (minor, wake, input, expected) in [
