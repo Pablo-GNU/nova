@@ -119,6 +119,19 @@ static uint64_t monotonic_seconds(void *ctx)
     return ticks_ms(ctx) / 1000;
 }
 
+static int unavailable_anchors(const uint8_t *bound, size_t bound_len, const uint8_t *record,
+    size_t record_len, int64_t at, nova_trust_anchor anchors[3], size_t *count)
+{
+    (void)bound;
+    (void)bound_len;
+    (void)record;
+    (void)record_len;
+    (void)at;
+    (void)anchors;
+    (void)count;
+    return -1;
+}
+
 static int board_anchors(void *ctx, const uint8_t *bound, size_t bound_len, int64_t at,
     nova_renewal_anchor *anchors, size_t *count)
 {
@@ -135,12 +148,18 @@ static int board_anchors(void *ctx, const uint8_t *bound, size_t bound_len, int6
             identity_store_load);
     }
     free(scratch);
-    if (loaded != IDENTITY_OK && loaded != IDENTITY_ABSENT) {
-        ESP_LOGW("nova-net", "trust record load error %d", loaded);
+    nova_trust_anchor cached[NOVA_SESSION_MAX_ANCHORS];
+    size_t cached_count = 0;
+    while (cached_count < NOVA_SESSION_MAX_ANCHORS && session_anchors[cached_count].der) {
+        cached[cached_count] = (nova_trust_anchor){session_anchors[cached_count].der,
+            session_anchors[cached_count].len};
+        cached_count++;
     }
-    if (nova_trust_anchors(bound, bound_len, trust_data, trust_len, at, result,
-            &result_count)) {
-        return -1;
+    trust_verify_fn verify = loaded == IDENTITY_OK || loaded == IDENTITY_ABSENT ?
+        nova_trust_anchors : unavailable_anchors;
+    if (trust_cache_select(bound, bound_len, trust_data, trust_len, at, cached, cached_count,
+            result, &result_count, verify)) {
+        ESP_LOGW("nova-net", "Trust verification unavailable; using cached anchors");
     }
     for (size_t i = 0; i < result_count; i++) {
         anchors[i] = (nova_renewal_anchor){result[i].der, result[i].len};
@@ -171,7 +190,20 @@ static int set_session_anchors(nova_session_config *session)
             for (size_t j = 0; j < i; j++) {
                 free((void *)staged[j].der);
             }
-            return -1;
+            ESP_LOGW("nova-net", "Trust anchor allocation failed; using cached anchors");
+            if (session_anchors[0].der && session_anchors[0].len == session->ca_len &&
+                !memcmp(session_anchors[0].der, session->ca_der, session->ca_len)) {
+                session->anchors = session_anchors;
+                size_t cached = 0;
+                while (cached < NOVA_SESSION_MAX_ANCHORS && session_anchors[cached].der) {
+                    cached++;
+                }
+                session->anchor_count = cached;
+            } else {
+                session->anchors = NULL;
+                session->anchor_count = 0;
+            }
+            return 0;
         }
         memcpy(copy, anchors[i].der, anchors[i].len);
         staged[i] = (nova_session_anchor){copy, anchors[i].len};

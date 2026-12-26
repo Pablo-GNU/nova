@@ -23,13 +23,24 @@ repeated offers are acknowledged without rewriting. A further rotation is deferr
 until the identity has moved to the successor and the older CA has expired. Pairing
 clears the trust record; a full NVS erase also removes it.
 
-The 0x13000-byte NVS partition has 19 pages of 126 entries; one page is reserved,
-leaving at most 2,268 available entries. The conservative blob budget is 828 entries
-for a maximum trust record and 574 for each of two maximum renewal blobs (1,976 total).
-A maximum 7,520-byte identity key adds 241, leaving 51 for namespaces, Wi-Fi, UI and
-other settings. A maximum 2,048-byte quiet configuration alone is budgeted at 67, so
-all maxima cannot be guaranteed to fit together; fragmentation can further reduce space.
-The board defers a trust write unless its available entries cover the two renewals.
+The identity `nvs` partition remains at 0x9000 with size 0x13000: 19 pages,
+with one reserved, provide at most 2,268 entries. The separate `trust` partition
+starts at 0x820000 and is 0x20000 bytes: 32 pages provide at most 3,906 entries.
+The measured 19,581-byte trust record needs about 613 data entries; the conservative
+maximum record budget is 828 entries. A replacement needs space for the new blob
+while the old blob still exists. Two maximum renewal blobs in `nvs` require 574
+entries each, and a maximum 7,520-byte identity key requires 241; namespace entries
+and fragmentation also consume space.
+
+This change requires writing the partition table once as well as the app. From
+`firmware/esp32`, after building, substitute the board's port for `PORT`:
+
+```sh
+python -m esptool --chip esp32s3 --port PORT write_flash 0x8000 build/partition_table/partition-table.bin 0x20000 build/nova_terminal.bin
+```
+
+This command does not write the identity `nvs` partition at 0x9000. Subsequent
+app-only updates do not need to rewrite the unchanged partition table.
 
 ## Board voice controls
 

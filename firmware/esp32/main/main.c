@@ -1061,6 +1061,7 @@ void app_main(void)
     ESP_ERROR_CHECK(touch_init());
     ESP_ERROR_CHECK(panel_init());
     (void)store_init();
+    identity_store_init();
     (void)store_load_muted(&boot_muted);
     nova_service_mute(boot_muted);
     ESP_ERROR_CHECK(pair_alloc_init() == 0 ? ESP_OK : ESP_FAIL);

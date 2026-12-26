@@ -35,7 +35,7 @@ typedef struct {
         struct { char code[NOVA_ID_SIZE], message[NOVA_TEXT_SIZE]; bool truncated; nova_optional_id_t ref; } error;
     } data;
 } nova_msg_t;
-/* Input need not be NUL-terminated. Outputs are defined only on success. */
+/* Input need not be NUL-terminated. Output is unspecified on failure. */
 int nova_parse(const char *json, size_t len, nova_msg_t *out);
 /* Decode a validated trust.update into caller-owned buffers. */
 int nova_parse_trust_update(const char *json, size_t len, uint8_t *ca, size_t ca_cap,

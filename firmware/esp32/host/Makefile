@@ -262,11 +262,12 @@ build/trust-cases.txt: interop/src/bin/trust_fixture.rs interop/Cargo.lock
 
 build/test_trust_cache: test_trust_cache.c ../components/board/trust_cache.c
 	mkdir -p build
-	$(CC) $(CFLAGS) -I../components/board $^ -o $@
+	$(CC) $(CFLAGS) -I../components/board -I../components/nova/include $^ -o $@
 
-build/test_identity_trust: test_identity_trust.c ../components/board/identity_store.c ../components/ui/record.c
+build/test_identity_trust: test_identity_trust.c ../components/board/identity_store.c ../components/board/trust_cache.c ../components/ui/record.c ../components/nova/trust_store.c ../components/nova/trust_offer.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c build/trust-cases.txt
 	mkdir -p build
-	$(CC) $(CFLAGS) -DHOST_HEAP_TEST -Istubs -I../components/board -I../components/ui/include $^ -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) -DHOST_HEAP_TEST -Istubs -I../components/board -I../components/ui/include -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $(filter %.c,$^) \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
 
 build/test_trust_store: test_trust_store.c ../components/board/trust_service.c ../components/ui/bound_record.c ../components/nova/trust_store.c ../components/nova/trust_message.c ../components/nova/trust_offer.c ../components/nova/proto.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c build/trust-cases.txt
 	mkdir -p build

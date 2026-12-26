@@ -59,6 +59,9 @@ static char sent[512];
 
 int identity_store_load(unsigned type, uint8_t *out, size_t cap, size_t *len)
 {
+    if (type == IDENTITY_TRUST && test_load_error == 2) {
+        return IDENTITY_PARTITION_ABSENT;
+    }
     if (type == IDENTITY_TRUST && test_corrupt) {
         return IDENTITY_CORRUPT;
     }
@@ -266,6 +269,11 @@ int main(void)
     test_fail = 0;
     sent[0] = 0;
     test_load_error = 1;
+    assert(trust_message(NOVA_WS_TEXT, (const uint8_t *)offer, strlen(offer)) == 1);
+    trust_step(link, NOVA_LINK_CONNECTED, 1);
+    assert(test_writes == 2 && strstr(sent, "\"reason\":\"storage\""));
+    test_load_error = 2;
+    sent[0] = 0;
     assert(trust_message(NOVA_WS_TEXT, (const uint8_t *)offer, strlen(offer)) == 1);
     trust_step(link, NOVA_LINK_CONNECTED, 1);
     assert(test_writes == 2 && strstr(sent, "\"reason\":\"storage\""));

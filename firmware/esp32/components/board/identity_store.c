@@ -7,6 +7,17 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "ui/record.h"
+#ifndef HOST_HEAP_TEST
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+static StaticSemaphore_t trust_mutex_buffer;
+static SemaphoreHandle_t trust_mutex;
+#define TRUST_LOCK() xSemaphoreTake(trust_mutex, portMAX_DELAY)
+#define TRUST_UNLOCK() xSemaphoreGive(trust_mutex)
+#else
+#define TRUST_LOCK() ((void)0)
+#define TRUST_UNLOCK() ((void)0)
+#endif
 
 #define RECORD_MAX 65536u
 
@@ -30,12 +41,98 @@ static size_t blob_entries(size_t size)
     return (size + 31) / 32 + 2 * ((size + 3999) / 4000) + 1;
 }
 
+static int trust_state = IDENTITY_ERROR;
+
+static int trust_init(void)
+{
+    TRUST_LOCK();
+    if (trust_state == IDENTITY_ERROR) {
+        esp_err_t error = nvs_flash_init_partition("trust");
+        if (error == ESP_ERR_NVS_NO_FREE_PAGES || error == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            error = nvs_flash_erase_partition("trust");
+            if (error == ESP_OK) {
+                error = nvs_flash_init_partition("trust");
+            }
+        }
+        if (error == ESP_OK) {
+            trust_state = IDENTITY_OK;
+        } else if (error == ESP_ERR_NOT_FOUND || error == ESP_ERR_NVS_PART_NOT_FOUND) {
+            ESP_LOGW("identity", "Trust partition missing; updates unavailable");
+            trust_state = IDENTITY_PARTITION_ABSENT;
+        } else {
+            ESP_LOGW("identity", "Trust partition initialization failed: %d", (int)error);
+        }
+    }
+    int state = trust_state;
+    TRUST_UNLOCK();
+    return state;
+}
+
+static void migrate_trust(void)
+{
+    nvs_handle_t old, dest;
+    size_t size = 0, target = 0;
+    uint8_t *data = NULL, *check = NULL;
+    if (nvs_open("identity", NVS_READWRITE, &old) != ESP_OK) {
+        return;
+    }
+    if (nvs_open_from_partition("trust", "identity", NVS_READWRITE, &dest) != ESP_OK) {
+        nvs_close(old);
+        return;
+    }
+    if (nvs_get_blob(old, "trust", NULL, &size) != ESP_OK || !size ||
+        size > IDENTITY_TRUST_LIMIT + RECORD_HEADER_SIZE) {
+        goto done;
+    }
+    data = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    check = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!data || !check || nvs_get_blob(old, "trust", data, &size) != ESP_OK) {
+        goto done;
+    }
+    esp_err_t error = nvs_get_blob(dest, "trust", NULL, &target);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        error = nvs_set_blob(dest, "trust", data, size);
+        if (error == ESP_OK) {
+            error = nvs_commit(dest);
+        }
+        target = size;
+    }
+    if (error == ESP_OK && target == size &&
+        nvs_get_blob(dest, "trust", check, &target) == ESP_OK && target == size &&
+        !memcmp(data, check, size) && nvs_erase_key(old, "trust") == ESP_OK) {
+        (void)nvs_commit(old);
+    }
+done:
+    free(check);
+    free(data);
+    nvs_close(dest);
+    nvs_close(old);
+}
+
+void identity_store_init(void)
+{
+#ifndef HOST_HEAP_TEST
+    trust_mutex = xSemaphoreCreateMutexStatic(&trust_mutex_buffer);
+#endif
+    trust_state = IDENTITY_ERROR;
+    if (trust_init() == IDENTITY_OK) {
+        migrate_trust();
+    }
+}
+
+static esp_err_t open_record(unsigned type, int mode, nvs_handle_t *handle)
+{
+    if (type == IDENTITY_TRUST) {
+        return nvs_open_from_partition("trust", "identity", mode, handle);
+    }
+    return nvs_open("identity", mode, handle);
+}
+
 static int trust_space(size_t length)
 {
     nvs_stats_t stats;
-    return nvs_get_stats(NULL, &stats) == ESP_OK &&
-        stats.available_entries >= blob_entries(length + RECORD_HEADER_SIZE) +
-            2 * blob_entries(IDENTITY_RENEW_LIMIT + RECORD_HEADER_SIZE);
+    return trust_init() == IDENTITY_OK && nvs_get_stats("trust", &stats) == ESP_OK &&
+        stats.available_entries >= blob_entries(length + RECORD_HEADER_SIZE);
 }
 
 static void log_stats(void)
@@ -74,10 +171,34 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
     if (!name || !out || !length) return IDENTITY_ERROR;
     log_boot_stats();
     *length = 0;
-    esp_err_t error = nvs_open("identity", NVS_READONLY, &handle);
-    if (error == ESP_ERR_NVS_NOT_FOUND) return IDENTITY_ABSENT;
-    if (error != ESP_OK) return IDENTITY_ERROR;
-    error = nvs_get_blob(handle, name, NULL, &size);
+    int init = type == IDENTITY_TRUST ? trust_init() : IDENTITY_OK;
+    int opened = 0;
+    esp_err_t error = init != IDENTITY_OK ? ESP_ERR_NVS_NOT_FOUND :
+        open_record(type, NVS_READONLY, &handle);
+    if (error == ESP_OK) {
+        opened = 1;
+        error = nvs_get_blob(handle, name, NULL, &size);
+        if (error == ESP_ERR_NVS_NOT_FOUND && type == IDENTITY_TRUST) {
+            nvs_close(handle);
+            opened = 0;
+        }
+    }
+    if (error == ESP_ERR_NVS_NOT_FOUND && type == IDENTITY_TRUST) {
+        error = nvs_open("identity", NVS_READONLY, &handle);
+        if (error == ESP_OK) {
+            opened = 1;
+            error = nvs_get_blob(handle, name, NULL, &size);
+        }
+    }
+    if (error != ESP_OK) {
+        if (opened) {
+            nvs_close(handle);
+        }
+        if (error != ESP_ERR_NVS_NOT_FOUND) {
+            return IDENTITY_ERROR;
+        }
+        return init == IDENTITY_OK ? IDENTITY_ABSENT : init;
+    }
     if (error == ESP_ERR_NVS_NOT_FOUND) {
         result = IDENTITY_ABSENT;
     } else if (error == ESP_OK) {
@@ -125,7 +246,7 @@ int identity_store_create(unsigned type, const uint8_t *payload, size_t length)
     if (!blob || !verify || !record_encode(blob, size, encoded_type(type), payload, length)) {
         goto done;
     }
-    if (nvs_open("identity", NVS_READWRITE, &handle) != ESP_OK) goto done;
+    if (open_record(type, NVS_READWRITE, &handle) != ESP_OK) goto done;
     read_size = 0;
     esp_err_t error = nvs_get_blob(handle, name, NULL, &read_size);
     if (error == ESP_OK) {
@@ -168,7 +289,7 @@ int identity_store_replace(unsigned type, const uint8_t *payload, size_t length)
     int result = IDENTITY_ERROR;
     nvs_handle_t handle;
     if (record_encode(blob, size, encoded_type(type), payload, length) &&
-        nvs_open("identity", NVS_READWRITE, &handle) == ESP_OK) {
+        open_record(type, NVS_READWRITE, &handle) == ESP_OK) {
         esp_err_t error = nvs_set_blob(handle, record_name(type), blob, size);
         if (error == ESP_OK) {
             error = nvs_commit(handle);
@@ -190,7 +311,28 @@ int identity_store_erase(unsigned type)
         return IDENTITY_ERROR;
     }
     nvs_handle_t handle;
-    if (nvs_open("identity", NVS_READWRITE, &handle) != ESP_OK) {
+    if (type == IDENTITY_TRUST) {
+        int init = trust_init();
+        if (init == IDENTITY_ERROR) {
+            return IDENTITY_ERROR;
+        }
+        if (init == IDENTITY_OK) {
+            if (open_record(type, NVS_READWRITE, &handle) != ESP_OK) {
+                return IDENTITY_ERROR;
+            }
+            esp_err_t error = nvs_erase_key(handle, "trust");
+            if (error == ESP_OK) {
+                error = nvs_commit(handle);
+            }
+            nvs_close(handle);
+            if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+                return IDENTITY_ERROR;
+            }
+        }
+        if (nvs_open("identity", NVS_READWRITE, &handle) != ESP_OK) {
+            return IDENTITY_ERROR;
+        }
+    } else if (open_record(type, NVS_READWRITE, &handle) != ESP_OK) {
         return IDENTITY_ERROR;
     }
     esp_err_t error = nvs_erase_key(handle, record_name(type));
