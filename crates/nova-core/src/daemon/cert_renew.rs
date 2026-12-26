@@ -59,6 +59,7 @@ mod tests {
             store: Mutex::new(store), ca,
             config: crate::pairing::PairingConfig::new(Vec::new()),
             cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
+            slot: Mutex::new(None),
         });
         let guard = issuer.store.lock().unwrap();
         let (started, ready) = tokio::sync::oneshot::channel();

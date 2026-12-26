@@ -245,9 +245,27 @@ enum WebOperation {
     Activity,
     #[cfg(unix)]
     Revoke,
+    #[cfg(unix)]
+    PairStart,
+    #[cfg(unix)]
+    PairConfirm,
+    #[cfg(unix)]
+    PairCancel,
 }
 
 impl WebOperation {
+    #[cfg(unix)]
+    fn audit_action(self) -> Option<&'static str> {
+        match self {
+            Self::Revoke => Some("web.revoke"),
+            Self::PairStart => Some("web.pair.start"),
+            Self::PairConfirm => Some("web.pair.confirm"),
+            Self::PairCancel => Some("web.pair.cancel"),
+            Self::Login | Self::Logout | Self::Session | Self::Devices | Self::Home
+                | Self::Activity => None,
+        }
+    }
+
     #[cfg(test)]
     fn operator_operations(self) -> &'static [super::operator::Op] {
         use super::operator::Op;
@@ -256,6 +274,12 @@ impl WebOperation {
             Self::Devices => &[Op::NodeList],
             #[cfg(unix)]
             Self::Revoke => &[Op::NodeRevoke],
+            #[cfg(unix)]
+            Self::PairStart => &[Op::NodeAdd],
+            #[cfg(unix)]
+            Self::PairConfirm => &[Op::NodeApprove],
+            #[cfg(unix)]
+            Self::PairCancel => &[],
             Self::Login | Self::Logout | Self::Session | Self::Activity => &[],
         }
     }
@@ -281,6 +305,15 @@ const WEB_ROUTES: &[WebRoute] = &[
     #[cfg(unix)]
     WebRoute { method: "POST", path: "/api/devices/remove", operation: WebOperation::Revoke,
         writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pair", operation: WebOperation::PairStart,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pair/confirm",
+        operation: WebOperation::PairConfirm, writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pair/cancel",
+        operation: WebOperation::PairCancel, writes: true },
 ];
 
 struct WebState {
@@ -407,6 +440,51 @@ fn authority_matches(value: &str, expected: &str) -> bool {
     value == expected || expected.strip_suffix(":443").is_some_and(|host| value == host)
 }
 
+#[cfg(unix)]
+fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, outcome: &str) {
+    let pair = state.pairing.slot.lock().ok().and_then(|mut slot| {
+        if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
+            && request.is_none_or(|request| request == pair.request)) {
+            if let Some(pair) = slot.as_ref() {
+                *pair.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
+                pair.cancel.send_replace(true);
+                if pair.created {
+                    if let Some(pending) = &pair.pending {
+                        if let Ok(store) = state.pairing.store.lock() {
+                            let _ = store.delete_pending_if_fingerprint(
+                                &pending.id, &pending.fingerprint);
+                        }
+                    }
+                }
+            }
+            slot.take()
+        } else {
+            None
+        }
+    });
+    let Some(pair) = pair else { return };
+    audit_web(&state.shared, "web.pair.cancel", outcome, pair.peer, Some(&pair.user), false);
+}
+
+#[cfg(unix)]
+fn expire_pair(state: &WebState) {
+    let pair = state.pairing.slot.lock().ok().and_then(|slot| slot.as_ref().map(|pair| {
+        (pair.owner, pair.request.clone(), pair.pending.as_ref().map(|pending| pending.expires_at))
+    }));
+    let Some((owner, request, deadline)) = pair else { return };
+    let expired = deadline.is_some_and(|deadline| deadline <= (state.clock)() as i64);
+    if let Some(owner) = owner {
+        let generation = state.shared.lock().ok().and_then(|guard|
+            crate::services::web_auth::credentials(&guard.0).ok().flatten())
+            .map(|credentials| credentials.generation);
+        let live = generation.is_some_and(|generation| state.auth.lock().ok()
+            .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)));
+        if expired || !live { cancel_web_pair(state, owner, Some(&request), "expired"); }
+    } else if expired {
+        super::operator::expire_operator_pair(&state.pairing, (state.clock)() as i64);
+    }
+}
+
 async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     -> Response<Full<Bytes>> {
     use crate::services::web_auth::{self, LoginError};
@@ -429,6 +507,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
         |entry| entry.writes);
     let query = request.uri().query().map(str::to_owned);
     #[cfg(unix)]
+    let change_action = operation.and_then(|entry| entry.operation.audit_action());
+    #[cfg(unix)]
     let change_user = if operation.is_some_and(|entry| entry.writes
         && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
         state.shared.lock().ok().and_then(|guard| web_auth::credentials(&guard.0).ok().flatten())
@@ -445,8 +525,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
             .is_some_and(|value| authority_matches(value, &state.host))
             || origins.next().is_some() {
             #[cfg(unix)]
-            if let Some(user) = change_user.as_deref() {
-                audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+            if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
+                audit_web(&state.shared, action, "refused", peer, Some(user), false);
             }
             return error(StatusCode::FORBIDDEN, "forbidden");
         }
@@ -462,8 +542,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
             }) && types.next().is_none();
             if !valid {
                 #[cfg(unix)]
-                if let Some(user) = change_user.as_deref() {
-                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
+                    audit_web(&state.shared, action, "refused", peer, Some(user), false);
                 }
                 return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type");
             }
@@ -486,15 +566,15 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
             Ok(Ok(body)) => body.to_bytes(),
             Ok(Err(_)) => {
                 #[cfg(unix)]
-                if let Some(user) = change_user.as_deref() {
-                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
+                    audit_web(&state.shared, action, "refused", peer, Some(user), false);
                 }
                 return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
             }
             Err(_) => {
                 #[cfg(unix)]
-                if let Some(user) = change_user.as_deref() {
-                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
+                    audit_web(&state.shared, action, "refused", peer, Some(user), false);
                 }
                 let mut response = error(StatusCode::REQUEST_TIMEOUT, "timeout");
                 response.headers_mut().insert(hyper::header::CONNECTION,
@@ -511,17 +591,20 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
         let Some(user) = change_user.as_deref() else {
             return error(StatusCode::UNAUTHORIZED, "session");
         };
+        let Some(action) = change_action else {
+            return error(StatusCode::NOT_FOUND, "not_found");
+        };
         let allowed = credentials.as_ref().and_then(|credentials| token.as_deref()
             .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
                 .check_change(credentials.generation, token, csrf))).is_some();
         if !allowed {
-            audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+            audit_web(&state.shared, action, "refused", peer, Some(user), false);
             return error(StatusCode::FORBIDDEN, "forbidden");
         }
         match serde_json::from_slice::<serde_json::Value>(&body) {
             Ok(value) => Some(value),
             Err(_) => {
-                audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                audit_web(&state.shared, action, "refused", peer, Some(user), false);
                 return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
             }
         }
@@ -529,6 +612,156 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
         None
     };
     match operation.map(|entry| entry.operation) {
+        #[cfg(unix)]
+        Some(WebOperation::PairStart) => {
+            let user = change_user.expect("validated change session");
+            let address = change_input.as_ref().and_then(|input| input["address"].as_str())
+                .filter(|address| !address.is_empty());
+            let Some(address) = address else {
+                audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+            };
+            let mut random = [0u8; 16];
+            if getrandom::fill(&mut random).is_err() {
+                audit_web(&state.shared, "web.pair.start", "failed", peer, Some(&user), false);
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            }
+            let request_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let owner: [u8; 32] = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            let (cancel, mut cancelled) = watch::channel(false);
+            {
+                let Ok(mut slot) = state.pairing.slot.lock() else {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                if slot.is_some() {
+                    drop(slot);
+                    audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                    return error(StatusCode::CONFLICT, "busy");
+                }
+                *slot = Some(super::operator::PairSlot {
+                    owner: Some(owner), request: request_id.clone(), pending: None,
+                    created: false, busy: true, user: user.clone(), peer, cancel,
+                    active: Arc::new(Mutex::new(true)),
+                });
+            }
+            let pairing = state.pairing.pairing();
+            let probe = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                    return error(StatusCode::NOT_FOUND, "expired");
+                }
+                result = crate::pairing::Pairing::probe(address) => result,
+            };
+            let result = match probe {
+                Ok(hello) => {
+                    let Ok(mut slot) = state.pairing.slot.lock() else {
+                        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                    };
+                    let Some(slot) = slot.as_mut().filter(|slot|
+                        slot.request == request_id && slot.owner == Some(owner)) else {
+                        return error(StatusCode::NOT_FOUND, "expired");
+                    };
+                    let result = pairing.add_hello(address, &hello, (state.clock)() as i64);
+                    if let Ok((pending, created)) = &result {
+                        slot.pending = Some(pending.clone());
+                        slot.created = *created;
+                        slot.busy = false;
+                    }
+                    result
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok((pending, _)) => {
+                    let response = serde_json::json!({"request":request_id,
+                        "fingerprint":pending.fingerprint,"name":pending.name,
+                        "kind":if pending.app == crate::storage::App::Control {
+                            "control"
+                        } else { "node" }});
+                    audit_web(&state.shared, "web.pair.start", "ok", peer, Some(&user), false);
+                    json(StatusCode::ACCEPTED, response)
+                }
+                Err(error_value) => {
+                    if let Ok(mut slot) = state.pairing.slot.lock() {
+                        if slot.as_ref().is_some_and(|slot| slot.request == request_id) {
+                            *slot = None;
+                        }
+                    }
+                    audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                    let reason = match error_value {
+                        crate::pairing::PairingError::AddUnreachable { .. }
+                        | crate::pairing::PairingError::Unreachable { .. } => "unreachable",
+                        crate::pairing::PairingError::Pair(nova_pair::PairError::AlreadyBound) => {
+                            "already"
+                        }
+                        _ => "invalid",
+                    };
+                    error(StatusCode::UNPROCESSABLE_ENTITY, reason)
+                }
+            }
+        }
+        #[cfg(unix)]
+        Some(WebOperation::PairConfirm | WebOperation::PairCancel) => {
+            let user = change_user.expect("validated change session");
+            let action = change_action.expect("pair action");
+            let requested = change_input.as_ref().and_then(|input| input["request"].as_str());
+            let owner: [u8; 32] = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            if operation.is_some_and(|entry| entry.operation == WebOperation::PairCancel) {
+                let owns = state.pairing.slot.lock().ok().is_some_and(|slot|
+                    slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
+                        && Some(pair.request.as_str()) == requested));
+                if !owns {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::NOT_FOUND, "expired");
+                }
+                cancel_web_pair(state, owner, requested, "ok");
+                return respond(StatusCode::NO_CONTENT, "", "application/json");
+            }
+            let pending = {
+                let Ok(mut slot) = state.pairing.slot.lock() else {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                match slot.as_mut() {
+                    Some(pair) if pair.owner == Some(owner) && !pair.busy
+                        && Some(pair.request.as_str()) == requested => {
+                        let pending = pair.pending.clone();
+                        pair.busy = pending.is_some();
+                        pending.map(|pending| (pending, pair.cancel.subscribe(),
+                            pair.active.clone()))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((pending, mut cancelled, active)) = pending else {
+                audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                return error(StatusCode::NOT_FOUND, "expired");
+            };
+            let pairing = state.pairing.pairing();
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                    return error(StatusCode::NOT_FOUND, "expired");
+                }
+                result = pairing.approve_web(&pending.id, &pending.fingerprint,
+                    (state.clock)() as i64, &active) => result,
+            };
+            if let Ok(mut slot) = state.pairing.slot.lock() {
+                if slot.as_ref().is_some_and(|slot| slot.owner == Some(owner)
+                    && Some(slot.request.as_str()) == requested) {
+                    *slot = None;
+                }
+            }
+            match result {
+                Ok(node) => {
+                    audit_web(&state.shared, action, "ok", peer, Some(&user), false);
+                    json(StatusCode::OK, serde_json::json!({"id":node.id}))
+                }
+                Err(_) => {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    error(StatusCode::CONFLICT, "expired")
+                }
+            }
+        }
         #[cfg(unix)]
         Some(WebOperation::Revoke) => {
             let user = change_user.expect("validated change session");
@@ -770,7 +1003,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
                     .check_change(credentials.generation, token, csrf)));
             let Some(session) = session else { return error(StatusCode::FORBIDDEN, "forbidden") };
-            if let (Some(token), Ok(mut auth)) = (token, state.auth.lock()) { auth.logout(&token); }
+            if let Some(token) = token {
+                if let Ok(mut auth) = state.auth.lock() { auth.logout(&token); }
+                #[cfg(unix)]
+                cancel_web_pair(state, Sha256::digest(token.as_bytes()).into(), None, "logout");
+            }
             audit_web(&state.shared, "web.logout", "ok", peer, Some(&session.user), false);
             let mut response = respond(StatusCode::NO_CONTENT, "", "application/json");
             response.headers_mut().insert(hyper::header::SET_COOKIE,
@@ -1066,7 +1303,11 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = audit_tick.tick() => flush_wait_audits(&state, false),
+            _ = audit_tick.tick() => {
+                flush_wait_audits(&state, false);
+                #[cfg(unix)]
+                expire_pair(&state);
+            },
             _ = renew.tick() => match tls_config(&cfg) {
                 Ok((next, hash)) => {
                     tls = next;
@@ -1129,6 +1370,14 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
     }
     bound.send_replace(None);
     reason.send_replace("servicio detenido");
+    #[cfg(unix)]
+    {
+        let owner = state.pairing.slot.lock().ok().and_then(|slot|
+            slot.as_ref().and_then(|pair| pair.owner));
+        if let Some(owner) = owner {
+            cancel_web_pair(&state, owner, None, "shutdown");
+        }
+    }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     flush_wait_audits(&state, true);
@@ -1144,8 +1393,6 @@ mod tests {
     fn operator_operations_are_classified_against_the_routing_table() {
         use super::super::operator::Op;
         const FORBIDDEN: &[(Op, &str)] = &[
-            (Op::NodeAdd, "pairing is not exposed yet"),
-            (Op::NodeApprove, "pairing confirmation is not exposed yet"),
             (Op::Exec, "execution is not a web operation"),
             (Op::Fs, "filesystem access is not a web operation"),
             (Op::Desktop, "desktop control is not a web operation"),

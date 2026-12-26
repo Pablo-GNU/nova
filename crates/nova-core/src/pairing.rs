@@ -174,36 +174,37 @@ impl<'a> Pairing<'a> {
             &a.endpoint,
             source,
             now,
-        )
+        ).map(|(pending, _)| pending)
     }
 
     /// `nova node add <address>`: contacts the pairing listener without mDNS, learns its key and
     /// announcement and creates the same pending row (source `manual`). Binds nothing.
     pub async fn add(&self, address: &str, now: i64) -> Result<PendingNode> {
-        let result = async {
-            let hello = nova_pair::connect(address, None)
-                .await
-                .map_err(|e| match e {
-                    PairError::Unreachable { addr, cause } => {
-                        PairingError::AddUnreachable { addr, cause }
-                    }
-                    e => e.into(),
-                })?
-                .hello;
-            let host = address.rsplit_once(':').map_or(address, |h| h.0);
-            self.add_pending(
-                &hello.name,
-                &hello.os,
-                &hello.user,
-                app_of(hello.app),
-                &hello.fingerprint,
-                host,
-                address,
-                PendingSource::Manual,
-                now,
-            )
-        }
-        .await;
+        self.add_with_ownership(address, now).await.map(|(pending, _)| pending)
+    }
+
+    pub(crate) async fn probe(address: &str) -> Result<nova_pair::Hello> {
+        nova_pair::connect(address, None).await.map(|contact| contact.hello).map_err(|error| {
+            match error {
+                PairError::Unreachable { addr, cause } => PairingError::AddUnreachable { addr, cause },
+                error => error.into(),
+            }
+        })
+    }
+
+    pub(crate) fn add_hello(&self, address: &str, hello: &nova_pair::Hello, now: i64)
+        -> Result<(PendingNode, bool)> {
+        let host = address.rsplit_once(':').map_or(address, |part| part.0);
+        self.add_pending(&hello.name, &hello.os, &hello.user, app_of(hello.app),
+            &hello.fingerprint, host, address, PendingSource::Manual, now)
+    }
+
+    pub(crate) async fn add_with_ownership(&self, address: &str, now: i64)
+        -> Result<(PendingNode, bool)> {
+        let result = match Self::probe(address).await {
+            Ok(hello) => self.add_hello(address, &hello, now),
+            Err(error) => Err(error),
+        };
         if let Err(e) = &result {
             let _ = Self::audit(
                 &self.db(),
@@ -230,7 +231,7 @@ impl<'a> Pairing<'a> {
         endpoint: &str,
         source: PendingSource,
         now: i64,
-    ) -> Result<PendingNode> {
+    ) -> Result<(PendingNode, bool)> {
         let id = slug(name, app)
             .ok_or_else(|| PairingError::Conflict(format!("name {name:?} gives no usable id")))?;
         let result = self.db().transaction(|s| {
@@ -244,7 +245,7 @@ impl<'a> Pairing<'a> {
                         Self::audit(s, now, "core", "pairing.pending", &old.id, serde_json::json!({"fingerprint": fp, "endpoint": endpoint}), "updated: fallback")?;
                     }
                 }
-                return Ok(old.clone());
+                return Ok((old.clone(), false));
             }
             if s.get_node(&id).is_ok() {
                 return Err(storage::Error::Constraint(format!("a node with id {id} already exists")));
@@ -267,7 +268,7 @@ impl<'a> Pairing<'a> {
                 None => "ok".to_string(),
             };
             Self::audit(s, now, "core", "pairing.pending", &id, serde_json::json!({"app": app.as_str(), "fingerprint": fp, "source": source.as_str(), "replaced_fingerprint": replaced}), &outcome)?;
-            Ok(p)
+            Ok((p, true))
         })
         .map_err(|e| match e {
             storage::Error::Constraint(m) => PairingError::Conflict(m),
@@ -299,6 +300,39 @@ impl<'a> Pairing<'a> {
         expected_fingerprint: &str,
         role: Option<Role>,
         now: i64,
+    ) -> Result<Node> {
+        self.approve_inner(id, expected_fingerprint, role, now, false, None).await
+    }
+
+    pub(crate) async fn approve_web(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        now: i64,
+        active: &Mutex<bool>,
+    ) -> Result<Node> {
+        self.approve_inner(id, expected_fingerprint, None, now, true, Some(active)).await
+    }
+
+    pub(crate) async fn approve_operator_slot(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        role: Option<Role>,
+        now: i64,
+        active: &Mutex<bool>,
+    ) -> Result<Node> {
+        self.approve_inner(id, expected_fingerprint, role, now, false, Some(active)).await
+    }
+
+    async fn approve_inner(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        role: Option<Role>,
+        now: i64,
+        web: bool,
+        active: Option<&Mutex<bool>>,
     ) -> Result<Node> {
         let expected: String = expected_fingerprint
             .chars()
@@ -352,7 +386,12 @@ impl<'a> Pairing<'a> {
         }
         match self.exchange(&p, role, now).await {
             Ok((issued, recovered)) => {
-                self.record(&p, role, &issued, recovered, now)
+                let active_guard = active.map(|active| active.lock());
+                if active_guard.as_ref().is_some_and(|guard|
+                    guard.as_ref().map_or(true, |guard| !**guard)) {
+                    return Err(PairingError::Conflict("pairing cancelled".into()));
+                }
+                self.record(&p, role, &issued, recovered, now, web)
                     .inspect_err(|e| {
                         // The client is Bound but the store has no record: leave a trace with
                         // the issued serial (unknown to the store, so rejected) and fingerprint.
@@ -454,6 +493,7 @@ impl<'a> Pairing<'a> {
         c: &IssuedCert,
         recovered: bool,
         now: i64,
+        web: bool,
     ) -> Result<Node> {
         let node = Node {
             id: p.id.clone(),
@@ -479,6 +519,9 @@ impl<'a> Pairing<'a> {
                 return Err(storage::Error::Constraint("pending fingerprint changed".into()));
             }
             s.insert_node(&node)?;
+            if web {
+                s.set_setting(&format!("approvals.device.{}", p.id), "0")?;
+            }
             s.insert_certificate(&Certificate {
                 serial: c.serial.clone(), node_id: p.id.clone(), role, fingerprint: c.fingerprint.clone(),
                 bundle_sent_at: Some(now), not_before: c.not_before, not_after: c.not_after,

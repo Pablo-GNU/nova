@@ -814,6 +814,7 @@ async fn start_with_cert_options(
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
         config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
         cert_expiry_wake: cert_expiry_wake.clone(),
+        slot: Mutex::new(None),
     });
     #[cfg(unix)]
     let renewal_issuer = pairing.clone();
@@ -1248,6 +1249,7 @@ async fn start_with_cert_options(
         let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]
         {
+            tasks.spawn(super::operator::pairing_expiry_worker(pairing.clone(), shutdown.clone()));
             let operator_shared = shared.clone();
             let operator_desktop = desktop.clone();
             let schedule_wake = schedule_wake.clone();

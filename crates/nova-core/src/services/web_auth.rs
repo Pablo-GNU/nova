@@ -398,6 +398,14 @@ impl WebAuth {
         Some(Session { user: entry.user.clone(), csrf: entry.csrf_token.clone() })
     }
 
+    pub(crate) fn has_session_hash(&mut self, generation: u64, cookie: &[u8; 32]) -> bool {
+        self.set_generation(generation);
+        let now = (self.clock)();
+        self.sessions.retain(|entry| now.saturating_sub(entry.last_active) < 1800
+            && now.saturating_sub(entry.created) < 43_200);
+        self.sessions.iter().any(|entry| bool::from(entry.cookie.ct_eq(cookie)))
+    }
+
     pub fn check(&mut self, generation: u64, cookie: &str) -> Option<Session> {
         self.check_inner(generation, cookie, None)
     }
