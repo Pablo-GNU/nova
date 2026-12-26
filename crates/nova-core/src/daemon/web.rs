@@ -410,6 +410,37 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
         Bytes::new()
     };
     match (method, path.as_str()) {
+        (Method::GET, "/api/devices") => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let Ok(guard) = state.shared.lock() else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            let Ok(nodes) = guard.0.list_nodes() else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            let devices: Vec<_> = nodes.into_iter().map(|node| {
+                let kind = if node.os.eq_ignore_ascii_case("esp32") {
+                    "terminal"
+                } else {
+                    node.role.as_str()
+                };
+                serde_json::json!({
+                    "id": node.id,
+                    "name": node.display_name,
+                    "kind": kind,
+                    "parent": node.parent_id,
+                    "online": node.status == crate::storage::NodeStatus::Online,
+                    "last_seen": node.last_seen,
+                    "approver": crate::services::approvals::may_approve(&guard.0, &node.id),
+                    "revoked": node.status == crate::storage::NodeStatus::Revoked,
+                })
+            }).collect();
+            json(StatusCode::OK, serde_json::json!({"devices": devices}))
+        }
         (Method::GET, "/api/session") => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));

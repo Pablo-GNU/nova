@@ -185,6 +185,46 @@ async fn recursively_reachable_product_assets_are_served() {
 }
 
 #[tokio::test]
+async fn devices_are_authenticated_and_do_not_expose_private_fields() {
+    use nova_core::storage::{Node, NodeStatus, Role};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    store.insert_node(&Node {
+        id: "maple".into(),
+        display_name: "Maple".into(),
+        parent_id: None,
+        os: "linux".into(),
+        user: "private-user".into(),
+        host: "10.20.30.40".into(),
+        fingerprint: "private-fingerprint".into(),
+        role: Role::Node,
+        status: NodeStatus::Offline,
+        bound_at: 1,
+        last_seen: Some(2),
+        client_version: None,
+        inventory_json: None,
+    }).unwrap();
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (head, body) = request(address, "GET", "/api/devices", "", "").await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head} {body}");
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    let (head, body) = request(address, "GET", "/api/devices",
+        &format!("Cookie: {cookie}\r\n"), "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {body}");
+    assert_eq!(body, serde_json::json!({"devices":[{
+        "id":"maple", "name":"Maple", "kind":"node", "parent":null,
+        "online":false, "last_seen":2, "approver":false, "revoked":false
+    }]}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn login_session_logout_flow() {
     let address = "127.0.0.1:0".parse().unwrap();
     let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
