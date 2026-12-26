@@ -573,6 +573,7 @@ mod tests {
         for body_stalls in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
             let task = tokio::spawn(async move {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let mut b = [0; 4096];
@@ -582,14 +583,15 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = wait.await;
             });
             let (mut r, s) = request_for(format!("http://{address}/"), "GET");
-            r.timeout = Duration::from_millis(50);
+            r.timeout = Duration::from_secs(1);
             assert!(matches!(
                 execute(&r, s, &std::sync::atomic::AtomicBool::new(false)).await,
                 Err(Failure::Timeout { sent: true })
             ));
+            let _ = release.send(());
             task.await.unwrap();
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
