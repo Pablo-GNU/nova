@@ -266,6 +266,26 @@ impl Ca {
         server_key: &PkiKey,
         now: i64,
     ) -> Result<(IssuedCert, Vec<String>), Error> {
+        let mut all = self.server_names_verified(old_der, server_key, now, false)?;
+        let invalid = |message: &str| Error::InvalidMaterial(message.into());
+        for name in names {
+            rustls_pki_types::ServerName::try_from(name.clone())
+                .map_err(|_| invalid("invalid server DNS name or IP address"))?;
+            if !all.contains(name) { all.push(name.clone()); }
+        }
+        let issued = self.issue_server(&all, server_key, now)?;
+        Ok((issued, all))
+    }
+
+    /// Verify a server leaf and extract its DNS/IP names. When `allow_expired` is true,
+    /// the chain is checked at the last valid second for an expired leaf only.
+    pub fn server_names_verified(
+        &self,
+        old_der: &[u8],
+        server_key: &PkiKey,
+        now: i64,
+        allow_expired: bool,
+    ) -> Result<Vec<String>, Error> {
         use x509_parser::extensions::GeneralName;
         let invalid = |message: &str| Error::InvalidMaterial(message.into());
         let (_, old) = x509_parser::parse_x509_certificate(old_der)
@@ -279,7 +299,17 @@ impl Ca {
             .map_err(|_| invalid("invalid CA certificate"))?;
         let leaf = webpki::EndEntityCert::try_from(&cert)
             .map_err(|_| invalid("server certificate unreadable"))?;
-        let secs = u64::try_from(now).map_err(|_| Error::Time)?;
+        let not_before = old.validity().not_before.timestamp();
+        let not_after = old.validity().not_after.timestamp();
+        if now < not_before || not_after <= not_before {
+            return Err(invalid("server certificate is not yet valid or has an invalid validity window"));
+        }
+        let verify_at = if allow_expired && now >= not_after {
+            not_after - 1
+        } else {
+            now
+        };
+        let secs = u64::try_from(verify_at).map_err(|_| Error::Time)?;
         leaf.verify_for_usage(
             &[webpki::aws_lc_rs::ML_DSA_87], &[anchor], &[],
             rustls_pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(secs)),
@@ -304,13 +334,7 @@ impl Ca {
             };
             if !all.contains(&name) { all.push(name); }
         }
-        for name in names {
-            rustls_pki_types::ServerName::try_from(name.clone())
-                .map_err(|_| invalid("invalid server DNS name or IP address"))?;
-            if !all.contains(name) { all.push(name.clone()); }
-        }
-        let issued = self.issue_server(&all, server_key, now)?;
-        Ok((issued, all))
+        Ok(all)
     }
 
     fn sign(

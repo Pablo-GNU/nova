@@ -8,12 +8,25 @@ pub enum Error {
     AlreadyExists(String),
     #[error("state directory must be private (mode 0700): {0}")]
     InsecureDirectory(String),
+    #[error("server certificate renewal is busy; retry later")]
+    RenewalBusy,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Pki(#[from] nova_pki::Error),
     #[error(transparent)]
     Store(#[from] crate::storage::Error),
+}
+
+/// Return whether the server certificate has at most 30 days remaining.
+/// Invalid certificates and clocks earlier than not-before are not eligible for renewal.
+pub fn server_cert_due(der: &[u8], now: i64) -> bool {
+    match nova_pki::cert_validity(der) {
+        Ok((not_before, not_after)) => {
+            now >= not_before && not_after.saturating_sub(now) <= 30 * 86_400
+        }
+        Err(_) => false,
+    }
 }
 
 pub struct InitReport {
@@ -38,6 +51,7 @@ pub fn reissue_server(state_dir: &Path, names: &[String], now: i64) -> Result<In
     {
         return Err(nova_pki::Error::InvalidMaterial("server directory and certificate must not be symlinks".into()).into());
     }
+    let _lock = super::server_cert::lock(state_dir, true)?;
     let old_pem = fs::read(&leaf)?;
     let old_der = pem::parse(&old_pem).map_err(|e| nova_pki::Error::InvalidMaterial(format!("server certificate PEM: {e}")))?.into_contents();
     let ca = Ca::load(&state_dir.join("ca"))?;

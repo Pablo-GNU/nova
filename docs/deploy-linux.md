@@ -25,6 +25,14 @@ The core unit has no systemd filesystem sandbox: user-unit mount sandboxing uses
 
    Alternatively, rerun the installer with `--enable` **after** editing the env file. Without `--enable` the installer never enables or starts a service. Linger starts the user manager at boot without login; arrange it separately with an administrator.
 
+## Server certificate renewal
+
+Core automatically renews its server certificate 30 days before expiry without interrupting
+existing connections. The previous leaf is kept in `server/server.crt.bak`, rotating the prior
+backup. The manual `nova-core cert reissue` command remains useful for adding names or recovery;
+stop the daemon first and archive any existing backup before using it.
+The CA rotation is described in odd/tasks/ca-rotation.md.
+
 ## Speech services (voice)
 
 On the homelab, the optional user services run resident CPU-based faster-whisper speech-to-text and Piper text-to-speech. They listen only on localhost, at TCP ports 10300 and 10200 respectively. Core works without them; voice is unavailable when they are stopped.

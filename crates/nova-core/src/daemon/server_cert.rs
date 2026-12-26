@@ -1,0 +1,175 @@
+//! Server certificate renewal primitives. The caller decides when to reload TLS.
+use std::{fs, io::Read, path::Path, sync::Arc};
+
+use nova_pki::{Ca, PkiKey};
+use tokio_rustls::rustls::ServerConfig;
+
+use super::init::{server_cert_due, Error};
+
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub der: Vec<u8>,
+    pub not_after: i64,
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    NotDue,
+    ClockNotCredible,
+    Renewed(Loaded),
+    ChangedOnDisk(Loaded),
+}
+
+pub(crate) fn lock(state_dir: &Path, wait: bool) -> Result<fs::File, Error> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = options.open(state_dir.join("server/renew.lock"))?;
+    if wait { file.lock()?; } else {
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => Error::RenewalBusy,
+            std::fs::TryLockError::Error(error) => Error::Io(error),
+        })?;
+    }
+    Ok(file)
+}
+
+pub fn load(state_dir: &Path) -> Result<Loaded, Error> {
+    let path = state_dir.join("server/server.crt");
+    let invalid = || {
+        nova_pki::Error::InvalidMaterial("server certificate is not a regular file".into())
+    };
+    if !fs::metadata(&path)?.is_file() {
+        return Err(invalid().into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(&path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid().into());
+    }
+    let mut pem = Vec::new();
+    file.take(65_537).read_to_end(&mut pem)?;
+    if pem.len() > 65_536 {
+        return Err(nova_pki::Error::InvalidMaterial(
+            "server certificate exceeds 64 KiB".into(),
+        ).into());
+    }
+    let der = pem::parse(pem)
+        .map_err(|e| nova_pki::Error::InvalidMaterial(format!("server certificate PEM: {e}")))?
+        .into_contents();
+    let (_, not_after) = nova_pki::cert_validity(&der)?;
+    Ok(Loaded { der, not_after })
+}
+
+pub fn tls_config(state_dir: &Path, loaded: &Loaded) -> Result<Arc<ServerConfig>, Error> {
+    let ca = pem::parse(fs::read(state_dir.join("ca/ca.crt"))?)
+        .map_err(|e| nova_pki::Error::InvalidMaterial(format!("CA certificate PEM: {e}")))?
+        .into_contents();
+    let key = PkiKey::load(&state_dir.join("server/server.key"))?;
+    Ok(Arc::new(nova_pki::server_config(
+        &ca,
+        vec![loaded.der.clone().into()],
+        &key,
+    )?))
+}
+
+pub fn renew_if_due(state_dir: &Path, loaded: &Loaded, now: i64) -> Result<Outcome, Error> {
+    renew_if_due_with(state_dir, loaded, now, |_| Ok(()))
+}
+
+/// Reissue under the lock and restore the old leaf if post-write validation fails.
+#[doc(hidden)]
+pub fn renew_if_due_with<F>(
+    state_dir: &Path,
+    loaded: &Loaded,
+    now: i64,
+    build: F,
+) -> Result<Outcome, Error>
+where
+    F: FnOnce(&Loaded) -> Result<(), Error>,
+{
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(state_dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(Error::InsecureDirectory(state_dir.display().to_string()));
+        }
+    }
+    let server = state_dir.join("server");
+    if !fs::symlink_metadata(&server)?.file_type().is_dir() {
+        return Err(nova_pki::Error::InvalidMaterial(
+            "server directory must not be a symlink".into(),
+        ).into());
+    }
+    let mut held = None;
+    loop {
+        let current = load(state_dir)?;
+        if current.der != loaded.der {
+            let ca = Ca::load(&state_dir.join("ca"))?;
+            let key = PkiKey::load(&server.join("server.key"))?;
+            ca.server_names_verified(&current.der, &key, now, false)?;
+            tls_config(state_dir, &current)?;
+            return Ok(Outcome::ChangedOnDisk(current));
+        }
+        let (not_before, _) = nova_pki::cert_validity(&current.der)?;
+        if now < not_before {
+            return Ok(Outcome::ClockNotCredible);
+        }
+        if !server_cert_due(&current.der, now) {
+            return Ok(Outcome::NotDue);
+        }
+        if !fs::symlink_metadata(server.join("server.crt"))?.file_type().is_file() {
+            return Err(nova_pki::Error::InvalidMaterial(
+                "server certificate must not be a symlink".into(),
+            ).into());
+        }
+        if held.is_none() {
+            held = Some(lock(state_dir, false)?);
+            continue;
+        }
+        let ca = Ca::load(&state_dir.join("ca"))?;
+        let key = PkiKey::load(&server.join("server.key"))?;
+        let names = ca.server_names_verified(&current.der, &key, now, true)?;
+        let issued = ca.issue_server(&names, &key, now)?;
+        let new_names = ca.server_names_verified(&issued.der, &key, now, false)?;
+        if names != new_names || issued.not_after <= current.not_after {
+            return Err(nova_pki::Error::InvalidMaterial(
+                "renewed certificate names or expiry invalid".into(),
+            ).into());
+        }
+        let renewed = Loaded {
+            der: issued.der,
+            not_after: issued.not_after,
+        };
+        tls_config(state_dir, &renewed)?;
+        let path = server.join("server.crt");
+        let old = fs::read(&path)?;
+        let new = pem::encode(&pem::Pem::new("CERTIFICATE", renewed.der.clone()));
+        nova_pki::rotate_certificate_with_backup(
+            &path,
+            &server.join("server.crt.bak"),
+            &old,
+            new.as_bytes(),
+        )?;
+        if let Err(error) = build(&renewed) {
+            if let Err(restore) = nova_pki::write_certificate(&path, &old) {
+                return Err(nova_pki::Error::InvalidMaterial(format!(
+                    "TLS build failed: {error}; certificate restoration failed: {restore}"
+                )).into());
+            }
+            return Err(error);
+        }
+        return Ok(Outcome::Renewed(renewed));
+    }
+}

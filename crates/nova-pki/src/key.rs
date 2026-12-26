@@ -92,6 +92,7 @@ thread_local! {
     pub(crate) static FORCE_NO_HARD_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test switch: `hard_link` fails with this error kind.
     pub(crate) static FORCE_LINK_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+    static FAIL_AFTER_BACKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Errors that mean "this filesystem or user cannot make hard links" (no support, `EPERM` on
@@ -205,6 +206,13 @@ pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Atomically replace certificate contents with a synced, mode 0644 file.
+pub fn write_certificate(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    stage(path, bytes, 0o644)?.rename_over(path)?;
+    sync_dir(path);
+    Ok(())
+}
+
 /// Atomically replace a certificate after publishing a non-overwriting, fsynced backup.
 /// The caller must serialize writers and ensure the original is a regular file in a private directory.
 pub fn replace_certificate_with_backup(path: &Path, backup: &Path, old: &[u8], new: &[u8]) -> Result<(), Error> {
@@ -214,6 +222,30 @@ pub fn replace_certificate_with_backup(path: &Path, backup: &Path, old: &[u8], n
     let staged_new = stage(path, new, 0o644)?;
     stage(backup, old, 0o644)?.link_new(backup)?;
     sync_dir(backup);
+    staged_new.rename_over(path)?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Replace a certificate after atomically rotating its previous contents into the backup.
+/// The caller must serialize writers and validate the original file and directory.
+pub fn rotate_certificate_with_backup(
+    path: &Path,
+    backup: &Path,
+    old: &[u8],
+    new: &[u8],
+) -> Result<(), Error> {
+    if path.parent() != backup.parent() || path == backup {
+        return Err(Error::InvalidMaterial("certificate and backup must be distinct files in one directory".into()));
+    }
+    let staged_new = stage(path, new, 0o644)?;
+    let staged_backup = stage(backup, old, 0o644)?;
+    staged_backup.rename_over(backup)?;
+    sync_dir(backup);
+    #[cfg(test)]
+    if FAIL_AFTER_BACKUP.with(|flag| flag.get()) {
+        return Err(std::io::Error::other("injected failure after backup rotation").into());
+    }
     staged_new.rename_over(path)?;
     sync_dir(path);
     Ok(())
@@ -237,6 +269,22 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.ends_with(".tmp"))
             .collect()
+    }
+
+    #[test]
+    fn rotation_failure_after_backup_keeps_old_certificate() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("server.crt");
+        let backup = d.path().join("server.crt.bak");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&backup, b"older").unwrap();
+        FAIL_AFTER_BACKUP.with(|flag| flag.set(true));
+        let result = rotate_certificate_with_backup(&path, &backup, b"old", b"new");
+        FAIL_AFTER_BACKUP.with(|flag| flag.set(false));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
+        assert_eq!(std::fs::read(backup).unwrap(), b"old");
+        assert!(temps(d.path()).is_empty());
     }
 
     #[test]

@@ -576,6 +576,39 @@ async fn start_with_hello_policy_and_announcements(
     policy: HelloPolicy,
     announcements: AnnouncementConfig,
 ) -> Result<ServeHandle, Error> {
+    start_with_cert_options(
+        config, listens, gate, handoff, cleanup_interval, send_timeout, policy,
+        announcements, Arc::new(now), Duration::from_secs(12 * 3600),
+    ).await
+}
+
+/// Start with an injected server certificate clock and check period for tests.
+#[doc(hidden)]
+pub async fn start_with_server_cert_clock(
+    config: Config,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    period: Duration,
+) -> Result<ServeHandle, Error> {
+    let listens = vec![config.listen];
+    start_with_cert_options(
+        config, listens, None, None, SUBSCRIBER_CLEANUP_INTERVAL,
+        DISPATCH_SEND_TIMEOUT, HelloPolicy::default(), AnnouncementConfig::default(),
+        clock, period,
+    ).await
+}
+
+async fn start_with_cert_options(
+    config: Config,
+    listens: Vec<SocketAddr>,
+    gate: Option<watch::Receiver<bool>>,
+    handoff: Option<Arc<tokio::sync::Notify>>,
+    cleanup_interval: Duration,
+    send_timeout: Duration,
+    policy: HelloPolicy,
+    announcements: AnnouncementConfig,
+    cert_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    cert_period: Duration,
+) -> Result<ServeHandle, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -588,11 +621,59 @@ async fn start_with_hello_policy_and_announcements(
         }
     }
     let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
-    let cert =
-        pem::parse(std::fs::read(config.state_dir.join("server/server.crt"))?)?.into_contents();
-    let key = nova_pki::PkiKey::load(&config.state_dir.join("server/server.key"))?;
-    let tls = nova_pki::server_config_with(&[&ca], vec![cert.into()], &key, None)?;
+    let mut loaded = super::server_cert::load(&config.state_dir)?;
+    let previous = loaded.clone();
+    let cert_now = cert_clock();
+    let mut renewed_at_start = None;
+    let mut startup_renewal_failed = false;
+    let mut startup_clock_logged = false;
+    let mut renewed_tls = None;
+    let renewal = super::server_cert::renew_if_due_with(
+        &config.state_dir, &loaded, cert_now, |next| {
+            renewed_tls = Some(super::server_cert::tls_config(&config.state_dir, next)?);
+            Ok(())
+        },
+    );
+    match renewal {
+        Ok(super::server_cert::Outcome::Renewed(next)) => {
+            renewed_at_start = Some(next.not_after);
+            loaded = next;
+        }
+        Ok(super::server_cert::Outcome::ChangedOnDisk(next)) => loaded = next,
+        Ok(super::server_cert::Outcome::ClockNotCredible) => {
+            startup_clock_logged = true;
+            eprintln!("server certificate renewal: clock is earlier than certificate validity");
+        }
+        Ok(super::server_cert::Outcome::NotDue) => (),
+        Err(error) => {
+            startup_renewal_failed = !matches!(error, super::init::Error::RenewalBusy);
+            eprintln!("server certificate renewal failed: {error}");
+        }
+    }
+    let (selected, tls) = match renewed_tls {
+        Some(tls) => (loaded.clone(), tls),
+        None => select_startup_server_tls(&previous, &loaded, |candidate| {
+            super::server_cert::tls_config(&config.state_dir, candidate)
+        })?,
+    };
+    loaded = selected;
     let store = Store::open(config.state_dir.join("core.db"))?;
+    if let Some(not_after) = renewed_at_start {
+        let date = chrono::DateTime::from_timestamp(not_after, 0)
+            .map(|date| date.to_rfc3339()).unwrap_or_else(|| not_after.to_string());
+        eprintln!("server certificate renewed, valid until {date}");
+        let audit = storage::NewAuditEntry {
+            ts: cert_now,
+            actor: "core".into(),
+            action: "cert.server.reissue".into(),
+            target_node: None,
+            params_json: serde_json::json!({"not_after": not_after}).to_string(),
+            outcome: "ok".into(),
+        };
+        if let Err(error) = store.append_audit(&audit) {
+            eprintln!("server certificate renewal audit failed: {error}");
+        }
+    }
     crate::services::approvals::initialize(&store)?;
     super::pending_actions::recover(&store, now())?;
     for warning in store.warnings() {
@@ -661,6 +742,13 @@ async fn start_with_hello_policy_and_announcements(
         tokio::sync::broadcast::channel(64).0,
         conv_tx,
     )));
+    let credible = !startup_clock_logged && nova_pki::cert_validity(&loaded.der)
+        .is_ok_and(|(not_before, _)| cert_now >= not_before);
+    if let Some(failed) = notice_state(
+        loaded.not_after, credible, cert_now, startup_renewal_failed,
+    ) {
+        server_cert_notice(&shared, loaded.not_after, cert_now, failed);
+    }
     let handle_shared = shared.clone();
     let check = shared.clone();
     let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
@@ -698,7 +786,13 @@ async fn start_with_hello_policy_and_announcements(
     });
     let link_config = nova_link::Config::new("core");
     let heartbeat_send_timeout = link_config.timeouts.write;
-    let acceptor = Arc::new(Acceptor::new(tls, ca, link_config, revocation));
+    if cert_period.is_zero() {
+        return Err("server certificate check period must be positive".into());
+    }
+    let acceptor = Arc::new(Acceptor::new(
+        (*tls).clone(), ca.clone(), link_config.clone(), revocation.clone(),
+    ));
+    let (acceptor_tx, acceptor_rx) = watch::channel(acceptor);
     let (stop, mut shutdown) = watch::channel(false);
     let state_dir = config.state_dir.clone();
     let reconciliation = tokio::task::spawn_blocking(move || {
@@ -767,6 +861,10 @@ async fn start_with_hello_policy_and_announcements(
     } else { eprintln!("file recovery: storage unavailable"); }
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        tasks.spawn(server_cert_worker(
+            config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
+            shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
+        ));
         #[cfg(unix)]
         {
             let turns = turns.clone();
@@ -1147,7 +1245,7 @@ async fn start_with_hello_policy_and_announcements(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor.clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor_rx.borrow().clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -1196,6 +1294,186 @@ async fn start_with_hello_policy_and_announcements(
         #[cfg(unix)]
         desktop_tick,
     })
+}
+
+/// Select the renewed startup TLS config, falling back to the previously loaded leaf.
+#[doc(hidden)]
+pub fn select_startup_server_tls<F>(
+    previous: &super::server_cert::Loaded,
+    candidate: &super::server_cert::Loaded,
+    build: F,
+) -> Result<(super::server_cert::Loaded, Arc<tokio_rustls::rustls::ServerConfig>), super::init::Error>
+where
+    F: Fn(&super::server_cert::Loaded) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, super::init::Error>,
+{
+    match build(candidate) {
+        Ok(tls) => Ok((candidate.clone(), tls)),
+        Err(error) if previous.der != candidate.der => {
+            eprintln!("server certificate TLS reload failed; using previous certificate: {error}");
+            Ok((previous.clone(), build(previous)?))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn server_cert_worker(
+    state_dir: PathBuf,
+    mut loaded: super::server_cert::Loaded,
+    period: Duration,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    sender: watch::Sender<Arc<Acceptor>>,
+    shared: Shared,
+    mut shutdown: watch::Receiver<bool>,
+    ca: Vec<u8>,
+    link_config: nova_link::Config,
+    revocation: nova_link::Revocation,
+    mut clock_logged: bool,
+) {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tick.tick() => (),
+        }
+        let dir = state_dir.clone();
+        let previous = loaded.clone();
+        let at = clock();
+        let result = tokio::task::spawn_blocking(move || -> Result<_, super::init::Error> {
+            let mut renewed_tls = None;
+            let outcome = super::server_cert::renew_if_due_with(&dir, &previous, at, |next| {
+                renewed_tls = Some(super::server_cert::tls_config(&dir, next)?);
+                Ok(())
+            })?;
+            match outcome {
+                super::server_cert::Outcome::Renewed(next) => {
+                    let tls = renewed_tls.expect("renewed TLS was built under the lock");
+                    Ok((Some((next, tls, false)), false))
+                }
+                super::server_cert::Outcome::ChangedOnDisk(next) => {
+                    let tls = super::server_cert::tls_config(&dir, &next)?;
+                    Ok((Some((next, tls, true)), false))
+                }
+                super::server_cert::Outcome::ClockNotCredible => Ok((None, true)),
+                super::server_cert::Outcome::NotDue => Ok((None, false)),
+            }
+        }).await;
+        let mut failed = false;
+        let mut clock_invalid = false;
+        match result {
+            Ok(Ok((Some((next, tls, changed)), _))) => {
+                let acceptor = Acceptor::new(
+                    (*tls).clone(), ca.clone(), link_config.clone(), revocation.clone(),
+                );
+                sender.send_replace(Arc::new(acceptor));
+                loaded = next;
+                clock_logged = false;
+                if changed {
+                    eprintln!("server certificate changed on disk, now in use");
+                } else {
+                let date = chrono::DateTime::from_timestamp(loaded.not_after, 0)
+                    .map(|date| date.to_rfc3339()).unwrap_or_else(|| loaded.not_after.to_string());
+                eprintln!("server certificate renewed, valid until {date}");
+                if let Ok(guard) = shared.lock() {
+                    let entry = storage::NewAuditEntry {
+                        ts: at, actor: "core".into(), action: "cert.server.reissue".into(),
+                        target_node: None,
+                        params_json: serde_json::json!({"not_after": loaded.not_after}).to_string(),
+                        outcome: "ok".into(),
+                    };
+                    if let Err(error) = guard.0.append_audit(&entry) {
+                        eprintln!("server certificate renewal audit failed: {error}");
+                    }
+                }
+                }
+            }
+            Ok(Ok((None, true))) => {
+                clock_invalid = true;
+                if !clock_logged {
+                    eprintln!("server certificate renewal: clock is earlier than certificate validity");
+                    clock_logged = true;
+                }
+            }
+            Ok(Ok((None, false))) => clock_logged = false,
+            Ok(Err(error)) => {
+                eprintln!("server certificate renewal failed: {error}");
+                failed = !matches!(error, super::init::Error::RenewalBusy);
+            }
+            Err(error) => {
+                eprintln!("server certificate renewal task failed: {error}");
+                failed = true;
+            }
+        }
+        let credible = !clock_invalid && nova_pki::cert_validity(&loaded.der)
+            .is_ok_and(|(not_before, _)| at >= not_before);
+        if let Some(failed) = notice_state(loaded.not_after, credible, at, failed) {
+            server_cert_notice(&shared, loaded.not_after, at, failed);
+        }
+    }
+}
+
+/// Decide whether a failed renewal notice should be raised or resolved.
+fn notice_state(not_after: i64, not_before_ok: bool, now: i64, failed: bool) -> Option<bool> {
+    if !not_before_ok {
+        None
+    } else if not_after.saturating_sub(now) > 7 * 86_400 {
+        Some(false)
+    } else if failed {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn server_cert_notice(shared: &Shared, expiry: i64, at: i64, failed: bool) {
+    const NODE: &str = "core";
+    const SESSION: &str = "nova.server.cert";
+    const KIND: &str = "failed";
+    let guard = match shared.lock() {
+        Ok(guard) => guard,
+        Err(error) => { eprintln!("server certificate notice lock: {error}"); return; }
+    };
+    let result = guard.0.transaction(|store| {
+        let open = store.open_attention(NODE, SESSION, KIND)?;
+        if !failed {
+            return match open {
+                Some(item) => {
+                    let item = store.resolve_attention(item.id, "cleared", at)?;
+                    audit_attention(store, &item, "core", "attention.resolve", None, at)?;
+                    Ok((None, Some(item.id)))
+                }
+                None => Ok((None, None)),
+            };
+        }
+        if expiry.saturating_sub(at) > 7 * 86_400 || open.is_some() {
+            return Ok((None, None));
+        }
+        let since = expiry.saturating_sub(7 * 86_400);
+        if store.resolved_attention_since(NODE, SESSION, KIND, since)? {
+            return Ok((None, None));
+        }
+        let date = chrono::DateTime::from_timestamp(expiry, 0)
+            .ok_or_else(|| storage::Error::InvalidState("invalid certificate expiry timestamp".into()))?
+            .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y");
+        let item = storage::Attention {
+            id: 0, node: NODE.into(), session: SESSION.into(), kind: KIND.into(),
+            title: format!("El certificado del servidor caduca el {date}"), cwd: String::new(),
+            detail: None, question_id: None, options: None, since, created_at: at,
+            updated_at: at, resolved_at: None, resolution: None,
+        };
+        let (item, _) = store.upsert_attention(&item)?;
+        audit_attention(store, &item, "core", "attention.create", None, at)?;
+        Ok((Some(item), None))
+    });
+    match result {
+        Ok((Some(item), _)) => {
+            crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
+        }
+        Ok((_, Some(id))) => {
+            crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![id]);
+        }
+        Ok(_) => (),
+        Err(error) => eprintln!("server certificate notice: {error}"),
+    }
 }
 
 fn next_worker_restart_delay(delay: Duration) -> Duration { (delay * 2).min(Duration::from_secs(5)) }
@@ -4804,6 +5082,15 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notice_state_respects_clock_and_expiry() {
+        let now = 1_800_000_000;
+        assert_eq!(super::notice_state(now + 7 * 86_400 + 1, true, now, false), Some(false));
+        assert_eq!(super::notice_state(now + 7 * 86_400, true, now, true), Some(true));
+        assert_eq!(super::notice_state(now + 7 * 86_400, true, now, false), None);
+        assert_eq!(super::notice_state(now + 365 * 86_400, false, now, true), None);
+    }
+
     #[tokio::test]
     async fn proxy_remains_available_during_brain_drain_and_stops_with_open_stream() {
         use super::*;

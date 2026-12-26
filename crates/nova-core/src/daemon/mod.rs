@@ -1,4 +1,5 @@
 pub mod init;
+pub mod server_cert;
 mod cert_renew;
 mod file_ops;
 mod file_targets;

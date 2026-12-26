@@ -22,6 +22,11 @@ existing state before manually recovering it.
 
 ### Reissue the server leaf
 
+Core automatically renews the server leaf 30 days before expiry without interrupting existing
+connections. The previous leaf is kept in `server/server.crt.bak`, rotating the prior backup.
+The manual command remains useful for adding names or recovery. The CA rotation is described in
+odd/tasks/ca-rotation.md.
+
 To add a DNS name or IP without changing the CA, first stop the daemon and ensure no other
 reissue command is running. For the Linux user service, for example:
 
@@ -37,8 +42,8 @@ and refuses unknown SAN types rather than discarding them. It writes the previou
 `server/server.crt.bak` without overwriting an existing backup, then atomically replaces
 `server/server.crt`; the CA certificate, CA key and server key are unchanged. Archive the backup
 safely before a later reissue; do not overwrite it. If reissue fails, inspect the error and the
-leaf and backup before restarting. The running daemon does not reload certificates: a restart
-is required. Configure additional listeners only after the leaf covers their addresses.
+leaf and backup before restarting. Configure additional listeners only after the leaf covers
+their addresses.
 
 ## Brain
 
