@@ -20,6 +20,7 @@ pub mod mail;
 pub mod mail_net;
 pub mod mcp_probe;
 pub mod quiet;
+pub mod restart;
 pub mod schedule;
 pub mod schedule_store;
 pub mod secrets;
