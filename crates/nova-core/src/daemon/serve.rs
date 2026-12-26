@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicI64, Ordering}, Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -576,9 +576,11 @@ async fn start_with_hello_policy_and_announcements(
     policy: HelloPolicy,
     announcements: AnnouncementConfig,
 ) -> Result<ServeHandle, Error> {
+    let started = std::time::Instant::now();
     start_with_cert_options(
         config, listens, gate, handoff, cleanup_interval, send_timeout, policy,
-        announcements, Arc::new(now), Duration::from_secs(12 * 3600),
+        announcements, Arc::new(move || (now(), started.elapsed())),
+        Duration::from_secs(12 * 3600),
     ).await
 }
 
@@ -587,6 +589,18 @@ async fn start_with_hello_policy_and_announcements(
 pub async fn start_with_server_cert_clock(
     config: Config,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    period: Duration,
+) -> Result<ServeHandle, Error> {
+    let started = std::time::Instant::now();
+    start_with_server_cert_clocks(config, Arc::new(move || (clock(), started.elapsed())), period)
+        .await
+}
+
+/// Start with injected wall and monotonic clocks for certificate checks.
+#[doc(hidden)]
+pub async fn start_with_server_cert_clocks(
+    config: Config,
+    clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     period: Duration,
 ) -> Result<ServeHandle, Error> {
     let listens = vec![config.listen];
@@ -606,7 +620,7 @@ async fn start_with_cert_options(
     send_timeout: Duration,
     policy: HelloPolicy,
     announcements: AnnouncementConfig,
-    cert_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    cert_clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     cert_period: Duration,
 ) -> Result<ServeHandle, Error> {
     #[cfg(unix)]
@@ -623,7 +637,7 @@ async fn start_with_cert_options(
     let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
     let mut loaded = super::server_cert::load(&config.state_dir)?;
     let previous = loaded.clone();
-    let cert_now = cert_clock();
+    let (cert_now, cert_monotonic) = cert_clock();
     let mut renewed_at_start = None;
     let mut startup_renewal_failed = false;
     let mut startup_clock_logged = false;
@@ -722,6 +736,15 @@ async fn start_with_cert_options(
     let trust = Arc::new(Mutex::new(super::trust::TrustState::load(
         &config.state_dir, &trust_ca, cert_now,
     )));
+    let cert_start = Arc::new(AtomicI64::new(nova_pki::cert_validity(&loaded.der)?.0));
+    {
+        let clock = cert_clock.clone();
+        let start = cert_start.clone();
+        trust.lock().unwrap_or_else(|error| error.into_inner()).set_clock(Arc::new(move || {
+            let (at, _) = clock();
+            (at >= start.load(Ordering::Acquire)).then_some(at)
+        }));
+    }
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
@@ -748,7 +771,15 @@ async fn start_with_cert_options(
     )));
     let credible = !startup_clock_logged && nova_pki::cert_validity(&loaded.der)
         .is_ok_and(|(not_before, _)| cert_now >= not_before);
-    prepare_ca(&config.state_dir, cert_now, credible, &trust, &shared).await;
+    let mut ca_gate = super::ca_preparation::DueGate::default();
+    let (ca_start, ca_expiry) = nova_pki::cert_validity(trust_ca.cert_der())?;
+    let may_create = ca_gate.check(
+        super::ca_preparation::decide(
+            ca_expiry, cert_now, credible && cert_now >= ca_start && cert_now < ca_expiry, false,
+        ),
+        cert_now, cert_monotonic,
+    );
+    prepare_ca(&config.state_dir, cert_now, credible, may_create, &trust, &shared).await;
     if let Some(failed) = notice_state(
         loaded.not_after, credible, cert_now, startup_renewal_failed,
     ) {
@@ -869,7 +900,7 @@ async fn start_with_cert_options(
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
-            trust.clone(),
+            trust.clone(), ca_gate, cert_start,
         ));
         #[cfg(unix)]
         {
@@ -1326,7 +1357,7 @@ async fn server_cert_worker(
     state_dir: PathBuf,
     mut loaded: super::server_cert::Loaded,
     period: Duration,
-    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     sender: watch::Sender<Arc<Acceptor>>,
     shared: Shared,
     mut shutdown: watch::Receiver<bool>,
@@ -1335,6 +1366,8 @@ async fn server_cert_worker(
     revocation: nova_link::Revocation,
     mut clock_logged: bool,
     trust: Arc<Mutex<super::trust::TrustState>>,
+    mut ca_gate: super::ca_preparation::DueGate,
+    cert_start: Arc<AtomicI64>,
 ) {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
@@ -1344,7 +1377,7 @@ async fn server_cert_worker(
         }
         let dir = state_dir.clone();
         let previous = loaded.clone();
-        let at = clock();
+        let (at, monotonic) = clock();
         let result = tokio::task::spawn_blocking(move || -> Result<_, super::init::Error> {
             let mut renewed_tls = None;
             let outcome = super::server_cert::renew_if_due_with(&dir, &previous, at, |next| {
@@ -1373,6 +1406,8 @@ async fn server_cert_worker(
                 );
                 sender.send_replace(Arc::new(acceptor));
                 loaded = next;
+                let start = nova_pki::cert_validity(&loaded.der).map_or(i64::MAX, |v| v.0);
+                cert_start.store(start, Ordering::Release);
                 clock_logged = false;
                 if changed {
                     eprintln!("server certificate changed on disk, now in use");
@@ -1412,7 +1447,13 @@ async fn server_cert_worker(
         }
         let credible = !clock_invalid && nova_pki::cert_validity(&loaded.der)
             .is_ok_and(|(not_before, _)| at >= not_before);
-        prepare_ca(&state_dir, at, credible, &trust, &shared).await;
+        let due = nova_pki::cert_validity(&ca).is_ok_and(|(start, expiry)| {
+            super::ca_preparation::decide(
+                expiry, at, credible && at >= start && at < expiry, false,
+            )
+        });
+        let may_create = ca_gate.check(due, at, monotonic);
+        prepare_ca(&state_dir, at, credible, may_create, &trust, &shared).await;
         if let Some(failed) = notice_state(loaded.not_after, credible, at, failed) {
             server_cert_notice(&shared, loaded.not_after, at, failed);
         }
@@ -1423,12 +1464,14 @@ async fn prepare_ca(
     dir: &std::path::Path,
     at: i64,
     credible: bool,
+    may_create: bool,
     trust: &Arc<Mutex<super::trust::TrustState>>,
     shared: &Shared,
 ) {
     let dir = dir.to_owned();
     let result = tokio::task::spawn_blocking(move || {
-        let Some((next, created)) = super::ca_preparation::prepare(&dir, at, credible)? else {
+        let result = (|| {
+        let Some((next, created)) = super::ca_preparation::prepare_with_gate(&dir, at, credible, may_create)? else {
             return Ok(None);
         };
         let current = nova_pki::Ca::load(&dir.join("ca"))?;
@@ -1454,9 +1497,19 @@ async fn prepare_ca(
             eprintln!("next CA audit failed: {error}");
         }
         Ok::<_, super::init::Error>(Some((offer, created)))
+        })();
+        let invalid = nova_pki::Ca::load_next(&dir.join("ca")).ok()
+            .and_then(|next| nova_pki::cert_validity(next.cert_der()).ok())
+            .is_none_or(|(start, end)| start > at.saturating_add(86_400) || end < at);
+        (invalid, result)
     }).await;
+    if matches!(&result, Ok((true, _)) | Err(_)) {
+        if let Ok(mut state) = trust.lock() {
+            state.clear_offer();
+        }
+    }
     match result {
-        Ok(Ok(Some((offer, _created)))) => {
+        Ok((false, Ok(Some((offer, _created))))) => {
             let fingerprint = nova_pki::sha384_hex(&offer.next_ca);
             let state = super::trust::TrustState::with_offer(offer);
             let Ok(guard) = shared.lock() else { return };
@@ -1491,11 +1544,11 @@ async fn prepare_ca(
                 }
             }
         }
-        Ok(Ok(None)) => (),
-        Ok(Err(super::init::Error::RenewalBusy)) => {
+        Ok((_, Ok(None))) | Ok((true, Ok(Some(_)))) => (),
+        Ok((_, Err(super::init::Error::RenewalBusy))) => {
             eprintln!("next CA preparation busy; retrying at the next check");
         }
-        Ok(Err(error)) => {
+        Ok((_, Err(error))) => {
             let kind = match &error {
                 super::init::Error::Io(error) => format!("{:?}", error.kind()),
                 super::init::Error::Pki(nova_pki::Error::Io(error)) => {
@@ -3255,7 +3308,10 @@ async fn control_connection(
                 state.reset_session(&id);
                 state.offer_once(minor, &node)
             }) {
-                let _ = sender.try_send(Envelope::new("trust-update", id.clone(), None, message));
+                if sender.try_send(Envelope::new("trust-update", id.clone(), None, message)).is_err() {
+                    if let Ok(mut state) = trust.lock() { state.reset_session(&id); }
+                    eprintln!("next CA offer to {id} could not be queued");
+                }
             }
         }
         if let Err(error) = Runtime::new(&guard.0).node_online(&id, now()) {
@@ -5236,6 +5292,37 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn damaged_next_clears_live_offer() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        super::super::init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let ca = nova_pki::Ca::load(&dir.join("ca")).unwrap();
+        let next = nova_pki::Ca::generate_next(now + 60, &ca).unwrap();
+        next.save_next(&dir.join("ca")).unwrap();
+        let trust = Arc::new(Mutex::new(super::super::trust::TrustState::with_offer(
+            ca.sign_offer(next.cert_der()).unwrap(),
+        )));
+        let node = storage::Node {
+            id: "maple".into(), display_name: "Maple".into(), parent_id: None,
+            os: "linux".into(), user: "user".into(), host: "host".into(),
+            fingerprint: "fingerprint".into(), role: storage::Role::Node,
+            status: storage::NodeStatus::Offline, bound_at: now,
+            last_seen: None, client_version: None, inventory_json: None,
+        };
+        assert!(trust.lock().unwrap().offer_for(17, &node).is_some());
+        let shared: Shared = Arc::new(Mutex::new((
+            Store::open(dir.join("core.db")).unwrap(), HashMap::new(), HashMap::new(),
+            HashSet::new(), DISPATCH_SEND_TIMEOUT, HashMap::new(), INVENTORY_TIMEOUT,
+            HashMap::new(), tokio::sync::broadcast::channel(4).0, mpsc::channel(4).0,
+        )));
+        std::fs::write(dir.join("ca/next/ca.key"), b"damaged").unwrap();
+        prepare_ca(&dir, now, true, false, &trust, &shared).await;
+        assert!(trust.lock().unwrap().offer_for(17, &node).is_none());
+    }
+
     #[test]
     fn notice_state_respects_clock_and_expiry() {
         let now = 1_800_000_000;

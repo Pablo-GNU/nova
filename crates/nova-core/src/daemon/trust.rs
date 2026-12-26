@@ -1,15 +1,27 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use nova_pki::{Ca, TrustOffer};
 use nova_proto::{Message, TrustUpdate, TrustUpdateResult};
 
 use crate::storage::{NewAuditEntry, Node, NodeStatus, Store};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct TrustState {
     offer: Option<TrustOffer>,
     fingerprint: String,
     offered: HashMap<String, String>,
+    clock: Arc<dyn Fn() -> Option<i64> + Send + Sync>,
+}
+
+impl Default for TrustState {
+    fn default() -> Self {
+        Self {
+            offer: None,
+            fingerprint: String::new(),
+            offered: HashMap::new(),
+            clock: Arc::new(|| Some(chrono::Utc::now().timestamp())),
+        }
+    }
 }
 
 impl TrustState {
@@ -39,7 +51,16 @@ impl TrustState {
 
     pub(super) fn with_offer(offer: TrustOffer) -> Self {
         let fingerprint = nova_pki::sha384_hex(&offer.next_ca);
-        Self { offer: Some(offer), fingerprint, offered: HashMap::new() }
+        Self { offer: Some(offer), fingerprint, ..Self::default() }
+    }
+
+    pub(super) fn set_clock(&mut self, clock: Arc<dyn Fn() -> Option<i64> + Send + Sync>) {
+        self.clock = clock;
+    }
+
+    pub(super) fn clear_offer(&mut self) {
+        self.offer = None;
+        self.fingerprint.clear();
     }
 
     pub(super) fn update(&mut self, state: Self) {
@@ -62,6 +83,11 @@ impl TrustState {
 
     pub(super) fn offer_for(&self, minor: u64, node: &Node) -> Option<Message> {
         let offer = self.offer.as_ref()?;
+        let now = (self.clock)()?;
+        let (not_before, _) = nova_pki::cert_validity(&offer.next_ca).ok()?;
+        if not_before > now.saturating_add(86_400) {
+            return None;
+        }
         if minor < 17 || node.parent_id.is_some() || node.status == NodeStatus::Revoked {
             return None;
         }
@@ -112,6 +138,31 @@ mod tests {
     use crate::storage::Role;
 
     #[test]
+    fn refuses_future_offer_at_delivery_time() {
+        let now = chrono::Utc::now().timestamp();
+        let current = Ca::generate(now).unwrap();
+        let future = Ca::generate_next(now + 2 * 86_400, &current).unwrap();
+        let mut state = TrustState::with_offer(current.sign_offer(future.cert_der()).unwrap());
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(now + 2 * 86_400));
+        let source = clock.clone();
+        state.set_clock(Arc::new(move || Some(source.load(std::sync::atomic::Ordering::SeqCst))));
+        let node = Node {
+            id: "maple".into(), display_name: "Maple".into(), parent_id: None,
+            os: "linux".into(), user: "user".into(), host: "host".into(),
+            fingerprint: "fingerprint".into(), role: Role::Node, status: NodeStatus::Offline,
+            bound_at: now, last_seen: None, client_version: None, inventory_json: None,
+        };
+        assert!(state.offer_for(17, &node).is_some());
+        let (not_before, _) = nova_pki::cert_validity(future.cert_der()).unwrap();
+        clock.store(not_before - 86_400, std::sync::atomic::Ordering::SeqCst);
+        assert!(state.offer_for(17, &node).is_some());
+        clock.store(now, std::sync::atomic::Ordering::SeqCst);
+        assert!(state.offer_for(17, &node).is_none());
+        state.set_clock(Arc::new(|| None));
+        assert!(state.offer_for(17, &node).is_none());
+    }
+
+    #[test]
     fn offers_only_to_supported_unconfirmed_direct_peers() {
         let store = Store::open_in_memory().unwrap();
         let node = Node {
@@ -121,9 +172,10 @@ mod tests {
             bound_at: 1, last_seen: None, client_version: None, inventory_json: None,
         };
         store.insert_node(&node).unwrap();
-        let mut state = TrustState::with_offer(TrustOffer {
-            next_ca: vec![1, 2, 3], signature: vec![4, 5],
-        });
+        let now = chrono::Utc::now().timestamp();
+        let ca = Ca::generate(now).unwrap();
+        let next = Ca::generate_next(now, &ca).unwrap();
+        let mut state = TrustState::with_offer(ca.sign_offer(next.cert_der()).unwrap());
         assert!(state.offer_once(17, &node).is_some());
         assert!(state.offer_once(17, &node).is_none());
         state.reset_session(&node.id);
