@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { createLogin } from './login.js';
-import { homeMessage, startedAt } from './home.js';
+import { homeMessage, providerStatus, startedAt } from './home.js';
 import { brainMessage, jobLines, shouldPoll, jobConflict } from './brain.js';
 import { routeFor } from './router.js';
 import { balloonPath } from './balloon.js';
@@ -92,8 +92,7 @@ function renderHome(data) {
   document.documentElement.dataset.theme = data.theme === 'gentle' ? 'gentle' : 'pablo';
   page.append(card('Nova', `Versión ${data.version} · En marcha desde ${startedAt(data.started_at)}`, 'inicio'));
   const state = { ready: 'Listo', starting: 'Arrancando', down: 'Sin conexión' }[data.brain.state];
-  page.append(card('Cerebro', `${state} · ${data.brain.provider ? 'Proveedor conectado' :
-    'Proveedor no conectado'}`, 'cerebro'));
+  page.append(card('Cerebro', `${state} · ${providerStatus(data.brain.provider)}`, 'cerebro'));
   const devices = card('Dispositivos', `${data.devices.online} de ${data.devices.total} conectados`,
     'dispositivos');
   const list = element('p');

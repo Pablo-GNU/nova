@@ -1611,6 +1611,18 @@ impl Store {
         )
     }
 
+    /// Read a bounded page of web audit entries, newest first.
+    pub(crate) fn web_activity(&self, before: Option<i64>, limit: i64)
+        -> Result<Vec<AuditEntry>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM audit_log WHERE actor GLOB 'web:*' AND seq <= ?1 \
+             ORDER BY seq DESC LIMIT ?2",
+            params![before.map_or(i64::MAX, |seq| seq.saturating_sub(1)), limit],
+            audit_row,
+        )
+    }
+
     /// Recomputes the whole chain, streaming one row at a time. Reports the first bad
     /// seq: a gap (reported at the missing seq), a row that cannot be decoded
     /// ([`BrokenReason::UndecodableRow`]), a hash that does not match the row content

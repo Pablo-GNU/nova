@@ -521,15 +521,12 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                     None => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
                 },
             };
-            let rows = match state.shared.lock().ok().and_then(|guard| guard.0.list_audit().ok()) {
+            let rows = match state.shared.lock().ok()
+                .and_then(|guard| guard.0.web_activity(before, 6).ok()) {
                 Some(rows) => rows,
                 None => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             };
-            let mut items: Vec<_> = rows.into_iter().rev()
-                .filter(|row| row.actor.starts_with("web:")
-                    && before.is_none_or(|before| row.seq < before))
-                .take(6)
-                .map(|row| {
+            let mut items: Vec<_> = rows.into_iter().map(|row| {
                     let action = match row.action.as_str() {
                         "web.login" => "login",
                         "web.logout" => "logout",
