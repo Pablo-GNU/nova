@@ -52,6 +52,8 @@ pub enum PairingError {
     FingerprintChanged(String),
     #[error("issued certificate key fingerprint differs from the reviewed fingerprint for {0}")]
     IssuedKeyMismatch(String),
+    #[error("El certificado cambió; comienza el emparejamiento de nuevo")]
+    CertificateChanged,
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("address {addr} is unreachable: {cause}")]
@@ -120,12 +122,18 @@ pub struct Pairing<'a> {
     store: &'a Mutex<Store>,
     ca: &'a Ca,
     cfg: PairingConfig,
+    server_guard: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
 impl<'a> Pairing<'a> {
     /// The store sits behind a mutex that is never held across a network wait.
     pub fn new(store: &'a Mutex<Store>, ca: &'a Ca, cfg: PairingConfig) -> Self {
-        Pairing { store, ca, cfg }
+        Pairing { store, ca, cfg, server_guard: None }
+    }
+
+    pub(crate) fn with_server_guard(mut self, dir: std::path::PathBuf, leaf: Vec<u8>) -> Self {
+        self.server_guard = Some((dir, leaf));
+        self
     }
 
     fn db(&self) -> MutexGuard<'_, Store> {
@@ -351,8 +359,8 @@ impl<'a> Pairing<'a> {
             return Err(err);
         }
         match self.exchange(&p, role, now).await {
-            Ok((issued, recovered)) => {
-                self.record(&p, role, &issued, recovered, now)
+            Ok((issued, recovered, _guard, confirmation)) => {
+                self.record(&p, role, &issued, recovered, confirmation.as_deref(), now)
                     .inspect_err(|e| {
                         // The client is Bound but the store has no record: leave a trace with
                         // the issued serial (unknown to the store, so rejected) and fingerprint.
@@ -397,7 +405,9 @@ impl<'a> Pairing<'a> {
         );
     }
 
-    async fn exchange(&self, p: &PendingNode, role: Role, now: i64) -> Result<(IssuedCert, bool)> {
+    async fn exchange(
+        &self, p: &PendingNode, role: Role, now: i64,
+    ) -> Result<(IssuedCert, bool, Option<std::fs::File>, Option<String>)> {
         let primary = nova_pair::dial(&p.pairing_endpoint, Some(&p.fingerprint)).await;
         let dial_result = if matches!(primary, Err(PairError::Unreachable { .. })) {
             let fallback = self
@@ -441,10 +451,23 @@ impl<'a> Pairing<'a> {
             );
         }
         let csr = c.fetch_csr().await?;
+        let (guard, confirmation) = if let Some((dir, leaf)) = &self.server_guard {
+            let (guard, issuer) = crate::daemon::server_cert::issuing_ca(dir, leaf, now)
+                .map_err(|_| PairingError::CertificateChanged)?;
+            if issuer.cert_der() != self.ca.cert_der() {
+                return Err(PairingError::CertificateChanged);
+            }
+            let current = Ca::load(&dir.join("ca"))?;
+            let confirmation = (issuer.cert_der() != current.cert_der())
+                .then(|| nova_pki::sha384_hex(issuer.cert_der()));
+            (Some(guard), confirmation)
+        } else {
+            (None, None)
+        };
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
         let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
         c.send_bundle(&bundle).await?;
-        Ok((issued, false))
+        Ok((issued, false, guard, confirmation))
     }
 
     fn record(
@@ -453,6 +476,7 @@ impl<'a> Pairing<'a> {
         role: Role,
         c: &IssuedCert,
         recovered: bool,
+        confirmation: Option<&str>,
         now: i64,
     ) -> Result<Node> {
         let node = Node {
@@ -484,6 +508,9 @@ impl<'a> Pairing<'a> {
                 bundle_sent_at: Some(now), not_before: c.not_before, not_after: c.not_after,
                 revoked_at: None, revoke_reason: None,
             })?;
+            if let Some(fingerprint) = confirmation {
+                crate::daemon::trust::record_confirmation(s, &p.id, fingerprint, now)?;
+            }
             Self::audit(s, now, "operator", "node.approve", &p.id, serde_json::json!({"role": role.as_str(), "fingerprint": p.fingerprint, "serial": c.serial, "recovered": recovered}), "ok")
         });
         match recorded {

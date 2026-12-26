@@ -184,6 +184,22 @@ fn issuer(
     }
 }
 
+/// Lock the certificate and identify its issuer only when disk and the listener agree.
+pub(crate) fn issuing_ca(
+    state_dir: &Path, presented: &[u8], now: i64,
+) -> Result<(fs::File, Ca), Error> {
+    let guard = lock(state_dir, false)?;
+    let loaded = load(state_dir)?;
+    if loaded.der != presented {
+        return Err(nova_pki::Error::InvalidMaterial(
+            "server certificate reload pending; retry".into(),
+        ).into());
+    }
+    let key = PkiKey::load(&state_dir.join("server/server.key"))?;
+    let ca = issuer(&state_dir.join("ca"), &loaded.der, &key, now, false)?;
+    Ok((guard, ca))
+}
+
 /// Reissue under the lock and restore the old leaf if post-write validation fails.
 #[doc(hidden)]
 pub fn renew_if_due_with<F>(

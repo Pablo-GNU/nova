@@ -196,6 +196,8 @@ pub(super) mod server {
     pub(crate) struct PairingState {
         pub store: Mutex<Store>,
         pub ca: nova_pki::Ca,
+        pub state_dir: Option<std::path::PathBuf>,
+        pub presented: Option<Arc<Mutex<Vec<u8>>>>,
         pub config: PairingConfig,
         pub cert_expiry_wake: Arc<tokio::sync::Notify>,
     }
@@ -1063,6 +1065,8 @@ pub(super) mod server {
         let pairing = PairingState {
             store: Mutex::new(Store::open_in_memory().unwrap()),
             ca: nova_pki::Ca::generate(now()).unwrap(),
+            state_dir: None,
+            presented: None,
             config: PairingConfig::new(Vec::new()),
             cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
         };
@@ -1689,7 +1693,6 @@ pub(super) mod server {
     async fn respond(request: Request, shared: &Shared, state: &PairingState, desktop: &Arc<Mutex<DesktopState>>) -> Response {
         let op = serde_json::from_value::<Op>(Value::String(request.op.clone())).ok();
         if matches!(op, Some(Op::NodeAdd | Op::NodeApprove)) {
-            let pairing = Pairing::new(&state.store, &state.ca, state.config.clone());
             let id = request.id;
             let mut response = Response {
                 id: id.clone(),
@@ -1706,6 +1709,7 @@ pub(super) mod server {
                 let Some(address) = request.address else {
                     return failure(id, "invalid", "missing address");
                 };
+                let pairing = Pairing::new(&state.store, &state.ca, state.config.clone());
                 pairing.add(&address, now()).await.map(|p| {
                     response.pending_node = Some(pending_node(p));
                 })
@@ -1833,6 +1837,33 @@ pub(super) mod server {
                         Err(_) => return failure(id, "invalid", "invalid role"),
                     },
                 };
+                let issuer = match (&state.state_dir, &state.presented) {
+                    (Some(dir), Some(presented)) => {
+                        let leaf = match presented.lock() {
+                            Ok(leaf) => leaf.clone(),
+                            Err(_) => {
+                                return failure(id, "internal", "No se pudo leer el certificado");
+                            }
+                        };
+                        match super::super::server_cert::issuing_ca(dir, &leaf, now()) {
+                            Ok((guard, ca)) => {
+                                drop(guard);
+                                Some((ca, dir.clone(), leaf))
+                            }
+                            Err(_) => {
+                                return failure(
+                                    id, "busy", "El certificado está cambiando; vuelve a intentarlo",
+                                );
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let ca = issuer.as_ref().map_or(&state.ca, |(ca, _, _)| ca);
+                let mut pairing = Pairing::new(&state.store, ca, state.config.clone());
+                if let Some((_, dir, leaf)) = &issuer {
+                    pairing = pairing.with_server_guard(dir.clone(), leaf.clone());
+                }
                 pairing
                     .approve(&node_id, &fingerprint, role, now())
                     .await
@@ -1852,6 +1883,7 @@ pub(super) mod server {
                         | PairingError::RoleMismatch { .. }
                         | PairingError::FingerprintChanged(_)
                         | PairingError::IssuedKeyMismatch(_)
+                        | PairingError::CertificateChanged
                         | PairingError::Conflict(_)
                         | PairingError::BoundUnrecorded => "conflict",
                         PairingError::InvalidFingerprint => "invalid",

@@ -36,7 +36,13 @@ fn register(store: &Store, ca: &Ca, id: &'static str, now: i64, control: bool) -
 }
 
 async fn dial(address: std::net::SocketAddr, ca: &Ca, peer: &Peer) -> Result<Session, String> {
-    let tls = nova_pki::client_config(ca.cert_der(), vec![peer.cert.clone().into()], &peer.key)
+    dial_cert(address, ca, peer, &peer.cert).await
+}
+
+async fn dial_cert(
+    address: std::net::SocketAddr, ca: &Ca, peer: &Peer, cert: &[u8],
+) -> Result<Session, String> {
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.to_vec().into()], &peer.key)
         .map_err(|error| error.to_string())?;
     let dialer = Dialer::new(address.to_string(), "127.0.0.1", Arc::new(tls),
         nova_link::Config::new(peer.id));
@@ -153,6 +159,322 @@ async fn switched_server_still_accepts_clients_from_both_authorities() {
     ).await.unwrap();
     assert!(dial(server.local_addr, &next, &maple).await.is_ok());
     assert!(dial(server.local_addr, &next, &magnet).await.is_ok());
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+struct Noop;
+
+#[cfg(unix)]
+impl nova_pair::Announcer for Noop {
+    fn announce(&self, _: &nova_pair::Announcement) -> std::io::Result<()> { Ok(()) }
+    fn withdraw(&self) {}
+}
+
+#[cfg(unix)]
+async fn operator_request(dir: &std::path::Path, request: serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    let mut response = String::new();
+    BufReader::new(socket).read_line(&mut response).await.unwrap();
+    serde_json::from_str(&response).unwrap()
+}
+
+#[cfg(unix)]
+async fn begin_pair(
+    dir: &std::path::Path, client_dir: &std::path::Path, name: &str, app: nova_pair::App,
+) -> (nova_pair::PairingClient, nova_pair::Listening) {
+    let client = nova_pair::PairingClient::open(client_dir, app, nova_pair::ClientInfo {
+        name: name.into(), os: "linux".into(), user: "user".into(),
+    }).unwrap();
+    let listener = client.start(Arc::new(Noop), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let response = operator_request(dir, serde_json::json!({
+        "id": 1, "op": "node.add", "address": listener.endpoint.to_string(),
+    })).await;
+    assert_eq!(response["ok"], true, "{response}");
+    (client, listener)
+}
+
+#[cfg(unix)]
+async fn finish_pair(
+    dir: &std::path::Path, client: &nova_pair::PairingClient, listener: nova_pair::Listening,
+    id: &str,
+) {
+    let response = operator_request(dir, serde_json::json!({
+        "id": 2, "op": "node.approve", "node_id": id, "fingerprint": client.fingerprint(),
+    })).await;
+    assert_eq!(response["ok"], true, "{response}");
+    listener.wait().await;
+}
+
+#[cfg(unix)]
+async fn dial_bound(
+    address: std::net::SocketAddr, client: &nova_pair::PairingClient,
+) -> Result<Session, String> {
+    let bound = client.bound_credentials().unwrap().unwrap();
+    let chain = bound.client_cert_chain.into_iter().map(Into::into).collect();
+    let tls = nova_pki::client_config(&bound.ca_cert_der, chain, &bound.key)
+        .map_err(|error| error.to_string())?;
+    let dialer = Dialer::new(address.to_string(), "127.0.0.1", Arc::new(tls),
+        nova_link::Config::new(&bound.node_id));
+    let control = bound.role == "control";
+    let hello = Hello {
+        node_id: bound.node_id, client_version: "test".into(), protocol_version: 1,
+        protocol_minor: 17, os: "linux".into(), child_nodes: vec![],
+        app: control.then(|| "control".into()),
+        capabilities: control.then(|| nova_proto::Capabilities {
+            audio_out: Some(Default::default()), ..Default::default()
+        }),
+    };
+    dialer.connect(&hello, Some(1)).await.map(|(session, _)| session)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pairings_follow_presented_ca_across_switch_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    let server = serve::start_with_server_cert_clock(
+        config(), Arc::new(move || now), Duration::from_millis(50),
+    ).await.unwrap();
+    for (name, app) in [("maple-before", nova_pair::App::Client),
+        ("magnet-before", nova_pair::App::Control)]
+    {
+        let (client, listener) = begin_pair(&dir, &tmp.path().join(name), name, app).await;
+        finish_pair(&dir, &client, listener, name).await;
+        assert_eq!(
+            client.status().core_fingerprint, Some(nova_pki::sha384_hex(current.cert_der()))
+        );
+        assert!(dial_bound(server.local_addr, &client).await.is_ok());
+    }
+    let (crossing, listener) = begin_pair(
+        &dir, &tmp.path().join("maple-crossing"), "maple-crossing", nova_pair::App::Client,
+    ).await;
+    let guard = std::fs::OpenOptions::new().read(true).write(true)
+        .open(dir.join("server/renew.lock")).unwrap();
+    guard.lock().unwrap();
+    let refused = operator_request(&dir, serde_json::json!({
+        "id": 2, "op": "node.approve", "node_id": "maple-crossing",
+        "fingerprint": crossing.fingerprint(),
+    })).await;
+    assert_eq!(refused["error"]["code"], "busy");
+    assert_eq!(refused["error"]["message"], "El certificado está cambiando; vuelve a intentarlo");
+    assert_eq!(crossing.state(), nova_pair::State::Announcing);
+    let store = Store::open(dir.join("core.db")).unwrap();
+    assert!(store.get_pending("maple-crossing").is_ok());
+    assert!(store.get_node("maple-crossing").is_err());
+    drop(guard);
+    assert!(matches!(
+        nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap(),
+        nova_core::daemon::server_cert::Outcome::Renewed(_)
+    ));
+    let key = PkiKey::generate().unwrap();
+    let cert = next.issue_client(&key.csr_der().unwrap(), "maple-probe", nova_pki::Role::Node, now)
+        .unwrap();
+    let tls = nova_pki::client_config(next.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let tls = Arc::new(tls);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let tcp = tokio::net::TcpStream::connect(server.local_addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            if tokio_rustls::TlsConnector::from(tls.clone()).connect(name, tcp).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch was not loaded");
+    finish_pair(&dir, &crossing, listener, "maple-crossing").await;
+    assert_eq!(crossing.status().core_fingerprint, Some(nova_pki::sha384_hex(next.cert_der())));
+    assert!(dial_bound(server.local_addr, &crossing).await.is_ok());
+    for (name, app) in [("maple-after", nova_pair::App::Client),
+        ("magnet-after", nova_pair::App::Control)]
+    {
+        let (client, listener) = begin_pair(&dir, &tmp.path().join(name), name, app).await;
+        finish_pair(&dir, &client, listener, name).await;
+        assert_eq!(client.status().core_fingerprint, Some(nova_pki::sha384_hex(next.cert_der())));
+        assert!(dial_bound(server.local_addr, &client).await.is_ok());
+    }
+    server.shutdown().await;
+    let restarted = serve::start_with_server_cert_clock(
+        config(), Arc::new(move || now), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(dial_bound(restarted.local_addr, &crossing).await.is_ok());
+    let (client, listener) = begin_pair(
+        &dir, &tmp.path().join("magnet-restart"), "magnet-restart", nova_pair::App::Control,
+    ).await;
+    finish_pair(&dir, &client, listener, "magnet-restart").await;
+    assert_eq!(client.status().core_fingerprint, Some(nova_pki::sha384_hex(next.cert_der())));
+    let mut session = dial_bound(restarted.local_addr, &client).await.unwrap();
+    let credentials = client.bound_credentials().unwrap().unwrap();
+    let (renewed_ca, _) = renewal_with(&mut session, &credentials.node_id, &credentials.key).await;
+    assert!(renewed_ca == nova_pair::hex(next.cert_der()), "new pairing was downgraded");
+    restarted.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pairing_in_flight_at_switch_fails_before_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_millis(50),
+    ).await.unwrap();
+    let client = nova_pair::PairingClient::open(
+        &tmp.path().join("maple"), nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "maple".into(), os: "linux".into(), user: "user".into(),
+        },
+    ).unwrap();
+    let listener = client.start(Arc::new(Noop), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let target = listener.endpoint;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_worker = gate.clone();
+    let (started, accepted) = tokio::sync::oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let (mut first, _) = proxy.accept().await.unwrap();
+        let mut remote = tokio::net::TcpStream::connect(target).await.unwrap();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut first, &mut remote).await;
+        });
+        let (mut second, _) = proxy.accept().await.unwrap();
+        let _ = started.send(());
+        gate_worker.notified().await;
+        let mut remote = tokio::net::TcpStream::connect(target).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut second, &mut remote).await;
+    });
+    let added = operator_request(&dir, serde_json::json!({
+        "id": 1, "op": "node.add", "address": proxy_addr.to_string(),
+    })).await;
+    assert_eq!(added["ok"], true, "{added}");
+    let request_dir = dir.clone();
+    let fingerprint = client.fingerprint();
+    let approval = tokio::spawn(async move {
+        operator_request(&request_dir, serde_json::json!({
+            "id": 2, "op": "node.approve", "node_id": "maple", "fingerprint": fingerprint,
+        })).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), accepted).await.unwrap().unwrap();
+    let switched = nova_core::daemon::server_cert::switch_server_cert(&dir, now);
+    gate.notify_one();
+    let response = approval.await.unwrap();
+    assert!(matches!(switched, Ok(nova_core::daemon::server_cert::Outcome::Renewed(_))));
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["error"]["code"], "conflict");
+    assert_eq!(
+        response["error"]["message"],
+        "El certificado cambió; comienza el emparejamiento de nuevo"
+    );
+    assert_eq!(client.state(), nova_pair::State::Announcing);
+    let store = Store::open(dir.join("core.db")).unwrap();
+    assert!(store.get_node("maple").is_err());
+    assert!(store.get_pending("maple").is_ok());
+    relay.await.unwrap();
+    let added = operator_request(&dir, serde_json::json!({
+        "id": 3, "op": "node.add", "address": listener.endpoint.to_string(),
+    })).await;
+    assert_eq!(added["ok"], true, "{added}");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = operator_request(&dir, serde_json::json!({
+                "id": 4, "op": "node.approve", "node_id": "maple",
+                "fingerprint": client.fingerprint(),
+            })).await;
+            if response["ok"] == true { break; }
+            assert_eq!(response["error"]["code"], "busy", "{response}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("retry after the switch failed");
+    listener.wait().await;
+    assert_eq!(client.status().core_fingerprint, Some(nova_pki::sha384_hex(next.cert_der())));
+    assert!(dial_bound(server.local_addr, &client).await.is_ok());
+    server.shutdown().await;
+}
+
+async fn renewal_ca(session: &mut Session, peer: &Peer) -> (String, Vec<u8>) {
+    renewal_with(session, peer.id, &peer.key).await
+}
+
+async fn renewal_with(session: &mut Session, id: &str, key: &PkiKey) -> (String, Vec<u8>) {
+    let request = nova_proto::Envelope::new(
+        "renew", id, None,
+        nova_proto::Message::CertRenew(nova_proto::CertRenew {
+            csr: nova_pair::hex(&key.csr_der().unwrap()), nonce: "nonce".into(),
+        }),
+    );
+    session.send(&request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let nova_link::Event::Message(reply) = session.next().await.unwrap() {
+                if reply.r#ref.as_deref() == Some("renew") {
+                    let nova_proto::Message::CertRenewResult(result) = reply.message else {
+                        panic!("expected renewal result");
+                    };
+                    let signed: nova_pair::SignedBundle =
+                        serde_json::from_str(result.bundle.as_ref().unwrap()).unwrap();
+                    let bundle: nova_pair::Bundle = serde_json::from_slice(&signed.bundle).unwrap();
+                    let cert = (0..bundle.client_cert.len()).step_by(2)
+                        .map(|i| u8::from_str_radix(&bundle.client_cert[i..i + 2], 16).unwrap())
+                        .collect();
+                    return (bundle.ca_cert, cert);
+                }
+            }
+        }
+    }).await.expect("renewal timed out")
+}
+
+#[tokio::test]
+async fn renewal_after_switch_uses_confirmation_for_each_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    let magnet = register(&store, &current, "magnet", now, true);
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let before = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_secs(60),
+    ).await.unwrap();
+    let mut session = dial(before.local_addr, &current, &maple).await.unwrap();
+    let (before_ca, before_cert) = renewal_ca(&mut session, &maple).await;
+    assert!(before_ca == nova_pair::hex(current.cert_der()), "early renewal changed CA");
+    assert!(dial_cert(before.local_addr, &current, &maple, &before_cert).await.is_ok());
+    before.shutdown().await;
+    assert!(matches!(
+        nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap(),
+        nova_core::daemon::server_cert::Outcome::Renewed(_)
+    ));
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_secs(60),
+    ).await.unwrap();
+    let mut confirmed = dial(server.local_addr, &next, &maple).await.unwrap();
+    let mut unconfirmed = dial(server.local_addr, &next, &magnet).await.unwrap();
+    let (confirmed_ca, confirmed_cert) = renewal_ca(&mut confirmed, &maple).await;
+    let (unconfirmed_ca, unconfirmed_cert) = renewal_ca(&mut unconfirmed, &magnet).await;
+    assert!(confirmed_ca == nova_pair::hex(next.cert_der()), "confirmed used the wrong CA");
+    assert!(unconfirmed_ca == nova_pair::hex(current.cert_der()), "unconfirmed used the wrong CA");
+    assert!(dial_cert(server.local_addr, &next, &maple, &confirmed_cert).await.is_ok());
+    assert!(dial_cert(server.local_addr, &next, &magnet, &unconfirmed_cert).await.is_ok());
     server.shutdown().await;
 }
 

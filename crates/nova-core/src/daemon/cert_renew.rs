@@ -57,6 +57,8 @@ mod tests {
         let warning = crate::cert_expiry::reconcile(&store, now).unwrap().raised[0].id;
         let issuer = Arc::new(super::super::operator::PairingState {
             store: Mutex::new(store), ca,
+            state_dir: None,
+            presented: None,
             config: crate::pairing::PairingConfig::new(Vec::new()),
             cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
         });
@@ -108,8 +110,39 @@ pub(super) fn handle(issuer: &Issuer, peer: &Peer, minor: u64, envelope: &Envelo
     #[cfg(unix)]
     {
         let Message::CertRenew(request) = &envelope.message else { return unavailable(id) };
+        let resolved = match (&issuer.state_dir, &issuer.presented) {
+            (Some(dir), Some(presented)) => {
+                let Ok(leaf) = presented.lock().map(|leaf| leaf.clone()) else {
+                    return unavailable(id);
+                };
+                match super::server_cert::issuing_ca(dir, &leaf, now) {
+                    Ok(resolved) => Some(resolved),
+                    Err(_) => return unavailable(id),
+                }
+            }
+            _ => None,
+        };
         let Ok(store) = issuer.store.lock() else { return unavailable(id) };
-        let result = crate::renewal::renew(&store, &issuer.ca, &issuer.config.core_addrs, crate::renewal::Presented { id: &peer.id, role: peer.role, serial: &peer.serial }, &request.csr, &request.nonce, now);
+        let active = resolved.as_ref().map_or(&issuer.ca, |(_, ca)| ca);
+        let mut fallback = None;
+        if let Some(dir) = &issuer.state_dir {
+            let Ok(current) = nova_pki::Ca::load(&dir.join("ca")) else { return unavailable(id) };
+            if active.cert_der() != current.cert_der() {
+                let fingerprint = nova_pki::sha384_hex(active.cert_der());
+                match store.trust_confirmed(&peer.id, &fingerprint) {
+                    Ok(true) => (),
+                    Ok(false) => fallback = Some(current),
+                    Err(_) => return unavailable(id),
+                }
+            }
+        }
+        let ca = fallback.as_ref().unwrap_or(active);
+        let presented = crate::renewal::Presented {
+            id: &peer.id, role: peer.role, serial: &peer.serial,
+        };
+        let result = crate::renewal::renew(
+            &store, ca, &issuer.config.core_addrs, presented, &request.csr, &request.nonce, now,
+        );
         if result.is_ok() {
             issuer.cert_expiry_wake.notify_one();
         }

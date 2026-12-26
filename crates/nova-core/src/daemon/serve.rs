@@ -807,10 +807,13 @@ async fn start_with_cert_options(
             (at >= start.load(Ordering::Acquire)).then_some(at)
         }));
     }
+    let presented = Arc::new(Mutex::new(loaded.der.clone()));
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
+        state_dir: Some(config.state_dir.clone()),
+        presented: Some(presented.clone()),
         config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
         cert_expiry_wake: cert_expiry_wake.clone(),
     });
@@ -860,6 +863,7 @@ async fn start_with_cert_options(
         match guard.0.cert_status(&id.serial) {
             Ok(storage::CertStatus::Valid) => match (guard.0.get_node(&id.id),
                 guard.0.get_certificate(&id.serial)) {
+                // Serials are random; fingerprints prevent collisions authenticating another key.
                 (Ok(node), Ok(cert))
                     if cert.node_id == id.id
                         && (cert.fingerprint == id.fingerprint
@@ -983,7 +987,7 @@ async fn start_with_cert_options(
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
-            trust.clone(), ca_gate, cert_start, roots,
+            trust.clone(), ca_gate, cert_start, roots, presented,
         ));
         #[cfg(unix)]
         {
@@ -1454,6 +1458,7 @@ async fn server_cert_worker(
     mut ca_gate: super::ca_preparation::DueGate,
     cert_start: Arc<AtomicI64>,
     mut roots: Vec<Vec<u8>>,
+    presented: Arc<Mutex<Vec<u8>>>,
 ) {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
@@ -1490,11 +1495,18 @@ async fn server_cert_worker(
         let mut clock_invalid = false;
         match result {
             Ok(Ok((Some((next, tls, changed, next_roots)), _))) => {
+                let Ok(_lock) = super::server_cert::lock(&state_dir, false) else { continue };
+                if !super::server_cert::load(&state_dir).is_ok_and(|leaf| leaf.der == next.der) {
+                    continue;
+                }
+                let Ok(mut active_leaf) = presented.lock() else { continue };
                 let acceptor = Acceptor::with_trust(
                     (*tls).clone(), next_roots.clone(), link_config.clone(), revocation.clone(),
                     Arc::new(now),
                 );
                 sender.send_replace(Arc::new(acceptor));
+                *active_leaf = next.der.clone();
+                drop(active_leaf);
                 roots = next_roots;
                 loaded = next;
                 let start = nova_pki::cert_validity(&loaded.der).map_or(i64::MAX, |v| v.0);
