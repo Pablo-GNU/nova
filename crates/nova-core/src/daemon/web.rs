@@ -116,6 +116,9 @@ pub struct AdminConfig {
 pub(crate) struct WebConfig {
     pub admin: AdminConfig,
     pub state_dir: PathBuf,
+    pub started_at: i64,
+    pub brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
+    pub brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
 }
 
 pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -228,8 +231,52 @@ fn serve_asset(request: &Request<Incoming>, file: &StaticFile) -> Response<Full<
     response
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WebOperation {
+    Login,
+    Logout,
+    Session,
+    Devices,
+    Home,
+    Activity,
+}
+
+impl WebOperation {
+    #[cfg(test)]
+    fn operator_operations(self) -> &'static [super::operator::Op] {
+        use super::operator::Op;
+        match self {
+            Self::Home => &[Op::NodeList, Op::StyleGet],
+            Self::Devices => &[Op::NodeList],
+            Self::Login | Self::Logout | Self::Session | Self::Activity => &[],
+        }
+    }
+}
+
+struct WebRoute {
+    method: &'static str,
+    path: &'static str,
+    operation: WebOperation,
+    writes: bool,
+}
+
+const WEB_ROUTES: &[WebRoute] = &[
+    WebRoute { method: "POST", path: "/api/login", operation: WebOperation::Login, writes: true },
+    WebRoute { method: "POST", path: "/api/logout", operation: WebOperation::Logout, writes: true },
+    WebRoute { method: "GET", path: "/api/session", operation: WebOperation::Session,
+        writes: false },
+    WebRoute { method: "GET", path: "/api/devices", operation: WebOperation::Devices,
+        writes: false },
+    WebRoute { method: "GET", path: "/api/home", operation: WebOperation::Home, writes: false },
+    WebRoute { method: "GET", path: "/api/activity", operation: WebOperation::Activity,
+        writes: false },
+];
+
 struct WebState {
     auth: Arc<Mutex<crate::services::web_auth::WebAuth>>,
+    started_at: i64,
+    brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
+    brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
     hash_slots: Arc<Semaphore>,
     hash_observer_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     shared: super::serve::Shared,
@@ -361,7 +408,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     }
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let is_change = !matches!(method, Method::GET | Method::HEAD);
+    let operation = WEB_ROUTES.iter().find(|entry| entry.method == method.as_str()
+        && entry.path == path);
+    let is_change = operation.map_or(!matches!(method, Method::GET | Method::HEAD),
+        |entry| entry.writes);
+    let query = request.uri().query().map(str::to_owned);
     if is_change {
         let mut origins = request.headers().get_all(hyper::header::ORIGIN).iter();
         if !origins.next().and_then(|value| value.to_str().ok())
@@ -409,8 +460,100 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     } else {
         Bytes::new()
     };
-    match (method, path.as_str()) {
-        (Method::GET, "/api/devices") => {
+    match operation.map(|entry| entry.operation) {
+        Some(WebOperation::Home) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let attention = match crate::services::attention::list(&state.shared, false) {
+                Ok(value) => value,
+                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            };
+            let theme = match super::serve::style_get(&state.shared) {
+                nova_proto::StyleAvatar::Gentleman => "gentle",
+                _ => "pablo",
+            };
+            let nodes = match state.shared.lock().ok().and_then(|guard| guard.0.list_nodes().ok()) {
+                Some(nodes) => nodes,
+                None => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            };
+            let list: Vec<_> = nodes.into_iter()
+                .filter(|node| node.status != crate::storage::NodeStatus::Revoked)
+                .map(|node| serde_json::json!({"name":node.display_name,
+                    "online":node.status == crate::storage::NodeStatus::Online}))
+                .collect();
+            let online = list.iter().filter(|node| node["online"] == true).count();
+            let client = state.brain.borrow().clone();
+            let status = *state.brain_status.borrow();
+            let brain_state = if client.is_some() {
+                "ready"
+            } else if status == crate::brain::supervisor::BrainStatus::Starting {
+                "starting"
+            } else {
+                "down"
+            };
+            let provider = if client.is_some() {
+                crate::services::brain::options(client, status).await.ok()
+                    .map(|options| options.current.is_some())
+            } else {
+                None
+            };
+            json(StatusCode::OK, serde_json::json!({
+                "version":env!("CARGO_PKG_VERSION"), "started_at":state.started_at,
+                "brain":{"state":brain_state,"provider":provider},
+                "devices":{"online":online,"total":list.len(),"list":list},
+                "pending":attention["counts"]["needs_you"], "theme":theme,
+            }))
+        }
+        Some(WebOperation::Activity) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let before = match query.as_deref() {
+                None => None,
+                Some(value) => match value.strip_prefix("before=")
+                    .and_then(|value| value.parse::<i64>().ok()).filter(|value| *value > 0) {
+                    Some(value) => Some(value),
+                    None => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+                },
+            };
+            let rows = match state.shared.lock().ok().and_then(|guard| guard.0.list_audit().ok()) {
+                Some(rows) => rows,
+                None => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            };
+            let mut items: Vec<_> = rows.into_iter().rev()
+                .filter(|row| row.actor.starts_with("web:")
+                    && before.is_none_or(|before| row.seq < before))
+                .take(6)
+                .map(|row| {
+                    let action = match row.action.as_str() {
+                        "web.login" => "login",
+                        "web.logout" => "logout",
+                        "web.pair" => "device_paired",
+                        "web.revoke" => "device_removed",
+                        _ => "other",
+                    };
+                    let result = match row.outcome.as_str() {
+                        "ok" => "ok",
+                        "rejected" | "refused" | "denied" => "refused",
+                        _ => "failed",
+                    };
+                    let address = serde_json::from_str::<serde_json::Value>(&row.params_json).ok()
+                        .and_then(|value| value["address"].as_str()
+                            .and_then(|address| address.parse::<IpAddr>().ok()))
+                        .map(|address| address.to_string());
+                    serde_json::json!({"id":row.seq.to_string(),"action":action,"at":row.ts,
+                        "result":result,"address":address})
+                }).collect();
+            let more = items.len() > 5;
+            items.truncate(5);
+            json(StatusCode::OK, serde_json::json!({"items":items,"more":more}))
+        }
+        Some(WebOperation::Devices) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
             if session.is_none() {
@@ -441,7 +584,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
             }).collect();
             json(StatusCode::OK, serde_json::json!({"devices": devices}))
         }
-        (Method::GET, "/api/session") => {
+        Some(WebOperation::Session) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
             match session {
@@ -451,7 +594,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 None => error(StatusCode::UNAUTHORIZED, "session"),
             }
         }
-        (Method::POST, "/api/login") => {
+        Some(WebOperation::Login) => {
             let Some(credentials) = credentials else {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
             };
@@ -531,7 +674,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                     serde_json::json!({"error":"wait", "seconds":seconds})),
             }
         }
-        (Method::POST, "/api/logout") => {
+        Some(WebOperation::Logout) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
                     .check_change(credentials.generation, token, csrf)));
@@ -544,7 +687,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                     SameSite=Strict; Max-Age=0"));
             response
         }
-        _ => error(StatusCode::NOT_FOUND, "not_found"),
+        None => error(StatusCode::NOT_FOUND, "not_found"),
     }
 }
 
@@ -816,6 +959,7 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         hash_slots: Arc::new(Semaphore::new(2)),
         hash_observer_for_test: cfg.admin.limits.hash_observer_for_test.clone(),
         clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
+        started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
         shared, host: local.to_string(), instance });
     bound.send_replace(Some(local));
     let total = Arc::new(Semaphore::new(32));
@@ -900,6 +1044,59 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn operator_operations_are_classified_against_the_routing_table() {
+        use super::super::operator::Op;
+        const FORBIDDEN: &[(Op, &str)] = &[
+            (Op::NodeAdd, "pairing is not exposed yet"),
+            (Op::NodeApprove, "pairing confirmation is not exposed yet"),
+            (Op::NodeRevoke, "revocation is not exposed yet"),
+            (Op::Exec, "execution is not a web operation"),
+            (Op::Fs, "filesystem access is not a web operation"),
+            (Op::Desktop, "desktop control is not a web operation"),
+            (Op::Schedule, "schedule changes are not a web operation"),
+            (Op::Approvals, "changing approvers is forbidden"),
+            (Op::QuietGet, "quiet controls are not exposed"),
+            (Op::QuietSet, "quiet controls are not exposed"),
+            (Op::QuietScheduleSave, "quiet controls are not exposed"),
+            (Op::QuietScheduleRemove, "quiet controls are not exposed"),
+            (Op::StyleSet, "style changes are not exposed"),
+            (Op::Email, "email contents are not exposed"),
+            (Op::File, "files are not exposed"),
+            (Op::Inventory, "device inventory is not exposed"),
+            (Op::Session, "session contents and answers are not exposed"),
+            (Op::Attention, "permission answers are forbidden; only counts are read"),
+            (Op::BrainAsk, "brain messages are not exposed"),
+            (Op::McpRun, "tool execution is not exposed"),
+            (Op::SecretList, "vault values and names are not exposed"),
+            (Op::SecretPropose, "secret proposals are forbidden"),
+            (Op::HttpRequest, "arbitrary network requests are not exposed"),
+            (Op::Speech, "speech is not exposed"),
+            (Op::WebStatus, "operator status is not exposed"),
+            (Op::WebPassword, "credentials are not changed through the web"),
+        ];
+        let error = serde_json::from_str::<Op>("\"not-an-operator-operation\"")
+            .unwrap_err().to_string();
+        let expected = error.split_once("expected one of ").unwrap().1;
+        let names: Vec<_> = expected.split('`').skip(1).step_by(2).collect();
+        assert!(!names.is_empty(), "operator variants missing: {error}");
+        for name in names {
+            let op: Op = serde_json::from_value(serde_json::json!(name)).unwrap();
+            let allowed = WEB_ROUTES.iter()
+                .any(|route| route.operation.operator_operations().contains(&op));
+            let forbidden: Vec<_> = FORBIDDEN.iter().filter(|(candidate, _)| *candidate == op)
+                .collect();
+            assert_ne!(allowed, !forbidden.is_empty(), "unclassified or duplicated: {name}");
+            assert!(forbidden.len() <= 1, "duplicate forbidden entry: {name}");
+            assert!(forbidden.iter().all(|(_, reason)| !reason.is_empty()));
+        }
+        for (index, route) in WEB_ROUTES.iter().enumerate() {
+            assert!(!WEB_ROUTES[..index].iter().any(|other|
+                other.method == route.method && other.path == route.path));
+            assert_eq!(route.writes, route.method == "POST");
+        }
+    }
 
     #[test]
     fn every_web_reference_is_embedded_and_tools_are_private() {

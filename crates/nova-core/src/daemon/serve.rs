@@ -669,6 +669,7 @@ async fn start_with_cert_options(
     admin: Option<super::web::AdminConfig>,
     supplied_admin_error: Option<&'static str>,
 ) -> Result<ServeHandle, Error> {
+    let started_at = now();
     let admin_error = supplied_admin_error.or_else(|| admin.as_ref().and_then(|admin| {
         if super::web::parse_listen(&admin.listen.to_string()).is_err() {
             Some("dirección de administración no válida")
@@ -975,6 +976,9 @@ async fn start_with_cert_options(
             tasks.spawn(super::web::run(super::web::WebConfig {
                 admin,
                 state_dir: config.state_dir.clone(),
+                started_at,
+                brain: brain_watch.clone(),
+                brain_status: brain_status.clone(),
             }, shared.clone(), shutdown.clone(), admin_tx, fingerprint_tx, reason_tx));
         }
         tasks.spawn(server_cert_worker(

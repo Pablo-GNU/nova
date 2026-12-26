@@ -225,6 +225,162 @@ async fn devices_are_authenticated_and_do_not_expose_private_fields() {
 }
 
 #[tokio::test]
+async fn home_and_activity_are_private_authenticated_and_paginated() {
+    use nova_core::storage::{Attention, NewAuditEntry, Node, NodeStatus, Role};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    store.insert_node(&Node {
+        id: "maple".into(),
+        display_name: "Maple".into(),
+        parent_id: None,
+        os: "linux".into(),
+        user: "private-user".into(),
+        host: "10.20.30.40".into(),
+        fingerprint: "private-fingerprint".into(),
+        role: Role::Node,
+        status: NodeStatus::Offline,
+        bound_at: 1,
+        last_seen: None,
+        client_version: None,
+        inventory_json: None,
+    }).unwrap();
+    nova_core::secret_store::SecretStore::new(&store, &dir.path().join("core"))
+        .create("PRIVATE_VAULT_NAME", "private-vault-value", vec![], "operator", 1).unwrap();
+    store.upsert_attention(&Attention {
+        id: 0,
+        node: "maple".into(),
+        session: "magnet".into(),
+        kind: "needs_you".into(),
+        title: "private message text".into(),
+        cwd: String::new(),
+        detail: Some("private vault name".into()),
+        question_id: Some("question".into()),
+        options: None,
+        since: 1,
+        created_at: 1,
+        updated_at: 1,
+        resolved_at: None,
+        resolution: None,
+    }).unwrap();
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    for path in ["/api/home", "/api/activity"] {
+        let (head, body) = request(address, "GET", path, "", "").await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{path}: {head} {body}");
+    }
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    let auth = format!("Cookie: {cookie}\r\n");
+    let (head, home) = request(address, "GET", "/api/home", &auth, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {home}");
+    assert_eq!(home["brain"]["state"], "down");
+    assert_eq!(home["devices"], serde_json::json!({"online":0, "total":1,
+        "list":[{"name":"Maple", "online":false}]}));
+    assert_eq!(home["pending"], 1);
+    assert!(home["started_at"].as_i64().unwrap() > 0);
+    assert!(home["version"].is_string());
+    assert!(home["theme"].is_string());
+    for secret in ["private message text", "private vault name", "PRIVATE_VAULT_NAME",
+        "private-vault-value", "10.20.30.40"] {
+        assert!(!home.to_string().contains(secret));
+    }
+    let (_, activity) = request(address, "GET", "/api/activity", &auth, "").await;
+    assert_eq!(activity["items"].as_array().unwrap().len(), 1);
+    assert_eq!(activity["items"][0]["action"], "login");
+    assert_eq!(activity["more"], false);
+    for index in 0..7 {
+        store.append_audit(&NewAuditEntry {
+            ts: 100 + index,
+            actor: "web:admin".into(),
+            action: "web.logout".into(),
+            target_node: None,
+            params_json: r#"{"address":"127.0.0.2","message":"private message text",
+                "vault":"private vault name","host":"10.20.30.40"}"#.into(),
+            outcome: "ok".into(),
+        }).unwrap();
+    }
+    let (head, first) = request(address, "GET", "/api/activity", &auth, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {first}");
+    assert_eq!(first["items"].as_array().unwrap().len(), 5);
+    assert_eq!(first["items"][0]["at"], 106);
+    assert_eq!(first["items"][0]["address"], "127.0.0.2");
+    assert_eq!(first["items"][0]["result"], "ok");
+    assert_eq!(first["more"], true);
+    let before = first["items"][4]["id"].as_str().unwrap();
+    let (_, second) = request(address, "GET", &format!("/api/activity?before={before}"),
+        &auth, "").await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 3);
+    assert_eq!(second["more"], false);
+    for secret in ["private message text", "private vault name", "PRIVATE_VAULT_NAME",
+        "private-vault-value", "10.20.30.40"] {
+        assert!(!first.to_string().contains(secret));
+        assert!(!second.to_string().contains(secret));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn home_and_activity_handle_empty_data() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let database = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
+    database.execute_batch("CREATE TRIGGER skip_web_login BEFORE INSERT ON audit_log \
+        WHEN NEW.action = 'web.login' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    let auth = format!("Cookie: {cookie}\r\n");
+    let (head, home) = request(address, "GET", "/api/home", &auth, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {home}");
+    assert_eq!(home["devices"], serde_json::json!({"online":0,"total":0,"list":[]}));
+    assert_eq!(home["pending"], 0);
+    let (head, activity) = request(address, "GET", "/api/activity", &auth, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {activity}");
+    assert_eq!(activity, serde_json::json!({"items":[],"more":false}));
+    drop(store);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn operator_operations_have_no_generic_web_dispatch() {
+    use nova_core::daemon::operator::Op;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, login) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    let csrf = login["csrf"].as_str().unwrap();
+    let auth = format!("{headers}Cookie: {cookie}\r\nX-Nova-CSRF: {csrf}\r\n");
+    let before = store.list_audit().unwrap();
+    let variants = serde_json::from_str::<Op>("\"invalid-operation\"")
+        .unwrap_err().to_string();
+    let variants = variants.split_once("expected one of ").unwrap().1;
+    for op in variants.split('`').skip(1).step_by(2) {
+        let body = serde_json::json!({"op":op,"action":"answer"}).to_string();
+        for path in [format!("/api/{op}"), "/api/operator".to_owned()] {
+            let (head, result) = request(address, "POST", &path, &auth, &body).await;
+            assert!(head.starts_with("HTTP/1.1 404"), "{op} {path}: {head} {result}");
+        }
+    }
+    assert_eq!(store.list_audit().unwrap(), before);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn login_session_logout_flow() {
     let address = "127.0.0.1:0".parse().unwrap();
     let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
