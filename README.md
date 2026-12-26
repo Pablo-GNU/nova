@@ -4,6 +4,9 @@ nova is `nova-server`: a Rust control plane for my own machines. One **core** (h
 
 **Status: phase-1 implementation started.** The design is done; the `nova-proto` wire-protocol crate exists (`crates/nova-proto`), the rest of phase 1 is pending.
 
+- [Voice approvals](docs/voice-approvals.md)
+- [ESP32 voice terminal](docs/esp-terminal.md)
+- [Quiet mode](docs/quiet-mode.md)
 - Phase 1 design: [docs/design/phase-1.md](docs/design/phase-1.md)
 
 Build: `cargo build` / `cargo test`.
