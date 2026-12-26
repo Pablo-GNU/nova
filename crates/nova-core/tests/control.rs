@@ -79,11 +79,13 @@ async fn late_desktop_is_announced_by_the_real_client() {
         }).unwrap();
         let credentials = nova_pair::BoundCredentials {
             node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(),
+            ca_certs: vec![ca.cert_der().to_vec()],
             core_addrs: vec![server.local_addr.to_string()], client_cert_chain: vec![cert.der], key,
         };
         let child_credentials = nova_pair::BoundCredentials {
             node_id: credentials.node_id.clone(), role: credentials.role.clone(),
             ca_cert_der: credentials.ca_cert_der.clone(), core_addrs: credentials.core_addrs.clone(),
+            ca_certs: credentials.ca_certs.clone(),
             client_cert_chain: credentials.client_cert_chain.clone(), key: credentials.key.clone(),
         };
         let available = Arc::new(AtomicBool::new(false));
