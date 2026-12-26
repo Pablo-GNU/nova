@@ -42,13 +42,19 @@ async fn dial(address: std::net::SocketAddr, ca: &Ca, peer: &Peer) -> Result<Ses
 async fn dial_cert(
     address: std::net::SocketAddr, ca: &Ca, peer: &Peer, cert: &[u8],
 ) -> Result<Session, String> {
+    dial_minor(address, ca, peer, cert, 17).await
+}
+
+async fn dial_minor(
+    address: std::net::SocketAddr, ca: &Ca, peer: &Peer, cert: &[u8], minor: u64,
+) -> Result<Session, String> {
     let tls = nova_pki::client_config(ca.cert_der(), vec![cert.to_vec().into()], &peer.key)
         .map_err(|error| error.to_string())?;
     let dialer = Dialer::new(address.to_string(), "127.0.0.1", Arc::new(tls),
         nova_link::Config::new(peer.id));
     let hello = Hello {
         node_id: peer.id.into(), client_version: "test".into(), protocol_version: 1,
-        protocol_minor: 17, os: "linux".into(), child_nodes: vec![],
+        protocol_minor: minor, os: "linux".into(), child_nodes: vec![],
         app: peer.control.then(|| "control".into()),
         capabilities: peer.control.then(|| nova_proto::Capabilities {
             audio_out: Some(Default::default()), ..Default::default()
@@ -475,6 +481,250 @@ async fn renewal_after_switch_uses_confirmation_for_each_device() {
     assert!(unconfirmed_ca == nova_pair::hex(current.cert_der()), "unconfirmed used the wrong CA");
     assert!(dial_cert(server.local_addr, &next, &maple, &confirmed_cert).await.is_ok());
     assert!(dial_cert(server.local_addr, &next, &magnet, &unconfirmed_cert).await.is_ok());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_switches_live_after_both_roles_confirm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    let magnet = register(&store, &current, "magnet", now, true);
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_millis(50),
+    ).await.unwrap();
+    let mut node = dial(server.local_addr, &current, &maple).await.unwrap();
+    let mut control = dial(server.local_addr, &current, &magnet).await.unwrap();
+    let fp = nova_pki::sha384_hex(next.cert_der());
+    store.confirm_trust("maple", &fp, now).unwrap();
+    store.confirm_trust("magnet", &fp, now).unwrap();
+    let tls = nova_pki::client_config(
+        next.cert_der(), vec![maple.cert.clone().into()], &maple.key,
+    ).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let tcp = tokio::net::TcpStream::connect(server.local_addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            if connector.connect(name, tcp).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("daemon never switched");
+    let (ca, renewed) = renewal_ca(&mut node, &maple).await;
+    assert!(ca == nova_pair::hex(next.cert_der()), "node session did not survive");
+    assert!(dial_cert(server.local_addr, &next, &maple, &renewed).await.is_ok());
+    control.send(&nova_proto::Envelope::new(
+        "alive", "magnet", None,
+        nova_proto::Message::ControlAttentionList(nova_proto::ControlAttentionList { all: None }),
+    )).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let nova_link::Event::Message(reply) = control.next().await.unwrap() {
+                if reply.r#ref.as_deref() == Some("alive") { break; }
+            }
+        }
+    }).await.expect("control session did not survive");
+    assert!(dial(server.local_addr, &next, &magnet).await.is_ok());
+    let leaf = nova_core::daemon::server_cert::load(&dir).unwrap().der;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, leaf);
+    let audits = store.list_audit().unwrap();
+    let switches: Vec<_> = audits.iter()
+        .filter(|entry| entry.action == "ca.server.switch").collect();
+    assert_eq!(switches.len(), 1);
+    let details: serde_json::Value = serde_json::from_str(&switches[0].params_json).unwrap();
+    assert_eq!(details["reason"], "all_confirmed");
+    assert_eq!(details["total"], 2);
+    assert_eq!(details["missing"], 0);
+    server.shutdown().await;
+    let restarted = serve::start_with_server_cert_clock(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(dial(restarted.local_addr, &next, &maple).await.is_ok());
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_or_old_control_waits_until_last_year() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - 9 * 365 * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    let magnet = register(&store, &current, "magnet", now, true);
+    let clock = Arc::new(AtomicI64::new(now - 100));
+    let source = clock.clone();
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || source.load(Ordering::SeqCst)), Duration::from_millis(50),
+    ).await.unwrap();
+    let _node = dial(server.local_addr, &current, &maple).await.unwrap();
+    let control = dial_minor(server.local_addr, &current, &magnet, &magnet.cert, 16)
+        .await.unwrap();
+    let fp = nova_pki::sha384_hex(next.cert_der());
+    store.confirm_trust("maple", &fp, now - 100).unwrap();
+    let old = nova_core::daemon::server_cert::load(&dir).unwrap().der;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(nova_core::daemon::server_cert::load(&dir).unwrap().der == old);
+    store.confirm_trust("magnet", &fp, now - 100).unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(nova_core::daemon::server_cert::load(&dir).unwrap().der == old);
+    drop(control);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(nova_core::daemon::server_cert::load(&dir).unwrap().der == old);
+    clock.store(now, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if dial(server.local_addr, &next, &maple).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("last-year switch did not happen");
+    assert!(dial(server.local_addr, &current, &magnet).await.is_err());
+    let audits = store.list_audit().unwrap();
+    let entries: Vec<_> = audits.iter()
+        .filter(|entry| entry.action == "ca.server.switch").collect();
+    assert_eq!(entries.len(), 1);
+    let details: serde_json::Value = serde_json::from_str(&entries[0].params_json).unwrap();
+    assert_eq!(details["reason"], "last_year");
+    assert_eq!(details["missing"], 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_after_backup_recovers_and_ignores_child_nodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    store.insert_node(&Node {
+        id: "maple/wsl".into(), display_name: "Maple WSL".into(), parent_id: Some("maple".into()),
+        os: "linux".into(), user: "user".into(), host: "host".into(),
+        fingerprint: "child".into(), role: Role::Node, status: NodeStatus::Offline,
+        bound_at: now, last_seen: None, client_version: None, inventory_json: None,
+    }).unwrap();
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let old = std::fs::read(dir.join("server/server.crt")).unwrap();
+    std::fs::write(dir.join("server/server.crt.auto.bak"), &old).unwrap();
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if dial(server.local_addr, &next, &maple).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch did not recover from backup-only state");
+    assert_eq!(std::fs::read(dir.join("server/server.crt.auto.bak")).unwrap(), old);
+    let entries = store.list_audit().unwrap();
+    assert_eq!(entries.iter().filter(|entry| entry.action == "ca.server.switch").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_failure_restores_old_leaf_and_retries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    store.set_setting("test.block_switch", "1").unwrap();
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_switch_audit_failure BEFORE INSERT ON audit_log
+        WHEN NEW.action = 'ca.server.switch' AND
+        (SELECT value FROM settings WHERE key = 'test.block_switch') = '1'
+        BEGIN SELECT RAISE(ABORT, 'test audit failure'); END;").unwrap();
+    drop(db);
+    let original = nova_core::daemon::server_cert::load(&dir).unwrap().der;
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, original);
+    assert!(dial(server.local_addr, &current, &maple).await.is_ok());
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    store.set_setting("test.block_switch", "0").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if dial(server.local_addr, &next, &maple).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch did not retry after audit failure");
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.server.switch").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn forward_clock_jump_does_not_trigger_last_year() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - 8 * 365 * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _maple = register(&store, &current, "maple", now, false);
+    let clock = Arc::new(AtomicI64::new(now));
+    let source = clock.clone();
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || source.load(Ordering::SeqCst)), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    clock.store(now + 366 * 86_400, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn noncredible_clock_does_not_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let original = nova_core::daemon::server_cert::load(&dir).unwrap().der;
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now - 1000), Duration::from_millis(50),
+    ).await.unwrap();
+    assert!(dial(server.local_addr, &current, &maple).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, original);
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
     server.shutdown().await;
 }
 

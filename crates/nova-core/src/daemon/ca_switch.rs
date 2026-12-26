@@ -26,17 +26,19 @@ pub(super) enum Reason { AllConfirmed, LastYear }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision { Stay, Switch(Reason) }
 
+pub(super) fn ready(device: &Device, now: i64) -> bool {
+    let recent = |instant: Option<i64>| {
+        instant.is_some_and(|at| at <= now && at >= now.saturating_sub(90 * 86_400))
+    };
+    device.confirmed && device.protocol_supported
+        && (recent(device.confirmed_at) || recent(device.last_seen))
+}
+
 pub(super) fn decide(facts: &Facts<'_>) -> Decision {
     if !facts.clock_credible || !facts.next_ready || facts.issuer != Issuer::Current {
         return Decision::Stay;
     }
-    let recent = |instant: Option<i64>| {
-        instant.is_some_and(|at| at <= facts.now && at >= facts.now.saturating_sub(90 * 86_400))
-    };
-    if !facts.devices.is_empty() && facts.devices.iter().all(|device| {
-        device.confirmed && device.protocol_supported
-            && (recent(device.confirmed_at) || recent(device.last_seen))
-    }) {
+    if !facts.devices.is_empty() && facts.devices.iter().all(|device| ready(device, facts.now)) {
         return Decision::Switch(Reason::AllConfirmed);
     }
     if facts.current_not_after.saturating_sub(facts.now) <= 365 * 86_400 {

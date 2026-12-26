@@ -953,6 +953,29 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn record_peer_minor(&self, node_id: &str, minor: u64) -> Result<()> {
+        let key = format!("ca.rotation.protocol.{node_id}");
+        let value = minor.to_string();
+        if self.get_setting(&key)?.as_deref() != Some(value.as_str()) {
+            self.set_setting(&key, &value)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn peer_minor(&self, node_id: &str) -> Result<Option<u64>> {
+        Ok(self.get_setting(&format!("ca.rotation.protocol.{node_id}"))?
+            .map(|value| value.parse().unwrap_or(0)))
+    }
+
+    pub(crate) fn trust_confirmed_at(&self, node_id: &str, fingerprint: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(confirmed_at) FROM trust_confirmations
+             WHERE node_id = ?1 AND fingerprint = ?2",
+            params![node_id, fingerprint],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn trust_missing(&self, fingerprint: &str) -> Result<Vec<Node>> {
         collect(
             &self.conn,

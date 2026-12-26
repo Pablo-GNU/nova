@@ -1460,6 +1460,8 @@ async fn server_cert_worker(
     mut roots: Vec<Vec<u8>>,
     presented: Arc<Mutex<Vec<u8>>>,
 ) {
+    let (wall_origin, monotonic_origin) = clock();
+    let mut skew_logged = false;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
         tokio::select! {
@@ -1469,6 +1471,14 @@ async fn server_cert_worker(
         let dir = state_dir.clone();
         let previous = loaded.clone();
         let (at, monotonic) = clock();
+        let wall_delta = at.checked_sub(wall_origin).filter(|delta| *delta >= 0);
+        let monotonic_delta = monotonic.checked_sub(monotonic_origin);
+        let clock_consistent = matches!((wall_delta, monotonic_delta), (Some(wall), Some(elapsed))
+            if wall as u64 <= elapsed.as_secs().saturating_add(3600));
+        if !clock_consistent && !skew_logged {
+            eprintln!("CA switch refused (clock): implausible clock change");
+        }
+        skew_logged = !clock_consistent;
         let result = tokio::task::spawn_blocking(move || -> Result<_, super::init::Error> {
             let mut renewed_tls = None;
             let outcome = super::server_cert::renew_if_due_with(&dir, &previous, at, |next| {
@@ -1548,7 +1558,7 @@ async fn server_cert_worker(
                 failed = true;
             }
         }
-        let credible = !clock_invalid && nova_pki::cert_validity(&loaded.der)
+        let credible = clock_consistent && !clock_invalid && nova_pki::cert_validity(&loaded.der)
             .is_ok_and(|(not_before, _)| at >= not_before);
         let due = nova_pki::cert_validity(&ca).is_ok_and(|(start, expiry)| {
             super::ca_preparation::decide(
@@ -1557,6 +1567,17 @@ async fn server_cert_worker(
         });
         let may_create = ca_gate.check(due, at, monotonic);
         prepare_ca(&state_dir, at, credible, may_create, &trust, &shared).await;
+        let dir = state_dir.clone();
+        let switch_shared = shared.clone();
+        let current_ca = ca.clone();
+        match tokio::task::spawn_blocking(move || {
+            execute_ca_switch(&dir, &switch_shared, &current_ca, at, credible)
+        }).await {
+            Ok(Ok(true)) => tick.reset_at(tokio::time::Instant::now()),
+            Ok(Ok(false)) => (),
+            Ok(Err(error)) => eprintln!("CA switch failed ({}): {error}", error_kind(&error)),
+            Err(error) => eprintln!("CA switch task failed (join): {error}"),
+        }
         let dir = state_dir.clone();
         let current = loaded.clone();
         let old_roots = roots.clone();
@@ -1583,6 +1604,133 @@ async fn server_cert_worker(
         }
         if let Some(failed) = notice_state(loaded.not_after, credible, at, failed) {
             server_cert_notice(&shared, loaded.not_after, at, failed);
+        }
+    }
+}
+
+fn error_kind(error: &super::init::Error) -> &'static str {
+    match error {
+        super::init::Error::AlreadyExists(_) => "already_exists",
+        super::init::Error::InsecureDirectory(_) => "insecure_directory",
+        super::init::Error::RenewalBusy => "busy",
+        super::init::Error::Io(_) => "io",
+        super::init::Error::Pki(_) => "pki",
+        super::init::Error::Store(_) => "store",
+    }
+}
+
+fn switch_devices(
+    state: &SharedState, fingerprint: &str,
+) -> storage::Result<Vec<super::ca_switch::Device>> {
+    let mut devices = Vec::new();
+    for node in state.0.list_nodes()? {
+        if node.status == storage::NodeStatus::Revoked { continue; }
+        // Children use their parent's connection and do not have an independent CA pin.
+        if node.parent_id.is_some() { continue; }
+        let confirmed_at = state.0.trust_confirmed_at(&node.id, fingerprint)?;
+        let stored_minor = state.0.peer_minor(&node.id)?;
+        let live_minor = state.1.get(&node.id).map(|session| session.minor).or_else(|| {
+            state.7.values().find(|session| session.id == node.id).map(|session| session.minor)
+        });
+        let minor = match (live_minor, stored_minor) {
+            (Some(live), Some(stored)) => Some(live.min(stored)),
+            (live, stored) => live.or(stored),
+        };
+        // Confirmations made before protocol tracking existed imply protocol support.
+        devices.push(super::ca_switch::Device {
+            confirmed: confirmed_at.is_some(), confirmed_at, last_seen: node.last_seen,
+            protocol_supported: minor.map_or(confirmed_at.is_some(), |minor| minor >= 17),
+        });
+    }
+    Ok(devices)
+}
+
+fn execute_ca_switch(
+    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64, credible: bool,
+) -> Result<bool, super::init::Error> {
+    use super::ca_switch::{self, Decision, Facts, Issuer, Reason};
+    if !credible { return Ok(false); }
+    let ca_dir = dir.join("ca");
+    if !ca_dir.join("next").exists() { return Ok(false); }
+    let next = nova_pki::Ca::load_next(&ca_dir)?;
+    let leaf = super::server_cert::load(dir)?;
+    let key = nova_pki::PkiKey::load(&dir.join("server/server.key"))?;
+    if next.server_names_verified(&leaf.der, &key, at, true).is_ok() { return Ok(false); }
+    let fingerprint = nova_pki::sha384_hex(next.cert_der());
+    let (_, current_not_after) = nova_pki::cert_validity(current_der)?;
+    {
+        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+        let devices = switch_devices(&guard, &fingerprint)?;
+        let facts = Facts {
+            next_ready: true, issuer: Issuer::Current, devices: &devices,
+            current_not_after, now: at, clock_credible: credible,
+        };
+        if ca_switch::decide(&facts) == Decision::Stay { return Ok(false); }
+    }
+    let lock = super::server_cert::lock(dir, false)?;
+    let current = nova_pki::Ca::load(&ca_dir)?;
+    let next = nova_pki::Ca::load_next(&ca_dir)?;
+    let next_ready = match current.sign_offer(next.cert_der())
+        .and_then(|offer| nova_pki::verify_offer(current.cert_der(), &offer, at))
+    {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("CA switch failed (pki): {error}");
+            false
+        }
+    };
+    let leaf = super::server_cert::load(dir)?;
+    let key = nova_pki::PkiKey::load(&dir.join("server/server.key"))?;
+    let issuer = if current.server_names_verified(&leaf.der, &key, at, true).is_ok() {
+        Issuer::Current
+    } else if next.server_names_verified(&leaf.der, &key, at, true).is_ok() {
+        Issuer::Next
+    } else {
+        Issuer::Other
+    };
+    let (_, current_not_after) = nova_pki::cert_validity(current.cert_der())?;
+    let fingerprint = nova_pki::sha384_hex(next.cert_der());
+    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+    let mut switched_on_disk = false;
+    let result = guard.0.transaction(|store| {
+        let devices = switch_devices(&guard, &fingerprint)?;
+        let facts = Facts {
+            next_ready, issuer, devices: &devices, current_not_after, now: at,
+            clock_credible: credible,
+        };
+        let Decision::Switch(reason) = ca_switch::decide(&facts) else { return Ok(Ok(false)) };
+        let switched = match super::server_cert::switch_server_cert_locked(dir, at, &lock) {
+            Ok(outcome) => outcome,
+            Err(error) => return Ok(Err(error)),
+        };
+        let changed = matches!(switched, super::server_cert::Outcome::Renewed(_));
+        switched_on_disk = changed;
+        if changed {
+            let ready = devices.iter().filter(|device| ca_switch::ready(device, at)).count();
+            let reason = match reason {
+                Reason::AllConfirmed => "all_confirmed",
+                Reason::LastYear => "last_year",
+            };
+            store.append_audit(&storage::NewAuditEntry {
+                ts: at, actor: "core".into(), action: "ca.server.switch".into(),
+                target_node: None,
+                params_json: serde_json::json!({
+                    "reason": reason, "total": devices.len(), "confirmed": ready,
+                    "missing": devices.len() - ready,
+                }).to_string(),
+                outcome: "ok".into(),
+            })?;
+        }
+        Ok(Ok(changed))
+    });
+    match result {
+        Ok(result) => result,
+        Err(error) => {
+            if switched_on_disk {
+                let old = pem::encode(&pem::Pem::new("CERTIFICATE", leaf.der));
+                nova_pki::write_certificate(&dir.join("server/server.crt"), old.as_bytes())?;
+            }
+            Err(error.into())
         }
     }
 }
@@ -2699,6 +2847,13 @@ async fn connection(
     let (mut session, accepted_minor, caps) = tokio::select! { _ = shutdown.changed() => return, result = setup => match result { Ok(s) => s, Err(e) => { eprintln!("connection: {e}"); return; } } };
     let peer = session.peer().expect("TLS peer");
     let id = peer.id.clone();
+    {
+        let Ok(guard) = shared.lock() else { return };
+        if let Err(error) = guard.0.record_peer_minor(&id, accepted_minor) {
+            eprintln!("protocol version storage failed: {error}");
+            return;
+        }
+    }
     let renewal_peer = super::cert_renew::Peer { id: id.clone(), role: if peer.role == nova_proto::Role::Control { storage::Role::Control } else { storage::Role::Node }, serial: peer.serial.clone().unwrap_or_default() };
     if peer.role == nova_proto::Role::Control {
         control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, trust, http_requests, #[cfg(unix)] desktop).await;

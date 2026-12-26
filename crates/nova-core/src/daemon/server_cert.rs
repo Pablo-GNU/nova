@@ -117,6 +117,12 @@ pub fn tls_config(state_dir: &Path, loaded: &Loaded) -> Result<Arc<ServerConfig>
 
 /// Switch the server leaf to the prepared successor under the renewal lock.
 pub fn switch_server_cert(state_dir: &Path, now: i64) -> Result<Outcome, Error> {
+    validate_switch_directory(state_dir)?;
+    let guard = lock(state_dir, false)?;
+    switch_server_cert_locked(state_dir, now, &guard)
+}
+
+fn validate_switch_directory(state_dir: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -130,7 +136,14 @@ pub fn switch_server_cert(state_dir: &Path, now: i64) -> Result<Outcome, Error> 
             "server directory must not be a symlink".into(),
         ).into());
     }
-    let _lock = lock(state_dir, false)?;
+    Ok(())
+}
+
+pub(super) fn switch_server_cert_locked(
+    state_dir: &Path, now: i64, _guard: &fs::File,
+) -> Result<Outcome, Error> {
+    validate_switch_directory(state_dir)?;
+    let server = state_dir.join("server");
     let current = load(state_dir)?;
     let (not_before, _) = nova_pki::cert_validity(&current.der)?;
     if now < not_before {
@@ -167,7 +180,7 @@ pub fn renew_if_due(state_dir: &Path, loaded: &Loaded, now: i64) -> Result<Outco
     renew_if_due_with(state_dir, loaded, now, |_| Ok(()))
 }
 
-fn issuer(
+pub(super) fn issuer(
     dir: &Path, der: &[u8], key: &PkiKey, now: i64, allow_expired: bool,
 ) -> Result<Ca, Error> {
     let current = Ca::load(dir)?;
