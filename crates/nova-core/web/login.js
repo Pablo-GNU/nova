@@ -51,7 +51,7 @@ export function createLogin({ api, render, clearPassword, focusPassword, now = D
       finally { clearPassword(); }
     },
     getCsrf() { return csrf; },
-    expire() { csrf = null; show('entry'); },
+    expire(message) { csrf = null; show('entry', { message }); },
     async logout() {
       if (!csrf) return;
       try {

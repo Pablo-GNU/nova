@@ -1,0 +1,90 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+async function load() {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'devices.js'), 'utf8');
+  return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+}
+test('device flow: list, removal, pairing and single-flight requests', async () => {
+  const { createDevices } = await load();
+  const calls = [];
+  let resolve;
+  const devices = [{ id: '1', name: 'PC', online: true }];
+  const api = {
+    devices: async () => ({ status: 200, data: { devices } }),
+    removeDevice: async (...args) => { calls.push(['remove', ...args]); return { status: 204 }; },
+    pair: (...args) => { calls.push(['pair', ...args]); return new Promise(r => { resolve = r; }); },
+    pairConfirm: async (...args) => { calls.push(['confirm', ...args]); return { status: 200 }; },
+    pairCancel: async (...args) => { calls.push(['cancel', ...args]); return { status: 204 }; }
+  };
+  const views = [];
+  const flow = createDevices({ api, render: view => views.push(view), csrf: () => 'token' });
+  await flow.start();
+  assert.equal(views.at(-1).state, 'list');
+  flow.remove('1'); assert.equal(views.at(-1).state, 'confirm-remove');
+  flow.back(); assert.equal(views.at(-1).state, 'list');
+  flow.remove('1'); await flow.confirmRemove();
+  assert.deepEqual(calls.shift(), ['remove', '1', 'token']);
+  assert.equal(views.at(-1).state, 'list');
+  flow.beginPair(); assert.equal(views.at(-1).state, 'pair-address');
+  const pending = flow.pair('192.0.2.50:7000');
+  assert.equal(views.at(-1).state, 'pair-sending');
+  await flow.pair('another'); assert.equal(calls.length, 1);
+  resolve({ status: 202, data: { request: 'r', name: 'Placa', kind: 'terminal', fingerprint: '12345678' } });
+  await pending; assert.equal(views.at(-1).state, 'pair-fingerprint');
+  assert.equal(views.at(-1).pair.fingerprint, '12345678');
+  await flow.confirmPair(); assert.equal(views.at(-1).state, 'pair-done');
+  assert.deepEqual(calls.at(-1), ['confirm', 'r', 'token']);
+  await flow.start(); flow.beginPair();
+  const second = flow.pair('192.0.2.50:7000');
+  resolve({ status: 202, data: { request: 'r2', fingerprint: '1234' } });
+  await second; await flow.cancelPair();
+  assert.deepEqual(calls.at(-1), ['cancel', 'r2', 'token']);
+  assert.equal(views.at(-1).state, 'list');
+});
+test('device flow: errors, retry and session expiry', async () => {
+  const { createDevices } = await load();
+  let response = { status: 200, data: { devices: [{ id: '1', name: 'PC' }] } };
+  let expired = 0;
+  const api = { devices: async () => response, removeDevice: async () => response,
+    pair: async () => response, pairConfirm: async () => response, pairCancel: async () => response };
+  let view;
+  const flow = createDevices({ api, render: value => { view = value; }, expire: () => expired++ });
+  await flow.start(); flow.remove('1');
+  response = { status: 409, data: { error: 'children' } }; await flow.confirmRemove();
+  assert.equal(view.message.detail, 'Primero quita los equipos que dependen de este.');
+  await flow.start(); // failure on list can be retried
+  assert.equal(view.state, 'error');
+  response = { status: 200, data: { devices: [] } }; await flow.retry();
+  flow.beginPair();
+  for (const [error, text] of [['unreachable', 'No puedo conectar con ese equipo.'],
+    ['invalid', 'La dirección no es válida.'], ['already', 'Ese equipo ya está vinculado.']]) {
+    response = { status: 422, data: { error } }; await flow.pair('x');
+    assert.equal(view.message.detail, text); assert.equal(view.state, 'pair-address');
+  }
+  response = { status: 202, data: { request: 'r', fingerprint: '1234' } };
+  await flow.pair('x'); response = { status: 409, data: { error: 'expired' } };
+  await flow.confirmPair(); assert.equal(view.message.detail, 'La solicitud ha caducado.');
+  await flow.start(); response = { status: 401 }; await flow.start(); assert.equal(expired, 1);
+  api.devices = async () => { throw Error('offline'); };
+  await flow.start(); assert.equal(view.state, 'error');
+  assert.equal(view.message.title, 'No puedo hablar con Nova.');
+});
+test('removal and confirmation errors are explained', async () => {
+  const { createDevices } = await load();
+  let response;
+  let view;
+  const api = {
+    devices: async () => ({ status: 200, data: { devices: [{ id: '1', name: 'PC' }] } }),
+    removeDevice: async () => response, pair: async () => ({ status: 202,
+      data: { request: 'r', fingerprint: '1234' } }), pairConfirm: async () => response
+  };
+  const flow = createDevices({ api, render: value => { view = value; } });
+  await flow.start(); flow.remove('1'); response = { status: 404 };
+  await flow.confirmRemove(); assert.equal(view.message.detail, 'Ese equipo ya no está aquí.');
+  flow.back(); flow.beginPair(); await flow.pair('x');
+  response = { status: 409, data: { error: 'changed' } }; await flow.confirmPair();
+  assert.equal(view.message.detail, 'La huella ha cambiado.');
+  await flow.retry(); assert.equal(view.state, 'list');
+});

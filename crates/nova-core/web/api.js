@@ -5,7 +5,27 @@ export function createApi(fetchRequest = fetch) {
     try { data = await response.json(); } catch { data = null; }
     return { status: response.status, data };
   }
+  function post(path, body, csrf) {
+    return request(path, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Nova-CSRF': csrf },
+      body: JSON.stringify(body) });
+  }
   return {
+    providers: () => request('/api/providers'),
+    providerLogin: (provider, method, key, csrf) => post('/api/providers/login',
+      key === undefined ? { provider, method } : { provider, method, key }, csrf),
+    providerAnswer: (id, value, csrf) => post('/api/providers/answer', { id, value }, csrf),
+    providerCancel: (id, csrf) => post('/api/providers/cancel', { id }, csrf),
+    providerLogout: (provider, csrf) => post('/api/providers/logout', { provider }, csrf),
+    activity: before => request(`/api/activity${before == null ? '' :
+      `?before=${encodeURIComponent(before)}`}`),
+    restartStatus: () => request('/api/restart'),
+    restart: csrf => post('/api/restart', {}, csrf),
+    devices: () => request('/api/devices'),
+    removeDevice: (id, csrf) => post('/api/devices/remove', { id }, csrf),
+    pair: (address, csrf) => post('/api/devices/pair', { address }, csrf),
+    pairConfirm: (id, csrf) => post('/api/devices/pair/confirm', { request: id }, csrf),
+    pairCancel: (id, csrf) => post('/api/devices/pair/cancel', { request: id }, csrf),
     session: () => request('/api/session'),
     home: () => request('/api/home'),
     brain: () => request('/api/brain'),

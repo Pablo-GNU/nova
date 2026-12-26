@@ -1,0 +1,98 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+async function load() {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'providers.js'), 'utf8');
+  return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+}
+test('provider API sends only the documented fields with CSRF', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'api.js'), 'utf8');
+  const { createApi } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+  const calls = [];
+  const api = createApi(async (url, options) => {
+    calls.push({ url, options }); return { status: 204, json: async () => null };
+  });
+  await api.providers(); await api.providerLogin('a', 'oauth', undefined, 'csrf');
+  await api.providerLogin('b', 'api_key', 'key', 'csrf');
+  await api.providerAnswer('l', 'code', 'csrf'); await api.providerCancel('l', 'csrf');
+  await api.providerLogout('a', 'csrf');
+  assert.deepEqual(calls.map(call => call.url), ['/api/providers', '/api/providers/login',
+    '/api/providers/login', '/api/providers/answer', '/api/providers/cancel', '/api/providers/logout']);
+  assert.deepEqual(JSON.parse(calls[1].options.body), { provider: 'a', method: 'oauth' });
+  assert.deepEqual(JSON.parse(calls[2].options.body), { provider: 'b', method: 'api_key', key: 'key' });
+  assert.equal(calls[2].options.headers['X-Nova-CSRF'], 'csrf');
+});
+test('provider key field clears before it is sent and links are protected', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  assert.match(app, /input\.type = 'password'/);
+  assert.match(app, /const key = input\.value; input\.value = '';\s*providerFlow\.connect/);
+  assert.match(app, /link\.target = '_blank'; link\.rel = 'noopener noreferrer'/);
+  assert.doesNotMatch(app, /innerHTML/);
+});
+test('provider flow, key rejection, single flight and cancellation', async () => {
+  const { createProviders, safeProviderUrl } = await load();
+  let view, resolve, calls = [], login = null;
+  const list = [{ id: 'a', name: 'A', oauth: true, api_key: true, connected: false }];
+  const api = {
+    providers: async () => ({ status: 200, data: { providers: list, login } }),
+    providerLogin: (...args) => { calls.push(args); return new Promise(r => { resolve = r; }); },
+    providerAnswer: async (...args) => { calls.push(args); return { status: 200 }; },
+    providerCancel: async (...args) => { calls.push(args); login = null; return { status: 204 }; },
+    providerLogout: async (...args) => { calls.push(args); return { status: 204 }; }
+  };
+  const flow = createProviders({ api, render: v => { view = v; }, csrf: () => 'csrf' });
+  await flow.start(); assert.equal(view.state, 'list');
+  flow.select('a'); assert.equal(view.state, 'method');
+  await flow.connect('api_key', '!no'); assert.equal(view.message.detail, 'Esa clave no es válida.');
+  assert.equal(calls.length, 0);
+  const pending = flow.connect('api_key', 'secret');
+  assert.equal(view.state, 'working'); assert.equal(JSON.stringify(view).includes('secret'), false);
+  await flow.connect('api_key', 'other'); assert.equal(calls.length, 1);
+  login = { id: 'l', provider: 'a', state: 'open', url: 'https://example.test/auth' };
+  resolve({ status: 202 }); await pending;
+  assert.equal(view.state, 'open'); assert.equal(view.url.host, 'example.test');
+  assert.equal(safeProviderUrl('http://example.test'), null);
+  assert.equal(safeProviderUrl('javascript:alert(1)'), null);
+  login = { id: 'l', provider: 'a', state: 'code' }; await flow.refresh();
+  assert.equal(view.state, 'code');
+  login = { id: 'l', provider: 'a', state: 'done' }; await flow.answer('code');
+  assert.equal(view.state, 'done'); assert.equal(view.message.title, 'Ya estoy conectado.');
+  login = { id: 'l', provider: 'a', state: 'device', user_code: '1234' }; await flow.refresh();
+  assert.equal(view.state, 'device'); await flow.cancel(); assert.equal(view.state, 'list');
+});
+test('provider rejection and conflict explain the server response', async () => {
+  const { createProviders } = await load();
+  let view, status = 422;
+  const api = {
+    providers: async () => ({ status: 200, data: {
+      providers: [{ id: 'a', name: 'A', api_key: true }], login: null } }),
+    providerLogin: async () => ({ status })
+  };
+  const flow = createProviders({ api, render: value => { view = value; } });
+  await flow.start();
+  flow.select('a');
+  await flow.connect('api_key', 'key');
+  assert.equal(view.message.detail, 'Esa clave no me sirve.');
+  status = 409;
+  await flow.connect('api_key', 'key');
+  assert.equal(view.message.detail, 'Ya hay otra conexión en marcha.');
+});
+test('provider choose, failure, disconnect, offline and 401', async () => {
+  const { createProviders } = await load();
+  let view, expired = 0, response = { status: 200, data: { providers: [
+    { id: 'a', name: 'A', connected: true } ],
+    login: { id: 'l', provider: 'a', state: 'choose', options: [{ id: 'x', label: 'X' }] } } };
+  const api = { providers: async () => { if (response instanceof Error) throw response; return response; },
+    providerAnswer: async () => ({ status: 200 }), providerLogout: async () => ({ status: 204 }) };
+  const flow = createProviders({ api, render: v => { view = v; }, expire: () => expired++ });
+  await flow.start(); assert.equal(view.state, 'choose');
+  response = { status: 200, data: { providers: [], login: { id: 'l', state: 'failed' } } };
+  await flow.answer('x'); assert.equal(view.message.title,
+    'No ha salido bien. Probamos otra vez cuando quieras.');
+  response = { status: 200, data: { providers: [{ id: 'a', connected: true }], login: null } };
+  await flow.refresh(); flow.disconnect('a'); assert.equal(view.state, 'confirm-disconnect');
+  await flow.confirmDisconnect(); assert.equal(view.state, 'list');
+  response = Error('offline'); await flow.refresh(); assert.equal(view.state, 'error');
+  response = { status: 401 }; await flow.refresh(); assert.equal(expired, 1);
+});
