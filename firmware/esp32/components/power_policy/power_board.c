@@ -3,6 +3,7 @@
 
 #if CONFIG_NOVA_POWER_SAVE
 #include <stdatomic.h>
+#include <string.h>
 #include "esp_log.h"
 #include "esp_pm.h"
 #include "esp_private/esp_clk.h"
@@ -19,8 +20,9 @@ static atomic_bool ready;
 static atomic_bool ui_screen_active = true;
 static atomic_bool ui_setup_open = true;
 static bool failed;
-static int reported_error;
-static const char *reported_operation;
+static bool cpu_error_reported;
+static bool wifi_error_reported;
+static uint32_t last_failure_ms;
 static uint32_t last_account_ms;
 static uint32_t last_report_ms;
 static uint64_t idle_ms;
@@ -44,24 +46,36 @@ static void account(uint32_t now)
 static int set_wifi(void *ctx, int full)
 {
     (void)ctx;
-    return esp_wifi_set_ps(full ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+    int error = esp_wifi_set_ps(full ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+    if (!error)
+    {
+        wifi_error_reported = false;
+    }
+    return error;
 }
 
 static int set_cpu(void *ctx, int full)
 {
     (void)ctx;
-    return full ? esp_pm_lock_acquire(cpu_lock) : esp_pm_lock_release(cpu_lock);
+    int error = full ? esp_pm_lock_acquire(cpu_lock) : esp_pm_lock_release(cpu_lock);
+    if (!error)
+    {
+        cpu_error_reported = false;
+    }
+    return error;
 }
 
 static void report_error(void *ctx, const char *operation, int error)
 {
     (void)ctx;
     failed = true;
-    if (error != reported_error || operation != reported_operation)
+    last_failure_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    bool *reported = strcmp(operation, "cpu") == 0 ? &cpu_error_reported :
+        &wifi_error_reported;
+    if (!*reported)
     {
         ESP_LOGE("power", "%s failed: %d", operation, error);
-        reported_error = error;
-        reported_operation = operation;
+        *reported = true;
     }
 }
 
@@ -118,13 +132,12 @@ void power_board_raise(void)
     xSemaphoreTake(mutex, portMAX_DELAY);
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     account(now);
-    raises++;
+    power_mode previous = runtime.state.mode;
     failed = false;
     (void)power_runtime_raise(&runtime, now);
-    if (!failed)
+    if (previous == POWER_IDLE && runtime.state.mode == POWER_FULL)
     {
-        reported_error = 0;
-        reported_operation = NULL;
+        raises++;
     }
     xSemaphoreGive(mutex);
 }
@@ -144,10 +157,14 @@ void power_board_tick(const power_inputs_t *inputs)
     xSemaphoreTake(mutex, portMAX_DELAY);
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     account(now);
+    power_mode previous = runtime.state.mode;
     if (failed)
     {
-        failed = false;
-        (void)power_runtime_raise(&runtime, now);
+        if ((uint32_t)(now - last_failure_ms) >= 1000)
+        {
+            failed = false;
+            (void)power_runtime_raise(&runtime, now);
+        }
     }
     else
     {
@@ -156,10 +173,9 @@ void power_board_tick(const power_inputs_t *inputs)
         combined.setup_open |= atomic_load(&ui_setup_open);
         power_runtime_tick(&runtime, &combined, now);
     }
-    if (!failed)
+    if (previous == POWER_IDLE && runtime.state.mode == POWER_FULL)
     {
-        reported_error = 0;
-        reported_operation = NULL;
+        raises++;
     }
     if (now - last_report_ms >= 60000)
     {

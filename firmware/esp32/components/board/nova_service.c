@@ -1,4 +1,5 @@
 #include "nova_service.h"
+#include "nova_service_power.h"
 #include "nova_service_turn.h"
 #include "power_board.h"
 #include "nova_service_wants.h"
@@ -563,7 +564,7 @@ static void service_task(void *arg)
         }
         trust_step(link, link_state, quiet);
         power_inputs_t power = {
-            .voice = (power_voice)wake_info->state,
+            .voice = nova_service_power_voice(wake_info->state),
             .link = link_state == NOVA_LINK_CONNECTED ? POWER_LINK_CONNECTED :
                 link_state == NOVA_LINK_CONNECTING ? POWER_LINK_CONNECTING : POWER_LINK_DOWN,
             .wake = atomic_load(&wake_requested) != 0,

@@ -140,9 +140,62 @@ static void test_listen_limits(void)
     }
 }
 
+static void test_diagnostics(void)
+{
+    nova_endpoint_t endpoint;
+    int16_t block[BLOCK];
+    nova_endpoint_stats stats;
+    nova_endpoint_start(&endpoint, 6000);
+    nova_endpoint_get_stats(&endpoint, &stats);
+    if (stats.blocks != 0 || stats.loud != 0 || stats.started_ms != -1 ||
+        stats.floor_rms != 10 || stats.peak_rms != 0)
+    {
+        failures++;
+    }
+    for (unsigned b = 0; b < 10; b++)
+    {
+        int amplitude = b & 1 ? 200 : 100;
+        for (unsigned i = 0; i < BLOCK; i++)
+        {
+            block[i] = i & 1 ? amplitude : -amplitude;
+        }
+        if (nova_endpoint_feed(&endpoint, block, BLOCK) != NOVA_ENDPOINT_CONTINUE)
+        {
+            failures++;
+        }
+    }
+    nova_endpoint_get_stats(&endpoint, &stats);
+    if (stats.blocks != 10 || stats.loud != 10 || stats.started_ms != 200 ||
+        stats.floor_rms != 10 || stats.peak_rms != 200)
+    {
+        fprintf(stderr, "diagnostic counters or RMS values incorrect\n");
+        failures++;
+    }
+    nova_endpoint_start(&endpoint, 6000);
+    for (unsigned i = 0; i < BLOCK; i++)
+    {
+        block[i] = 0;
+    }
+    for (unsigned b = 0; b < 300; b++)
+    {
+        nova_endpoint_result result = nova_endpoint_feed(&endpoint, block, BLOCK);
+        if (result != (b == 299 ? NOVA_ENDPOINT_NOTHING : NOVA_ENDPOINT_CONTINUE))
+        {
+            failures++;
+        }
+    }
+    nova_endpoint_get_stats(&endpoint, &stats);
+    if (stats.blocks != 300 || stats.loud != 0 || stats.started_ms != -1 ||
+        stats.peak_rms != 0)
+    {
+        failures++;
+    }
+}
+
 int main(void)
 {
     nova_endpoint_t endpoint;
+    test_diagnostics();
     test_listen_limits();
     random_state = 1;
     signal_blocks(0, 350, 0, 0, 0);
