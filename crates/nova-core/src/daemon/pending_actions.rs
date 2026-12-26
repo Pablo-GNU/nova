@@ -17,7 +17,12 @@ fn vault_values(store: &Store, dir: &std::path::Path) -> Result<Vec<String>, Str
     let vault = crate::services::secret_store::SecretStore::new(store, dir);
     let entries = vault.list()?;
     if entries.is_empty() {
-        if !dir.join("secrets.key").try_exists().map_err(|_| "Clave ilegible")? { return Err("Clave ilegible".into()); }
+        match std::fs::symlink_metadata(dir.join("secrets.key")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err("Clave ilegible".into()),
+            Ok(metadata) if !metadata.file_type().is_file() => return Err("Clave ilegible".into()),
+            Ok(_) => (),
+        }
         crate::services::secrets::Secrets::load_for_vault(dir, store)?;
     }
     entries.into_iter().map(|entry| vault.open(&entry.name).map(|(_, value)| value.expose().to_owned())).collect()
@@ -747,6 +752,15 @@ mod notice_tests {
     }
 
     #[test]
+    fn pending_empty_vault_without_key_is_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(vault_values(&store, tmp.path()).unwrap(), Vec::<String>::new());
+        std::fs::write(tmp.path().join("secrets.key"), b"invalid").unwrap();
+        assert!(vault_values(&store, tmp.path()).is_err());
+    }
+
+    #[test]
     fn pending_unreadable_vault_has_distinct_refusal() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -1290,9 +1304,11 @@ async fn run_session(shared: &crate::daemon::serve::Shared, request: Value) -> O
     });
     if !online { return Outcome::Rejected("El equipo no está conectado".into()); }
     let actor = crate::services::Actor::from_operator(Some("mcp"));
-    match crate::services::sessions::request(shared, &actor, node, action, &request).await {
+    let uncertain = std::sync::atomic::AtomicBool::new(false);
+    match crate::services::sessions::request_marked(
+        shared, &actor, node, action, &request, &uncertain).await {
         Ok(_) => Outcome::Done,
-        Err(error) if matches!(error.code.as_str(), "timeout" | "internal") => Outcome::Unknown,
+        Err(_) if uncertain.load(std::sync::atomic::Ordering::Relaxed) => Outcome::Unknown,
         Err(error) => Outcome::Rejected(error.message),
     }
 }

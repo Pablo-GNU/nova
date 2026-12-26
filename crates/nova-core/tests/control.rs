@@ -6297,6 +6297,51 @@ async fn pending_schedule_action_approval() {
 }
 
 #[tokio::test]
+async fn pending_session_disconnect_after_dispatch_is_unknown() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "session-disconnect", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    let reply = desktop_call(&socket, json!({"id":1,"op":"session","action":"open",
+        "node":"node","cwd":"/tmp","prompt":"haz esto"})).await;
+    assert_eq!(reply["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    let answer = |reference: &str| Envelope::new(reference, "control-b", None,
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            attention_id:id, value:"Permitir".into(),
+        }));
+    approver.send(&answer("allow")).await.unwrap();
+    let Event::Message(request) = tokio::time::timeout(Duration::from_secs(3), node.next())
+        .await.unwrap().unwrap() else { panic!("expected session open") };
+    assert!(matches!(request.message, Message::SessionOpen(_)));
+    drop(node);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter()
+                .any(|item| item.title == "No se sabe si se completó: Abrir un agente en node") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    approver.send(&answer("again")).await.unwrap();
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "action.unknown").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn pending_session_action_approval_dispatches_once() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, BufReader};

@@ -35,6 +35,19 @@ pub async fn request(
     action: &str,
     args: &Value,
 ) -> Result<Value, ServiceError> {
+    let uncertain = std::sync::atomic::AtomicBool::new(false);
+    request_marked(shared, actor, node, action, args, &uncertain).await
+}
+
+pub(crate) async fn request_marked(
+    shared: &Shared,
+    actor: &Actor,
+    node: &str,
+    action: &str,
+    args: &Value,
+    uncertain: &std::sync::atomic::AtomicBool,
+) -> Result<Value, ServiceError> {
+    use std::sync::atomic::Ordering;
     if node.is_empty() {
         return Err(error("invalid", "missing node"));
     }
@@ -107,7 +120,10 @@ pub async fn request(
     )
     .await;
     let result = match dispatched {
-        Err(e) => Err(error("internal", e.to_string())),
+        Err(e) => {
+            uncertain.store(true, Ordering::Relaxed);
+            Err(error("internal", e.to_string()))
+        }
         Ok(result) => match result.outcome {
             Dispatch::Rejected { code, message } => Err(proto_error(code, message)),
             _ => {
@@ -121,6 +137,7 @@ pub async fn request(
                     };
                     match received {
                         Err(_) => {
+                            uncertain.store(true, Ordering::Relaxed);
                             if let Ok(mut guard) = shared.lock() {
                                 if let Ok(task) = guard.0.get_task(&task_id) {
                                     if task.state == storage::TaskState::Running {
@@ -133,9 +150,15 @@ pub async fn request(
                             break Err(error("timeout", "session request timed out"));
                         }
                         Ok(None) => {
+                            uncertain.store(true, Ordering::Relaxed);
                             break Err(error("internal", "subscriber closed without result"))
                         }
                         Ok(Some(envelope)) => {
+                            if envelope.node == "core"
+                                && matches!(&envelope.message, Message::Error(_))
+                            {
+                                uncertain.store(true, Ordering::Relaxed);
+                            }
                             let payload = match envelope.message {
                                 Message::SessionListResult(v) if action == "list" => {
                                     serde_json::json!(v)
@@ -186,12 +209,13 @@ pub async fn request(
             params_json: params.to_string(),
             outcome: if result.is_ok() { "ok" } else { "error" }.into(),
         };
-        shared
-            .lock()
-            .map_err(|e| error("internal", e.to_string()))?
-            .0
-            .append_audit(&audit)
-            .map_err(|e| error("internal", e.to_string()))?;
+        let audited = shared.lock().map_err(|e| error("internal", e.to_string()))
+            .and_then(|guard| guard.0.append_audit(&audit)
+                .map_err(|e| error("internal", e.to_string())));
+        if let Err(error) = audited {
+            uncertain.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
     }
     result
 }

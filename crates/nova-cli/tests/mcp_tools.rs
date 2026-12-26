@@ -252,12 +252,33 @@ fn file_tools_require_brain_environment() {
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), enabled, "{name}");
         }
         if enabled {
+            for name in ["file_send", "file_fetch"] {
+                let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+                assert!(tool["description"].as_str().unwrap().contains("pending_approval"));
+            }
             let send = tools.iter().find(|tool| tool["name"] == "file_send").unwrap();
             assert!(send["description"].as_str().unwrap().contains("do not resend"));
             assert!(send["description"].as_str().unwrap().contains("en curso"));
             assert!(send["inputSchema"]["properties"]["note"]["description"].as_str().unwrap().contains("4096 bytes"));
             assert!(send["inputSchema"]["properties"]["note"].get("maxLength").is_none());
         }
+    }
+}
+
+#[test]
+fn file_pending_approval_and_server_message() {
+    for (name, args) in [
+        ("file_send", json!({"to":"control","path":"doc.pdf"})),
+        ("file_fetch", json!({"node":"n","path":"/tmp/doc.pdf","to":"nova"})),
+    ] {
+        let pending = json!({"pending_approval":true,"message":"Pendiente"});
+        let (result, _) = run(name, args.clone(), Some(json!({"id":1,"ok":true,
+            "pending_approval":true,"message":"Pendiente"})));
+        assert_eq!(result["structuredContent"], pending);
+        let (error, _) = run(name, args, Some(json!({"id":1,"ok":false,
+            "error":{"code":"failed","message":"No se pudo"}})));
+        assert_eq!(error["isError"], true);
+        assert!(error["content"][0]["text"].as_str().unwrap().contains("No se pudo"));
     }
 }
 
