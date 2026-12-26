@@ -591,7 +591,7 @@ async fn start_with_hello_policy_and_announcements(
     let cert =
         pem::parse(std::fs::read(config.state_dir.join("server/server.crt"))?)?.into_contents();
     let key = nova_pki::PkiKey::load(&config.state_dir.join("server/server.key"))?;
-    let tls = nova_pki::server_config(&ca, vec![cert.into()], &key)?;
+    let tls = nova_pki::server_config_with(&[&ca], vec![cert.into()], &key, None)?;
     let store = Store::open(config.state_dir.join("core.db"))?;
     crate::services::approvals::initialize(&store)?;
     super::pending_actions::recover(&store, now())?;

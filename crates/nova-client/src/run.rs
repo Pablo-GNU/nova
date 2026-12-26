@@ -296,8 +296,9 @@ fn dialers_for_renewal(credentials: &BoundCredentials, config: &nova_link::Confi
     }
     let chain = credentials.client_cert_chain.iter().cloned()
         .map(rustls::pki_types::CertificateDer::from).collect();
-    let tls = Arc::new(nova_pki::client_config(&credentials.ca_cert_der, chain, &credentials.key)
-        .map_err(|e| e.to_string())?);
+    let tls = Arc::new(nova_pki::client_config_with(
+        &[&credentials.ca_cert_der], chain, &credentials.key, None,
+    ).map_err(|e| e.to_string())?);
     let result = credentials.core_addrs.iter().filter_map(|addr| match address_host(addr) {
         Some(name) => Some(Dialer::new(addr, name, tls.clone(), config.clone())),
         None => { eprintln!("invalid core address: {addr}"); None }

@@ -13,6 +13,61 @@ use rustls_pki_types::{CertificateDer, ServerName};
 
 const SERVER_NAME: &str = "server.example.com";
 
+#[derive(Debug)]
+struct FixedTime(u64);
+
+impl rustls::time_provider::TimeProvider for FixedTime {
+    fn current_time(&self) -> Option<rustls_pki_types::UnixTime> {
+        Some(rustls_pki_types::UnixTime::since_unix_epoch(
+            std::time::Duration::from_secs(self.0),
+        ))
+    }
+}
+
+#[test]
+fn multiple_roots_and_custom_clock_in_handshakes() {
+    use nova_pki::{client_config_with, server_config_with};
+    let t = now();
+    let a = Ca::generate(t).unwrap();
+    let b = Ca::generate(t).unwrap();
+    let c = Ca::generate(t).unwrap();
+    let trust = [a.cert_der(), b.cert_der()];
+    let (client_chain, client_key) = client_identity(&a, "node", Role::Node);
+    let server_key = PkiKey::generate().unwrap();
+    let server = a.issue_server(&[SERVER_NAME.into()], &server_key, t).unwrap();
+    assert!(server_config_with(&[], vec![server.der.clone().into()], &server_key, None).is_err());
+    assert!(client_config_with(&[], client_chain.clone(), &client_key, None).is_err());
+    for (ca, expected) in [(&a, true), (&b, true), (&c, false)] {
+        let (chain, key) = client_identity(ca, "node", Role::Node);
+        let sc = server_config_with(&trust, vec![server.der.clone().into()], &server_key, None)
+            .unwrap();
+        let cc = client_config_with(&[a.cert_der()], chain, &key, None).unwrap();
+        assert_eq!(connect(Arc::new(cc), Arc::new(sc)).2.is_ok(), expected);
+        let cert = ca.issue_server(&[SERVER_NAME.into()], &server_key, t).unwrap();
+        let sc = server_config_with(&[a.cert_der()], vec![cert.der.into()], &server_key, None)
+            .unwrap();
+        let cc = client_config_with(&trust, client_chain.clone(), &client_key, None).unwrap();
+        assert_eq!(connect(Arc::new(cc), Arc::new(sc)).2.is_ok(), expected);
+    }
+    let future = t + 9 * 365 * 86_400;
+    let server = a.issue_server(&[SERVER_NAME.into()], &server_key, future).unwrap();
+    let client = a
+        .issue_client(&client_key.csr_der().unwrap(), "node", Role::Node, future)
+        .unwrap();
+    let clock: Arc<dyn rustls::time_provider::TimeProvider> = Arc::new(FixedTime(future as u64));
+    for (clock, expected) in [(Some(clock), true), (None, false)] {
+        let sc = server_config_with(
+            &trust,
+            vec![server.der.clone().into()],
+            &server_key,
+            clock.clone(),
+        ).unwrap();
+        let cc = client_config_with(&trust, vec![client.der.clone().into()], &client_key, clock)
+            .unwrap();
+        assert_eq!(connect(Arc::new(cc), Arc::new(sc)).2.is_ok(), expected);
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

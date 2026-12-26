@@ -52,10 +52,15 @@ pub fn cnsa_provider() -> Arc<CryptoProvider> {
     })
 }
 
-fn roots(ca_cert_der: &[u8]) -> Result<Arc<RootCertStore>, Error> {
+fn roots(trusted: &[&[u8]]) -> Result<Arc<RootCertStore>, Error> {
+    if trusted.is_empty() {
+        return Err(Error::Tls("no trusted CA certificates".into()));
+    }
     let mut r = RootCertStore::empty();
-    r.add(CertificateDer::from(ca_cert_der.to_vec()))
-        .map_err(|e| Error::Tls(format!("CA certificate rejected: {e}")))?;
+    for ca in trusted {
+        r.add(CertificateDer::from(ca.to_vec()))
+            .map_err(|e| Error::Tls(format!("CA certificate rejected: {e}")))?;
+    }
     Ok(Arc::new(r))
 }
 
@@ -72,12 +77,25 @@ pub fn server_config(
     chain: Vec<CertificateDer<'static>>,
     key: &PkiKey,
 ) -> Result<ServerConfig, Error> {
+    server_config_with(&[ca_cert_der], chain, key, None)
+}
+
+/// Configure a server with several trusted CAs and an optional clock.
+pub fn server_config_with(
+    trusted: &[&[u8]],
+    chain: Vec<CertificateDer<'static>>,
+    key: &PkiKey,
+    time: Option<Arc<dyn rustls::time_provider::TimeProvider>>,
+) -> Result<ServerConfig, Error> {
     let provider = cnsa_provider();
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(roots(ca_cert_der)?, provider.clone())
-            .build()
-            .map_err(tls)?;
-    ServerConfig::builder_with_provider(provider)
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots(trusted)?, provider.clone())
+        .build()
+        .map_err(tls)?;
+    let builder = match time {
+        Some(time) => ServerConfig::builder_with_details(provider, time),
+        None => ServerConfig::builder_with_provider(provider),
+    };
+    builder
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls)?
         .with_client_cert_verifier(verifier)
@@ -92,10 +110,25 @@ pub fn client_config(
     chain: Vec<CertificateDer<'static>>,
     key: &PkiKey,
 ) -> Result<ClientConfig, Error> {
-    let mut cfg = ClientConfig::builder_with_provider(cnsa_provider())
+    client_config_with(&[ca_cert_der], chain, key, None)
+}
+
+/// Configure a client with several trusted CAs and an optional clock.
+pub fn client_config_with(
+    trusted: &[&[u8]],
+    chain: Vec<CertificateDer<'static>>,
+    key: &PkiKey,
+    time: Option<Arc<dyn rustls::time_provider::TimeProvider>>,
+) -> Result<ClientConfig, Error> {
+    let provider = cnsa_provider();
+    let builder = match time {
+        Some(time) => ClientConfig::builder_with_details(provider, time),
+        None => ClientConfig::builder_with_provider(provider),
+    };
+    let mut cfg = builder
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls)?
-        .with_root_certificates(roots(ca_cert_der)?)
+        .with_root_certificates(roots(trusted)?)
         .with_client_auth_cert(chain, key.private_key_der())
         .map_err(tls)?;
     cfg.kx_selector = &Mlkem1024Only;

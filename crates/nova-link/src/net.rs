@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nova_pki::{verify_client_chain, ClientIdentity};
+use nova_pki::{verify_client_chain_with_trust, ClientIdentity};
 use nova_proto::{Hello, HelloAck, Role};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -52,7 +52,7 @@ fn io(e: impl std::fmt::Display) -> LinkError {
 /// Server side of the mTLS WebSocket listener.
 pub struct Acceptor {
     tls: TlsAcceptor,
-    ca_cert_der: Vec<u8>,
+    ca_certs_der: Vec<Vec<u8>>,
     cfg: Config,
     revocation: Revocation,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -71,9 +71,20 @@ impl Acceptor {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64)
         });
+        Self::with_trust(tls, vec![ca_cert_der], cfg, revocation, clock)
+    }
+
+    /// Construct an acceptor with multiple CA certificates and a verification clock.
+    pub fn with_trust(
+        tls: rustls::ServerConfig,
+        ca_certs_der: Vec<Vec<u8>>,
+        cfg: Config,
+        revocation: Revocation,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
         Self {
             tls: TlsAcceptor::from(Arc::new(tls)),
-            ca_cert_der,
+            ca_certs_der,
             cfg,
             revocation,
             clock,
@@ -152,7 +163,8 @@ impl Acceptor {
             .1
             .peer_certificates()
             .ok_or_else(|| ("no client certificate".to_owned(), false))?;
-        let id = verify_client_chain(certs, &self.ca_cert_der, (self.clock)())
+        let anchors: Vec<_> = self.ca_certs_der.iter().map(Vec::as_slice).collect();
+        let id = verify_client_chain_with_trust(certs, &anchors, (self.clock)())
             .map_err(|e| (e.to_string(), false))?;
         match (self.revocation)(&id) {
             CertStatus::Valid => Ok(id),

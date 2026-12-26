@@ -32,14 +32,29 @@ pub fn verify_client_chain(
     ca_cert_der: &[u8],
     now: i64,
 ) -> Result<ClientIdentity, VerifyError> {
+    verify_client_chain_with_trust(chain, &[ca_cert_der], now)
+}
+
+/// Verify a client chain against any of the supplied trust anchors.
+pub fn verify_client_chain_with_trust(
+    chain: &[CertificateDer<'_>],
+    ca_certs_der: &[&[u8]],
+    now: i64,
+) -> Result<ClientIdentity, VerifyError> {
     let (leaf, intermediates) = chain.split_first().ok_or(VerifyError::Malformed)?;
-    let ca = CertificateDer::from(ca_cert_der);
-    let anchor = webpki::anchor_from_trusted_cert(&ca).map_err(|_| VerifyError::Malformed)?;
+    if ca_certs_der.is_empty() {
+        return Err(VerifyError::Untrusted);
+    }
+    let certificates: Vec<_> = ca_certs_der.iter().map(|ca| CertificateDer::from(*ca)).collect();
+    let anchors: Vec<_> = certificates
+        .iter()
+        .map(|ca| webpki::anchor_from_trusted_cert(ca).map_err(|_| VerifyError::Malformed))
+        .collect::<Result<_, _>>()?;
     let ee = EndEntityCert::try_from(leaf).map_err(|_| VerifyError::Malformed)?;
     let secs = u64::try_from(now).map_err(|_| VerifyError::NotYetValid)?;
     ee.verify_for_usage(
         &[ML_DSA_87],
-        &[anchor],
+        &anchors,
         intermediates,
         UnixTime::since_unix_epoch(std::time::Duration::from_secs(secs)),
         KeyUsage::client_auth(),

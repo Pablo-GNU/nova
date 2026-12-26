@@ -23,6 +23,7 @@ mod identity;
 mod key;
 mod pairing;
 mod tls;
+mod trust;
 mod verify;
 
 pub use ca::{csr_fingerprint, Ca, IssuedCert, CA_CERT_FILE, CA_KEY_FILE};
@@ -33,8 +34,9 @@ pub use pairing::{
     cert_spki_fingerprint, cert_validity, pairing_client_config, pairing_server_config,
     verify_ca_signature,
 };
-pub use tls::{client_config, cnsa_provider, server_config};
-pub use verify::{verify_client_chain, ClientIdentity};
+pub use tls::{client_config, client_config_with, cnsa_provider, server_config, server_config_with};
+pub use trust::{verify_offer, TrustOffer};
+pub use verify::{verify_client_chain, verify_client_chain_with_trust, ClientIdentity};
 
 /// Client certificate lifetime (design §5.2).
 pub const CLIENT_CERT_DAYS: i64 = 30;

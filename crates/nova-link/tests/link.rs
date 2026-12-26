@@ -58,6 +58,37 @@ impl World {
     }
 }
 
+#[tokio::test]
+async fn acceptor_uses_each_trusted_ca() {
+    let w = world();
+    let b = Ca::generate(now()).unwrap();
+    let c = Ca::generate(now()).unwrap();
+    let tls_roots = [w.ca.cert_der(), b.cert_der(), c.cert_der()];
+    let tls = nova_pki::server_config_with(&tls_roots, w.srv_chain.clone(), &w.srv_key, None)
+        .unwrap();
+    let acceptor = Arc::new(Acceptor::with_trust(
+        tls,
+        vec![w.ca.cert_der().to_vec(), b.cert_der().to_vec()],
+        Config::new("core"),
+        valid(),
+        Arc::new(now),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut rx = serve(listener, acceptor);
+    for (ca, expected) in [(&w.ca, true), (&b, true), (&c, false)] {
+        let key = PkiKey::generate().unwrap();
+        let cert = ca.issue_client(&key.csr_der().unwrap(), "n", PkiRole::Node, now()).unwrap();
+        let tls = client_config(w.ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            dialer(addr.clone(), Arc::new(tls)).connect(&hello("n", 0, None), Some(1)),
+        ).await.unwrap();
+        assert_eq!(result.is_ok(), expected);
+        assert_eq!(rx.recv().await.unwrap().is_ok(), expected);
+    }
+}
+
 fn valid() -> Revocation {
     Arc::new(|_| CertStatus::Valid)
 }

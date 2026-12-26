@@ -78,9 +78,25 @@ fn dn(cn: &str) -> DistinguishedName {
 impl Ca {
     /// Generate a new CA valid from `now - 5 min` for [`CA_VALIDITY_DAYS`] (UTC Unix seconds).
     pub fn generate(now: i64) -> Result<Self, Error> {
+        Self::generate_named(now, "nova core CA")
+    }
+
+    /// Generate a successor with a subject distinct from the current CA.
+    pub fn generate_next(now: i64, current: &Ca) -> Result<Self, Error> {
+        let fingerprint = current.key.spki_fingerprint();
+        let mut name = format!("nova core CA {}", &fingerprint[..8]);
+        let (_, cert) = x509_parser::parse_x509_certificate(current.cert_der())
+            .map_err(|_| Error::InvalidMaterial("CA certificate unreadable".into()))?;
+        while cert.subject().iter_common_name().any(|cn| cn.as_str() == Ok(name.as_str())) {
+            name.push('2');
+        }
+        Self::generate_named(now, &name)
+    }
+
+    fn generate_named(now: i64, name: &str) -> Result<Self, Error> {
         let key = PkiKey::generate()?;
         let mut p = CertificateParams::default();
-        p.distinguished_name = dn("nova core CA");
+        p.distinguished_name = dn(name);
         p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         p.not_before = ts(now - CLOCK_SKEW_SECS)?;
@@ -91,6 +107,22 @@ impl Ca {
             cert_der: cert.der().to_vec(),
             key,
         })
+    }
+
+    /// Save a successor in the `next` directory without replacing existing material.
+    pub fn save_next(&self, dir: &Path) -> Result<(), Error> {
+        let next = dir.join("next");
+        match std::fs::create_dir(&next) {
+            Ok(()) => sync_dir(&next),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.save(&next)
+    }
+
+    /// Load the successor from the `next` directory.
+    pub fn load_next(dir: &Path) -> Result<Self, Error> {
+        Self::load(&dir.join("next"))
     }
 
     /// Write `ca.crt` and `ca.key` (key `0600`) into `dir`, which must exist. Refuses with
@@ -407,6 +439,36 @@ mod tests {
         BEFORE_LINK.with(|h| *h.borrow_mut() = None);
         assert!(matches!(r, Err(Error::CaExists(_))), "{r:?}");
         assert_eq!(names(d.path()), vec![CA_CERT_FILE.to_string()]);
+    }
+
+    #[test]
+    fn next_key_link_failure_keeps_current_ca() {
+        let d = tempfile::tempdir().unwrap();
+        let current = Ca::generate(1_800_000_000).unwrap();
+        current.save(d.path()).unwrap();
+        std::fs::create_dir(d.path().join("next")).unwrap();
+        plant_before_link(d.path().join("next").join(CA_KEY_FILE));
+        let next = Ca::generate_next(1_800_000_001, &current).unwrap();
+        let result = next.save_next(d.path());
+        BEFORE_LINK.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(result, Err(Error::CaExists(_))));
+        assert_eq!(names(&d.path().join("next")), vec![CA_KEY_FILE.to_string()]);
+        assert_eq!(Ca::load(d.path()).unwrap().cert_der(), current.cert_der());
+    }
+
+    #[test]
+    fn next_save_link_failure_keeps_current_ca() {
+        let d = tempfile::tempdir().unwrap();
+        let current = Ca::generate(1_800_000_000).unwrap();
+        current.save(d.path()).unwrap();
+        std::fs::create_dir(d.path().join("next")).unwrap();
+        plant_before_link(d.path().join("next").join(CA_CERT_FILE));
+        let next = Ca::generate_next(1_800_000_001, &current).unwrap();
+        let result = next.save_next(d.path());
+        BEFORE_LINK.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(result, Err(Error::CaExists(_))));
+        assert_eq!(names(&d.path().join("next")), vec![CA_CERT_FILE.to_string()]);
+        assert_eq!(Ca::load(d.path()).unwrap().cert_der(), current.cert_der());
     }
 
     #[test]

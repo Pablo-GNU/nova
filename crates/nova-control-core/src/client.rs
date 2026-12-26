@@ -1690,8 +1690,9 @@ fn renewal_now() -> i64 {
 
 fn build_dialers(creds: &nova_pair::BoundCredentials, alternative: Option<&str>) -> Result<Vec<Dialer>, ClientError> {
     let chain = creds.client_cert_chain.iter().cloned().map(Into::into).collect();
-    let tls = Arc::new(nova_pki::client_config(&creds.ca_cert_der, chain, &creds.key)
-        .map_err(|e| ClientError::Protocol(e.to_string()))?);
+    let tls = Arc::new(nova_pki::client_config_with(
+        &[&creds.ca_cert_der], chain, &creds.key, None,
+    ).map_err(|e| ClientError::Protocol(e.to_string()))?);
     let addresses = ordered_core_addresses(&creds.core_addrs, alternative)?;
     let dialers: Vec<_> = addresses.iter().filter_map(|addr| {
         let host = address_host(addr)?;
