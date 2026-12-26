@@ -56,6 +56,143 @@ impl Fixture {
     }
 }
 
+async fn trust_update(
+    session: &mut nova_link::Session,
+    offer: &nova_pki::TrustOffer,
+) -> nova_proto::TrustUpdateResult {
+    session.send(&nova_proto::Envelope::new(
+        "offer", "control", None, Message::TrustUpdate(nova_proto::TrustUpdate {
+            next_ca: hex(&offer.next_ca), signature: hex(&offer.signature),
+        }),
+    )).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Event::Message(envelope) = session.next().await.unwrap() {
+                if let Message::TrustUpdateResult(result) = envelope.message {
+                    assert_eq!(envelope.r#ref.as_deref(), Some("offer"));
+                    break result;
+                }
+            }
+        }
+    }).await.unwrap()
+}
+
+async fn settings_barrier(
+    client: Arc<nova_control_core::ControlClient>,
+    session: &mut nova_link::Session,
+) {
+    let mut state = client.connection_state();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while *state.borrow_and_update() != nova_control_core::ConnState::Connected {
+            state.changed().await.unwrap();
+        }
+    }).await.unwrap();
+    let task = tokio::spawn(async move { client.settings_get().await });
+    let request = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Event::Message(envelope) = session.next().await.unwrap() {
+                if matches!(envelope.message, Message::ControlSettingsGet(_)) {
+                    break envelope;
+                }
+            }
+        }
+    }).await.unwrap();
+    session.send(&nova_proto::Envelope::new(
+        "settings", "core", Some(request.id),
+        Message::ControlSettingsResult(nova_proto::ControlSettingsResult {
+            persona: "neutral".into(),
+        }),
+    )).await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), "neutral");
+}
+
+#[cfg(unix)]
+async fn successor_reconnect(unreadable: bool, startup: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if (unreadable || startup) && rustix::process::geteuid().is_root() {
+        eprintln!("skipping unreadable trust test as root");
+        return;
+    }
+    let f = Fixture::with_age(0).await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = nova_pki::PkiKey::generate().unwrap();
+    let leaf = next.issue_server(&["127.0.0.1".into()], &key, now()).unwrap();
+    let roots = [f.ca.cert_der(), next.cert_der()];
+    let tls = nova_pki::server_config_with(&roots, vec![leaf.der.into()], &key, None).unwrap();
+    let acceptor = Acceptor::with_trust(
+        tls, roots.iter().map(|ca| ca.to_vec()).collect(), Config::new("core"),
+        Arc::new(|_| CertStatus::Valid), Arc::new(now),
+    );
+    let path = f.dir.path().join("trust.json");
+    if startup {
+        let identity = f.client.bound_credentials().unwrap().unwrap().key;
+        nova_pair::accept_trust_offer(
+            f.dir.path(), &identity, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+        ).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    }
+    let client = Arc::new(nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap());
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    if startup {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    } else {
+        assert!(trust_update(&mut session, &offer).await.ok);
+    }
+    drop(session);
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+        .await.unwrap().unwrap();
+    let mut session = acceptor.accept(socket).await.expect("successor must be trusted");
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    settings_barrier(client.clone(), &mut session).await;
+    if unreadable {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        drop(session);
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+            .await.unwrap().unwrap();
+        let result = acceptor.accept(socket).await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut session = result.expect("previous successor trust must survive a read error");
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        settings_barrier(client, &mut session).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_control_reconnects_to_successor() {
+    successor_reconnect(false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_control_keeps_successor_on_trust_read_error() {
+    successor_reconnect(true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_retries_unreadable_trust_after_startup() {
+    successor_reconnect(false, true).await;
+}
+
+#[tokio::test]
+async fn damaged_control_offer_keeps_session_alive() {
+    let f = Fixture::with_age(0).await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let mut offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    offer.signature[0] ^= 1;
+    let client = Arc::new(nova_control_core::ControlClient::connect(f.dir.path()).await.unwrap());
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    let result = trust_update(&mut session, &offer).await;
+    assert!(!result.ok);
+    assert_eq!(result.reason, Some(nova_proto::TrustRefusal::Invalid));
+    assert!(!f.dir.path().join("trust.json").exists());
+    settings_barrier(client, &mut session).await;
+}
+
 #[tokio::test]
 async fn due_certificate_sends_request_after_connection() {
     let f = Fixture::new().await;

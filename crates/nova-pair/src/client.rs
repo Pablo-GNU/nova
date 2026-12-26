@@ -369,7 +369,7 @@ fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle) -> Option<(Vec<u8
         .ok()?;
     let t = now();
     let (start, end) = nova_pki::cert_validity(&unhex(&b.client_cert).ok()?).ok()?;
-    if !crate::trusted_cas(dir, key, &unhex(&bound.ca_cert).ok()?, t)
+    if !crate::trusted_cas(dir, key, &unhex(&bound.ca_cert).ok()?, t).ok()?
         .contains(&unhex(&b.ca_cert).ok()?)
         || b.node_id != bound.node_id
         || b.role != bound.role
@@ -554,9 +554,15 @@ impl PairingClient {
         let mut g = self.0.guts.lock().unwrap_or_else(|e| e.into_inner());
         self.reload(&mut g)?;
         match &g.phase {
-            Phase::Bound(b) => Ok(Some(credentials(
-                b, &g.key, crate::trusted_cas(&self.0.dir, &g.key, &unhex(&b.ca_cert)?, now()),
-            )?)),
+            Phase::Bound(b) => {
+                let bound = unhex(&b.ca_cert)?;
+                let cas = crate::trusted_cas(&self.0.dir, &g.key, &bound, now())
+                    .unwrap_or_else(|_| {
+                        eprintln!("trust unavailable at startup; using bound CA");
+                        vec![bound]
+                    });
+                Ok(Some(credentials(b, &g.key, cas)?))
+            }
             _ => Ok(None),
         }
     }
@@ -586,6 +592,7 @@ impl PairingClient {
         let t = now();
         let b = signed.verify(Some(nonce), &g.key.spki_fingerprint(), self.0.app, t)?;
         if !crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, t)
+            .map_err(|_| PairError::State("trust storage unavailable".into()))?
             .contains(&unhex(&b.ca_cert)?)
             || b.node_id != bound.node_id
             || b.role != bound.role
@@ -612,7 +619,8 @@ impl PairingClient {
         let Phase::Bound(bound) = &g.phase else {
             return Ok(None);
         };
-        let ca_certs = crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now());
+        let ca_certs = crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now())
+            .map_err(|_| PairError::State("trust storage unavailable".into()))?;
         if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound) {
             return Ok(Some(DialCredentials {
                 credentials: credentials(&b, &g.key, ca_certs)?,
@@ -660,7 +668,8 @@ impl PairingClient {
         Ok(Some(DialCredentials {
             credentials: credentials(
                 bound, &g.key,
-                crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now()),
+                crate::trusted_cas(&self.0.dir, &g.key, &unhex(&bound.ca_cert)?, now())
+                    .map_err(|_| PairError::State("trust storage unavailable".into()))?,
             )?,
             not_after: expiry(bound)?,
             pending: None,

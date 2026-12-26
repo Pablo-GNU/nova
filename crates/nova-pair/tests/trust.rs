@@ -12,7 +12,7 @@ fn key() -> &'static PkiKey {
 }
 
 fn trusted_cas(dir: &Path, ca: &[u8], now: i64) -> Vec<Vec<u8>> {
-    nova_pair::trusted_cas(dir, key(), ca, now)
+    nova_pair::trusted_cas(dir, key(), ca, now).unwrap()
 }
 
 fn accept_trust_offer(dir: &Path, ca: &[u8], next: &[u8], sig: &[u8], now: i64)
@@ -162,6 +162,13 @@ fn unsigned_reverse_link_cannot_add_attacker() {
         let cas = trusted_cas(dir.path(), a.cert_der(), t);
         assert!(cas.contains(&b.cert_der().to_vec()));
         assert!(!cas.contains(&x.cert_der().to_vec()));
+        offer(dir.path(), &a, &a, &b, t);
+        let cas = trusted_cas(dir.path(), b.cert_der(), t);
+        assert!(cas.contains(&a.cert_der().to_vec()));
+        assert!(!cas.contains(&x.cert_der().to_vec()));
+        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap())
+            .unwrap();
+        assert!(!stored["seal"].as_str().unwrap().is_empty());
     }
     let unreadable = tempfile::tempdir().unwrap();
     std::fs::create_dir(unreadable.path().join("trust.json")).unwrap();
@@ -169,6 +176,26 @@ fn unsigned_reverse_link_cannot_add_attacker() {
         accept_trust_offer(unreadable.path(), a.cert_der(), &ab.next_ca, &ab.signature, t),
         Err(TrustError::Storage)
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_storage_logs_error_kinds_without_paths() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    for (test, expected) in [
+        ("unreadable_trust_file_is_not_modified", "PermissionDenied"),
+        ("corrupt_or_unrelated_links_do_not_add_trust", "oversized"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("/tmp/"), "{stderr}");
+    }
 }
 
 #[test]
@@ -194,7 +221,10 @@ fn corrupt_or_unrelated_links_do_not_add_trust() {
     std::fs::write(&path, &original[..original.len() / 2]).unwrap();
     assert_eq!(trusted_cas(dir.path(), a.cert_der(), t), vec![a.cert_der().to_vec()]);
     std::fs::write(&path, vec![b' '; 256 * 1024 + 1]).unwrap();
-    assert_eq!(trusted_cas(dir.path(), a.cert_der(), t), vec![a.cert_der().to_vec()]);
+    assert!(matches!(
+        nova_pair::trusted_cas(dir.path(), key(), a.cert_der(), t),
+        Err(TrustError::Storage)
+    ));
     let xy = x.sign_offer(y.cert_der()).unwrap();
     let unrelated = serde_json::json!({"version":1,"links":[{
         "from":nova_pair::hex(x.cert_der()), "to":nova_pair::hex(y.cert_der()),

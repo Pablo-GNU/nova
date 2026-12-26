@@ -51,12 +51,19 @@ fn verified_links(dir: &Path, key: &PkiKey) -> Result<(Vec<Link>, bool), TrustEr
     let file = match std::fs::File::open(dir.join(FILE)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
-        Err(_) => return Err(TrustError::Storage),
+        Err(error) => {
+            eprintln!("trust read failed: {:?}", error.kind());
+            return Err(TrustError::Storage);
+        }
     };
     let mut raw = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut raw).map_err(|_| TrustError::Storage)?;
+    file.take(MAX_BYTES + 1).read_to_end(&mut raw).map_err(|error| {
+        eprintln!("trust read failed: {:?}", error.kind());
+        TrustError::Storage
+    })?;
     if raw.len() as u64 > MAX_BYTES {
-        return Ok((Vec::new(), false));
+        eprintln!("trust read failed: oversized");
+        return Err(TrustError::Storage);
     }
     let Ok(file) = serde_json::from_slice::<TrustFile>(&raw) else {
         eprintln!("ignoring invalid trust.json");
@@ -114,14 +121,11 @@ fn reachable(bound_ca: &[u8], links: &[Link], now: i64, reverse: bool) -> Vec<Ve
 }
 
 /// The bound CA first, then date-valid CAs linked to it by authenticated offers.
-pub fn trusted_cas(dir: &Path, key: &PkiKey, bound_ca: &[u8], now: i64) -> Vec<Vec<u8>> {
-    match verified_links(dir, key) {
-        Ok((links, sealed)) => reachable(bound_ca, &links, now, sealed),
-        Err(_) => {
-            eprintln!("ignoring unreadable trust.json");
-            vec![bound_ca.to_vec()]
-        }
-    }
+pub fn trusted_cas(
+    dir: &Path, key: &PkiKey, bound_ca: &[u8], now: i64,
+) -> Result<Vec<Vec<u8>>, TrustError> {
+    let (links, sealed) = verified_links(dir, key)?;
+    Ok(reachable(bound_ca, &links, now, sealed))
 }
 
 /// Authenticate and atomically persist a successor offer.
@@ -133,7 +137,14 @@ pub fn accept_trust_offer(
     signature: &[u8],
     now: i64,
 ) -> Result<String, TrustError> {
-    let lock = crate::client::lock_dir(dir).map_err(|_| TrustError::Storage)?;
+    let lock = crate::client::lock_dir(dir).map_err(|error| {
+        let kind = match error {
+            crate::PairError::Io(error) => format!("{:?}", error.kind()),
+            _ => "state".into(),
+        };
+        eprintln!("trust storage failed: {kind}");
+        TrustError::Storage
+    })?;
     let _gate = crate::client::gate(&lock);
     let (mut links, sealed) = verified_links(dir, key)?;
     let trusted = reachable(bound_ca, &links, now, sealed);
@@ -158,16 +169,30 @@ pub fn accept_trust_offer(
     });
     if !trusted.iter().any(|ca| ca == next_ca) {
         if links.len() >= MAX_LINKS {
+            eprintln!("trust storage failed: too many links");
             return Err(TrustError::Storage);
         }
         links.push(Link { from: hex(signer), to: hex(next_ca), signature: hex(signature) });
     }
-    let seal = key.sign_message(&seal_message(&links)).map_err(|_| TrustError::Storage)?;
+    let seal = key.sign_message(&seal_message(&links)).map_err(|_| {
+        eprintln!("trust storage failed: signing");
+        TrustError::Storage
+    })?;
     let raw = serde_json::to_vec(&TrustFile { version: 1, links, seal: hex(&seal) })
-        .map_err(|_| TrustError::Storage)?;
+        .map_err(|_| {
+            eprintln!("trust storage failed: serialization");
+            TrustError::Storage
+        })?;
     if raw.len() as u64 > MAX_BYTES {
+        eprintln!("trust storage failed: oversized");
         return Err(TrustError::Storage);
     }
-    nova_pki::write_secret(&dir.join(FILE), &raw).map_err(|_| TrustError::Storage)?;
+    nova_pki::write_secret(&dir.join(FILE), &raw).map_err(|error| {
+        match error {
+            nova_pki::Error::Io(error) => eprintln!("trust storage failed: {:?}", error.kind()),
+            _ => eprintln!("trust storage failed: key or certificate"),
+        }
+        TrustError::Storage
+    })?;
     Ok(fingerprint)
 }

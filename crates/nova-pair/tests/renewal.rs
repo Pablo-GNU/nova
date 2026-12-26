@@ -157,7 +157,7 @@ async fn successor_offer_allows_renewal_and_survives_promotion() {
         f.dir.path(), &key, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
     ).unwrap();
     assert_eq!(
-        nova_pair::trusted_cas(f.dir.path(), &key, f.ca.cert_der(), now()),
+        nova_pair::trusted_cas(f.dir.path(), &key, f.ca.cert_der(), now()).unwrap(),
         vec![f.ca.cert_der().to_vec(), next.cert_der().to_vec()]
     );
     assert_eq!(
@@ -178,7 +178,7 @@ async fn successor_offer_allows_renewal_and_survives_promotion() {
         vec![next.cert_der().to_vec(), f.ca.cert_der().to_vec()]
     );
     assert_eq!(
-        nova_pair::trusted_cas(f.dir.path(), &key, next.cert_der(), now()),
+        nova_pair::trusted_cas(f.dir.path(), &key, next.cert_der(), now()).unwrap(),
         vec![next.cert_der().to_vec(), f.ca.cert_der().to_vec()]
     );
 }

@@ -114,6 +114,79 @@ async fn session_barrier(session: &mut nova_link::Session) {
     }).await.unwrap();
 }
 
+#[cfg(unix)]
+async fn successor_reconnect(unreadable: bool, startup: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if (unreadable || startup) && rustix::process::geteuid().is_root() {
+        eprintln!("skipping unreadable trust test as root");
+        return;
+    }
+    let f = Fixture::with_age(0).await;
+    let next = nova_pki::Ca::generate_next(now(), &f.ca).unwrap();
+    let offer = f.ca.sign_offer(next.cert_der()).unwrap();
+    let key = nova_pki::PkiKey::generate().unwrap();
+    let leaf = next.issue_server(&["127.0.0.1".into()], &key, now()).unwrap();
+    let roots = [f.ca.cert_der(), next.cert_der()];
+    let tls = nova_pki::server_config_with(&roots, vec![leaf.der.into()], &key, None).unwrap();
+    let acceptor = Acceptor::with_trust(
+        tls, roots.iter().map(|ca| ca.to_vec()).collect(), Config::new("core"),
+        Arc::new(|_| CertStatus::Valid), Arc::new(now),
+    );
+    let path = f.dir.path().join("trust.json");
+    if startup {
+        let identity = f.client.bound_credentials().unwrap().unwrap().key;
+        nova_pair::accept_trust_offer(
+            f.dir.path(), &identity, f.ca.cert_der(), &offer.next_ca, &offer.signature, now(),
+        ).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    }
+    let (stop, task) = f.spawn_with_state();
+    let mut session = f.accept().await;
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    if startup {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    } else {
+        assert!(send_offer(&mut session, &offer).await.ok);
+    }
+    drop(session);
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+        .await.unwrap().unwrap();
+    let mut session = acceptor.accept(socket).await.expect("successor must be trusted");
+    session.serve_hello(&HelloPolicy::default()).await.unwrap();
+    session_barrier(&mut session).await;
+    if unreadable {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        drop(session);
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(8), f.listener.accept())
+            .await.unwrap().unwrap();
+        let result = acceptor.accept(socket).await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut session = result.expect("previous successor trust must survive a read error");
+        session.serve_hello(&HelloPolicy::default()).await.unwrap();
+        session_barrier(&mut session).await;
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_node_reconnects_to_successor() {
+    successor_reconnect(false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_node_keeps_successor_on_trust_read_error() {
+    successor_reconnect(true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_retries_unreadable_trust_after_startup() {
+    successor_reconnect(false, true).await;
+}
+
 #[tokio::test]
 async fn damaged_offer_is_refused_and_the_session_goes_on() {
     let f = Fixture::new().await;
