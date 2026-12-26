@@ -91,6 +91,10 @@ python -m esptool --chip esp32s3 --port PORT write_flash 0x8000 build/partition_
 This command does not write the identity `nvs` partition at 0x9000. Subsequent
 app-only updates do not need to rewrite the unchanged partition table.
 
+Each completed voice turn logs one `voice: turn` line with its wake source and end reason.
+`blocks`, `loud`, `started_ms`, `floor_rms` and `peak_rms` summarize endpoint detection.
+`pre_rms`, `pre_tail_rms` and `sent` summarize pre-roll and transmitted sample counts.
+
 ## Board voice controls
 
 Once paired and connected, touch **Hablar** to start a voice turn. The screen shows

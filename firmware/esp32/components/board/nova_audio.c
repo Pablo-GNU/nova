@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "nova/endpoint.h"
 #include "prelisten.h"
+#include "turn_report.h"
 #include "ui/voice_play.h"
 
 #define PLAY_SAMPLES 480000u
@@ -16,6 +17,21 @@
 static voice_play playback;
 static int16_t *play_storage;
 static nova_endpoint_t *endpoint;
+static bool report_endpoint_started;
+
+void nova_audio_report_begin(void)
+{
+    report_endpoint_started = false;
+}
+
+void nova_audio_report_stats(nova_endpoint_stats *stats)
+{
+    *stats = (nova_endpoint_stats){ .started_ms = -1 };
+    if (endpoint && report_endpoint_started)
+    {
+        nova_endpoint_get_stats(endpoint, stats);
+    }
+}
 static void (*played_callback)(void *, uint32_t, int);
 static void *callback_ctx;
 static int requested;
@@ -166,6 +182,7 @@ void nova_audio_mic(int on, uint32_t no_speech_ms, bool wake)
         restart = 0;
         block_used = 0;
         nova_endpoint_start(endpoint, listen_no_speech_ms);
+        report_endpoint_started = true;
     } else if (on) {
         preroll_left = 0;
         restart = action != PRELISTEN_END;
@@ -220,6 +237,7 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
         restart = 0;
         block_used = 0;
         nova_endpoint_start(endpoint, listen_no_speech_ms);
+        report_endpoint_started = true;
         stop_pending = 1;
         if (audio_capture_start() == ESP_OK) {
             capturing = 1;
@@ -257,6 +275,12 @@ int nova_audio_step(void (*samples)(void *, const int16_t *, size_t), nova_audio
             break;
         }
         frames++;
+        size_t pre = preroll_left < AUDIO_FRAME_SAMPLES ? preroll_left : AUDIO_FRAME_SAMPLES;
+        if (pre)
+        {
+            turn_report_preroll(block, pre);
+        }
+        turn_report_sent(AUDIO_FRAME_SAMPLES);
         samples(callback_ctx, block, AUDIO_FRAME_SAMPLES);
         int live = prelisten_route_frame(&preroll_left, AUDIO_FRAME_SAMPLES);
         nova_endpoint_result result = live ? nova_endpoint_feed(endpoint, block,

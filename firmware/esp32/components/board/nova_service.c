@@ -29,6 +29,7 @@
 #include "speech_total.h"
 #include "store.h"
 #include "wake_service.h"
+#include "turn_report.h"
 
 static nova_link *link;
 static nova_voice *voice;
@@ -166,9 +167,39 @@ static void voice_play_stop(void *ctx)
     }
 }
 
+/* The nova-service task owns reports, including audio pumping and voice callbacks. */
 static void voice_changed(void *ctx)
 {
     (void)ctx;
+    const nova_voice_info *info = nova_voice_status(voice);
+    if (!info)
+    {
+        return;
+    }
+    if (info->state == NOVA_VOICE_LISTENING && !nova_service_turn_starting() &&
+        !turn_report_active())
+    {
+        turn_report_begin(0, 0, 0);
+        nova_audio_report_begin();
+    }
+    else if ((info->state == NOVA_VOICE_IDLE || info->state == NOVA_VOICE_OFFLINE) &&
+             turn_report_active())
+    {
+        static const char *const names[] = {
+            "none", "rejected", "nothing_heard", "timeout", "core_error",
+            "connection_lost", "playback"
+        };
+        unsigned reason = (unsigned)info->reason;
+        nova_endpoint_stats stats;
+        nova_audio_report_stats(&stats);
+        turn_report_end(reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "none",
+                        &stats);
+    }
+}
+
+void turn_report_emit(const char *line)
+{
+    ESP_LOGI("nova-service", "%s", line);
 }
 
 static void played(void *ctx, uint32_t stream, int ok)

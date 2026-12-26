@@ -13,3 +13,4 @@ typedef struct {
 nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean,
                                                  bool wake_protocol);
 void nova_service_turn_press(nova_voice *voice);
+bool nova_service_turn_starting(void);
