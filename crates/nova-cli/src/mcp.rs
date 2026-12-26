@@ -98,10 +98,28 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
     if allow_sessions {
         let session = json!({"type":"string"});
         list.push(json!({"name":"attention_resolve","description":"Resolve an attention item, or dismiss it when dismiss=true. This does not answer the session: answer with session_answer or session_send first. Dispatch is audited.","inputSchema":{"type":"object","properties":{"attention_id":{"type":"integer"},"note":{"type":"string"},"dismiss":{"type":"boolean","default":false}},"required":["attention_id"],"additionalProperties":false}}));
-        list.push(json!({"name":"session_open","description":"Open a Gentle Shell session on the node and return its ID immediately; startup and the optional initial prompt run in the background. Follow with session_read for nova_error records; after an error or timeout check session_list rather than retrying. Dispatch is audited. If pending_approval is true, tell the user and do not repeat it.","inputSchema":{"type":"object","properties":{"node":node,"cwd":{"type":"string","description":"Absolute working directory on the node."},"title":{"type":"string"},"prompt":{"type":"string"}},"required":["node","cwd"],"additionalProperties":false}}));
-        list.push(json!({"name":"session_send","description":"Send a message to a session on the node; dispatch is audited. If pending_approval is true, tell the user and do not repeat it.","inputSchema":{"type":"object","properties":{"node":node,"session":session,"message":{"type":"string"}},"required":["node","session","message"],"additionalProperties":false}}));
+        list.push(json!({"name":"session_open","description":concat!(
+            "Open a Gentle Shell session on the node and return its ID immediately; startup and ",
+            "the optional initial prompt run in the background. Follow with session_read for ",
+            "nova_error records; after an error or timeout check session_list rather than ",
+            "retrying. Dispatch is audited. If pending_approval is true, tell the user and ",
+            "do not repeat it."),"inputSchema":{"type":"object","properties":{
+                "node":node,"cwd":{"type":"string","description":
+                    "Absolute working directory on the node."},
+                "title":{"type":"string"},"prompt":{"type":"string"}},
+                "required":["node","cwd"],"additionalProperties":false}}));
+        list.push(json!({"name":"session_send","description":concat!(
+            "Send a message to a session on the node; dispatch is audited. ",
+            "If pending_approval is true, tell the user and do not repeat it."),
+            "inputSchema":{"type":"object","properties":{"node":node,"session":session,
+                "message":{"type":"string"}},"required":["node","session","message"],
+                "additionalProperties":false}}));
         list.push(json!({"name":"session_answer","description":"Answer an open session question on the node with exactly one choice; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"session":session,"question":{"type":"string"},"confirmed":{"type":"boolean"},"value":{"type":"string"},"cancelled":{"type":"boolean"}},"required":["node","session","question"],"oneOf":[{"required":["confirmed"]},{"required":["value"]},{"required":["cancelled"]}],"additionalProperties":false}}));
-        list.push(json!({"name":"session_close","description":"Close a session on the node; dispatch is audited. If pending_approval is true, tell the user and do not repeat it.","inputSchema":{"type":"object","properties":{"node":node,"session":session},"required":["node","session"],"additionalProperties":false}}));
+        list.push(json!({"name":"session_close","description":concat!(
+            "Close a session on the node; dispatch is audited. ",
+            "If pending_approval is true, tell the user and do not repeat it."),
+            "inputSchema":{"type":"object","properties":{"node":node,"session":session},
+                "required":["node","session"],"additionalProperties":false}}));
     }
     if allow_exec {
         list.push(json!({"name":"exec","description":"Execute a command that can modify the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX,"default":EXEC_TIMEOUT_DEFAULT}},"required":["node","argv"],"additionalProperties":false}}));
@@ -124,11 +142,14 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
             ("schedule_runs", json!({"task_id":id,"limit":{"type":"integer","minimum":1,"maximum":100}}), json!(["task_id"])),
         ] {
             let description = if name == "schedule_run_now" {
-                format!("{description} If pending_approval is true, tell the user and do not repeat it.")
+                format!("{description} If pending_approval is true, tell the user and \
+                    do not repeat it.")
             } else {
                 description.to_owned()
             };
-            list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
+            list.push(json!({"name":name,"description":description,"inputSchema":{
+                "type":"object","properties":properties,"required":required,
+                "additionalProperties":false}}));
         }
     }
     if allow_desktop {

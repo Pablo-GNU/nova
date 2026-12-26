@@ -109,7 +109,8 @@ pub fn brain_operation_decision(
 ) -> BrainDecision {
     if trusted { return BrainDecision::Allow; }
     if matches!((op, action), ("email", Some("send_request" | "reply_request" | "delete"))
-        | ("session", Some("open" | "send" | "close"))) {
+        | ("session", Some("open" | "send" | "close"))
+        | ("schedule", Some("run_now"))) {
         return BrainDecision::Hold;
     }
     // Starting a configured local MCP server is harmless; its relay checks every call.
@@ -252,9 +253,17 @@ mod tests {
         }
         for action in ["open", "send", "close"] {
             for running in [false, true] {
-                assert_eq!(brain_operation_decision("session", Some(action), false, running), BrainDecision::Hold);
-                assert_eq!(brain_operation_decision("session", Some(action), true, running), BrainDecision::Allow);
+                assert_eq!(brain_operation_decision("session", Some(action), false, running),
+                    BrainDecision::Hold);
+                assert_eq!(brain_operation_decision("session", Some(action), true, running),
+                    BrainDecision::Allow);
             }
+        }
+        for running in [false, true] {
+            assert_eq!(brain_operation_decision("schedule", Some("run_now"), false, running),
+                BrainDecision::Hold);
+            assert_eq!(brain_operation_decision("schedule", Some("run_now"), true, running),
+                BrainDecision::Allow);
         }
         for action in ["open", "wait", "act", "close"] {
             assert_eq!(brain_operation_decision("desktop", Some(action), false, true), BrainDecision::Allow);

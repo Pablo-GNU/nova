@@ -434,8 +434,10 @@ fn approval_actions_forward_pending_and_errors() {
     ] {
         let pending = json!({"id":1,"ok":true,"pending_approval":true,"message":message});
         let (result, _) = mutating(name, args.clone(), flag, vec![vec![pending]]);
-        assert_eq!(result["structuredContent"], json!({"pending_approval":true,"message":message}), "{name}");
-        let error = json!({"id":1,"ok":false,"error":{"code":"invalid","message":"Error específico"}});
+        assert_eq!(result["structuredContent"],
+            json!({"pending_approval":true,"message":message}), "{name}");
+        let error = json!({"id":1,"ok":false,
+            "error":{"code":"invalid","message":"Error específico"}});
         let (result, _) = mutating(name, args, flag, vec![vec![error]]);
         assert_eq!(result["isError"], true, "{name}");
         assert!(result["content"][0]["text"].as_str().unwrap().contains("Error específico"));

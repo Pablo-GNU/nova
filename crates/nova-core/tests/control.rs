@@ -6214,6 +6214,89 @@ async fn desktop_untrusted_cancel_resolves_pending_notice() {
 }
 
 #[tokio::test]
+async fn pending_schedule_action_approval() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, mut control, _node) = session_fixture_screen().await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let dir = tmp.path().join("state");
+    nova_core::secret_store::SecretStore::new(&store, &dir)
+        .create("TEST", "private-value", vec![], "test", 1).unwrap();
+    let created = desktop_call(&dir.join("operator.sock"), json!({"id":1,"op":"schedule",
+        "action":"create","name":"Informe","instruction":"Trabaja","cron":"0 0 * * *"}))
+        .await;
+    let task = created["task"]["id"].as_str().unwrap().to_owned();
+    let before = store.get_scheduled_task(&task).unwrap().next_run_at;
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "schedule-origin", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let response = desktop_call(&dir.join("brain/ipc/operator.sock"), json!({"id":2,
+        "op":"schedule","action":"run_now","task_id":task})).await;
+    assert_eq!(response["pending_approval"], true);
+    assert_eq!(store.get_scheduled_task(&task).unwrap().next_run_at, before);
+    let edited_id = store.list_pending_actions().unwrap()[0].attention_id;
+    let mut changed = store.get_scheduled_task(&task).unwrap();
+    changed.instruction = "Cambió".into();
+    store.update_scheduled_task(&changed).unwrap();
+    approver.send(&Envelope::new("changed", "control-b", None,
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            attention_id:edited_id, value:"Permitir".into(),
+        }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter().any(|item|
+                item.title == "No se pudo: Ejecutar ahora la tarea «Informe»"
+                    && item.detail.as_deref() == Some(
+                        "La tarea ha cambiado desde que se pidió; pídela otra vez.")) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(store.get_scheduled_task(&task).unwrap().next_run_at, before);
+    let request = json!({"id":2,"op":"schedule","action":"run_now","task_id":task});
+    let socket = dir.join("brain/ipc/operator.sock");
+    assert_eq!(desktop_call(&socket, request.clone()).await["pending_approval"], true);
+    let rejected_id = store.list_pending_actions().unwrap()[0].attention_id;
+    approver.send(&Envelope::new("reject", "control-b", None,
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            attention_id:rejected_id, value:"Rechazar".into(),
+        }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !store.list_pending_actions().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(store.get_scheduled_task(&task).unwrap().next_run_at, before);
+    assert_eq!(desktop_call(&socket, request).await["pending_approval"], true);
+    let id = store.list_pending_actions().unwrap()[0].attention_id;
+    approver.send(&Envelope::new("allow", "control-b", None,
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            attention_id:id, value:"Permitir".into(),
+        }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter()
+                .any(|item| item.title == "Hecho: Ejecutar ahora la tarea «Informe»") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !store.list_scheduled_runs(&task, 10).unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn pending_session_action_approval_dispatches_once() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -6245,7 +6328,8 @@ async fn pending_session_action_approval_dispatches_once() {
     approver.send(&answer("allow")).await.unwrap();
     let Event::Message(request) = tokio::time::timeout(Duration::from_secs(3), node.next())
         .await.unwrap().unwrap() else { panic!("expected session open") };
-    assert!(matches!(&request.message, Message::SessionOpen(open) if open.prompt.as_deref() == Some("haz esto")));
+    assert!(matches!(&request.message, Message::SessionOpen(open)
+        if open.prompt.as_deref() == Some("haz esto")));
     node.send(&Envelope::new("session-result", "node", Some(request.id),
         Message::SessionOpenResult(nova_proto::SessionOpenResult { session:"s".into() })))
         .await.unwrap();
@@ -6312,7 +6396,8 @@ async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
         assert_eq!(prompt["type"], "prompt");
         let socket = tmp.path().join("state/brain/ipc/operator.sock");
         let cases = [
-            ("session", "answer", json!({"id":1,"op":"session","action":"answer","node":"node","session":"s","question":"q"})),
+            ("session", "answer", json!({"id":1,"op":"session","action":"answer",
+                "node":"node","session":"s","question":"q"})),
             ("file", "send", json!({"id":3,"op":"file","action":"send"})),
             ("secret.propose", "", json!({"id":5,"op":"secret.propose","kind":"destination"})),
         ];
@@ -6363,6 +6448,15 @@ async fn approving_control_turn_keeps_brain_socket_behaviour() {
             let full = desktop_call(&full_socket, request).await;
             assert_eq!(brain, full);
         }
+        let created = desktop_call(&full_socket, json!({"id":9,"op":"schedule",
+            "action":"create","name":"Directa","instruction":"Trabaja","cron":"0 0 * * *"}))
+            .await;
+        let task_id = created["task"]["id"].as_str().unwrap();
+        let run = desktop_call(&brain_socket, json!({"id":10,"op":"schedule",
+            "action":"run_now","task_id":task_id})).await;
+        assert_eq!(run["ok"], true);
+        assert!(run.get("pending_approval").is_none());
+        assert!(store.list_pending_actions().unwrap().is_empty());
         assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "action.refused"));
         server.shutdown().await;
     }).await.unwrap();

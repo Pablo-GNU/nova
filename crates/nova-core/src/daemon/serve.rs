@@ -1392,7 +1392,10 @@ fn schedule_attention_answer(shared: &Shared, wake: &Notify, actor: &crate::serv
     Some(result)
 }
 
-fn action_attention_answer(shared: &Shared, dir: &std::path::Path, permits: &Arc<tokio::sync::Semaphore>, actor: &crate::services::Actor, id: i64, value: &str) -> Option<Result<(), crate::services::ServiceError>> {
+fn action_attention_answer(shared: &Shared, dir: &std::path::Path,
+    permits: &Arc<tokio::sync::Semaphore>, wake: &Arc<Notify>, actor: &crate::services::Actor,
+    id: i64, value: &str) -> Option<Result<(), crate::services::ServiceError>>
+{
     let guard = match shared.lock() {
         Ok(guard) => guard,
         Err(_) => return Some(Err(crate::services::ServiceError { code: "internal".into(), message: "store unavailable".into() })),
@@ -1404,7 +1407,8 @@ fn action_attention_answer(shared: &Shared, dir: &std::path::Path, permits: &Arc
     drop(guard);
     Some(result.map(|request| {
         if let Some(request) = request {
-            tokio::spawn(super::pending_actions::run(shared.clone(), dir.to_path_buf(), request, id, permits.clone()));
+            tokio::spawn(super::pending_actions::run(shared.clone(), dir.to_path_buf(), request,
+                id, permits.clone(), wake.clone()));
         }
     }))
 }
@@ -3112,7 +3116,15 @@ async fn control_connection(
                                 continue;
                             }
                             let actor = crate::services::Actor::Control(id.clone());
-                            if let Some(result) = secret_attention_answer(&shared, &state_dir, &turns, &actor, answer.attention_id, &answer.value, minor).or_else(|| schedule_attention_answer(&shared, &schedule_wake, &actor, answer.attention_id, &answer.value)).or_else(|| action_attention_answer(&shared, &state_dir, &http_requests, &actor, answer.attention_id, &answer.value)) {
+                            let result = secret_attention_answer(
+                                &shared, &state_dir, &turns, &actor, answer.attention_id,
+                                &answer.value, minor)
+                                .or_else(|| schedule_attention_answer(&shared, &schedule_wake,
+                                    &actor, answer.attention_id, &answer.value))
+                                .or_else(|| action_attention_answer(&shared, &state_dir,
+                                    &http_requests, &schedule_wake, &actor, answer.attention_id,
+                                    &answer.value));
+                            if let Some(result) = result {
                                 let message = match result {
                                     Ok(()) => Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }),
                                     Err(error) => Message::Error(nova_proto::ErrorPayload { code: serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal), message: error.message, r#ref: Some(envelope.id.clone()) }),

@@ -404,7 +404,8 @@ mod notice_tests {
             assert!(decide(&store, id, "Permitir", "operator", 2).is_err());
             let shared = email_shared(store);
             run_with(shared.clone(), tmp.path().to_owned(), approved, id,
-                Arc::new(tokio::sync::Semaphore::new(1)), factory.clone()).await;
+                Arc::new(tokio::sync::Semaphore::new(1)), factory.clone(),
+                Arc::new(tokio::sync::Notify::new())).await;
             let guard = shared.lock().unwrap();
             assert!(guard.0.pending_action(id).unwrap().is_none());
             let notice = guard.0.list_attention(true).unwrap().into_iter()
@@ -521,7 +522,9 @@ mod notice_tests {
         let approved = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
         let shared = email_shared(store);
         run_with(shared.clone(), tmp.path().to_owned(), approved, id,
-            Arc::new(tokio::sync::Semaphore::new(1)), FakeMail { unknown:true, ..Default::default() }).await;
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            FakeMail { unknown:true, ..Default::default() },
+            Arc::new(tokio::sync::Notify::new())).await;
         let guard = shared.lock().unwrap();
         assert!(guard.0.list_attention(true).unwrap().iter()
             .any(|a| a.title == "No se sabe si se completó: Borrar un correo"));
@@ -546,13 +549,56 @@ mod notice_tests {
         let factory = FakeMail::default();
         let shared = email_shared(store);
         run_with(shared.clone(), tmp.path().to_owned(), approved, id,
-            Arc::new(tokio::sync::Semaphore::new(1)), factory.clone()).await;
+            Arc::new(tokio::sync::Semaphore::new(1)), factory.clone(),
+            Arc::new(tokio::sync::Notify::new())).await;
         let guard = shared.lock().unwrap();
         let notice = guard.0.list_attention(true).unwrap().into_iter()
             .find(|a| a.session == format!("{PREFIX}outcome.{id}")).unwrap();
         assert_eq!(notice.title, "No se pudo: Enviar un correo a ana@example.com y 2 más");
         assert_eq!(notice.detail.as_deref(), Some("La cuenta no tiene permiso para enviar"));
         assert!(factory.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_schedule_notice_validation_and_hash() {
+        use crate::storage::ScheduledTask;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        crate::services::secret_store::SecretStore::new(&store, tmp.path())
+            .create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+        let mut task = ScheduledTask { id:"t".into(), name:"Informe".into(),
+            instruction:"Hazlo".into(), cron:"0 0 * * *".into(), enabled:true,
+            deliver_ntfy:true, deliver_voice_device:Some("phone".into()),
+            deliver_conversation:true, created_at:1, updated_at:1, last_run_at:None,
+            next_run_at:Some(999) };
+        store.create_scheduled_task(&task).unwrap();
+        let request = json!({"op":"schedule","action":"run_now","task_id":"t"});
+        let id = hold_schedule_run(&store, tmp.path(), &request, "Pedido", 1).unwrap();
+        let notice = store.get_attention(id).unwrap();
+        assert_eq!(notice.title, "Ejecutar ahora la tarea «Informe»");
+        assert_eq!(notice.detail.as_deref(), Some(concat!("Ejecutar ahora la tarea «Informe»\n",
+            "Pedido\nTarea: Informe\nInstrucción: Hazlo\n",
+            "Entrega: notificación, voz en phone, conversación")));
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "Otro", 2).unwrap(), id);
+        let hash = schedule_hash(&task);
+        task.last_run_at = Some(2);
+        assert_eq!(schedule_hash(&task), hash);
+        task.instruction = "Otro".into();
+        assert_ne!(schedule_hash(&task), hash);
+        task.instruction = "Hazlo".into();
+        task.name = "Otro".into();
+        assert_ne!(schedule_hash(&task), hash);
+        task.name = "Informe".into();
+        task.deliver_ntfy = false;
+        assert_ne!(schedule_hash(&task), hash);
+        task.enabled = false;
+        store.update_scheduled_task(&task).unwrap();
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "", 2).unwrap_err(),
+            "La tarea está desactivada");
+        let unknown = json!({"op":"schedule","action":"run_now","task_id":"missing"});
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &unknown, "", 2).unwrap_err(),
+            "No conozco esa tarea");
+        assert_eq!(store.list_pending_actions().unwrap().len(), 1);
     }
 
     #[test]
@@ -585,13 +631,15 @@ mod notice_tests {
         let request = json!({"op":"session","action":"open","node":"n","cwd":"/tmp"});
         let mut bad = request.clone();
         bad["extra"] = json!("x");
-        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(), "Campo desconocido: extra");
+        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(),
+            "Campo desconocido: extra");
         bad = request.clone();
         bad["prompt"] = json!("private-value");
         assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(), CLEAR_SECRET);
         bad = request.clone();
         bad["node"] = json!("missing");
-        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(), "No conozco ese equipo");
+        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(),
+            "No conozco ese equipo");
         bad = request;
         bad.as_object_mut().unwrap().remove("cwd");
         assert!(hold_session(&store, tmp.path(), &bad, "", 1).is_err());
@@ -608,7 +656,8 @@ mod notice_tests {
         let detail = item.detail.unwrap();
         assert!(detail.contains("Sesión: s\nTítulo: Título previo\nMensaje: "));
         assert!(detail.ends_with("Aviso: parte del texto no se muestra completa."));
-        let stored: Value = serde_json::from_str(&store.pending_action(id).unwrap().unwrap().request).unwrap();
+        let stored: Value = serde_json::from_str(
+            &store.pending_action(id).unwrap().unwrap().request).unwrap();
         assert_eq!(stored["message"], "x".repeat(2001));
     }
 
@@ -618,7 +667,8 @@ mod notice_tests {
         let store = email_fixture(tmp.path());
         crate::services::secret_store::SecretStore::new(&store, tmp.path())
             .create("TOKEN", "send_request", vec![], "test", 1).unwrap();
-        assert_eq!(hold_email(&store, tmp.path(), &email_request(), "", 1).unwrap_err(), CLEAR_SECRET);
+        assert_eq!(hold_email(&store, tmp.path(), &email_request(), "", 1).unwrap_err(),
+            CLEAR_SECRET);
         assert!(store.list_pending_actions().unwrap().is_empty());
         assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "action.refused"));
     }
@@ -730,7 +780,8 @@ mod notice_tests {
         let shared = Arc::new(Mutex::new((store, Default::default(), Default::default(), Default::default(), Duration::from_secs(1), Default::default(), Duration::from_secs(1), Default::default(), tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let permit = permits.acquire().await.unwrap();
-        let task = tokio::spawn(run(shared.clone(), tmp.path().to_owned(), request, id, permits.clone()));
+        let task = tokio::spawn(run(shared.clone(), tmp.path().to_owned(), request, id,
+            permits.clone(), Arc::new(tokio::sync::Notify::new())));
         assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
         assert!(!task.is_finished());
         drop(permit);
@@ -762,7 +813,8 @@ mod notice_tests {
         decide(&store, id, "permitir", "operator", 2).unwrap();
         let shared = Arc::new(Mutex::new((store, Default::default(), Default::default(), Default::default(), Duration::from_secs(1), Default::default(), Duration::from_secs(1), Default::default(), tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
         let permits = Arc::new(tokio::sync::Semaphore::new(0));
-        let task = tokio::spawn(run(shared.clone(), tmp.path().to_owned(), request, id, permits));
+        let task = tokio::spawn(run(shared.clone(), tmp.path().to_owned(), request, id, permits,
+            Arc::new(tokio::sync::Notify::new())));
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(!task.is_finished());
@@ -930,14 +982,20 @@ fn prepare(store: &Store, dir: &std::path::Path, request: &Value, allowed: &[&st
         _ => None,
     };
     if let Some(message) = refusal {
-        if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
+        let audit = NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(),
+            target_node: None, params_json: "{}".into(), outcome: "denied".into() };
+        if store.append_audit(&audit).is_err() {
+            eprintln!("pending action: could not record refusal");
+        }
         return Err(message.into());
     }
     Ok((request, secrets))
 }
 
 /// Holds an email request without retaining caller credentials.
-pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, asked: &str, now: i64) -> Result<i64, String> {
+pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value,
+    asked: &str, now: i64) -> Result<i64, String>
+{
     let action = request["action"].as_str().ok_or("Solicitud inválida")?;
     if request["op"] != "email" || !matches!(action, "send_request" | "reply_request" | "delete") {
         return Err("Solicitud inválida".into());
@@ -997,6 +1055,7 @@ pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, 
     })
 }
 
+/// Holds a validated session request without retaining caller credentials.
 pub(crate) fn hold_session(store: &Store, dir: &std::path::Path, request: &Value,
     asked: &str, now: i64) -> Result<i64, String>
 {
@@ -1030,9 +1089,14 @@ pub(crate) fn hold_session(store: &Store, dir: &std::path::Path, request: &Value
     if !asked.is_empty() { lines.push(visible(asked, &secrets, &mut incomplete)); }
     lines.push(format!("Equipo: {name}"));
     if action == "open" {
-        lines.push(format!("Carpeta: {}", visible(request["cwd"].as_str().unwrap(), &secrets, &mut incomplete)));
-        lines.push(format!("Título: {}", visible(request["title"].as_str().unwrap_or(""), &secrets, &mut incomplete)));
-        lines.push(format!("Encargo: {}", visible_limit(request["prompt"].as_str().unwrap_or(""), &secrets, &mut incomplete, 2000)));
+        let cwd = visible(request["cwd"].as_str().unwrap(), &secrets, &mut incomplete);
+        let session_title = visible(request["title"].as_str().unwrap_or(""), &secrets,
+            &mut incomplete);
+        let prompt = visible_limit(request["prompt"].as_str().unwrap_or(""), &secrets,
+            &mut incomplete, 2000);
+        lines.push(format!("Carpeta: {cwd}"));
+        lines.push(format!("Título: {session_title}"));
+        lines.push(format!("Encargo: {prompt}"));
     } else {
         let session = request["session"].as_str().unwrap();
         lines.push(format!("Sesión: {}", visible(session, &secrets, &mut incomplete)));
@@ -1042,9 +1106,53 @@ pub(crate) fn hold_session(store: &Store, dir: &std::path::Path, request: &Value
             lines.push(format!("Título: {}", visible(&item.title, &secrets, &mut incomplete)));
         }
         if action == "send" {
-            lines.push(format!("Mensaje: {}", visible_limit(request["message"].as_str().unwrap(), &secrets, &mut incomplete, 2000)));
+            let message = visible_limit(request["message"].as_str().unwrap(), &secrets,
+                &mut incomplete, 2000);
+            lines.push(format!("Mensaje: {message}"));
         }
     }
+    if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
+    hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
+        if error == QUEUE_FULL { error } else {
+            "No se pudo guardar la solicitud de aprobación".into()
+        }
+    })
+}
+
+fn schedule_hash(task: &crate::storage::ScheduledTask) -> String {
+    use sha2::{Digest, Sha256};
+    let fields = json!([task.id, task.name, task.instruction, task.cron, task.enabled,
+        task.deliver_ntfy, task.deliver_voice_device, task.deliver_conversation]);
+    format!("{:x}", Sha256::digest(fields.to_string().as_bytes()))
+}
+
+pub(crate) fn hold_schedule_run(store: &Store, dir: &std::path::Path, request: &Value,
+    asked: &str, now: i64) -> Result<i64, String>
+{
+    if request["op"] != "schedule" || request["action"] != "run_now" {
+        return Err("Solicitud inválida".into());
+    }
+    let (mut request, secrets) = prepare(store, dir, request, &["op", "action", "task_id"], now)?;
+    let id = request["task_id"].as_str().ok_or("No conozco esa tarea")?;
+    let task = store.get_scheduled_task(id).map_err(|_| "No conozco esa tarea")?;
+    if !task.enabled { return Err("La tarea está desactivada".into()); }
+    request["task_hash"] = json!(schedule_hash(&task));
+    let mut incomplete = false;
+    let name = visible(&task.name, &secrets, &mut incomplete);
+    let title = format!("Ejecutar ahora la tarea «{name}»");
+    let mut lines = Vec::new();
+    if !asked.is_empty() { lines.push(visible(asked, &secrets, &mut incomplete)); }
+    lines.push(format!("Tarea: {name}"));
+    let instruction = visible_limit(&task.instruction, &secrets, &mut incomplete, 2000);
+    lines.push(format!("Instrucción: {instruction}"));
+    let mut targets = Vec::new();
+    if task.deliver_ntfy { targets.push("notificación".to_owned()); }
+    if let Some(device) = &task.deliver_voice_device {
+        targets.push(format!("voz en {}", visible(device, &secrets, &mut incomplete)));
+    }
+    if task.deliver_conversation { targets.push("conversación".to_owned()); }
+    if targets.is_empty() { targets.push("ningún destino".into()); }
+    lines.push(format!("Entrega: {}", targets.join(", ")));
     if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
     hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
         if error == QUEUE_FULL { error } else { "No se pudo guardar la solicitud de aprobación".into() }
@@ -1145,8 +1253,12 @@ pub(crate) fn recover(store: &Store, now: i64) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>) {
-    run_with(shared, dir, request, attention_id, permits, super::email_ops::NetworkFactory).await;
+pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf,
+    request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>,
+    wake: std::sync::Arc<tokio::sync::Notify>)
+{
+    run_with(shared, dir, request, attention_id, permits, super::email_ops::NetworkFactory, wake)
+        .await;
 }
 
 async fn run_email<F: super::email_ops::MailFactory + Send + 'static>(dir: std::path::PathBuf, request: Value, factory: F) -> Outcome {
@@ -1185,13 +1297,44 @@ async fn run_session(shared: &crate::daemon::serve::Shared, request: Value) -> O
     }
 }
 
-async fn run_with<F: super::email_ops::MailFactory + Send + 'static>(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>, factory: F) {
+fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
+    wake: &tokio::sync::Notify) -> Outcome
+{
+    let Ok(guard) = shared.lock() else {
+        return Outcome::Rejected("Almacenamiento no disponible".into());
+    };
+    let id = request["task_id"].as_str().unwrap_or("");
+    let current = guard.0.get_scheduled_task(id).ok();
+    if !current.as_ref().is_some_and(|task| request["task_hash"] == schedule_hash(task)) {
+        return Outcome::Rejected(
+            "La tarea ha cambiado desde que se pidió; pídela otra vez.".into());
+    }
+    let call = json!({"op":"schedule","action":"run_now","task_id":id});
+    let response = super::schedule_ops::request(&guard.0, wake, &call, "mcp", super::serve::now());
+    if let Some(id) = response["attention_id"].as_i64() {
+        if let Ok(item) = guard.0.get_attention(id) {
+            crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
+        }
+    }
+    if response["ok"] == true { Outcome::Done } else {
+        Outcome::Rejected(response["error"]["message"].as_str()
+            .unwrap_or("No se pudo ejecutar la tarea").into())
+    }
+}
+
+async fn run_with<F: super::email_ops::MailFactory + Send + 'static>(
+    shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value,
+    attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>, factory: F,
+    wake: std::sync::Arc<tokio::sync::Notify>)
+{
     use super::http_request;
     let summary = shared.lock().ok().and_then(|guard| guard.0.pending_action(attention_id).ok().flatten()).map(|row| row.summary).unwrap_or_else(|| "la acción".into());
     let outcome = if request["op"].as_str() == Some("email") {
         run_email(dir.clone(), request, factory).await
     } else if request["op"].as_str() == Some("session") {
         run_session(&shared, request).await
+    } else if request["op"].as_str() == Some("schedule") {
+        run_schedule(&shared, &request, &wake)
     } else {
     let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator").to_owned();
     async {

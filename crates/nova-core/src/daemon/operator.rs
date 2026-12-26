@@ -367,7 +367,9 @@ pub(super) mod server {
                         );
                         if decision == crate::services::turn_origin::BrainDecision::Hold {
                             if op_name == "email" {
-                                if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                                if let Some(response) = super::super::email_ops::operator_forbidden(
+                                    &value, &brain_token,
+                                ) {
                                     let _ = write_json(&mut writer, &response).await;
                                     break;
                                 }
@@ -375,14 +377,19 @@ pub(super) mod server {
                             let asked = crate::services::turn_origin::asked_line(&shared, &origin);
                             let result = shared.lock().map_err(|_| "Almacenamiento no disponible".to_owned())
                                 .and_then(|guard| {
-                                    let id = if op_name == "email" {
-                                        super::super::pending_actions::hold_email(
+                                    let id = match op_name {
+                                        "email" => super::super::pending_actions::hold_email(
                                             &guard.0, &state_dir, &value, &asked, now(),
-                                        )?
-                                    } else {
-                                        super::super::pending_actions::hold_session(
+                                        )?,
+                                        "session" => super::super::pending_actions::hold_session(
                                             &guard.0, &state_dir, &value, &asked, now(),
-                                        )?
+                                        )?,
+                                        "schedule" => {
+                                            super::super::pending_actions::hold_schedule_run(
+                                                &guard.0, &state_dir, &value, &asked, now(),
+                                            )?
+                                        }
+                                        _ => return Err("Solicitud inválida".into()),
                                     };
                                     if let Ok(item) = guard.0.get_attention(id) {
                                         crate::services::attention::broadcast_change(
