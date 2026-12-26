@@ -6,8 +6,9 @@ const dir = __dirname;
 const html = fs.readFileSync(path.join(dir, 'desktop-preview.html'), 'utf8');
 for (const src of ['mobile-preview-mock.js', 'comic.js', 'file-kind.js', 'attachments.js', 'desktop-preview-run.js']) assert(html.includes(src), src);
 const calls = [];
-const frame = {};
-const window = {__TAURI__: {core: {}}, location: {search: '?w=900&h=1000'}};
+const frame = {addEventListener() {}};
+const window = {__TAURI__: {core: {}}, location: {search: '?w=900&h=1000'},
+  addEventListener() {}};
 const document = {querySelector: () => frame, documentElement: {style: {setProperty() {}}}};
 const Comic = {init: x => calls.push(['init', x]), addHistory: x => calls.push(['history', x]), setCurrent: x => calls.push(['current', x]), setState: x => calls.push(['state', x])};
 vm.runInNewContext(fs.readFileSync(path.join(dir, 'desktop-preview-run.js'), 'utf8'), {window, document, Comic, URLSearchParams, requestAnimationFrame: fn => fn()});

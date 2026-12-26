@@ -18,6 +18,14 @@
     const dialog=el('desktop-dialog'), request=el('desktop-request'), time=el('desktop-time');
     const banner=el('desktop-banner'), active=el('desktop-active'), all=el('desktop-stop-all'), status=el('desktop-status');
     const queueView=doc.createElement('div'); queueView.className='desktop-queue'; banner.append(queueView);
+    const win=doc.defaultView;
+    if (win && win.ResizeObserver) {
+      const observer=new win.ResizeObserver(() => {
+        banner.parentElement.style.setProperty('--remote-banner-height', `${banner.offsetHeight}px`);
+        win.dispatchEvent(new win.Event('resize'));
+      });
+      observer.observe(banner);
+    }
     const now=options.now || Date.now;
     let snapshot={pending:[],active:[]}, revision=0, deadline=0;
     function setSnapshot(value) {
@@ -43,6 +51,8 @@
       for (const session of snapshot.active) {
         const row=doc.createElement('div'), label=doc.createElement('span'), button=doc.createElement('button');
         label.textContent=`${session.node} — ${session.controller}`;
+        label.title=label.textContent;
+        label.setAttribute('aria-label',label.textContent);
         button.type='button'; button.className='desktop-stop'; button.textContent='Parar';
         button.addEventListener('click',()=>{ void action(()=>transport.stop(session.node)); });
         row.append(label,button); active.append(row);
@@ -54,6 +64,8 @@
         for (const entry of queue) {
           const row=doc.createElement('div'), label=doc.createElement('span'), button=doc.createElement('button');
           label.textContent=`${entry.controller} espera para ${entry.node} (posición ${entry.position})`;
+          label.title=label.textContent;
+          label.setAttribute('aria-label',label.textContent);
           button.type='button'; button.className='desktop-stop'; button.textContent='Quitar';
           button.addEventListener('click',()=>{ void action(()=>transport.dequeue(entry.queue_id)); });
           row.append(label,button); queueView.append(row);

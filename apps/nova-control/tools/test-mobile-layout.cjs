@@ -13,6 +13,18 @@ assert.match(css, /\.platform-mobile[^\n]*\.mobile-sheet/);
 assert.match(css, /\.platform-mobile[^\n]*\.mobile-slide-over/);
 assert.match(css, /\.platform-mobile[^\n]*min-height:\s*44px/);
 assert.match(css, /var\(--mobile-viewport-height/);
+const remoteCss = fs.readFileSync(path.join(dist, 'desktop-control.css'), 'utf8');
+assert.match(remoteCss, /\.desktop-stop\s*\{[^}]*flex\s*:\s*none[^}]*white-space\s*:\s*nowrap/);
+assert.match(remoteCss, /\.desktop-banner\s*\{[^}]*max-height\s*:\s*35/);
+const bannerZ = Number(remoteCss.match(/\.desktop-banner\s*\{[^}]*z-index\s*:\s*(\d+)/)[1]);
+for (const [file, selector] of [['app.css', 'conversation-overlay'],
+  ['app.css', 'settings-overlay'], ['attention.css', 'attention-overlay'],
+  ['desktop-control.css', 'desktop-dialog']]) {
+  const source = fs.readFileSync(path.join(dist, file), 'utf8');
+  const match = source.match(new RegExp(`\\.${selector}\\s*\\{[^}]*z-index\\s*:\\s*(\\d+)`));
+  assert.ok(match && Number(match[1]) > bannerZ, selector);
+}
+assert.match(fs.readFileSync(path.join(dist, 'desktop-control.js'), 'utf8'), /ResizeObserver/);
 async function run(platform) {
   const classes = new Set(), styles = {}, handlers = {}, calls = [];
   const root = {classList:{toggle(name, on) { on ? classes.add(name) : classes.delete(name); }}, style:{setProperty(name, value) { styles[name] = value; }}};

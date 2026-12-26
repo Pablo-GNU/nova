@@ -1,7 +1,20 @@
-.desktop-banner { position:relative; z-index:20; padding:.65rem; background:#6b21a8; color:white; border:3px solid #241038; font-weight:bold; }
+.desktop-banner { position:relative; z-index:1; flex:none; max-height:35vh; overflow:auto;
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:start; gap:0 .6rem;
+  padding:1px .5rem; background:#6b21a8; color:white; border:3px solid #241038; font-weight:bold; }
 .desktop-banner[hidden], .desktop-dialog[hidden] { display:none; }
-.desktop-banner #desktop-active > div, .desktop-banner .desktop-queue > div { display:flex; align-items:center; justify-content:space-between; gap:.75rem; margin:.35rem 0; overflow-wrap:anywhere; }
-.desktop-stop { background:#bd142b; color:white; border:3px solid #3c0710; border-radius:.4rem; padding:.55rem .9rem; min-height:44px; font-weight:bold; }
+.desktop-banner > strong { align-self:start; line-height:44px; white-space:nowrap; }
+.desktop-banner #desktop-active { min-width:0; }
+.desktop-banner #desktop-active > div, .desktop-banner .desktop-queue > div {
+  display:flex; align-items:center; gap:.75rem; min-height:44px; }
+.desktop-banner #desktop-active span, .desktop-banner .desktop-queue span {
+  flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.desktop-banner .desktop-queue { grid-column:1 / -1; min-width:0; }
+.desktop-banner #desktop-stop-all { grid-column:1 / -1; justify-self:end; }
+.desktop-stop { flex:none; white-space:nowrap; background:#bd142b; color:white;
+  border:3px solid #3c0710; border-radius:.4rem; padding:.55rem .9rem;
+  min-height:44px; font-weight:bold; }
 .desktop-dialog { z-index:100; }
 .desktop-status { position:relative; z-index:101; color:#b00020; }
-.platform-mobile .desktop-banner { max-height:35vh; overflow:auto; }
+html:not(.platform-mobile) .frame:has(.desktop-banner:not([hidden])) .conversation-actions,
+html:not(.platform-mobile) .frame:has(.desktop-banner:not([hidden])) .toggle {
+  top:calc(10px + var(--remote-banner-height, 0px)); }

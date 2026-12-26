@@ -5,12 +5,22 @@ class Element {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children=nodes; }
   addEventListener(name, fn) { this.handlers[name]=fn; }
-  setAttribute() {}
+  setAttribute(name, value) { this[name]=value; }
 }
 (async () => {
   const ids=['desktop-dialog','desktop-request','desktop-time','desktop-allow','desktop-reject','desktop-banner','desktop-active','desktop-stop-all','desktop-status'];
   const elements=Object.fromEntries(ids.map(id=>[id,new Element()]));
-  const doc={getElementById:id=>elements[id],createElement:()=>new Element(),addEventListener(){}};
+  let resized=0, observerCallback;
+  const styles={};
+  elements['desktop-banner'].parentElement={style:{setProperty:(name,value)=>{styles[name]=value;}}};
+  elements['desktop-banner'].offsetHeight=52;
+  const defaultView={ResizeObserver:class {
+    constructor(callback) { observerCallback=callback; }
+    observe(node) { assert.equal(node,elements['desktop-banner']); }
+  }, Event:class { constructor(type) { this.type=type; } },
+  dispatchEvent(event) { assert.equal(event.type,'resize'); resized++; }};
+  const doc={getElementById:id=>elements[id],createElement:()=>new Element(),
+    addEventListener(){},defaultView};
   const handlers={}, calls=[];
   let tick;
   const pending={request_id:42,node:'equipo',controller:'Nova',expires_ms:121000};
@@ -26,8 +36,17 @@ class Element {
   assert.equal(elements['desktop-request'].textContent,'Nova quiere controlar equipo');
   assert.match(elements['desktop-time'].textContent,/2:00/);
   assert.equal(elements['desktop-banner'].hidden,false);
+  observerCallback();
+  assert.equal(styles['--remote-banner-height'],'52px');
+  elements['desktop-banner'].offsetHeight=100;
+  observerCallback();
+  assert.equal(styles['--remote-banner-height'],'100px');
   assert.equal(elements['desktop-active'].children.length,2);
   assert.match(elements['desktop-active'].children[0].children[0].textContent,/uno.*Nova/);
+  const label=elements['desktop-active'].children[0].children[0];
+  assert.equal(label.title,label.textContent);
+  assert.equal(label['aria-label'],label.textContent);
+  assert.equal(elements['desktop-active'].children[0].children[1].textContent,'Parar');
   assert.equal(elements['desktop-stop-all'].hidden,false);
   elements['desktop-allow'].handlers.click(); await new Promise(setImmediate);
   elements['desktop-reject'].handlers.click(); await new Promise(setImmediate);
@@ -46,6 +65,10 @@ class Element {
   handlers['desktop-changed']({payload:{pending:[],active:[],queue:[]}});
   assert.equal(queueView.children.length,0);
   assert.equal(elements['desktop-banner'].hidden,true);
+  elements['desktop-banner'].offsetHeight=0;
+  observerCallback();
+  assert.equal(styles['--remote-banner-height'],'0px');
+  assert.equal(resized,3);
   assert.ok(view);
   const retryElements=Object.fromEntries(ids.map(id=>[id,new Element()]));
   const retryHandlers={};
