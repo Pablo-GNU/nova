@@ -518,7 +518,7 @@ static nova_session *open_session(test_io *io, const material *ca, const materia
     const char *host, uint32_t step, uint32_t total, int *error)
 {
     nova_session_config cfg = {host, ca->cert, ca->cert_len, client->cert, client->cert_len,
-        client->key, client->key_len, step, total, 1024, NULL};
+        client->key, client->key_len, step, total, 1024, NULL, NULL, 0};
     nova_session_io ops = {recv_data, send_data, now, ticks, wait_ready, io};
     return nova_session_open(&cfg, &ops, error);
 }
@@ -566,6 +566,34 @@ static void exercise(test_io *io, const material *root, const material *pinned,
     nova_session_free(session);
     free_server(io);
     assert(live == baseline && client_live == 0);
+}
+
+static void test_anchors(test_io *io, const material *a, const material *b,
+    const material *server_a, const material *server_b, const material *server_c,
+    const material *client)
+{
+    const material *servers[] = {server_a, server_b, server_c};
+    nova_session_anchor anchors[] = {{a->cert, a->cert_len}, {b->cert, b->cert_len}};
+    for (size_t i = 0; i < 3; i++) {
+        size_t baseline = live;
+        int error = 0;
+        nova_session_config cfg = {"localhost", a->cert, a->cert_len, client->cert,
+            client->cert_len, client->key, client->key_len, 10000, 30000, 1024, NULL,
+            anchors, 2};
+        nova_session_io ops = {recv_data, send_data, now, ticks, wait_ready, io};
+        assert(setup_server(io, a, servers[i], servers[i], client, WOLFSSL_ML_KEM_1024) == 0);
+        client_side = 1;
+        nova_session *session = nova_session_open(&cfg, &ops, &error);
+        client_side = 0;
+        if (i < 2) {
+            assert(session != NULL && error == 0);
+        } else {
+            assert(session == NULL && error == NOVA_SESSION_IDENTITY);
+        }
+        nova_session_free(session);
+        free_server(io);
+        assert(live == baseline && client_live == 0);
+    }
 }
 
 static void test_send(test_io *io, const material *root, const material *server,
@@ -634,7 +662,7 @@ static void test_upgrades(test_io *io, const material *root, const material *ser
         size_t baseline = live;
         nova_session_http_error http;
         nova_session_config cfg = {"localhost", root->cert, root->cert_len, client->cert,
-            client->cert_len, client->key, client->key_len, 100, 1000, 1024, &http};
+            client->cert_len, client->key, client->key_len, 100, 1000, 1024, &http, NULL, 0};
         nova_session_io ops = {recv_data, send_data, now, ticks, wait_ready, io};
         assert(setup_server(io, root, server, server, client, WOLFSSL_ML_KEM_1024) == 0);
         io->upgrade_mode = mode;
@@ -1220,14 +1248,21 @@ int main(void)
     material *client = calloc(1, sizeof(*client));
     material *wrong_eku = calloc(1, sizeof(*wrong_eku));
     material *future = calloc(1, sizeof(*future));
+    material *third = calloc(1, sizeof(*third));
+    material *server_b = calloc(1, sizeof(*server_b));
+    material *server_c = calloc(1, sizeof(*server_c));
     test_io *io = malloc(sizeof(*io));
     int error = 0;
-    assert(root && other && server && client && wrong_eku && future && io);
+    assert(root && other && server && client && wrong_eku && future && third && server_b &&
+        server_c && io);
     assert(wolfSSL_SetAllocators(tracked_malloc, tracked_free, tracked_realloc) == 0);
     assert(wolfSSL_Init() == WOLFSSL_SUCCESS);
     assert(wc_InitRng(&rng) == 0);
     make_cert(root, NULL, &rng, 1, 0, 0);
     make_cert(other, NULL, &rng, 1, 0, 0);
+    make_cert(third, NULL, &rng, 1, 0, 0);
+    make_cert(server_b, other, &rng, 0, 1, 0);
+    make_cert(server_c, third, &rng, 0, 1, 0);
     make_cert(server, root, &rng, 0, 1, 0);
     make_cert(client, root, &rng, 0, 2, 0);
     make_cert(wrong_eku, root, &rng, 0, 2, 0);
@@ -1268,6 +1303,7 @@ int main(void)
         WOLFSSL_ML_KEM_1024, CASE_SILENT | CASE_CANCEL, 10, 100, NOVA_SESSION_CANCELLED);
     exercise(io, root, root, server, server, client, "localhost", TEST_NOW,
         WOLFSSL_ML_KEM_1024, CASE_CLOSE, 10000, 30000, NOVA_SESSION_TRANSPORT);
+    test_anchors(io, root, other, server, server_b, server_c, client);
     test_upgrades(io, root, server, client);
     test_transport_end(io, root, server, client);
     test_bad_record(io, root, server, client);
@@ -1304,6 +1340,9 @@ int main(void)
     free(client);
     free(wrong_eku);
     free(future);
+    free(third);
+    free(server_b);
+    free(server_c);
     free(io);
     puts("session TLS tests passed");
     return 0;

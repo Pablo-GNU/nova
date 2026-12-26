@@ -222,9 +222,45 @@ static int is_one(const char *s, const char *const *values, size_t n) {
     for (size_t i=0;i<n;++i) if (!strcmp(s,values[i])) return 1;
     return 0;
 }
+static int trust_hex(const cJSON *item, size_t max, size_t *len, uint8_t *out)
+{
+    size_t n;
+    if (!cJSON_IsString(item) || !item->valuestring || (item->type & NOVA_EMBEDDED_NUL)) {
+        return -1;
+    }
+    n = strlen(item->valuestring);
+    if (!n || (n & 1) || n / 2 > max) {
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)item->valuestring[i];
+        unsigned value;
+        if (c >= '0' && c <= '9') {
+            value = c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            value = c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            value = c - 'A' + 10;
+        } else {
+            return -1;
+        }
+        if (out) {
+            if (!(i & 1)) {
+                out[i / 2] = (uint8_t)(value << 4);
+            } else {
+                out[i / 2] |= (uint8_t)value;
+            }
+        }
+    }
+    *len = n / 2;
+    return 0;
+}
+
 #define TRY(x) do { if ((x) < 0) goto fail; } while (0)
 #define IS(x) (!strcmp(type, x))
-int nova_parse(const char *json, size_t len, nova_msg_t *out) {
+static int parse_impl(const char *json, size_t len, nova_msg_t *out, uint8_t *ca,
+    size_t ca_cap, uint8_t *signature, size_t signature_cap)
+{
     const cJSON *p, *v; uint64_t n; nova_msg_t m = {0};
     if (!json || !out) return -1;
     cJSON *root = nova_json_parse_object(json, len);
@@ -234,9 +270,24 @@ int nova_parse(const char *json, size_t len, nova_msg_t *out) {
     v = field(root,"ref"); if (v && !cJSON_IsNull(v)) { TRY(copy(v,m.ref,sizeof m.ref,NULL)); m.has_ref=true; }
     v = field(root,"type"); if (!cJSON_IsString(v) || (v->type & NOVA_EMBEDDED_NUL)) goto fail;
     const char *type = v->valuestring;
-    if (!IS("hello_ack") && !IS("heartbeat") && !IS("control.listen.accept") && !IS("control.listen.reject") && !IS("control.listen.end") && !IS("control.transcript") && !IS("control.speak.start") && !IS("control.speak.end") && !IS("control.text.reply") && !IS("control.turn.event") && !IS("error") && !IS("control.style.result") && !IS("control.style.changed") && !IS("control.quiet.result") && !IS("control.quiet.changed")) { m.kind=NOVA_MSG_OTHER; goto success; }
+    if (!IS("trust.update") && !IS("hello_ack") && !IS("heartbeat") && !IS("control.listen.accept") && !IS("control.listen.reject") && !IS("control.listen.end") && !IS("control.transcript") && !IS("control.speak.start") && !IS("control.speak.end") && !IS("control.text.reply") && !IS("control.turn.event") && !IS("error") && !IS("control.style.result") && !IS("control.style.changed") && !IS("control.quiet.result") && !IS("control.quiet.changed")) { m.kind=NOVA_MSG_OTHER; goto success; }
     p = field(root,"payload"); if (duplicates(p)) goto fail;
-    if (IS("hello_ack")) {
+    if (IS("trust.update")) {
+        m.kind = NOVA_MSG_TRUST_UPDATE;
+        TRY(trust_hex(field(p, "next_ca"), NOVA_TRUST_CA_MAX,
+            &m.data.trust_update.next_ca_len, NULL));
+        TRY(trust_hex(field(p, "signature"), NOVA_TRUST_SIGNATURE_MAX,
+            &m.data.trust_update.signature_len, NULL));
+        if (ca || signature) {
+            size_t ignored;
+            if (!ca || !signature || m.data.trust_update.next_ca_len > ca_cap ||
+                m.data.trust_update.signature_len > signature_cap) {
+                goto fail;
+            }
+            TRY(trust_hex(field(p, "next_ca"), ca_cap, &ignored, ca));
+            TRY(trust_hex(field(p, "signature"), signature_cap, &ignored, signature));
+        }
+    } else if (IS("hello_ack")) {
         m.kind=NOVA_MSG_HELLO_ACK;
         TRY(num(p,"accepted_version",UINT64_MAX,&m.data.hello_ack.accepted_version));
         TRY(num(p,"heartbeat_interval_secs",UINT64_MAX,&m.data.hello_ack.heartbeat_interval_secs));
@@ -285,4 +336,23 @@ success:
     cJSON_Delete(root); *out=m; return 0;
 fail:
     cJSON_Delete(root); return -1;
+}
+
+int nova_parse(const char *json, size_t len, nova_msg_t *out)
+{
+    return parse_impl(json, len, out, NULL, 0, NULL, 0);
+}
+
+int nova_parse_trust_update(const char *json, size_t len, uint8_t *ca, size_t ca_cap,
+    size_t *ca_len, uint8_t *signature, size_t signature_cap, size_t *signature_len)
+{
+    nova_msg_t msg;
+    if (!ca || !ca_len || !signature || !signature_len ||
+        parse_impl(json, len, &msg, ca, ca_cap, signature, signature_cap) ||
+        msg.kind != NOVA_MSG_TRUST_UPDATE) {
+        return -1;
+    }
+    *ca_len = msg.data.trust_update.next_ca_len;
+    *signature_len = msg.data.trust_update.signature_len;
+    return 0;
 }

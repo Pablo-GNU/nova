@@ -189,7 +189,8 @@ build/test_quiet: test_quiet.c ../components/nova/quiet.c ../components/nova/par
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c,$^) -lm -o $@
 
-test: build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_trust_offer
 	./build/test_nova_audio
 	./build/test_quiet_sync
 	./build/test_service_wants
@@ -248,6 +249,15 @@ build/test_link: test_link.c ../components/nova/link.c ../components/nova/proto.
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) -DNOVA_LINK_TEST_ALLOC $(filter %.c,$^) -Wl,--wrap=calloc -lm -o $@
 
 build/test_session_tls: test_session_tls.c ../components/nova/session_tls.c ../components/nova/ws.c ../components/nova/identity.c ../components/nova/tls_profile.c ../components/nova/server_cert.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
+		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@
+
+build/trust-cases.txt: interop/src/bin/trust_fixture.rs interop/Cargo.lock
+	mkdir -p build
+	cargo run --offline --locked --quiet --manifest-path interop/Cargo.toml --bin trust_fixture > $@
+
+build/test_trust_offer: test_trust_offer.c ../components/nova/trust_offer.c ../components/nova/bundle.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INCLUDES) -I$(WOLFSSL_BUILD) -I$(WOLFSSL_DIR) $^ \
 		-L$(WOLFSSL_BUILD) -Wl,-rpath,$(abspath $(WOLFSSL_BUILD)) -lwolfssl -lm -o $@

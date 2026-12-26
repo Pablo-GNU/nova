@@ -148,7 +148,7 @@ int main(void)
     }
     io.fd = fd;
     nova_session_config cfg = {"127.0.0.1", ca, ca_len, cert, cert_len,
-        key, key_len, 10000, 20000, 65536, NULL};
+        key, key_len, 10000, 20000, 65536, NULL, NULL, 0};
     session = nova_session_open(&cfg, &ops, &error);
     if (!session) {
         if (!strcmp(mode, "wrong") &&

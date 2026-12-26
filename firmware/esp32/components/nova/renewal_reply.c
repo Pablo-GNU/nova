@@ -230,7 +230,9 @@ int nova_renewal_parse(const char *json, size_t len, const char *request_id,
         memset(out, 0, sizeof(*out));
     }
     if (!out || !json || !len || len > NOVA_RENEWAL_REPLY_MAX || !request_id ||
-        !pin || !pin->ca_cert || !pin->ca_cert_len || !pin->node_id ||
+        !pin || pin->anchor_count > NOVA_RENEWAL_MAX_ANCHORS ||
+        (pin->anchor_count && !pin->anchors) ||
+        (!pin->anchor_count && (!pin->ca_cert || !pin->ca_cert_len)) || !pin->node_id ||
         !pin->fingerprint || !nonce) {
         return ret;
     }
@@ -286,9 +288,23 @@ int nova_renewal_parse(const char *json, size_t len, const char *request_id,
         goto done;
     }
     ret = NOVA_RENEWAL_PIN_MISMATCH;
-    if (result.bundle.ca_cert_len != pin->ca_cert_len ||
-        memcmp(result.bundle.ca_cert, pin->ca_cert, pin->ca_cert_len) != 0 ||
-        strcmp(result.bundle.node_id, pin->node_id) != 0 || result.not_after <= pin->not_after) {
+    if (pin->anchor_count) {
+        for (result.anchor_index = 0; result.anchor_index < pin->anchor_count;
+            result.anchor_index++) {
+            const nova_renewal_anchor *anchor = &pin->anchors[result.anchor_index];
+            if (anchor->der && anchor->len == result.bundle.ca_cert_len &&
+                memcmp(anchor->der, result.bundle.ca_cert, anchor->len) == 0) {
+                break;
+            }
+        }
+        if (result.anchor_index == pin->anchor_count) {
+            goto done;
+        }
+    } else if (result.bundle.ca_cert_len != pin->ca_cert_len ||
+        memcmp(result.bundle.ca_cert, pin->ca_cert, pin->ca_cert_len) != 0) {
+        goto done;
+    }
+    if (strcmp(result.bundle.node_id, pin->node_id) != 0 || result.not_after <= pin->not_after) {
         goto done;
     }
     *out = result;

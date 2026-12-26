@@ -45,6 +45,53 @@ static void fuzz(void) {
     }
 }
 int main(void) {
+    valid(ENV("trust.update", "{\"next_ca\":\"Aa00\",\"signature\":\"ff\"}"),
+        NOVA_MSG_TRUST_UPDATE);
+    assert(msg.data.trust_update.next_ca_len == 2 && msg.data.trust_update.signature_len == 1);
+    invalid(ENV("trust.update", "{\"next_ca\":\"\",\"signature\":\"aa\"}"));
+    invalid(ENV("trust.update", "{\"next_ca\":\"a\",\"signature\":\"aa\"}"));
+    invalid(ENV("trust.update", "{\"next_ca\":\"gg\",\"signature\":\"aa\"}"));
+    invalid(ENV("trust.update", "{\"next_ca\":\"aa\"}"));
+    {
+        const char *input = ENV("trust.update", "{\"next_ca\":\"Aa00\",\"signature\":\"ff\"}");
+        uint8_t ca[2], sig[1];
+        size_t ca_len = 0, sig_len = 0;
+        assert(nova_parse_trust_update(input, strlen(input), ca, sizeof(ca), &ca_len,
+            sig, sizeof(sig), &sig_len) == 0);
+        assert(ca_len == 2 && ca[0] == 0xaa && ca[1] == 0 && sig_len == 1 && sig[0] == 0xff);
+        assert(nova_parse_trust_update(input, strlen(input), ca, 1, &ca_len,
+            sig, sizeof(sig), &sig_len) < 0);
+    }
+    {
+        size_t ca_chars = NOVA_TRUST_CA_MAX * 2;
+        size_t sig_chars = NOVA_TRUST_SIGNATURE_MAX * 2;
+        size_t cap = ca_chars + sig_chars + 256;
+        char *input = malloc(cap);
+        char *ca = malloc(ca_chars + 3);
+        char *sig = malloc(sig_chars + 3);
+        assert(input && ca && sig);
+        memset(ca, 'a', ca_chars + 2);
+        memset(sig, 'b', sig_chars + 2);
+        ca[ca_chars] = 0;
+        sig[sig_chars] = 0;
+        const char *format = ENV("trust.update", "{\"next_ca\":\"%s\",\"signature\":\"%s\"}");
+        snprintf(input, cap, format, ca, sig);
+        valid(input, NOVA_MSG_TRUST_UPDATE);
+        ca[ca_chars] = 'a';
+        ca[ca_chars + 1] = 'a';
+        ca[ca_chars + 2] = 0;
+        snprintf(input, cap, format, ca, sig);
+        invalid(input);
+        ca[ca_chars] = 0;
+        sig[sig_chars] = 'b';
+        sig[sig_chars + 1] = 'b';
+        sig[sig_chars + 2] = 0;
+        snprintf(input, cap, format, ca, sig);
+        invalid(input);
+        free(input);
+        free(ca);
+        free(sig);
+    }
     valid(ENV("control.style.result", "{\"avatar\":\"pablo\"}"), NOVA_MSG_STYLE_RESULT);
     assert(msg.data.style.avatar == NOVA_STYLE_PABLO);
     valid(ENV("control.style.changed", "{\"avatar\":\"gentleman\"}"), NOVA_MSG_STYLE_CHANGED);

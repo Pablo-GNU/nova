@@ -459,7 +459,7 @@ int nova_renewer_reply(nova_renewer *r, const char *json, size_t len, int64_t no
         return NOVA_RENEWER_FAILED;
     }
     pin = (nova_renewal_pin){bound.ca_cert, bound.ca_cert_len, bound.node_id,
-        r->cfg.fingerprint, expiry};
+        r->cfg.fingerprint, expiry, NULL, 0};
     ret = nova_renewal_parse(json, len, r->id, &pin, r->nonce, now, &result);
     nova_bundle_free(&bound);
     if (ret == NOVA_RENEWAL_IGNORED) {

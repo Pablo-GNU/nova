@@ -30,6 +30,13 @@ typedef struct {
 } nova_session_http_error;
 
 typedef struct {
+    const uint8_t *der;
+    size_t len;
+} nova_session_anchor;
+
+#define NOVA_SESSION_MAX_ANCHORS 3u
+
+typedef struct {
     const char *host;
     const uint8_t *ca_der;
     size_t ca_len;
@@ -41,6 +48,8 @@ typedef struct {
     uint32_t total_timeout_ms;
     size_t keep_limit;
     nova_session_http_error *http_error;
+    const nova_session_anchor *anchors;
+    size_t anchor_count;
 } nova_session_config;
 
 typedef struct {
@@ -56,7 +65,7 @@ typedef struct nova_session nova_session;
 
 /* All wolfSSL operations belong to one task: the board is SINGLE_THREADED.
  * The caller initializes wolfSSL and keeps the transport alive until free.
- * Configuration buffers are borrowed during open; the caller owns its key copy. */
+ * Configuration buffers and anchors are borrowed during open; the caller owns them. */
 nova_session *nova_session_open(const nova_session_config *cfg, const nova_session_io *io,
     int *error);
 /* Send a complete text or binary message. Fatal errors persist across calls. */

@@ -30,6 +30,30 @@ static void test_renew_builder(void)
     assert(nova_build_cert_renew(output, sizeof(output), &env, NULL, 1, "nonce") == -1);
 }
 
+static void test_trust_builder(void)
+{
+    const nova_env_t env = {0, {0}, "node", NULL};
+    char fingerprint[97];
+    char out[512];
+    memset(fingerprint, 'a', 96);
+    fingerprint[96] = 0;
+    int n = nova_build_trust_update_result(out, sizeof(out), &env, fingerprint, true, NULL);
+    assert(n > 0);
+    assert(strstr(out, "\"type\":\"trust.update.result\""));
+    assert(strstr(out, "\"ok\":true"));
+    assert(!strstr(out, "\"reason\""));
+    assert(nova_build_trust_update_result(out, (size_t)n, &env, fingerprint, true, NULL) < 0);
+    assert(nova_build_trust_update_result(out, sizeof(out), &env, fingerprint, false,
+        "invalid") > 0);
+    assert(strstr(out, "\"ok\":false,\"reason\":\"invalid\""));
+    assert(nova_build_trust_update_result(out, sizeof(out), &env, fingerprint, false,
+        "storage") > 0);
+    assert(nova_build_trust_update_result(out, sizeof(out), &env, fingerprint, false,
+        "other") < 0);
+    fingerprint[0] = 'A';
+    assert(nova_build_trust_update_result(out, sizeof(out), &env, fingerprint, true, NULL) < 0);
+}
+
 static void test_style(void)
 {
     nova_env_t env = {0, {0}, "node", NULL};
@@ -135,4 +159,4 @@ static void test_reader(void) {
     assert(nova_reader_feed(&reader, "ok", 2) == 0);
     assert(nova_reader_end(&reader, &n) == NOVA_READER_MESSAGE && n == 2 && memcmp(storage, "ok", 2) == 0);
 }
-int main(void) { test_renew_builder(); test_proto(); test_frames(); test_reader(); puts("host tests passed"); return 0; }
+int main(void) { test_trust_builder(); test_renew_builder(); test_proto(); test_frames(); test_reader(); puts("host tests passed"); return 0; }

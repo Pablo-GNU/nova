@@ -280,6 +280,16 @@ static void other_ca_test(const nova_renewal_pin *pin)
         char *text = envelope("cert.renew.result", "request", signed_text, NULL);
         assert(parse(text, strlen(text), &bad, fields[2], now, &out) ==
             NOVA_RENEWAL_PIN_MISMATCH);
+        nova_renewal_anchor anchors[] = {{pin->ca_cert, pin->ca_cert_len},
+            {verified.ca_cert, verified.ca_cert_len}};
+        bad.anchors = anchors;
+        bad.anchor_count = 2;
+        assert(parse(text, strlen(text), &bad, fields[2], now, &out) == NOVA_RENEWAL_OK);
+        assert(out.anchor_index == 1);
+        nova_renewal_result_free(&out);
+        bad.anchor_count = 1;
+        assert(parse(text, strlen(text), &bad, fields[2], now, &out) ==
+            NOVA_RENEWAL_PIN_MISMATCH);
         cJSON_free(text);
         free(signed_text);
         nova_bundle_free(&verified);
@@ -333,7 +343,7 @@ static void reply_tests(void)
     assert(nova_cert_date_seconds(cert.afterDate, cert.afterDateLen, &expiry) == 0);
     wc_FreeDecodedCert(&cert);
     pin = (nova_renewal_pin){original.ca_cert, original.ca_cert_len, original.node_id,
-        fields[3], expiry - 1};
+        fields[3], expiry - 1, NULL, 0};
     other_ca_test(&pin);
     signed_text = signed_json(bytes, bytes_len, sig, sig_len);
     text = envelope("cert.renew.result", "request", signed_text, NULL);
@@ -342,7 +352,8 @@ static void reply_tests(void)
     assert(parse(text, strlen(text), &pin, fields[2], now, &out) == NOVA_RENEWAL_OK);
     printf("wrapped renewal reply: %zu bytes; parse peak heap: %zu bytes\n", strlen(text),
         peak_bytes - baseline);
-    assert(out.not_after == expiry && out.signed_len == bytes_len && out.signature_len == sig_len);
+    assert(out.not_after == expiry && out.anchor_index == 0 && out.signed_len == bytes_len &&
+        out.signature_len == sig_len);
     assert(memcmp(out.signed_bytes, bytes, bytes_len) == 0);
     assert(memcmp(out.signature, sig, sig_len) == 0);
     assert(strcmp(out.bundle.node_id, pin.node_id) == 0);

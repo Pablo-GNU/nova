@@ -15,12 +15,21 @@
 #define NOVA_RENEWAL_REFUSED_UNAVAILABLE 3
 #define NOVA_RENEWAL_PIN_MISMATCH (-10)
 
+typedef struct {
+    const uint8_t *der;
+    size_t len;
+} nova_renewal_anchor;
+
+#define NOVA_RENEWAL_MAX_ANCHORS 3u
+
 typedef struct nova_renewal_pin {
     const uint8_t *ca_cert;
     size_t ca_cert_len;
     const char *node_id;
     const char *fingerprint;
     int64_t not_after;
+    const nova_renewal_anchor *anchors;
+    size_t anchor_count;
 } nova_renewal_pin;
 
 typedef struct nova_renewal_result {
@@ -30,6 +39,7 @@ typedef struct nova_renewal_result {
     uint8_t *signature;
     size_t signature_len;
     int64_t not_after;
+    size_t anchor_index;
 } nova_renewal_result;
 
 /* Negative results are NOVA_BUNDLE_* errors or NOVA_RENEWAL_PIN_MISMATCH.

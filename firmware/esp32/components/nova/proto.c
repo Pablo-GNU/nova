@@ -73,6 +73,33 @@ static int end(writer_t *w) {
     if (w->error || w->len >= w->cap) return -1;
     w->out[w->len] = '\0'; return (int)w->len;
 }
+int nova_build_trust_update_result(char *out, size_t cap, const nova_env_t *e,
+    const char *fingerprint, bool ok, const char *reason)
+{
+    writer_t writer;
+    if (!fingerprint || strlen(fingerprint) != 96 ||
+        (reason && strcmp(reason, "invalid") && strcmp(reason, "storage"))) {
+        return -1;
+    }
+    for (size_t i = 0; i < 96; i++) {
+        char c = fingerprint[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return -1;
+        }
+    }
+    if (begin(&writer, out, cap, e, "trust.update.result")) {
+        return -1;
+    }
+    raw(&writer, "\"fingerprint\":");
+    string(&writer, fingerprint);
+    raw(&writer, ok ? ",\"ok\":true" : ",\"ok\":false");
+    if (reason) {
+        raw(&writer, ",\"reason\":");
+        string(&writer, reason);
+    }
+    return end(&writer);
+}
+
 int nova_build_cert_renew(char *out, size_t cap, const nova_env_t *e, const uint8_t *csr,
     size_t csr_len, const char *nonce)
 {

@@ -8,6 +8,27 @@
 
 #define TEMP DYNAMIC_TYPE_TMP_BUFFER
 
+int nova_check_server_certificate_any(const uint8_t *cert, size_t cert_len,
+    const nova_cert_anchor *anchors, size_t count, const char *host, int64_t now)
+{
+    int first;
+    if (!anchors || !count) {
+        return NOVA_BUNDLE_MALFORMED;
+    }
+    first = nova_check_server_certificate(cert, cert_len, anchors[0].der, anchors[0].len,
+        host, now);
+    if (first == 0) {
+        return 0;
+    }
+    for (size_t i = 1; i < count; i++) {
+        if (nova_check_server_certificate(cert, cert_len, anchors[i].der, anchors[i].len,
+                host, now) == 0) {
+            return 0;
+        }
+    }
+    return first;
+}
+
 static int ipv4(const char *text, size_t len, uint8_t out[4])
 {
     size_t i = 0;

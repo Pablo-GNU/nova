@@ -16,8 +16,8 @@ struct nova_session {
     WOLFSSL *ssl;
     nova_session_io io;
     nova_tls_io tls;
-    uint8_t *ca;
-    size_t ca_len;
+    nova_cert_anchor anchors[NOVA_SESSION_MAX_ANCHORS];
+    size_t anchor_count;
     char *host;
     int transport_failed;
     int checked;
@@ -107,8 +107,8 @@ static int verify_peer(int preverified, WOLFSSL_X509_STORE_CTX *store)
         return 0;
     }
     leaf = &store->certs[0];
-    result = nova_check_server_certificate(leaf->buffer, leaf->length, s->ca, s->ca_len,
-        s->host, s->io.now(s->io.io));
+    result = nova_check_server_certificate_any(leaf->buffer, leaf->length, s->anchors,
+        s->anchor_count, s->host, s->io.now(s->io.io));
     s->checked = 1;
     if (result != 0) {
         s->verification_error = cert_error(result);
@@ -147,7 +147,6 @@ void nova_session_free(nova_session *s)
         nova_tls_wipe(s->out, s->out_len);
         XFREE(s->out, NULL, TEMP);
     }
-    XFREE(s->ca, NULL, TEMP);
     XFREE(s->host, NULL, TEMP);
     nova_tls_wipe(s, sizeof(*s));
     XFREE(s, NULL, TEMP);
@@ -703,8 +702,11 @@ nova_session *nova_session_open(const nova_session_config *cfg, const nova_sessi
     if (cfg && cfg->http_error) {
         memset(cfg->http_error, 0, sizeof(*cfg->http_error));
     }
-    if (!error || !cfg || !io || !cfg->host || !cfg->ca_der || !cfg->ca_len ||
-        cfg->ca_len > UINT32_MAX || !cfg->cert_der || !cfg->cert_len ||
+    if (!error || !cfg || !io || !cfg->host ||
+        cfg->anchor_count > NOVA_SESSION_MAX_ANCHORS ||
+        (cfg->anchor_count && !cfg->anchors) ||
+        (!cfg->anchor_count && (!cfg->ca_der || !cfg->ca_len || cfg->ca_len > UINT32_MAX)) ||
+        !cfg->cert_der || !cfg->cert_len ||
         cfg->cert_len > INT32_MAX || !cfg->key_der || !cfg->key_len ||
         cfg->key_len > NOVA_IDENTITY_KEY_DER_MAX || !cfg->step_timeout_ms ||
         !cfg->total_timeout_ms || cfg->keep_limit > NOVA_WS_MESSAGE_MAX || !io->recv ||
@@ -722,13 +724,25 @@ nova_session *nova_session_open(const nova_session_config *cfg, const nova_sessi
     }
     memset(s, 0, sizeof(*s));
     s->io = *io;
-    s->ca = XMALLOC(cfg->ca_len, NULL, TEMP);
+    if (cfg->anchor_count) {
+        for (size_t i = 0; i < cfg->anchor_count; i++) {
+            if (!cfg->anchors[i].der || !cfg->anchors[i].len ||
+                cfg->anchors[i].len > UINT32_MAX) {
+                goto fail;
+            }
+            s->anchors[i].der = cfg->anchors[i].der;
+            s->anchors[i].len = cfg->anchors[i].len;
+        }
+        s->anchor_count = cfg->anchor_count;
+    } else {
+        s->anchors[0].der = cfg->ca_der;
+        s->anchors[0].len = cfg->ca_len;
+        s->anchor_count = 1;
+    }
     s->host = XMALLOC(host_len + 1, NULL, TEMP);
-    if (!s->ca || !s->host) {
+    if (!s->host) {
         goto fail;
     }
-    memcpy(s->ca, cfg->ca_der, cfg->ca_len);
-    s->ca_len = cfg->ca_len;
     memcpy(s->host, cfg->host, host_len + 1);
     s->tls.recv = recv_data;
     s->tls.send = send_data;

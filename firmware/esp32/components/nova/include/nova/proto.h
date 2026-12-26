@@ -12,6 +12,9 @@ typedef struct { uint64_t now_ms; uint8_t random[10]; const char *node; const ch
 int nova_ulid(char out[27], uint64_t now_ms, const uint8_t random[10]);
 int nova_build_cert_renew(char *, size_t, const nova_env_t *, const uint8_t *, size_t,
     const char *);
+/* reason is NULL, "invalid", or "storage"; fingerprint is 96 lowercase hex digits. */
+int nova_build_trust_update_result(char *, size_t, const nova_env_t *, const char *, bool,
+    const char *);
 int nova_build_hello(char *, size_t, const nova_env_t *, const char *, int);
 int nova_build_heartbeat(char *, size_t, const nova_env_t *, uint64_t);
 int nova_build_quiet_get(char *, size_t, const nova_env_t *);

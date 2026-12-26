@@ -108,6 +108,14 @@ int main(void)
     assert(wolfSSL_Init() == WOLFSSL_SUCCESS);
     size_t baseline = live;
     assert(nova_check_server_certificate(cert, cert_len, ca, ca_len, fields[3], now) == 0);
+    nova_cert_anchor anchors[] = {{NULL, 0}, {ca, ca_len}};
+    assert(nova_check_server_certificate_any(cert, cert_len, anchors, 2, fields[3], now) == 0);
+    assert(nova_check_server_certificate_any(cert, cert_len, anchors, 1, fields[3], now)
+        == NOVA_BUNDLE_MALFORMED);
+    assert(nova_check_server_certificate_any(cert, cert_len, anchors + 1, 1, fields[3], now)
+        == nova_check_server_certificate(cert, cert_len, ca, ca_len, fields[3], now));
+    assert(nova_check_server_certificate_any(cert, cert_len, NULL, 0, fields[3], now)
+        == NOVA_BUNDLE_MALFORMED);
     assert(nova_check_server_certificate(NULL, cert_len, ca, ca_len, fields[3], now)
         == NOVA_BUNDLE_MALFORMED);
     assert(nova_check_server_certificate(cert, 0, ca, ca_len, fields[3], now)
