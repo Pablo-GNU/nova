@@ -87,6 +87,54 @@ pub fn tls_config(state_dir: &Path, loaded: &Loaded) -> Result<Arc<ServerConfig>
     )?))
 }
 
+/// Switch the server leaf to the prepared successor under the renewal lock.
+pub fn switch_server_cert(state_dir: &Path, now: i64) -> Result<Outcome, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(state_dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(Error::InsecureDirectory(state_dir.display().to_string()));
+        }
+    }
+    let server = state_dir.join("server");
+    if !fs::symlink_metadata(&server)?.file_type().is_dir() {
+        return Err(nova_pki::Error::InvalidMaterial(
+            "server directory must not be a symlink".into(),
+        ).into());
+    }
+    let _lock = lock(state_dir, false)?;
+    let current = load(state_dir)?;
+    let (not_before, _) = nova_pki::cert_validity(&current.der)?;
+    if now < not_before {
+        return Ok(Outcome::ClockNotCredible);
+    }
+    let key = PkiKey::load(&server.join("server.key"))?;
+    let old_ca = Ca::load(&state_dir.join("ca"))?;
+    let next = Ca::load_next(&state_dir.join("ca"))?;
+    if next.server_names_verified(&current.der, &key, now, false).is_ok() {
+        return Ok(Outcome::NotDue);
+    }
+    let names = old_ca.server_names_verified(&current.der, &key, now, true)?;
+    let issued = next.issue_server(&names, &key, now)?;
+    if next.server_names_verified(&issued.der, &key, now, false)? != names {
+        return Err(nova_pki::Error::InvalidMaterial("server names changed".into()).into());
+    }
+    let switched = Loaded { der: issued.der, not_after: issued.not_after };
+    tls_config(state_dir, &switched)?;
+    let path = server.join("server.crt");
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(nova_pki::Error::InvalidMaterial(
+            "server certificate must not be a symlink".into(),
+        ).into());
+    }
+    let old = fs::read(&path)?;
+    let new = pem::encode(&pem::Pem::new("CERTIFICATE", switched.der.clone()));
+    nova_pki::rotate_certificate_with_backup(
+        &path, &server.join("server.crt.auto.bak"), &old, new.as_bytes(),
+    )?;
+    Ok(Outcome::Renewed(switched))
+}
+
 pub fn renew_if_due(state_dir: &Path, loaded: &Loaded, now: i64) -> Result<Outcome, Error> {
     renew_if_due_with(state_dir, loaded, now, |_| Ok(()))
 }
