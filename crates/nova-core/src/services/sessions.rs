@@ -181,7 +181,14 @@ pub(crate) async fn request_marked(
                                 Message::SessionCloseResult(v) if action == "close" => {
                                     serde_json::json!(v)
                                 }
-                                Message::Error(e) => break Err(proto_error(e.code, e.message)),
+                                Message::Error(e) => {
+                                    if matches!(e.code, nova_proto::ErrorCode::Timeout
+                                        | nova_proto::ErrorCode::Internal)
+                                    {
+                                        uncertain.store(true, Ordering::Relaxed);
+                                    }
+                                    break Err(proto_error(e.code, e.message));
+                                }
                                 _ => continue,
                             };
                             break Ok(payload);

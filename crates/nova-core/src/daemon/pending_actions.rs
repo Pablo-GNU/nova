@@ -564,6 +564,91 @@ mod notice_tests {
         assert!(factory.sent.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn pending_file_session_uncertain_and_explicit_rejection() {
+        use crate::storage::{Node, NodeStatus, Role};
+        use nova_proto::{Envelope, Message};
+        for mode in ["wait", "disconnect", "reject"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let work = tmp.path().join("brain/root/work");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("doc.txt"), b"hello").unwrap();
+            let store = Store::open(tmp.path().join("core.db")).unwrap();
+            store.insert_node(&Node { id:"n".into(), display_name:"PC".into(), parent_id:None,
+                os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:"f".into(),
+                role:Role::Node, status:NodeStatus::Online, bound_at:1, last_seen:None,
+                client_version:None, inventory_json:None }).unwrap();
+            let shared = email_shared(store);
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+            shared.lock().unwrap().1.insert("n".into(), crate::daemon::serve::SessionEntry {
+                screen:None, sender, replaced:Arc::new(tokio::sync::Notify::new()),
+                revoked:Arc::new(tokio::sync::Notify::new()), announced:Default::default(),
+                child_online:tokio::sync::mpsc::unbounded_channel().0,
+            });
+            let request = json!({"op":"file","action":"send","to":"node:n",
+                "path":"doc.txt","session":"agent"});
+            let digest = crate::services::file_store::work_file_digest(&work, &work.join("doc.txt"))
+                .unwrap();
+            let id = hold_file(&shared.lock().unwrap().0, tmp.path(), &request, "", 1,
+                Some(digest)).unwrap();
+            let approved = decide(&shared.lock().unwrap().0, id, "Permitir", "operator", 2)
+                .unwrap().unwrap();
+            let peer_shared = shared.clone();
+            let peer = tokio::spawn(async move {
+                while let Some(envelope) = receiver.recv().await {
+                    let is_offer = matches!(&envelope.message, Message::FileOffer(_));
+                    let reply = match envelope.message {
+                        Message::SessionList(_) => Message::SessionListResult(
+                            nova_proto::SessionListResult { sessions:vec![nova_proto::SessionInfo {
+                                id:"agent".into(), title:"agent".into(), cwd:"/workspace".into(),
+                                state:"idle".into(), since:json!(0),
+                            }] }),
+                        Message::FileOffer(offer) if mode == "wait" => {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            Message::FileAccept(nova_proto::FileAccept {
+                                transfer_id:offer.transfer_id, offset:0 })
+                        },
+                        Message::FileOffer(offer) if mode == "reject" => Message::FileReject(
+                            nova_proto::FileReject { transfer_id:offer.transfer_id,
+                                code:"denied".into(), message:"Rechazado".into() }),
+                        Message::FileOffer(offer) => Message::FileAccept(nova_proto::FileAccept {
+                            transfer_id:offer.transfer_id, offset:0 }),
+                        Message::FileChunk(_) if mode == "disconnect" => {
+                            let mut guard = peer_shared.lock().unwrap();
+                            crate::daemon::serve::close_subscriber(&mut guard.2, &envelope.id,
+                                "node went offline");
+                            break;
+                        },
+                        _ => panic!("unexpected node request"),
+                    };
+                    let tx = peer_shared.lock().unwrap().2.get(&envelope.id).cloned().unwrap();
+                    tx.send(Envelope::new("reply", "n", Some(envelope.id), reply)).await.unwrap();
+                    if mode == "reject" && is_offer {
+                        break;
+                    }
+                }
+            });
+            let outcome = run_file_with_wait(&shared, tmp.path(), approved,
+                std::time::Duration::from_millis(60)).await;
+            let summary = "Enviar el archivo «doc.txt» a PC";
+            finish(&shared.lock().unwrap().0, id, summary, &outcome, 3).unwrap();
+            let guard = shared.lock().unwrap();
+            let item = guard.0.list_attention(true).unwrap().into_iter()
+                .find(|item| item.session == format!("{PREFIX}outcome.{id}")).unwrap();
+            let prefix = if mode == "reject" { "No se pudo" } else { "No se sabe si se completó" };
+            assert_eq!(item.title, format!("{prefix}: {summary}"));
+            assert!(guard.0.pending_action(id).unwrap().is_none());
+            assert_eq!(guard.0.list_audit().unwrap().iter()
+                .filter(|entry| entry.action == "file.offer").count(), 1);
+            if mode != "wait" {
+                assert!(crate::services::file_store::FileStore::new(&guard.0, tmp.path())
+                    .pending_deliveries(3).unwrap().is_empty());
+            }
+            drop(guard);
+            if mode != "wait" { peer.await.unwrap(); }
+        }
+    }
+
     #[test]
     fn pending_file_titles_details_and_validation() {
         use crate::storage::{Node, NodeStatus, Role};
@@ -599,6 +684,11 @@ mod notice_tests {
             "Campo desconocido: expected_sha256");
         bad.as_object_mut().unwrap().remove("expected_sha256");
         assert!(hold_file(&store, tmp.path(), &bad, "", 1, None).is_err());
+        bad["to"] = json!("node:n");
+        bad["session"] = json!("agent");
+        bad["dest_path"] = json!("/untrusted");
+        assert_eq!(hold_file(&store, tmp.path(), &bad, "", 1, digest).unwrap_err(),
+            "Con una sesión no se puede elegir la carpeta de destino");
         assert_eq!(store.list_pending_actions().unwrap().len(), 4);
     }
 
@@ -1182,6 +1272,9 @@ pub(crate) fn hold_file(store: &Store, dir: &std::path::Path, request: &Value,
     };
     let (mut request, secrets) = prepare(store, dir, request, allowed, now)?;
     let args = super::file_ops::parse_file(&request).map_err(str::to_owned)?;
+    if args.session.is_some() && request.get("dest_path").is_some() {
+        return Err("Con una sesión no se puede elegir la carpeta de destino".into());
+    }
     if args.session.is_some() && !args.destination.starts_with("node:") {
         return Err("Destino inválido".into());
     }
@@ -1189,6 +1282,10 @@ pub(crate) fn hold_file(store: &Store, dir: &std::path::Path, request: &Value,
     let path = args.path.to_owned();
     let destination = args.destination.to_owned();
     let source_node = args.node.to_owned();
+    let dest_path = args.dest_path.clone();
+    let session = args.session.clone();
+    let note = args.note.clone();
+    let size = if fetch { None } else { digest.as_ref().map(|(_, size, _)| *size) };
     let display = |id: &str| -> Result<String, String> {
         store.get_node(id).ok().filter(|node| node.status != crate::storage::NodeStatus::Revoked)
             .map(|node| node.display_name).ok_or_else(|| "No conozco ese dispositivo".into())
@@ -1217,7 +1314,7 @@ pub(crate) fn hold_file(store: &Store, dir: &std::path::Path, request: &Value,
     let mut lines = Vec::new();
     if !asked.is_empty() { lines.push(visible(asked, &secrets, &mut incomplete)); }
     lines.push(format!("Archivo: {}", visible(&path, &secrets, &mut incomplete)));
-    if let Some(size) = request["size"].as_u64() {
+    if let Some(size) = size {
         let text = if size < 1000 { format!("{size} B") } else {
             let (value, unit) = if size < 1_000_000 { (size as f64 / 1000.0, "KB") }
                 else { (size as f64 / 1_000_000.0, "MB") };
@@ -1226,9 +1323,9 @@ pub(crate) fn hold_file(store: &Store, dir: &std::path::Path, request: &Value,
         lines.push(format!("Tamaño: {text}"));
     }
     lines.push(format!("Destino: {target}"));
-    for (field, label, limit) in [("dest_path", "Se guardará en", 200),
-        ("session", "Sesión", 200), ("note", "Nota", 2000)] {
-        if let Some(value) = request[field].as_str() {
+    for (value, label, limit) in [(dest_path.as_deref(), "Se guardará en", 200),
+        (session.as_deref(), "Sesión", 200), (note.as_deref(), "Nota", 2000)] {
+        if let Some(value) = value {
             let shown = visible_limit(value, &secrets, &mut incomplete, limit);
             lines.push(format!("{label}: {shown}"));
         }
@@ -1448,7 +1545,13 @@ fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
 }
 
 async fn run_file(shared: &crate::daemon::serve::Shared, dir: &std::path::Path,
-    mut request: Value) -> Outcome
+    request: Value) -> Outcome
+{
+    run_file_with_wait(shared, dir, request, std::time::Duration::from_secs(120)).await
+}
+
+pub(super) async fn run_file_with_wait(shared: &crate::daemon::serve::Shared,
+    dir: &std::path::Path, mut request: Value, wait: std::time::Duration) -> Outcome
 {
     let Some(object) = request.as_object_mut() else { return Outcome::Failed };
     let expected = object.remove("expected_sha256")
@@ -1457,7 +1560,11 @@ async fn run_file(shared: &crate::daemon::serve::Shared, dir: &std::path::Path,
     if request["action"] == "send" && expected.is_none() {
         return Outcome::Rejected("Solicitud pendiente inválida".into());
     }
-    let reply = super::file_ops::approved_send(shared, dir, &request, expected).await;
+    let reply = if wait == std::time::Duration::from_secs(120) {
+        super::file_ops::approved_send(shared, dir, &request, expected).await
+    } else {
+        super::file_ops::operator_send_with_wait(shared, dir, &request, wait, expected).await
+    };
     if reply["unknown"] == true { return Outcome::Unknown; }
     if reply["ok"] != true && reply["errors"].as_array().is_some_and(|errors| {
         !errors.is_empty() && errors.iter().all(|error|

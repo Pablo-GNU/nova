@@ -268,6 +268,16 @@ pub(crate) async fn dispatch(
     envelope: Envelope,
     actor: &str,
 ) -> Result<Dispatched, Error> {
+    dispatch_marked(shared, request, envelope, actor, None).await
+}
+
+pub(crate) async fn dispatch_marked(
+    shared: &Shared,
+    request: DispatchRequest,
+    envelope: Envelope,
+    actor: &str,
+    handed_off: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Dispatched, Error> {
     let saved = nova_proto::decode_frame(&request.request_json)?;
     if request.task_id != envelope.id
         || request.node_id != envelope.node
@@ -346,6 +356,9 @@ pub(crate) async fn dispatch(
                 match tokio::time::timeout_at(deadline, current.send(envelope)).await {
                     Ok(Ok(())) => {
                         // The session owns the envelope now, even if the lock is poisoned.
+                        if let Some(marker) = handed_off {
+                            marker.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         cancellation.armed = false;
                         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                         guard.3.remove(&id);

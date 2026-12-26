@@ -6449,6 +6449,51 @@ async fn pending_file_action_send_and_fetch() {
 }
 
 #[tokio::test]
+async fn pending_session_node_timeout_and_internal_are_unknown() {
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (tmp, store, server, mut control, mut node) = session_fixture_screen().await;
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "session-errors", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let socket = tmp.path().join("state/brain/ipc/operator.sock");
+    for (index, code) in ["timeout", "internal"].into_iter().enumerate() {
+        let reply = desktop_call(&socket, json!({"id":1,"op":"session","action":"open",
+            "node":"node","cwd":"/tmp","prompt":format!("test {index}")})).await;
+        assert_eq!(reply["pending_approval"], true);
+        let id = store.list_pending_actions().unwrap()[0].attention_id;
+        approver.send(&Envelope::new("allow", "control-b", None,
+            Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+                attention_id:id, value:"Permitir".into(),
+            }))).await.unwrap();
+        let Event::Message(request) = tokio::time::timeout(Duration::from_secs(3), node.next())
+            .await.unwrap().unwrap() else { panic!("expected session open") };
+        assert!(matches!(request.message, Message::SessionOpen(_)));
+        let response = nova_proto::decode_frame(&json!({"v":1,"id":"error","node":"node",
+            "type":"error","ref":request.id,"payload":{"code":code,"message":"falló"}})
+            .to_string()).unwrap();
+        node.send(&response).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store.list_attention(true).unwrap().iter().any(|item|
+                    item.session == format!("nova.action.outcome.{id}")
+                    && item.title.starts_with("No se sabe si se completó:")) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn pending_session_disconnect_after_dispatch_is_unknown() {
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, BufReader};

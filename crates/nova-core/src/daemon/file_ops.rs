@@ -5,17 +5,38 @@ use crate::{runtime::{Dispatch, DispatchRequest}, services::{file_store::FileSto
 use sha2::{Digest, Sha256};
 use super::serve::{dispatch, Shared};
 
-async fn request(shared: &Shared, node: &str, message: Message) -> Result<Message, String> {
+async fn request(shared: &Shared, node: &str, message: Message,
+    uncertain: Option<&std::sync::atomic::AtomicBool>) -> Result<Message, String> {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
     let task_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let transfer = match &message {
+        Message::FileOffer(value) => Some(value.transfer_id.clone()),
+        Message::FileChunk(value) => Some(value.transfer_id.clone()),
+        Message::FileDone(value) => Some(value.transfer_id.clone()),
+        _ => None,
+    };
     let kind = message.type_name().to_owned();
     let envelope = Envelope::new(task_id.clone(), node, None, message);
     let request = DispatchRequest { task_id, node_id:node.into(), kind, request_json:serde_json::to_string(&envelope).map_err(|e| e.to_string())?, queue_ttl_secs:None };
-    let result = dispatch(shared, request, envelope, "core").await.map_err(|e| e.to_string())?;
+    let result = super::serve::dispatch_marked(shared, request, envelope, "core", uncertain)
+        .await.map_err(|e| e.to_string())?;
     let mut subscriber = match (result.outcome, result.subscriber) { (Dispatch::Deliver(_), Some(rx)) => rx, _ => return Err("offline".into()) };
     match tokio::time::timeout(Duration::from_secs(30), subscriber.recv()).await {
-        Ok(Some(reply)) => Ok(reply.message), Ok(None) => Err("offline".into()), Err(_) => Err("timeout".into()),
+        Ok(Some(reply)) => {
+            let definitive = match &reply.message {
+                Message::FileReject(value) => Some(&value.transfer_id) == transfer.as_ref(),
+                Message::FileResult(value) => Some(&value.transfer_id) == transfer.as_ref(),
+                _ => false,
+            };
+            if reply.node == node && definitive {
+                if let Some(marker) = uncertain {
+                    marker.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(reply.message)
+        },
+        Ok(None) => Err("offline".into()), Err(_) => Err("timeout".into()),
     }
 }
 
@@ -35,13 +56,18 @@ pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services
 }
 
 async fn wait_for_session_delivery<F>(delivery: F, wait: Duration, transfer_id: &str,
-    uncertain: &std::sync::atomic::AtomicBool) -> Result<Option<String>, String>
+    uncertain: &std::sync::atomic::AtomicBool, terminated: &std::sync::atomic::AtomicBool)
+    -> Result<Option<String>, String>
 where F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static {
     let task = tokio::spawn(delivery);
     tokio::time::timeout(wait, task).await.map_err(|_| {
         uncertain.store(true, std::sync::atomic::Ordering::Relaxed);
         format!("La entrega sigue en curso (transferencia {transfer_id})")
-    })?.map_err(|error| format!("Error al entregar el archivo: {error}"))?
+    })?.map_err(|error| {
+        uncertain.store(true, std::sync::atomic::Ordering::Relaxed);
+        terminated.store(true, std::sync::atomic::Ordering::Relaxed);
+        format!("Error al entregar el archivo: {error}")
+    })?
 }
 
 pub(crate) struct FileArgs<'a> {
@@ -174,12 +200,28 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path,
             }
         };
         if session.is_some() {
-            let shared = shared.clone(); let state_dir = state_dir.to_path_buf();
+            let delivery_shared = shared.clone();
+            let delivery_dir = state_dir.to_path_buf();
             let delivery_id = transfer_id.clone();
-            let uncertain = std::sync::atomic::AtomicBool::new(false);
+            let uncertain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let terminated = std::sync::atomic::AtomicBool::new(false);
+            let delivery_marker = expected_sha256.as_ref().map(|_| uncertain.clone());
             let result = wait_for_session_delivery(async move {
-                deliver_to_node(&shared, &state_dir, &delivery_id).await
-            }, wait, &transfer_id, &uncertain).await;
+                deliver(&delivery_shared, &delivery_dir, &delivery_id, FilePartyKind::Node,
+                    delivery_marker).await
+            }, wait, &transfer_id, &uncertain, &terminated).await;
+            if expected_sha256.is_some() && terminated.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(guard) = shared.lock() {
+                    let files = FileStore::new(&guard.0, state_dir);
+                    if let Ok(transfer) = files.get(&transfer_id) {
+                        if transfer.state == "delivering" {
+                            let _ = files.delivery_rejected(&transfer_id, "Resultado desconocido");
+                        } else if transfer.state == "received" {
+                            let _ = files.cancel(&transfer_id);
+                        }
+                    }
+                }
+            }
             return match result {
                 Ok(Some(path)) => json!({"id":id,"ok":true,"path":path,"notified":true}),
                 Ok(None) => if expected_sha256.is_some() {
@@ -231,10 +273,12 @@ async fn control_request(shared: &Shared, control: &str, message: Message) -> Re
     }).await.map_err(|_| "timeout".to_string())?
 }
 
-async fn delivery_request(shared: &Shared, destination: &str, kind: FilePartyKind, message: Message) -> Result<Message, String> {
+async fn delivery_request(shared: &Shared, destination: &str, kind: FilePartyKind,
+    message: Message, uncertain: Option<&std::sync::atomic::AtomicBool>) -> Result<Message, String>
+{
     match kind {
         FilePartyKind::Control => control_request(shared, destination, message).await,
-        _ => request(shared, destination, message).await,
+        _ => request(shared, destination, message, uncertain).await,
     }
 }
 
@@ -264,24 +308,27 @@ impl Drop for DeliveryGuard {
     }
 }
 
-async fn deliver(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind) -> Result<Option<String>, String> {
+async fn deliver(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind,
+    uncertain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)
+    -> Result<Option<String>, String>
+{
     let key = (state_dir.to_path_buf(), transfer_id.to_owned());
     {
         let mut active = in_flight().lock().map_err(|_| "delivery tracking unavailable".to_string())?;
         if !active.insert(key.clone()) { return Ok(None); }
     }
     let _guard = DeliveryGuard(key);
-    let result = deliver_inner(shared, state_dir, transfer_id, kind).await;
+    let result = deliver_inner(shared, state_dir, transfer_id, kind, uncertain.as_deref()).await;
     if let Err(err) = &result { eprintln!("files: entrega {transfer_id} falló: {err}"); }
     result.map(Some)
 }
 
 pub(crate) async fn deliver_to_node(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<Option<String>, String> {
-    deliver(shared, state_dir, transfer_id, FilePartyKind::Node).await
+    deliver(shared, state_dir, transfer_id, FilePartyKind::Node, None).await
 }
 
 pub(crate) async fn deliver_to_control(shared: &Shared, state_dir: &Path, transfer_id: &str) -> Result<Option<String>, String> {
-    deliver(shared, state_dir, transfer_id, FilePartyKind::Control).await
+    deliver(shared, state_dir, transfer_id, FilePartyKind::Control, None).await
 }
 
 struct PreviewDir(std::path::PathBuf);
@@ -339,12 +386,25 @@ mod tests {
             Ok(Some("/final/file".to_owned()))
         };
         let uncertain = std::sync::atomic::AtomicBool::new(false);
+        let terminated = std::sync::atomic::AtomicBool::new(false);
         let result = wait_for_session_delivery(delivery, Duration::from_millis(10), "transfer-123",
-            &uncertain).await;
+            &uncertain, &terminated).await;
         assert!(uncertain.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(result.unwrap_err(), "La entrega sigue en curso (transferencia transfer-123)");
         release.send(()).expect("delivery was cancelled");
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), notice).await.unwrap().unwrap(), "delivered and notified");
+    }
+
+    #[tokio::test]
+    async fn session_wait_panicked_delivery_is_unknown() {
+        let uncertain = std::sync::atomic::AtomicBool::new(false);
+        let terminated = std::sync::atomic::AtomicBool::new(false);
+        let delivery = async { panic!("delivery failed") };
+        let result = wait_for_session_delivery(delivery, Duration::from_secs(1), "test",
+            &uncertain, &terminated).await;
+        assert!(terminated.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(result.is_err());
+        assert!(uncertain.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
@@ -381,13 +441,18 @@ mod tests {
     }
 }
 
-async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind) -> Result<String, String> {
+async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: FilePartyKind,
+    uncertain: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
     let offer = {
         let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
         let store = FileStore::new(&guard.0, state_dir);
         let transfer = store.get(transfer_id)?;
         if transfer.offer.to.kind != kind { return Err("wrong destination kind".into()); }
-        store.begin_delivery(transfer_id)?;
+        if uncertain.is_some() {
+            store.begin_delivery_once(transfer_id)?;
+        } else {
+            store.begin_delivery(transfer_id)?;
+        }
         transfer.offer
     };
     let preview = if kind == FilePartyKind::Control && office_preview::needs_preview(&offer.name, &offer.mime) {
@@ -402,7 +467,9 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         let node = offer.to.id.as_deref().ok_or("missing node")?;
         let mut outgoing = offer.clone();
         if kind == FilePartyKind::Node { outgoing.session = None; outgoing.note = None; }
-        let mut offset = match delivery_request(shared, node, kind, Message::FileOffer(outgoing)).await? {
+        let offer_reply = delivery_request(shared, node, kind, Message::FileOffer(outgoing),
+            uncertain).await?;
+        let mut offset = match offer_reply {
             Message::FileAccept(a) if a.transfer_id == transfer_id && a.offset <= offer.size => a.offset,
             Message::FileReject(r) if r.transfer_id == transfer_id => return Err(DeliveryError::rejected(r)),
             _ => return Err("invalid file offer reply".into()),
@@ -413,13 +480,18 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
                 FileStore::new(&guard.0, state_dir).delivery_chunk(transfer_id, offset)?.0
             };
             let next = offset + bytes.len() as u64;
-            match delivery_request(shared, node, kind, Message::FileChunk(FileChunk { transfer_id:transfer_id.into(), offset, data:STANDARD.encode(bytes) })).await? {
+            let chunk = FileChunk { transfer_id:transfer_id.into(), offset,
+                data:STANDARD.encode(bytes) };
+            let reply = delivery_request(shared, node, kind, Message::FileChunk(chunk),
+                uncertain).await?;
+            match reply {
                 Message::FileAck(a) if a.transfer_id == transfer_id && a.offset == next => offset = next,
                 Message::FileReject(r) if r.transfer_id == transfer_id => return Err(DeliveryError::rejected(r)),
                 _ => return Err("invalid file chunk reply".into()),
             }
         }
-        match delivery_request(shared, node, kind, Message::FileDone(FileDone { transfer_id:transfer_id.into() })).await? {
+        let done = FileDone { transfer_id:transfer_id.into() };
+        match delivery_request(shared, node, kind, Message::FileDone(done), uncertain).await? {
             Message::FileResult(r) if r.transfer_id == transfer_id && r.ok => r.path.ok_or_else(|| DeliveryError::from("missing destination path")),
             Message::FileResult(r) if r.transfer_id == transfer_id => Err(r.error.unwrap_or_else(|| "delivery failed".into()).into()),
             Message::FileReject(r) if r.transfer_id == transfer_id => Err(DeliveryError::rejected(r)),
@@ -439,7 +511,9 @@ async fn deliver_inner(shared: &Shared, state_dir: &Path, transfer_id: &str, kin
         }
         Ok(path)
     }, Err(error) => {
-        if error.permanent { store.delivery_rejected(transfer_id, &error.message)?; } else { store.delivery_failed(transfer_id, &error.message)?; }
+        if error.permanent || uncertain.is_some() {
+            store.delivery_rejected(transfer_id, &error.message)?;
+        } else { store.delivery_failed(transfer_id, &error.message)?; }
         Err(error.message)
     } }
     };

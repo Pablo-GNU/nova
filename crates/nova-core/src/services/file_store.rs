@@ -19,6 +19,7 @@ fn party(k: String, id: Option<String>) -> rusqlite::Result<FileParty> {
 pub const FORBIDDEN_OFFER: &str = "Ese equipo no puede enviar archivos a ese destino";
 pub(crate) const FILE_CHANGED: &str =
     "El archivo ha cambiado desde que se pidió; pídelo otra vez.";
+const APPROVED_DELIVERY: &str = "nova.approved.no_retry";
 
 fn read_work_file(work_dir: &Path, path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
     let root = BrainRoot::open(work_dir).map_err(|e| e.to_string())?;
@@ -184,19 +185,53 @@ impl<'a> FileStore<'a> {
     }
     pub fn recover_deliveries(&self) -> Result<(), String> {
         self.store.guard_write().map_err(|e|e.to_string())?;
+        let ids = self.store.conn.prepare(concat!(
+            "SELECT id,state FROM file_transfers WHERE ",
+            "state IN ('receiving','received','delivering') AND error=?1"))
+            .map_err(|e| e.to_string())?.query_map([APPROVED_DELIVERY], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (id, state) in ids {
+            if state == "delivering" { self.delivery_rejected(&id, "Resultado desconocido")?; }
+            else { self.cancel(&id)?; }
+        }
         self.store.conn.execute("UPDATE file_transfers SET state='received' WHERE state='delivering'", []).map_err(|e|e.to_string())?;
         if self.cleanup_terminal(now()).is_err() { eprintln!("attachment recovery: cleanup failed"); }
         Ok(())
     }
     pub fn pending_deliveries(&self, _now: i64) -> Result<Vec<Transfer>, String> {
-        let mut stmt=self.store.conn.prepare("SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ORDER BY created_at,id").map_err(|e|e.to_string())?;
-        let ids=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let mut stmt = self.store.conn.prepare(concat!(
+            "SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ",
+            "AND (error IS NULL OR error != ?1) ORDER BY created_at,id"))
+            .map_err(|e| e.to_string())?;
+        let ids = stmt.query_map([APPROVED_DELIVERY], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         ids.iter().map(|id|self.get(id)).collect()
     }
     pub fn begin_delivery(&self, id: &str) -> Result<(), String> {
+        self.begin_delivery_inner(id, false)
+    }
+    pub(crate) fn begin_delivery_once(&self, id: &str) -> Result<(), String> {
+        self.begin_delivery_inner(id, true)
+    }
+    fn mark_approved(&self, id: &str) -> Result<(), String> {
+        self.store.guard_write().map_err(|e| e.to_string())?;
+        let count = self.store.conn.execute(
+            "UPDATE file_transfers SET error=?2 WHERE id=?1 AND state='receiving'",
+            params![id, APPROVED_DELIVERY]).map_err(|e| e.to_string())?;
+        if count != 1 { return Err("La transferencia no está recibiendo".into()); }
+        Ok(())
+    }
+    fn begin_delivery_inner(&self, id: &str, once: bool) -> Result<(), String> {
         let t=self.get(id)?; if t.state != "received" || t.offer.to.kind == FilePartyKind::Core { return Err("La transferencia no se puede entregar".into()); }
         self.store.guard_write().map_err(|e|e.to_string())?;
-        self.store.conn.execute("UPDATE file_transfers SET state='delivering',error=NULL,updated_at=?2 WHERE id=?1",params![id,now()]).map_err(|e|e.to_string())?; Ok(())
+        self.store.conn.execute(
+            "UPDATE file_transfers SET state='delivering',error=?3,updated_at=?2 WHERE id=?1",
+            params![id,now(),once.then_some(APPROVED_DELIVERY)])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
     pub fn delivery_chunk(&self, id: &str, offset: u64) -> Result<(Vec<u8>, bool), String> {
         let t=self.get(id)?; if t.state != "delivering" || offset >= t.offer.size { return Err("Offset o estado de entrega inválido".into()); }
@@ -242,10 +277,17 @@ impl<'a> FileStore<'a> {
             (random.iter().map(|b| format!("{b:02x}")).collect(), name, "application/octet-stream")
         };
         let from = FileParty { kind:FilePartyKind::Core, id:None };
+        let once = session.is_some() && expected_sha256.is_some();
         let offer = FileOffer { transfer_id:id.clone(), name, size:bytes.len() as u64, sha256,
             mime:mime.into(), from:from.clone(), to, path:dest_path, conversation:None,
             session, note };
         self.offer(&offer, from)?;
+        if once {
+            if let Err(error) = self.mark_approved(&id) {
+                let _ = self.cancel(&id);
+                return Err(error);
+            }
+        }
         for (i, chunk) in bytes.chunks(MAX_FILE_CHUNK_SIZE).enumerate() {
             if let Err(error) = self.chunk(&id, (i * MAX_FILE_CHUNK_SIZE) as u64, &STANDARD.encode(chunk)) {
                 let _ = self.cancel(&id); return Err(error);
@@ -383,6 +425,42 @@ mod tests {
         for (i, chunk) in data.chunks(MAX_FILE_CHUNK_SIZE).enumerate() { s.chunk(id,(i*MAX_FILE_CHUNK_SIZE) as u64,&STANDARD.encode(chunk)).unwrap(); }
         s.done(id).unwrap(); o
     }
+    #[test]
+    fn approved_staged_delivery_is_not_dispatched_by_maintenance() {
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let path = work.join("file.txt");
+        fs::write(&path, b"data").unwrap();
+        let db = Store::open_in_memory().unwrap();
+        let store = FileStore::new(&db, d.path());
+        let to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+        let hash = format!("{:x}", Sha256::digest(b"data"));
+        let id = store.stage_local_session(&path, &work, to, None, Some("agent".into()), None,
+            Some(&hash)).unwrap();
+        assert!(store.pending_deliveries(1).unwrap().is_empty());
+        store.recover_deliveries().unwrap();
+        assert_ne!(store.get(&id).unwrap().state, "received");
+        assert!(store.pending_deliveries(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn approved_delivery_is_not_retried_after_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let path = work.join("file.txt");
+        fs::write(&path, b"data").unwrap();
+        let db = Store::open_in_memory().unwrap();
+        let store = FileStore::new(&db, d.path());
+        let to = FileParty { kind:FilePartyKind::Node, id:Some("node".into()) };
+        let id = store.stage_local(&path, &work, to, None).unwrap();
+        store.begin_delivery_once(&id).unwrap();
+        store.recover_deliveries().unwrap();
+        assert_eq!(store.get(&id).unwrap().state, "failed");
+        assert!(store.pending_deliveries(1).unwrap().is_empty());
+    }
+
     #[test]
     fn stage_refuses_changed_file_before_creating_transfer() {
         let d = tempfile::tempdir().unwrap();
