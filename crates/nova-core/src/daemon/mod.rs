@@ -2,6 +2,7 @@ pub mod init;
 pub mod server_cert;
 mod cert_renew;
 mod ca_preparation;
+mod ca_switch;
 mod trust;
 mod file_ops;
 mod file_targets;

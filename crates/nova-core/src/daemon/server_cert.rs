@@ -91,6 +91,23 @@ pub fn renew_if_due(state_dir: &Path, loaded: &Loaded, now: i64) -> Result<Outco
     renew_if_due_with(state_dir, loaded, now, |_| Ok(()))
 }
 
+fn issuer(
+    dir: &Path, der: &[u8], key: &PkiKey, now: i64, allow_expired: bool,
+) -> Result<Ca, Error> {
+    let current = Ca::load(dir)?;
+    match current.server_names_verified(der, key, now, allow_expired) {
+        Ok(_) => Ok(current),
+        Err(original) => {
+            if let Ok(next) = Ca::load_next(dir) {
+                if next.server_names_verified(der, key, now, allow_expired).is_ok() {
+                    return Ok(next);
+                }
+            }
+            Err(original.into())
+        }
+    }
+}
+
 /// Reissue under the lock and restore the old leaf if post-write validation fails.
 #[doc(hidden)]
 pub fn renew_if_due_with<F>(
@@ -123,9 +140,8 @@ where
             return Ok(Outcome::ClockNotCredible);
         }
         if current.der != loaded.der {
-            let ca = Ca::load(&state_dir.join("ca"))?;
             let key = PkiKey::load(&server.join("server.key"))?;
-            ca.server_names_verified(&current.der, &key, now, false)?;
+            issuer(&state_dir.join("ca"), &current.der, &key, now, false)?;
             tls_config(state_dir, &current)?;
             return Ok(Outcome::ChangedOnDisk(current));
         }
@@ -141,8 +157,8 @@ where
             held = Some(lock(state_dir, false)?);
             continue;
         }
-        let ca = Ca::load(&state_dir.join("ca"))?;
         let key = PkiKey::load(&server.join("server.key"))?;
+        let ca = issuer(&state_dir.join("ca"), &current.der, &key, now, true)?;
         let names = ca.server_names_verified(&current.der, &key, now, true)?;
         let issued = ca.renew_server(&current.der, &key, now)?;
         let new_names = ca.server_names_verified(&issued.der, &key, now, false)?;

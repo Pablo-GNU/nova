@@ -490,7 +490,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         }
     }
     let mut operator = Operator::connect(&dir, &serde_json::to_value(&request)?)?;
-    let response: Response = serde_json::from_value(operator.read()?)?;
+    let value = operator.read()?;
+    let rotation = value.get("rotation").cloned();
+    let response: Response = serde_json::from_value(value)?;
     const FINGERPRINT_HEX_LEN: usize = 96;
     fn print_pending(rows: Vec<PendingNode>) -> Result<(), StdoutError> {
         if rows.is_empty() {
@@ -563,6 +565,32 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         safe(&n.status),
                         n.last_seen.map_or_else(|| "never".into(), format_utc)
                     );
+                }
+            }
+            if let Some(rotation) = rotation {
+                let phase = match rotation["phase"].as_str() {
+                    Some("preparing") => Some("preparando"),
+                    Some("distributing") => Some("repartiendo"),
+                    Some("switched") => Some("cambiado"),
+                    _ => None,
+                };
+                if let (Some(phase), Some(confirmed), Some(missing)) = (
+                    phase, rotation["confirmed"].as_u64(), rotation["missing"].as_array(),
+                ) {
+                    stdoutln!("\nCertificado principal: {phase}");
+                    stdoutln!("Confirmados: {confirmed}");
+                    for entry in missing {
+                        if let (Some(name), Some(reason)) = (
+                            entry["name"].as_str(), entry["reason"].as_str(),
+                        ) {
+                            let reason = match reason {
+                                "pending" => "pendiente de conectarse",
+                                "unsupported" => "necesita actualizar Nova",
+                                _ => continue,
+                            };
+                            stdoutln!("{}: {reason}", safe(name));
+                        }
+                    }
                 }
             }
         }
