@@ -366,16 +366,24 @@ pub(super) mod server {
                             op_name, action, origin.trusted, origin.running,
                         );
                         if decision == crate::services::turn_origin::BrainDecision::Hold {
-                            if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
-                                let _ = write_json(&mut writer, &response).await;
-                                break;
+                            if op_name == "email" {
+                                if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                                    let _ = write_json(&mut writer, &response).await;
+                                    break;
+                                }
                             }
                             let asked = crate::services::turn_origin::asked_line(&shared, &origin);
                             let result = shared.lock().map_err(|_| "Almacenamiento no disponible".to_owned())
                                 .and_then(|guard| {
-                                    let id = super::super::pending_actions::hold_email(
-                                        &guard.0, &state_dir, &value, &asked, now(),
-                                    )?;
+                                    let id = if op_name == "email" {
+                                        super::super::pending_actions::hold_email(
+                                            &guard.0, &state_dir, &value, &asked, now(),
+                                        )?
+                                    } else {
+                                        super::super::pending_actions::hold_session(
+                                            &guard.0, &state_dir, &value, &asked, now(),
+                                        )?
+                                    };
                                     if let Ok(item) = guard.0.get_attention(id) {
                                         crate::services::attention::broadcast_change(
                                             &guard.0, &guard.8, Some(&item), vec![],

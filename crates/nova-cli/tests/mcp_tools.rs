@@ -424,6 +424,25 @@ fn email_operator_error_and_local_validation() {
 }
 
 #[test]
+fn approval_actions_forward_pending_and_errors() {
+    let message = "Pendiente de tu aprobación";
+    for (name, args, flag) in [
+        ("session_open", json!({"node":"n","cwd":"/tmp"}), "--allow-sessions"),
+        ("session_send", json!({"node":"n","session":"s","message":"hola"}), "--allow-sessions"),
+        ("session_close", json!({"node":"n","session":"s"}), "--allow-sessions"),
+        ("schedule_run_now", json!({"task_id":"t"}), "--allow-schedule"),
+    ] {
+        let pending = json!({"id":1,"ok":true,"pending_approval":true,"message":message});
+        let (result, _) = mutating(name, args.clone(), flag, vec![vec![pending]]);
+        assert_eq!(result["structuredContent"], json!({"pending_approval":true,"message":message}), "{name}");
+        let error = json!({"id":1,"ok":false,"error":{"code":"invalid","message":"Error específico"}});
+        let (result, _) = mutating(name, args, flag, vec![vec![error]]);
+        assert_eq!(result["isError"], true, "{name}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("Error específico"));
+    }
+}
+
+#[test]
 fn session_tools_forward_gate_and_validate() {
     for (name, args, payload) in [
         ("session_list", json!({"node":"n"}), json!({"sessions":[]})),

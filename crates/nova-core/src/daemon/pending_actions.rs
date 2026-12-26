@@ -556,6 +556,74 @@ mod notice_tests {
     }
 
     #[test]
+    fn pending_session_notices_and_validation() {
+        use crate::storage::{Node, NodeStatus, Role};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        crate::services::secret_store::SecretStore::new(&store, tmp.path())
+            .create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+        store.insert_node(&Node { id:"n".into(), display_name:"Equipo".into(),
+            parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(),
+            fingerprint:"f".into(), role:Role::Node, status:NodeStatus::Offline,
+            bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+        let cases = [
+            (json!({"op":"session","action":"open","node":"n","cwd":"/tmp",
+                "title":"Trabajo","prompt":"Hola"}), "Abrir un agente en Equipo",
+                "Pedido\nEquipo: Equipo\nCarpeta: /tmp\nTítulo: Trabajo\nEncargo: Hola"),
+            (json!({"op":"session","action":"send","node":"n","session":"s",
+                "message":"Hola"}), "Escribir a un agente en Equipo",
+                "Pedido\nEquipo: Equipo\nSesión: s\nMensaje: Hola"),
+            (json!({"op":"session","action":"close","node":"n","session":"s"}),
+                "Cerrar un agente en Equipo", "Pedido\nEquipo: Equipo\nSesión: s"),
+        ];
+        for (request, title, detail) in cases {
+            let id = hold_session(&store, tmp.path(), &request, "Pedido", 1).unwrap();
+            let item = store.get_attention(id).unwrap();
+            assert_eq!(item.title, title);
+            assert_eq!(item.detail.as_deref(), Some(format!("{title}\n{detail}").as_str()));
+        }
+        let request = json!({"op":"session","action":"open","node":"n","cwd":"/tmp"});
+        let mut bad = request.clone();
+        bad["extra"] = json!("x");
+        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(), "Campo desconocido: extra");
+        bad = request.clone();
+        bad["prompt"] = json!("private-value");
+        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(), CLEAR_SECRET);
+        bad = request.clone();
+        bad["node"] = json!("missing");
+        assert_eq!(hold_session(&store, tmp.path(), &bad, "", 1).unwrap_err(), "No conozco ese equipo");
+        bad = request;
+        bad.as_object_mut().unwrap().remove("cwd");
+        assert!(hold_session(&store, tmp.path(), &bad, "", 1).is_err());
+        assert_eq!(store.list_pending_actions().unwrap().len(), 3);
+        let attention = Attention { id:0, node:"n".into(), session:"s".into(),
+            kind:"notice".into(), title:"Título previo".into(), cwd:"/tmp".into(),
+            detail:None, question_id:None, options:None, since:1, created_at:1,
+            updated_at:1, resolved_at:None, resolution:None };
+        store.upsert_attention(&attention).unwrap();
+        let request = json!({"op":"session","action":"send","node":"n","session":"s",
+            "message":"x".repeat(2001)});
+        let id = hold_session(&store, tmp.path(), &request, "Pedido", 2).unwrap();
+        let item = store.get_attention(id).unwrap();
+        let detail = item.detail.unwrap();
+        assert!(detail.contains("Sesión: s\nTítulo: Título previo\nMensaje: "));
+        assert!(detail.ends_with("Aviso: parte del texto no se muestra completa."));
+        let stored: Value = serde_json::from_str(&store.pending_action(id).unwrap().unwrap().request).unwrap();
+        assert_eq!(stored["message"], "x".repeat(2001));
+    }
+
+    #[test]
+    fn pending_email_rejects_secret_in_action_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        crate::services::secret_store::SecretStore::new(&store, tmp.path())
+            .create("TOKEN", "send_request", vec![], "test", 1).unwrap();
+        assert_eq!(hold_email(&store, tmp.path(), &email_request(), "", 1).unwrap_err(), CLEAR_SECRET);
+        assert!(store.list_pending_actions().unwrap().is_empty());
+        assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "action.refused"));
+    }
+
+    #[test]
     fn pending_email_rejects_plain_secret_without_storing_it() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -840,11 +908,36 @@ fn hold_action(store: &Store, request: &Value, summary: &str, title: &str, detai
     }).map_err(|error| match error { Error::InvalidState(ref message) if message == QUEUE_FULL => QUEUE_FULL.into(), error => error.to_string() })
 }
 
-/// Holds an email request without retaining caller credentials.
-pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, asked: &str, now: i64) -> Result<i64, String> {
+/// Copies only the known fields and refuses secrets and unknown fields.
+fn prepare(store: &Store, dir: &std::path::Path, request: &Value, allowed: &[&str], now: i64)
+    -> Result<(Value, Result<Vec<String>, String>), String>
+{
     let mut request = request.clone();
     let object = request.as_object_mut().ok_or("Solicitud inválida")?;
     for key in ["brain_token", "actor", "id"] { object.remove(key); }
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("Campo desconocido: {key}"));
+    }
+    let secrets = vault_values(store, dir);
+    let refusal = match &secrets {
+        Err(_) => Some(VAULT_UNREADABLE),
+        Ok(list) if object.values().any(|value| match value {
+            Value::String(text) => has_secret(text, list),
+            Value::Array(values) => values.iter().filter_map(Value::as_str)
+                .any(|text| has_secret(text, list)),
+            _ => false,
+        }) => Some(CLEAR_SECRET),
+        _ => None,
+    };
+    if let Some(message) = refusal {
+        if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
+        return Err(message.into());
+    }
+    Ok((request, secrets))
+}
+
+/// Holds an email request without retaining caller credentials.
+pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, asked: &str, now: i64) -> Result<i64, String> {
     let action = request["action"].as_str().ok_or("Solicitud inválida")?;
     if request["op"] != "email" || !matches!(action, "send_request" | "reply_request" | "delete") {
         return Err("Solicitud inválida".into());
@@ -854,33 +947,11 @@ pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, 
         "reply_request" => &["op", "action", "account_id", "folder", "uid", "reply_all", "body"],
         _ => &["op", "action", "account_id", "folder", "uid"],
     };
-    if let Some(key) = request.as_object().unwrap().keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(format!("Campo desconocido: {key}"));
-    }
+    let (request, secrets) = prepare(store, dir, request, allowed, now)?;
+    let action = request["action"].as_str().ok_or("Solicitud inválida")?;
     let required = |key: &str| request[key].as_str().filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("El campo {key} es obligatorio"));
     let account_id = required("account_id")?;
-    let secrets = vault_values(store, dir);
-    let secrets_list = match &secrets {
-        Ok(list) => list,
-        Err(_) => {
-            if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
-            return Err(VAULT_UNREADABLE.into());
-        }
-    };
-    for key in ["account_id", "folder", "subject", "body", "to", "cc"] {
-        let value = &request[key];
-        let contains = match value {
-            Value::String(text) => has_secret(text, secrets_list),
-            Value::Array(values) => values.iter().filter_map(Value::as_str)
-                .any(|text| has_secret(text, secrets_list)),
-            _ => false,
-        };
-        if contains {
-            if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
-            return Err(CLEAR_SECRET.into());
-        }
-    }
     let email = crate::services::email_store::EmailStore::new(store, dir);
     let account = email.get(account_id)?;
     let mut incomplete = false;
@@ -919,6 +990,60 @@ pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, 
     if action != "delete" {
         let body = request["body"].as_str().ok_or("El campo body es obligatorio")?;
         lines.push(format!("Cuerpo: {}", visible_limit(body, &secrets, &mut incomplete, 2000)));
+    }
+    if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
+    hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
+        if error == QUEUE_FULL { error } else { "No se pudo guardar la solicitud de aprobación".into() }
+    })
+}
+
+pub(crate) fn hold_session(store: &Store, dir: &std::path::Path, request: &Value,
+    asked: &str, now: i64) -> Result<i64, String>
+{
+    let action = request["action"].as_str().ok_or("Solicitud inválida")?;
+    let allowed: &[&str] = match (request["op"].as_str(), action) {
+        (Some("session"), "open") => &["op", "action", "node", "cwd", "title", "prompt"],
+        (Some("session"), "send") => &["op", "action", "node", "session", "message"],
+        (Some("session"), "close") => &["op", "action", "node", "session"],
+        _ => return Err("Solicitud inválida".into()),
+    };
+    let (request, secrets) = prepare(store, dir, request, allowed, now)?;
+    let action = request["action"].as_str().ok_or("Solicitud inválida")?;
+    match action {
+        "open" => serde_json::from_value::<nova_proto::SessionOpen>(request.clone()).map(|_| ()),
+        "send" => serde_json::from_value::<nova_proto::SessionSend>(request.clone()).map(|_| ()),
+        "close" => serde_json::from_value::<nova_proto::SessionClose>(request.clone()).map(|_| ()),
+        _ => unreachable!(),
+    }.map_err(|error| format!("Solicitud inválida: {error}"))?;
+    let node_id = request["node"].as_str().ok_or("No conozco ese equipo")?;
+    let node = store.get_node(node_id).ok()
+        .filter(|node| node.status != crate::storage::NodeStatus::Revoked)
+        .ok_or("No conozco ese equipo")?;
+    let mut incomplete = false;
+    let name = visible(&node.display_name, &secrets, &mut incomplete);
+    let title = match action {
+        "open" => format!("Abrir un agente en {name}"),
+        "send" => format!("Escribir a un agente en {name}"),
+        _ => format!("Cerrar un agente en {name}"),
+    };
+    let mut lines = Vec::new();
+    if !asked.is_empty() { lines.push(visible(asked, &secrets, &mut incomplete)); }
+    lines.push(format!("Equipo: {name}"));
+    if action == "open" {
+        lines.push(format!("Carpeta: {}", visible(request["cwd"].as_str().unwrap(), &secrets, &mut incomplete)));
+        lines.push(format!("Título: {}", visible(request["title"].as_str().unwrap_or(""), &secrets, &mut incomplete)));
+        lines.push(format!("Encargo: {}", visible_limit(request["prompt"].as_str().unwrap_or(""), &secrets, &mut incomplete, 2000)));
+    } else {
+        let session = request["session"].as_str().unwrap();
+        lines.push(format!("Sesión: {}", visible(session, &secrets, &mut incomplete)));
+        if let Some(item) = store.list_attention(true).map_err(|error| error.to_string())?
+            .into_iter().find(|item| item.node == node_id && item.session == session)
+        {
+            lines.push(format!("Título: {}", visible(&item.title, &secrets, &mut incomplete)));
+        }
+        if action == "send" {
+            lines.push(format!("Mensaje: {}", visible_limit(request["message"].as_str().unwrap(), &secrets, &mut incomplete, 2000)));
+        }
     }
     if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
     hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
@@ -1041,11 +1166,32 @@ async fn run_email<F: super::email_ops::MailFactory + Send + 'static>(dir: std::
     }
 }
 
+async fn run_session(shared: &crate::daemon::serve::Shared, request: Value) -> Outcome {
+    let node = request["node"].as_str().unwrap_or("");
+    let action = request["action"].as_str().unwrap_or("");
+    let online = shared.lock().ok().is_some_and(|guard| {
+        guard.0.get_node(node).ok().is_some_and(|node| {
+            node.status == crate::storage::NodeStatus::Online
+                && guard.1.get(node.parent_id.as_deref().unwrap_or(&node.id))
+                    .is_some_and(|entry| !entry.sender.is_closed())
+        })
+    });
+    if !online { return Outcome::Rejected("El equipo no está conectado".into()); }
+    let actor = crate::services::Actor::from_operator(Some("mcp"));
+    match crate::services::sessions::request(shared, &actor, node, action, &request).await {
+        Ok(_) => Outcome::Done,
+        Err(error) if matches!(error.code.as_str(), "timeout" | "internal") => Outcome::Unknown,
+        Err(error) => Outcome::Rejected(error.message),
+    }
+}
+
 async fn run_with<F: super::email_ops::MailFactory + Send + 'static>(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>, factory: F) {
     use super::http_request;
     let summary = shared.lock().ok().and_then(|guard| guard.0.pending_action(attention_id).ok().flatten()).map(|row| row.summary).unwrap_or_else(|| "la acción".into());
     let outcome = if request["op"].as_str() == Some("email") {
         run_email(dir.clone(), request, factory).await
+    } else if request["op"].as_str() == Some("session") {
+        run_session(&shared, request).await
     } else {
     let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator").to_owned();
     async {

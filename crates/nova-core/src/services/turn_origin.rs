@@ -108,7 +108,8 @@ pub fn brain_operation_decision(
     op: &str, action: Option<&str>, trusted: bool, running: bool,
 ) -> BrainDecision {
     if trusted { return BrainDecision::Allow; }
-    if matches!((op, action), ("email", Some("send_request" | "reply_request" | "delete"))) {
+    if matches!((op, action), ("email", Some("send_request" | "reply_request" | "delete"))
+        | ("session", Some("open" | "send" | "close"))) {
         return BrainDecision::Hold;
     }
     // Starting a configured local MCP server is harmless; its relay checks every call.
@@ -229,7 +230,7 @@ mod tests {
             ("unknown", None),
             ("fs", None),
             ("fs", Some("write")),
-            ("session", Some("open")),
+            ("session", Some("answer")),
             ("attention", Some("resolve")),
             ("schedule", Some("run")),
             ("email", Some("send")),
@@ -247,6 +248,12 @@ mod tests {
             for running in [false, true] {
                 assert_eq!(brain_operation_decision("email", Some(action), false, running), BrainDecision::Hold);
                 assert_eq!(brain_operation_decision("email", Some(action), true, running), BrainDecision::Allow);
+            }
+        }
+        for action in ["open", "send", "close"] {
+            for running in [false, true] {
+                assert_eq!(brain_operation_decision("session", Some(action), false, running), BrainDecision::Hold);
+                assert_eq!(brain_operation_decision("session", Some(action), true, running), BrainDecision::Allow);
             }
         }
         for action in ["open", "wait", "act", "close"] {
