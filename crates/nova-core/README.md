@@ -190,7 +190,8 @@ change the single web account. Passwords are read from the terminal without echo
 not arguments. The core stores an Argon2id hash; changing credentials closes open sessions.
 When enabled, the web shows home status, devices and paginated web activity after sign-in.
 Activity omits message contents and credentials. Removing a device requires confirming its
-current name and closes its active connection. Pairing is not yet available through the web.
+current name and closes its active connection. Pairing is available through the web and requires
+fingerprint confirmation. A device paired through the web is not made an approver.
 
 ## Operator socket
 

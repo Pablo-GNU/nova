@@ -9,6 +9,8 @@ mod attachment_read;
 #[cfg(unix)]
 mod desktop_ops;
 pub mod operator;
+#[allow(dead_code)]
+mod pairing_slot;
 pub mod serve;
 pub mod scheduler;
 pub mod schedule_ops;
