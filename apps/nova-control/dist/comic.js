@@ -158,6 +158,98 @@ function drawMobile(frame) {
   composer.querySelector('path').setAttribute('d', balloonPath(c.width, c.height, 'none', {x:0,y:0}));
 }
 
+// Split free space at obstacle edges rather than enumerating every rectangle.
+function thoughtCandidates(area, obstacles, art) {
+  let free = [area];
+  for (const obstacle of obstacles) {
+    const next = [];
+    for (const r of free) {
+      if (r.right <= obstacle.left || r.left >= obstacle.right ||
+          r.bottom <= obstacle.top || r.top >= obstacle.bottom) {
+        next.push(r);
+        continue;
+      }
+      if (obstacle.left > r.left) next.push({...r, right:obstacle.left});
+      if (obstacle.right < r.right) next.push({...r, left:obstacle.right});
+      if (obstacle.top > r.top) next.push({...r, bottom:obstacle.top});
+      if (obstacle.bottom < r.bottom) next.push({...r, top:obstacle.bottom});
+    }
+    free = next.filter((r, i) => !next.some((s, j) => i !== j &&
+      s.left <= r.left && s.top <= r.top && s.right >= r.right && s.bottom >= r.bottom &&
+      (s.left < r.left || s.top < r.top || s.right > r.right || s.bottom > r.bottom || j < i)));
+  }
+  return free.map(r => {
+    const width = Math.min(160, r.right - r.left, (r.bottom - r.top) * 4 / 3);
+    const height = width * .75;
+    const above = r.bottom <= art.top;
+    const x = Math.max(r.left, Math.min(r.right - width,
+      above ? art.right - width / 2 : art.right));
+    const y = Math.max(r.top, Math.min(r.bottom - height, above ? art.top - height : art.top));
+    const gapX = Math.max(0, art.left - x - width, x - art.right);
+    const gapY = Math.max(0, art.top - y - height, y - art.bottom);
+    const side = above ? 0 : x >= art.right ? 1 : 2;
+    return {rect:{left:x, top:y, right:x + width, bottom:y + height},
+      width, gap:Math.hypot(gapX, gapY), side};
+  });
+}
+function chooseThought(candidates) {
+  return candidates.sort((a, b) => {
+    const aNear = a.gap <= 40, bNear = b.gap <= 40;
+    if (aNear !== bNear) return aNear ? -1 : 1;
+    if (a.side !== b.side) return a.side - b.side;
+    return b.width - a.width || a.gap - b.gap;
+  })[0];
+}
+function thoughtRect(area, obstacles, art) {
+  const clear = thoughtCandidates(area, [...obstacles, art], art).filter(c => c.width >= 80);
+  const choice = chooseThought(clear.length ? clear : thoughtCandidates(area, obstacles, art));
+  return choice ? choice.rect : {left:area.left, top:area.top, right:area.left, bottom:area.top};
+}
+// Reserve the whole animated rotation envelope, not just the current animation frame.
+function thoughtArtBounds(art, bounds) {
+  const x = bounds.left + art.offsetLeft, y = bounds.top + art.offsetTop;
+  const w = art.offsetWidth, h = art.offsetHeight, ox = w / 2, oy = h * .6;
+  const points = [];
+  for (const angle of [0, -7, -12]) {
+    const rad = angle * Math.PI / 180, cos = Math.cos(rad), sin = Math.sin(rad);
+    for (const px of [0, w]) for (const py of [0, h]) {
+      points.push({x:x + ox + (px - ox) * cos - (py - oy) * sin,
+        y:y + oy + (px - ox) * sin + (py - oy) * cos});
+    }
+  }
+  return {left:Math.min(...points.map(p => p.x)) - 2,
+    top:Math.min(...points.map(p => p.y)) - 2,
+    right:Math.max(...points.map(p => p.x)) + 2,
+    bottom:Math.max(...points.map(p => p.y)) + 2};
+}
+function positionThought(frame) {
+  const thought = frame.querySelector('.thought');
+  if (!thought || thought.hidden) return;
+  const stage = frame.querySelector('.stage'), bounds = stage.getBoundingClientRect();
+  const area = {left:bounds.left + 3, top:bounds.top + 3,
+    right:Math.max(bounds.left + 3, bounds.right - 3),
+    bottom:Math.max(bounds.top + 3, bounds.bottom - 3)};
+  const obstacles = ['.history-scroll', '.composer', '#chat-stop', '.led', '.nova-line']
+    .map(selector => frame.querySelector(selector)).filter(el => el && !el.hidden && el.isConnected)
+    .map(el => el.getBoundingClientRect());
+  const art = frame.querySelector('.art');
+  let artBounds = thoughtArtBounds(art, bounds);
+  const clear = thoughtCandidates(area, [...obstacles, artBounds], artBounds);
+  if (!document.documentElement.classList.contains('platform-mobile') && stage.clientWidth < 400 &&
+      !clear.some(candidate => candidate.width >= 80)) {
+    const size = Math.min(art.offsetWidth, Math.max(0, (stage.clientWidth - 110) / 1.23));
+    const bottom = art.offsetTop + art.offsetHeight;
+    Object.assign(art.style, {width:size + 'px', height:size + 'px', top:(bottom - size) + 'px'});
+    artBounds = thoughtArtBounds(art, bounds);
+  }
+  const result = thoughtRect(area, obstacles, artBounds);
+  Object.assign(thought.style, {left:(result.left - bounds.left) + 'px',
+    top:(result.top - bounds.top) + 'px', bottom:'auto',
+    width:(result.right - result.left) + 'px', height:(result.bottom - result.top) + 'px'});
+  const trail = thought.querySelector('circle:last-of-type');
+  if (trail) trail.setAttribute('cy', 114);
+}
+
 let frame, history, stage, current, character, observer, generation = 0;
 let following = true, currentStreaming = false;
 function shouldFollow(scrollTop, scrollHeight, clientHeight, userScrolledUp) {
@@ -178,6 +270,7 @@ function relayout() {
   } else {
     draw(frame);
   }
+  positionThought(frame);
   history.querySelectorAll('.history-item').forEach(el => {
     const box = el.getBoundingClientRect();
     el.querySelector('path').setAttribute('d', balloonPath(box.width, box.height, 'none', {x: 0, y: 0}));
@@ -448,6 +541,6 @@ function measure() {
     'halfLine', 'doubleScrollbars', 'deadScrollbars', 'currentLines'];
   return Object.fromEntries(keys.map(key => [key, Number(frame.dataset[key] || 0)]));
 }
-window.Comic = {balloonPath, init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks, navigateQuestions};
+window.Comic = {balloonPath, init, addHistory, setCurrent, clearCurrent, resetConversation, setState, setTheme, relayout, measure, shouldFollow, slotFor, balloonRect, renderMarkdown, refreshAsks, navigateQuestions, thoughtRect};
 
 })();

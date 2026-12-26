@@ -2,6 +2,8 @@
 .conversation-actions{position:absolute;z-index:8;top:10px;left:12px;display:flex;gap:9px}
 .conversation-actions button,.conversation-panel button{font:900 14px system-ui;min-height:36px;padding:6px 10px;border:3px solid var(--ink);background:var(--accent);color:var(--ink);box-shadow:3px 3px 0 var(--ink)}
 .conversation-actions button:disabled,.conversation-panel button:disabled{opacity:.55}
+.conversation-actions button:disabled{opacity:1;background:var(--paper);color:#766d78}
+.stage .thought{overflow:hidden}
 .conversation-overlay[hidden]{display:none}.conversation-overlay{position:absolute;inset:0;z-index:20;background:#000b;display:flex;align-items:center;justify-content:center;padding:16px}
 .comic-panel{display:flex;flex-direction:column;width:min(480px,100%);max-height:100%;background:var(--paper);color:var(--ink);border:5px solid var(--ink);box-shadow:7px 7px 0 var(--hot);padding:16px;min-height:0}
 .conversation-panel header,.conversation-panel footer{display:flex;align-items:center;justify-content:space-between;gap:10px}.conversation-panel header{flex-wrap:wrap}.conversation-panel h2{font-size:18px;max-width:100%;overflow:hidden}.conversation-panel h2 .pixel-label{max-width:100%}
@@ -91,7 +93,7 @@ button{cursor:pointer!important}
 .platform-mobile .voice-status:not([data-state="error"]){padding:0;border:0;background:transparent;box-shadow:none;overflow:hidden}
 .platform-mobile .voice-status[data-state="error"]{white-space:normal}
 .platform-mobile .frame .composer{position:relative;grid-column:1 / -1;grid-row:4;left:auto!important;right:auto!important;top:auto!important;bottom:auto!important;width:auto!important;min-height:70px}
-.platform-mobile .stage .thought{left:0!important;top:0!important;width:60px;height:45px;pointer-events:none}
+.platform-mobile .stage .thought{pointer-events:none}
 .platform-mobile .composer textarea.input{font-size:16px;min-height:44px;margin:12px 112px 12px 12px;width:calc(100% - 124px)}
 .platform-mobile #chat-mic,.platform-mobile .send{width:44px;height:44px;top:12px}
 .platform-mobile #chat-mic{right:62px}

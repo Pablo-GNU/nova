@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Vista de la ventana acompañante</title>
+  <style>
+    body { margin: 0; background: #4a4650; }
+    iframe { display: block; width: 180px; height: 264px; border: 0; }
+  </style>
+</head>
+<body>
+  <iframe src="../dist/avatar.html" title="Ventana acompañante"></iframe>
+  <script>
+    document.querySelector('iframe').addEventListener('load', event => {
+      const view = event.target.contentWindow;
+      const doc = view.document;
+      const stage = doc.querySelector('#stage');
+      const gentle = new URLSearchParams(location.search).get('theme') === 'gentleman';
+      const slot = view.Avatar.avatarGeometry(180, 264, gentle ? 'gentleman' : 'linux-1').slot;
+      Object.assign(doc.querySelector('#avatar').style, {
+        left: `${slot.x}px`, top: `${slot.y}px`, width: `${slot.width}px`,
+        height: `${slot.height}px`,
+      });
+      stage.classList.toggle('gentle', gentle);
+      doc.querySelector('#pablo').hidden = gentle;
+      doc.querySelector('#gentle').hidden = !gentle;
+      stage.dataset.state = 'thinking';
+      const rect = element => {
+        const r = element.getBoundingClientRect();
+        return {left:r.left, top:r.top, right:r.right, bottom:r.bottom};
+      };
+      document.body.dataset.geometry = JSON.stringify({
+        stage:rect(stage), cloud:rect(doc.querySelector('.thought')),
+      });
+    });
+  </script>
+</body>
+</html>

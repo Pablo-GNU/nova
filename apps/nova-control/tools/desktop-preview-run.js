@@ -38,5 +38,26 @@
     {name: 'faro.vista-previa.pdf'},
     {name: 'costa.pptx', size: 8 * 1024},
   ]});
-  Comic.setState('idle');
+  if (params.get('thinking')) {
+    for (let i = 0; i < 12; i++) {
+      Comic.addHistory({who:'user', text:'Mensaje de prueba para comprobar la conversación.'});
+    }
+    Comic.clearCurrent();
+    if (params.get('theme') === 'gentleman') Comic.setTheme('gentleman');
+    if (params.get('mobile')) document.documentElement.classList.add('platform-mobile');
+    document.querySelector('#conversation-new').disabled = true;
+    document.querySelector('#conversation-open').disabled = true;
+    document.querySelector('#chat-stop').hidden = false;
+    Comic.setState('thinking');
+    const measure = () => {
+      const rect = selector => {
+        const r = document.querySelector(selector).getBoundingClientRect();
+        return {left:r.left, top:r.top, right:r.right, bottom:r.bottom};
+      };
+      document.body.dataset.geometry = JSON.stringify(Object.fromEntries(
+        ['.thought', '.history-scroll', '.composer', '#chat-stop', '.led', '.stage', '.art']
+          .map(selector => [selector, rect(selector)])));
+    };
+    requestAnimationFrame(() => { Comic.relayout(); measure(); });
+  } else Comic.setState('idle');
 })();
