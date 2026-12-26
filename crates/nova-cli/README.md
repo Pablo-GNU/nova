@@ -5,7 +5,8 @@
 `nova web status` shows whether credentials are configured. `nova web password [--user NAME]`
 sets them through the local operator socket; the default user is the current one, or `nova`.
 Enter the password twice without echo on a terminal, or provide one line on stdin. Passwords must
-have 10–256 characters. Changing credentials closes open sessions. The web is not yet active.
+have 10–256 characters. Changing credentials closes open sessions. To activate the web, run
+`nova web password`; see `nova web --help` or `nova web status --help`.
 
 ## Shared avatar style
 

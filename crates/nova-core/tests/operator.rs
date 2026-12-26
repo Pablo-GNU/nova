@@ -9,7 +9,7 @@ use nova_core::{
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -33,7 +33,7 @@ async fn web_credentials_operator_socket() {
     };
     let status = call("operator.sock", json!({"id":1,"op":"web.status"}));
     assert_eq!(status, json!({"id":1,"ok":true,"configured":false,"user":null,
-        "listening":false}));
+        "listening":false,"address":null,"fingerprint":null,"reason":"sin contraseña"}));
     for op in ["web.status", "web.password"] {
         let response = call("brain/ipc/operator.sock", json!({"id":2,"op":op,
             "user":"admin","password":"very-private-password"}));
@@ -61,6 +61,74 @@ async fn web_credentials_operator_socket() {
     assert!(!format!("{audits:?}").contains("very-private-password"));
     assert!(!std::fs::read(dir.join("core.db")).unwrap()
         .windows(b"very-private-password".len()).any(|w| w == b"very-private-password"));
+    store.set_setting("web.credentials", "invalid-json").unwrap();
+    let failed = call("operator.sock", json!({"id":6,"op":"web.password",
+        "user":"admin","password":"very-private-password"}));
+    assert_eq!(failed["error"]["code"], "internal");
+    assert_eq!(store.get_setting("web.credentials").unwrap().as_deref(), Some("invalid-json"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_password_hash_does_not_hold_store_lock() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let (lock, wake) = &*self.0;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let server = serve::start(Config {
+        state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+    }).await.unwrap();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Release(gate.clone());
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Mutex::new(Some(entered));
+    server.set_password_hash_hook_for_test(Arc::new(move || {
+        if let Some(entered) = entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        let (lock, wake) = &*gate;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = wake.wait(released).unwrap();
+        }
+    }));
+    let socket = dir.join("operator.sock");
+    let password_socket = socket.clone();
+    let password_task = tokio::spawn(async move {
+        let mut stream = tokio::net::UnixStream::connect(password_socket).await.unwrap();
+        let input = serde_json::json!({"id":1,"op":"web.password","user":"admin",
+            "password":"test-password-123"});
+        stream.write_all(format!("{input}\n").as_bytes()).await.unwrap();
+        let mut lines = tokio::io::BufReader::new(stream).lines();
+        serde_json::from_str::<serde_json::Value>(&lines.next_line().await.unwrap().unwrap())
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx).await.unwrap().unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        stream.write_all(b"{\"id\":2,\"op\":\"web.status\"}\n").await.unwrap();
+        let mut lines = tokio::io::BufReader::new(stream).lines();
+        serde_json::from_str::<serde_json::Value>(&lines.next_line().await.unwrap().unwrap())
+            .unwrap()
+    }).await.expect("store lock was held while hashing");
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["configured"], false);
+    drop(release);
+    let result = tokio::time::timeout(Duration::from_secs(5), password_task)
+        .await.unwrap().unwrap();
+    assert_eq!(result["ok"], true);
     server.shutdown().await;
 }
 
@@ -117,7 +185,8 @@ async fn approvals_operator_settings_and_brain_refusal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn brain_socket_holds_session_open_without_turn_and_refuses_answer() {
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     store.insert_node(&Node { id:"node".into(), display_name:"Node".into(), parent_id:None,
@@ -450,7 +519,8 @@ async fn dispatch_audit_uses_operator_actor() {
 async fn attention_operator_socket() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-        init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        init::init(&dir, &["127.0.0.1".into()], now).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         let item = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "title".into(), cwd: "/".into(), detail: Some("private detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
         let (one, _) = store.upsert_attention(&item).unwrap();

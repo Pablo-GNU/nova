@@ -1,0 +1,1163 @@
+#![cfg(unix)]
+
+use nova_core::{daemon::{init, serve::{self, Config}, web::{AdminConfig, AdminLimits, AdminNet}},
+    storage::Store};
+use std::{sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::rustls::{self, client::danger::{HandshakeSignatureValid, ServerCertVerified,
+    ServerCertVerifier}, pki_types::{CertificateDer, ServerName, UnixTime}, DigitallySignedStruct,
+    Error, SignatureScheme};
+
+#[derive(Debug)]
+struct AnyCertificate;
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>],
+        _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, signature,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, signature,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider().signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn start_fixture(admin_listen: std::net::SocketAddr, net: AdminNet,
+    mut limits: AdminLimits) -> (tempfile::TempDir, Store, serve::ServeHandle) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    limits.credential_poll = Duration::from_millis(40);
+    limits.bind_retry = Duration::from_millis(60);
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let admin = AdminConfig { listen: admin_listen, net, limits };
+    let server = serve::start_with_admin(Config { state_dir: dir.clone(), listen },
+        vec![listen], Some(admin)).await.unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    (tmp, store, server)
+}
+
+fn enable(store: &Store) {
+    store.set_setting("web.credentials", r#"{"user":"admin","hash":"test","generation":1}"#)
+        .unwrap();
+}
+
+async fn bound(server: &serve::ServeHandle) -> std::net::SocketAddr {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(addr) = server.admin_addr() { break addr; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("admin listener did not start")
+}
+
+async fn set_password(dir: &std::path::Path, password: &str) {
+    use tokio::io::AsyncBufReadExt;
+    let stream = tokio::net::UnixStream::connect(dir.join("core/operator.sock")).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let request = serde_json::json!({"id": 1, "op": "web.password", "user": "admin",
+        "password": password});
+    writer.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let response: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap()
+        .unwrap()).unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+}
+
+async fn request_bytes(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> (String, Vec<u8>) {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n\
+        Connection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len());
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut bytes)).await.unwrap()
+        .unwrap();
+    let split = bytes.windows(4).position(|part| part == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(bytes[..split].to_vec()).unwrap();
+    (head, bytes[split + 4..].to_vec())
+}
+
+async fn request(address: std::net::SocketAddr, method: &str, path: &str, headers: &str,
+    body: &str) -> (String, serde_json::Value) {
+    let (head, body) = request_bytes(address, method, path, headers, body).await;
+    (head, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+}
+
+fn asset_references(path: &str, source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if path == "/" || path.ends_with(".html") {
+        for marker in ["src=\"", "src='", "href=\"", "href='"] {
+            for (index, _) in source.match_indices(marker) {
+                let rest = &source[index + marker.len()..];
+                let value = rest.split(marker.chars().last().unwrap()).next().unwrap();
+                found.push(value.to_owned());
+            }
+        }
+    } else if path.ends_with(".js") {
+        for marker in ["from '", "from \""] {
+            for (index, _) in source.match_indices(marker) {
+                let rest = &source[index + marker.len()..];
+                let value = rest.split(marker.chars().last().unwrap()).next().unwrap();
+                found.push(value.to_owned());
+            }
+        }
+    } else if path.ends_with(".css") {
+        for (index, _) in source.match_indices("url(") {
+            let rest = &source[index + 4..];
+            let value = rest.split(')').next().unwrap().trim().trim_matches(['\'', '"']);
+            found.push(value.to_owned());
+        }
+    }
+    found.into_iter().filter(|value| {
+        !value.is_empty() && !value.starts_with('#') && !value.starts_with("data:")
+    }).map(|value| {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let value = value.strip_prefix("./").unwrap_or(&value);
+        if value.starts_with('/') { value.to_owned() } else { format!("{parent}/{value}") }
+    }).collect()
+}
+
+#[tokio::test]
+async fn recursively_reachable_product_assets_are_served() {
+    use std::collections::{BTreeSet, VecDeque};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (_dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let mut todo = VecDeque::from(["/".to_owned()]);
+    let mut visited = BTreeSet::new();
+    while let Some(path) = todo.pop_front() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let (head, body) = request_bytes(address, "GET", &path, "", "").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        let kind = if path == "/" || path.ends_with(".html") {
+            "text/html; charset=utf-8"
+        } else if path.ends_with(".js") {
+            "text/javascript; charset=utf-8"
+        } else if path.ends_with(".css") {
+            "text/css; charset=utf-8"
+        } else if path.ends_with(".webp") {
+            "image/webp"
+        } else {
+            panic!("unknown asset type: {path}");
+        };
+        assert!(head.contains(&format!("content-type: {kind}")), "{path}: {head}");
+        if kind != "image/webp" {
+            let source = String::from_utf8(body).unwrap();
+            todo.extend(asset_references(&path, &source));
+        }
+    }
+    for path in ["/activity.js", "/devices.js", "/providers.js", "/restart.js"] {
+        assert!(visited.contains(path), "module not reached: {path}");
+    }
+    assert!(request(address, "GET", "/tools/preview.cjs", "", "").await.0
+        .starts_with("HTTP/1.1 404"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_session_logout_flow() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, body) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {body}");
+    assert_eq!(body["user"], "admin");
+    let instance = body["instance"].as_str().expect("missing instance");
+    assert_eq!(instance.len(), 16);
+    assert!(instance.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let csrf = body["csrf"].as_str().unwrap();
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap();
+    assert!(cookie.ends_with("; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=43200"));
+    let cookie = cookie.split(';').next().unwrap();
+    let (head, session) = request(address, "GET", "/api/session", &format!("Cookie: {cookie}\r\n"),
+        "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {session}");
+    assert_eq!(session, serde_json::json!({"user":"admin","csrf":csrf,"instance":instance}));
+    let headers = format!("Origin: https://{address}\r\nCookie: {cookie}\r\nX-Nova-CSRF: {csrf}\r\n");
+    let (head, body) = request(address, "POST", "/api/logout", &headers, "").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head} {body}");
+    assert!(head.contains("Max-Age=0"));
+    let (head, body) = request(address, "GET", "/api/session", &format!("Cookie: {cookie}\r\n"),
+        "").await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head} {body}");
+    assert_eq!(body, serde_json::json!({"error":"session"}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_instance_changes_between_processes() {
+    const CHILD: &str = "NOVA_TEST_WEB_INSTANCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut instances = Vec::new();
+        for _ in 0..2 {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session_instance_changes_between_processes", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let instance = stdout.split_once("INSTANCE=").and_then(|(_, rest)| rest.lines().next())
+                .expect("instance not reported");
+            instances.push(instance.to_owned());
+        }
+        assert_ne!(instances[0], instances[1]);
+        return;
+    }
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (_, anonymous) = request(address, "GET", "/api/session", "", "").await;
+    assert_eq!(anonymous, serde_json::json!({"error":"session"}));
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (_, failed) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"wrong"}"#).await;
+    assert_eq!(failed, serde_json::json!({"error":"rejected"}));
+    let (_, body) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let instance = body["instance"].as_str().unwrap();
+    assert_eq!(instance.len(), 16);
+    assert!(instance.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    server.shutdown().await;
+    let other_listen = "127.0.0.1:0".parse().unwrap();
+    let (other_dir, _other_store, other_server) = start_fixture(other_listen,
+        AdminNet::for_listen(other_listen), AdminLimits::default()).await;
+    set_password(other_dir.path(), "test-password-123").await;
+    let other_address = bound(&other_server).await;
+    let other_headers = format!("Origin: https://{other_address}\r\n\
+        Content-Type: application/json\r\n");
+    let (_, other) = request(other_address, "POST", "/api/login", &other_headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    assert_eq!(other["instance"], instance);
+    println!("INSTANCE={instance}");
+    other_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_rejects_wrong_password_and_unknown_user_identically() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (first_head, first) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"wrong"}"#).await;
+    let (second_head, second) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"unknown","password":"wrong"}"#).await;
+    assert!(first_head.starts_with("HTTP/1.1 401"), "{first_head}");
+    assert!(second_head.starts_with("HTTP/1.1 401"), "{second_head}");
+    assert_eq!(first, serde_json::json!({"error":"rejected"}));
+    assert_eq!(first, second);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sixth_failure_waits() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let limits = AdminLimits { clock: Arc::new(|| 1000), ..Default::default() };
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    for _ in 0..5 {
+        let (head, body) = request(address, "POST", "/api/login", &headers,
+            r#"{"user":"admin","password":"wrong"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head} {body}");
+    }
+    let (head, body) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"wrong"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 429"), "{head} {body}");
+    assert_eq!(body["error"], "wait");
+    assert!(body["seconds"].as_u64().unwrap() > 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_requires_matching_origin() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    for headers in ["Content-Type: application/json\r\n",
+        "Origin: https://foreign.invalid\r\nContent-Type: application/json\r\n"] {
+        let (head, body) = request(address, "POST", "/api/login", headers,
+            r#"{"user":"admin","password":"test-password-123"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head} {body}");
+        assert_eq!(body, serde_json::json!({"error":"forbidden"}));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_bodies_are_rejected() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let body = format!("\"{}\"", "x".repeat(16 * 1024));
+    for path in ["/api/login", "/api/logout", "/other"] {
+        let (head, value) = request(address, "POST", path, &headers, &body).await;
+        assert!(head.starts_with("HTTP/1.1 413"), "{path}: {head} {value}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_requires_json_content_type() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    for content_type in ["", "Content-Type: text/plain\r\n"] {
+        let headers = format!("Origin: https://{address}\r\n{content_type}");
+        let (head, _) = request(address, "POST", "/api/login", &headers, "{}").await;
+        assert!(head.starts_with("HTTP/1.1 415"), "{head}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn logout_requires_csrf_and_preserves_session() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    for csrf in ["", "X-Nova-CSRF: wrong\r\n"] {
+        let headers = format!("Origin: https://{address}\r\nCookie: {cookie}\r\n{csrf}");
+        let (head, body) = request(address, "POST", "/api/logout", &headers, "").await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        assert_eq!(body, serde_json::json!({"error":"forbidden"}));
+    }
+    let (head, _) = request(address, "GET", "/api/session", &format!("Cookie: {cookie}\r\n"),
+        "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn password_change_ends_session() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    set_password(dir.path(), "replacement-password").await;
+    let (head, body) = request(address, "GET", "/api/session", &format!("Cookie: {cookie}\r\n"),
+        "").await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert_eq!(body, serde_json::json!({"error":"session"}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_idle_and_absolute_expiry() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let address = "127.0.0.1:0".parse().unwrap();
+    let clock = Arc::new(AtomicU64::new(1000));
+    let test_clock = clock.clone();
+    let limits = AdminLimits { clock: Arc::new(move || test_clock.load(Ordering::SeqCst)),
+        ..Default::default() };
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let body = r#"{"user":"admin","password":"test-password-123"}"#;
+    let (head, _) = request(address, "POST", "/api/login", &headers, body).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap().to_owned();
+    let cookie_header = format!("Cookie: {cookie}\r\n");
+    clock.store(2799, Ordering::SeqCst);
+    assert!(request(address, "GET", "/api/session", &cookie_header, "").await.0
+        .starts_with("HTTP/1.1 200"));
+    clock.store(4599, Ordering::SeqCst);
+    assert!(request(address, "GET", "/api/session", &cookie_header, "").await.0
+        .starts_with("HTTP/1.1 401"));
+    clock.store(5000, Ordering::SeqCst);
+    let (head, _) = request(address, "POST", "/api/login", &headers, body).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap().to_owned();
+    let cookie_header = format!("Cookie: {cookie}\r\n");
+    for n in 1..=24 {
+        clock.store(5000 + n * 1799, Ordering::SeqCst);
+        assert!(request(address, "GET", "/api/session", &cookie_header, "").await.0
+            .starts_with("HTTP/1.1 200"));
+    }
+    clock.store(5000 + 43_200, Ordering::SeqCst);
+    assert!(request(address, "GET", "/api/session", &cookie_header, "").await.0
+        .starts_with("HTTP/1.1 401"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn static_assets_types_cache_and_methods() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (_dir, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    for (path, kind) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/api.js", "text/javascript; charset=utf-8"),
+        ("/login.js", "text/javascript; charset=utf-8"),
+        ("/home.js", "text/javascript; charset=utf-8"),
+        ("/brain.js", "text/javascript; charset=utf-8"),
+        ("/router.js", "text/javascript; charset=utf-8"),
+        ("/polling.js", "text/javascript; charset=utf-8"),
+        ("/menu.js", "text/javascript; charset=utf-8"),
+        ("/balloon.js", "text/javascript; charset=utf-8"),
+        ("/avatar-pablo.webp", "image/webp"),
+        ("/avatar-gentle.webp", "image/webp"),
+    ] {
+        let (head, _) = request(address, "GET", path, "", "").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        assert!(head.contains(&format!("content-type: {kind}")), "{head}");
+        assert!(head.contains("cache-control: no-cache"), "{head}");
+        let etag = head.lines().find_map(|line| line.strip_prefix("etag: ")).unwrap();
+        let (conditional, _) = request(address, "GET", path,
+            &format!("If-None-Match: {etag}\r\n"), "").await;
+        assert!(conditional.starts_with("HTTP/1.1 304"), "{conditional}");
+        let (head, _) = request(address, "HEAD", path, "", "").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
+    let (head, _) = request(address, "POST", "/app.js", "", "").await;
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    let (head, _) = request(address, "GET", "/tools/preview.cjs", "", "").await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_http_never_returns_unprotected_error() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (_dir, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    for input in ["INVALID\r\n\r\n".to_owned(),
+        format!("GET / HTTP/1.1\r\nHost: {address}\r\nX-Long: {}\r\n\r\n", "x".repeat(17000))] {
+        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config.clone()))
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), socket).await.unwrap();
+        let _ = tls.write_all(input.as_bytes()).await;
+        let mut bytes = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut bytes))
+            .await.expect("protocol error not closed");
+        if !bytes.is_empty() {
+            let response = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            for name in ["content-security-policy:", "x-content-type-options:", "referrer-policy:",
+                "cache-control:", "cross-origin-opener-policy:", "permissions-policy:"] {
+                assert!(response.contains(name), "missing {name}: {response}");
+            }
+        }
+    }
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), socket).await.unwrap();
+    let pipelined = format!("GET /nothing HTTP/1.1\r\nHost: {address}\r\n\r\nINVALID\r\n\r\n");
+    tls.write_all(pipelined.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut bytes)).await.unwrap();
+    let response = String::from_utf8_lossy(&bytes);
+    assert!(!response.contains("400 Bad Request"), "{response}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn logins_are_audited_and_repeated_failures_raise_one_attention() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let address = "127.0.0.1:0".parse().unwrap();
+    let clock = Arc::new(AtomicU64::new(1000));
+    let injected = clock.clone();
+    let limits = AdminLimits { clock: Arc::new(move || injected.load(Ordering::SeqCst)),
+        ..Default::default() };
+    let (dir, store, server) = start_fixture(address, AdminNet::for_listen(address), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, body) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let csrf = body["csrf"].as_str().unwrap();
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    let logout = format!("Origin: https://{address}\r\nCookie: {cookie}\r\nX-Nova-CSRF: {csrf}\r\n");
+    assert!(request(address, "POST", "/api/logout", &logout, "").await.0
+        .starts_with("HTTP/1.1 204"));
+    for seconds in [1000, 1000, 1000, 1000, 1000, 1001, 1003, 1007, 1015, 1031] {
+        clock.store(seconds, Ordering::SeqCst);
+        let (head, _) = request(address, "POST", "/api/login", &headers,
+            r#"{"user":"typed-secret-user","password":"typed-secret-password"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    }
+    let (head, _) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"typed-secret-user","password":"typed-secret-password"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 429"), "{head}");
+    let audits = store.list_audit().unwrap();
+    let login: Vec<_> = audits.iter().filter(|row| row.action == "web.login").collect();
+    assert_eq!(login.len(), 12);
+    assert_eq!(login.iter().filter(|row| row.outcome == "rejected").count(), 10);
+    assert!(login.iter().any(|row| row.outcome == "ok" && row.actor == "web:admin"));
+    assert!(login.iter().any(|row| row.outcome == "wait" && row.actor == "web"));
+    for row in login {
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&row.params_json).unwrap(),
+            serde_json::json!({"address":"127.0.0.1"}));
+    }
+    assert!(audits.iter().any(|row| row.action == "web.logout" && row.actor == "web:admin"));
+    assert!(!format!("{audits:?}").contains("typed-secret-user"));
+    assert!(!format!("{audits:?}").contains("typed-secret-password"));
+    assert_eq!(store.list_attention(true).unwrap().iter()
+        .filter(|item| item.title == "Han intentado entrar varias veces en la web de Nova")
+        .count(), 1);
+    for seconds in [3000, 3000, 3000, 3000, 3000, 3001, 3003, 3007, 3015, 3031] {
+        clock.store(seconds, Ordering::SeqCst);
+        let (head, _) = request(address, "POST", "/api/login", &headers,
+            r#"{"user":"typed-secret-user","password":"typed-secret-password"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    }
+    let items = store.list_attention(false).unwrap();
+    let matching: Vec<_> = items.iter()
+        .filter(|item| item.title == "Han intentado entrar varias veces en la web de Nova")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    use tokio::io::AsyncBufReadExt;
+    let mut operator = tokio::net::UnixStream::connect(dir.path().join("core/operator.sock"))
+        .await.unwrap();
+    let dismiss = serde_json::json!({"id":9,"op":"attention","action":"dismiss",
+        "attention_id":matching[0].id});
+    operator.write_all(format!("{dismiss}\n").as_bytes()).await.unwrap();
+    let mut lines = tokio::io::BufReader::new(operator).lines();
+    let response: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap()
+        .unwrap()).unwrap();
+    assert_eq!(response["ok"], true);
+    assert!(!store.list_attention(true).unwrap().iter()
+        .any(|item| item.title == "Han intentado entrar varias veces en la web de Nova"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_refusals_are_audited_once_with_a_window_summary() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let address = "127.0.0.1:0".parse().unwrap();
+    let clock = Arc::new(AtomicU64::new(1000));
+    let injected = clock.clone();
+    let limits = AdminLimits { clock: Arc::new(move || injected.load(Ordering::SeqCst)),
+        ..Default::default() };
+    let (dir, store, server) = start_fixture(address, AdminNet::for_listen(address), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let body = r#"{"user":"admin","password":"wrong"}"#;
+    for _ in 0..5 {
+        assert!(request(address, "POST", "/api/login", &headers, body).await.0
+            .starts_with("HTTP/1.1 401"));
+    }
+    for _ in 0..10 {
+        assert!(request(address, "POST", "/api/login", &headers, body).await.0
+            .starts_with("HTTP/1.1 429"));
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    for attempt in 0..8 {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        let stream = socket.connect(address).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config.clone()))
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+        let request = format!("POST /api/login HTTP/1.1\r\nHost: {address}\r\n\
+            {headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response).await.unwrap();
+        let expected = if attempt < 5 { "HTTP/1.1 401" } else { "HTTP/1.1 429" };
+        assert!(response.starts_with(expected.as_bytes()));
+    }
+    let audits = store.list_audit().unwrap();
+    assert_eq!(audits.iter().filter(|row| row.action == "web.login"
+        && row.outcome == "wait").count(), 2);
+    let db = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_summary BEFORE INSERT ON audit_log \
+        WHEN NEW.outcome = 'wait.summary' BEGIN SELECT RAISE(FAIL, 'test'); END;").unwrap();
+    clock.store(1001, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|row| row.outcome == "wait.summary"));
+    db.execute_batch("DROP TRIGGER fail_summary").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let audits = store.list_audit().unwrap();
+            let summaries: Vec<_> = audits.iter().filter(|row| row.action == "web.login"
+                && row.outcome == "wait.summary").collect();
+            if summaries.len() == 2 {
+                let params: Vec<serde_json::Value> = summaries.iter().map(|summary|
+                    serde_json::from_str(&summary.params_json).unwrap()).collect();
+                assert!(params.contains(&serde_json::json!({"address":"127.0.0.1", "count":10})));
+                assert!(params.contains(&serde_json::json!({"address":"127.0.0.2", "count":3})));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("missing wait summary");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_reports_not_configured_after_credentials_removed() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let connection = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
+    assert_eq!(connection.execute("DELETE FROM settings WHERE key = ?1", ["web.credentials"])
+        .unwrap(), 1);
+    let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, body) = request(address, "POST", "/api/login", &headers,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head} {body}");
+    assert_eq!(body, serde_json::json!({"error":"not_configured"}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_logins_run_at_most_two_hashes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let active = Arc::new(AtomicUsize::new(0));
+    let maximum = Arc::new(AtomicUsize::new(0));
+    let seen_active = active.clone();
+    let seen_maximum = maximum.clone();
+    let observer = Arc::new(move |entering: bool| {
+        if entering {
+            let count = seen_active.fetch_add(1, Ordering::SeqCst) + 1;
+            seen_maximum.fetch_max(count, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+        } else {
+            seen_active.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    let address = "127.0.0.1:0".parse().unwrap();
+    let limits = AdminLimits { hash_observer_for_test: Some(observer), ..Default::default() };
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        tasks.spawn(async move {
+            let headers = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+            request(address, "POST", "/api/login", &headers,
+                r#"{"user":"admin","password":"test-password-123"}"#).await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        let (head, body) = result.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head} {body}");
+    }
+    assert_eq!(maximum.load(Ordering::SeqCst), 2);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn operator_status_reports_web_address_and_fingerprint() {
+    use tokio::io::AsyncBufReadExt;
+    use sha2::{Digest, Sha256};
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let mut stream = tokio::net::UnixStream::connect(dir.path().join("core/operator.sock"))
+        .await.unwrap();
+    stream.write_all(b"{\"id\":1,\"op\":\"web.status\"}\n").await.unwrap();
+    let mut lines = tokio::io::BufReader::new(stream).lines();
+    let value: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+        .unwrap();
+    assert_eq!(value["listening"], true);
+    assert_eq!(value["address"], address.to_string());
+    let pem = pem::parse(std::fs::read(dir.path().join("core/web/web.crt")).unwrap()).unwrap();
+    let fingerprint: String = Sha256::digest(pem.contents()).iter()
+        .map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(value["fingerprint"], fingerprint);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn waits_for_credentials_then_listens() {
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let (_tmp, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(server.admin_addr().is_none());
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    enable(&store);
+    assert_eq!(bound(&server).await, address);
+    assert!(tokio::net::TcpStream::connect(address).await.is_ok());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_port_is_retried_without_stopping_core() {
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = busy.local_addr().unwrap();
+    let (_tmp, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    enable(&store);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(server.admin_addr().is_none());
+    assert!(tokio::net::TcpStream::connect(server.local_addr).await.is_ok());
+    use tokio::io::AsyncBufReadExt;
+    let mut operator = tokio::net::UnixStream::connect(_tmp.path().join("core/operator.sock"))
+        .await.unwrap();
+    operator.write_all(b"{\"id\":1,\"op\":\"web.status\"}\n").await.unwrap();
+    let mut lines = tokio::io::BufReader::new(operator).lines();
+    let status: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+        .unwrap();
+    assert_eq!(status["reason"], "el puerto está ocupado");
+    drop(busy);
+    assert_eq!(bound(&server).await, address);
+    assert!(tokio::net::TcpStream::connect(address).await.is_ok());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tls_preparation_failure_is_retried() {
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let (_tmp, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    let web = _tmp.path().join("core/web");
+    std::fs::write(&web, b"not a directory").unwrap();
+    enable(&store);
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut socket = tokio::net::UnixStream::connect(_tmp.path().join("core/operator.sock"))
+                .await.unwrap();
+            socket.write_all(b"{\"id\":1,\"op\":\"web.status\"}\n").await.unwrap();
+            let line = tokio::io::BufReader::new(socket).lines().next_line().await.unwrap().unwrap();
+            let status: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if status["reason"] == "error TLS" { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("TLS error not reported");
+    assert!(server.admin_addr().is_none());
+    assert!(tokio::net::TcpStream::connect(server.local_addr).await.is_ok());
+    let free = tokio::net::TcpListener::bind(address).await.expect("port held during TLS failure");
+    drop(free);
+    let db = rusqlite::Connection::open(_tmp.path().join("core/core.db")).unwrap();
+    db.execute("DELETE FROM settings WHERE key='web.credentials'", []).unwrap();
+    std::fs::rename(&web, _tmp.path().join("core/web-blocker")).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(server.admin_addr().is_none());
+    let free = tokio::net::TcpListener::bind(address).await.unwrap();
+    drop(free);
+    enable(&store);
+    assert_eq!(bound(&server).await, address);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn silent_client_is_closed() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let limits = AdminLimits { handshake: Duration::from_millis(120),
+        idle: Duration::from_millis(300), ..Default::default() };
+    let (_tmp, store, server) = start_fixture(address, AdminNet::for_listen(address), limits).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut byte = [0];
+    let result = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
+        .await.unwrap();
+    assert!(matches!(result, Ok(0) | Err(_)));
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tls.write_all(format!("GET /nothing HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+            .await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tls.read_exact(&mut byte).await.unwrap();
+                response.push(byte[0]);
+                if response.ends_with(br#"{"error":"not_found"}"#) { break; }
+            }
+        }).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 404"));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ninth_connection_from_one_address_is_refused() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (_tmp, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(tokio::net::TcpStream::connect(address).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut extra = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut byte = [0];
+    let result = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut byte)).await.unwrap();
+    assert!(matches!(result, Ok(0) | Err(_)));
+    drop(held);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_admin_environment_does_not_stop_core() {
+    use tokio::io::AsyncBufReadExt;
+    use std::process::Stdio;
+    for (listen, net, flag, reason) in [
+        ("", "invalid", None, "sin contraseña"),
+        ("invalid", "invalid", None, "dirección de administración no válida"),
+        ("127.0.0.1:0", "invalid", None, "red de administración no válida"),
+        ("127.0.0.1:0", "8.8.8.0/24", None, "red de administración no válida"),
+        ("127.0.0.1:0", "100.64.0.0/10", None, "red de administración no válida"),
+        ("", "invalid", Some("invalid"), "dirección de administración no válida"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-core"));
+        command.args(["serve", "--state-dir"]).arg(&dir).args(["--listen", "127.0.0.1:0"])
+            .env("NOVA_ADMIN_LISTEN", listen).env("NOVA_ADMIN_NET", net)
+            .stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        if let Some(flag) = flag {
+            command.args(["--admin-listen", flag]);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        let logs = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut logs = String::new();
+            loop {
+                let line = stderr.next_line().await.unwrap().expect("core stopped");
+                let ready = line.starts_with("listening on ");
+                logs.push_str(&line);
+                logs.push('\n');
+                if ready { break logs; }
+            }
+        }).await.unwrap();
+        if !listen.is_empty() || flag.is_some() {
+            assert!(logs.contains(reason), "{logs}");
+        }
+        let mut operator = tokio::net::UnixStream::connect(dir.join("operator.sock"))
+            .await.unwrap();
+        operator.write_all(b"{\"id\":1,\"op\":\"web.status\"}\n").await.unwrap();
+        let mut lines = tokio::io::BufReader::new(operator).lines();
+        let status: serde_json::Value = serde_json::from_str(
+            &lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(status["reason"], reason);
+        assert_eq!(status["listening"], false);
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn broad_peer_network_can_listen() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let net: AdminNet = "0.0.0.0/0".parse().unwrap();
+    let (_tmp, store, server) = start_fixture(address, net, AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    assert!(request_bytes(address, "GET", "/", "", "").await.0.starts_with("HTTP/1.1 200"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_network_need_not_contain_the_listener() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let net: AdminNet = "127.0.0.2/32".parse().unwrap();
+    let (_tmp, store, server) = start_fixture(address, net, AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(),
+            socket.connect(address).await.unwrap()).await.unwrap();
+    tls.write_all(format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+        .as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_admin_network_disables_only_the_web() {
+    use tokio::io::AsyncBufReadExt;
+    let address = "127.0.0.1:0".parse().unwrap();
+    let net: AdminNet = "100.64.0.0/10".parse().unwrap();
+    let (dir, store, server) = start_fixture(address, net, AdminLimits::default()).await;
+    enable(&store);
+    assert!(server.admin_addr().is_none());
+    assert!(tokio::net::TcpStream::connect(server.local_addr).await.is_ok());
+    let mut operator = tokio::net::UnixStream::connect(dir.path().join("core/operator.sock"))
+        .await.unwrap();
+    operator.write_all(b"{\"id\":1,\"op\":\"web.status\"}\n").await.unwrap();
+    let mut lines = tokio::io::BufReader::new(operator).lines();
+    let status: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+        .unwrap();
+    assert_eq!(status["listening"], false);
+    assert_eq!(status["reason"], "red de administración no válida");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn foreign_network_is_closed_before_tls() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let net: AdminNet = "127.0.0.1/32".parse().unwrap();
+    let (_tmp, store, server) = start_fixture(address, net, AdminLimits::default()).await;
+    enable(&store);
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    client.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let mut socket = client.connect(bound(&server).await).await.unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let mut client = rustls::ClientConnection::new(Arc::new(config),
+        ServerName::try_from("127.0.0.1").unwrap()).unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    let _ = socket.write_all(&hello).await;
+    let mut bytes = [0; 1024];
+    let result = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut bytes))
+        .await.unwrap();
+    assert!(matches!(result, Ok(0) | Err(_)), "received TLS bytes: {result:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn wrong_host_is_rejected() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (_tmp, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+    tls.write_all(b"GET /nothing HTTP/1.1\r\nHost: attacker.invalid\r\nConnection: close\r\n\r\n")
+        .await.unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 421"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_request_body_is_timed_out() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let credentials = store.get_setting("web.credentials").unwrap();
+    let address = bound(&server).await;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+    let head = format!("POST /api/login HTTP/1.1\r\nHost: {address}\r\n\
+        Origin: https://{address}\r\nContent-Type: application/json\r\n\
+        Content-Length: 100\r\nConnection: close\r\n\r\n{{");
+    tls.write_all(head.as_bytes()).await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(tls);
+    let sender = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            if writer.write_all(b" ").await.is_err() { break; }
+        }
+    });
+    let mut response = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(12), reader.read_to_end(&mut response))
+        .await.expect("body deadline not enforced");
+    sender.abort();
+    result.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+    assert!(response.contains("content-security-policy:"));
+    assert!(response.contains(r#"{"error":"timeout"}"#));
+    assert_eq!(store.get_setting("web.credentials").unwrap(), credentials);
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "web.login"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn expect_continue_receives_interim_and_protected_final_response() {
+    let address = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+    let body = r#"{"user":"admin","password":"test-password-123"}"#;
+    let head = format!("POST /api/login HTTP/1.1\r\nHost: {address}\r\n\
+        Origin: https://{address}\r\nContent-Type: application/json\r\n\
+        Content-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", body.len());
+    tls.write_all(head.as_bytes()).await.unwrap();
+    let mut interim = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !interim.ends_with(b"\r\n\r\n") {
+            interim.push(tls.read_u8().await.unwrap());
+        }
+    }).await.unwrap();
+    assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    tls.write_all(body.as_bytes()).await.unwrap();
+    let mut final_response = Vec::new();
+    tls.read_to_end(&mut final_response).await.unwrap();
+    let final_response = String::from_utf8(final_response).unwrap();
+    assert!(final_response.starts_with("HTTP/1.1 200"), "{final_response}");
+    assert!(final_response.contains("content-security-policy:"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn not_found_has_security_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let admin = AdminConfig {
+        listen,
+        net: AdminNet::for_listen(listen),
+        limits: AdminLimits::default(),
+    };
+    let server = serve::start_with_admin(Config { state_dir: dir.clone(), listen },
+        vec![listen], Some(admin)).await.unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    store.set_setting("web.credentials", r#"{"user":"admin","hash":"test","generation":1}"#)
+        .unwrap();
+    let addr = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(addr) = server.admin_addr() { break addr; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions().unwrap().dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate)).with_no_client_auth();
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), stream).await.unwrap();
+    use sha2::{Digest, Sha256};
+    let received = &tls.get_ref().1.peer_certificates().unwrap()[0];
+    let stored = pem::parse(std::fs::read(dir.join("web/web.crt")).unwrap()).unwrap();
+    assert_eq!(Sha256::digest(received.as_ref()), Sha256::digest(stored.contents()));
+    tls.write_all(format!("GET /nothing HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        .as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8(response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 404"), "{response}");
+    assert_eq!(body, r#"{"error":"not_found"}"#);
+    for (name, value) in [
+        ("content-security-policy", concat!(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; ",
+            "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("permissions-policy", ""),
+    ] {
+        assert!(headers.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(key, found)|
+                key.eq_ignore_ascii_case(name) && found.trim() == value)
+        }), "missing {name}: {headers}");
+    }
+    server.shutdown().await;
+}

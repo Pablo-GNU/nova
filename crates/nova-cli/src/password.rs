@@ -25,8 +25,22 @@ fn line(reader: &mut impl BufRead, interactive: bool) -> Result<String, Box<dyn 
         if byte == b'\n' {
             break;
         }
-        if interactive && (byte == 127 || byte == 8) {
-            bytes.pop();
+        if interactive {
+            match byte {
+                127 | 8 => {
+                    while let Some(last) = bytes.pop() {
+                        if last & 0xc0 != 0x80 {
+                            break;
+                        }
+                    }
+                }
+                21 => bytes.clear(),
+                4 if bytes.is_empty() => {
+                    return Err("Cancelado. No se ha cambiado nada.".into());
+                }
+                0..=31 => (),
+                _ => bytes.push(byte),
+            }
         } else {
             bytes.push(byte);
         }
@@ -71,7 +85,24 @@ pub fn read_new() -> Result<String, Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::confirmed;
+    use super::{confirmed, line};
+
+    #[test]
+    fn interactive_editing_handles_utf8_and_control_keys() {
+        assert_eq!(line(&mut &"aé\u{7f}b\n".as_bytes()[..], true).unwrap(), "ab");
+        assert_eq!(line(&mut &"🙂\u{8}x\n".as_bytes()[..], true).unwrap(), "x");
+        assert_eq!(line(&mut &b"abc\x15new\n"[..], true).unwrap(), "new");
+        assert_eq!(line(&mut &b"a\x04\x01\x1fb\n"[..], true).unwrap(), "ab");
+        assert_eq!(line(&mut &b"\x04"[..], true).unwrap_err().to_string(),
+            "Cancelado. No se ha cambiado nada.");
+        assert_eq!(line(&mut &b"a\x15\x04"[..], true).unwrap_err().to_string(),
+            "Cancelado. No se ha cambiado nada.");
+    }
+
+    #[test]
+    fn piped_input_remains_literal() {
+        assert_eq!(line(&mut &b"abc\x15def\r\n"[..], false).unwrap(), "abc\x15def");
+    }
 
     #[test]
     fn match_passwords() {

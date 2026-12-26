@@ -57,7 +57,21 @@ pub fn status(store: &Store) -> Option<Status> {
 }
 
 #[allow(dead_code)] // Used when T2 wires web authentication.
-pub fn set_credentials(store: &Store, user: &str, password: &str) -> Result<(), CredentialError> {
+pub struct PreparedCredentials {
+    user: String,
+    hash: String,
+}
+
+pub fn prepare_credentials(user: &str, password: &str)
+    -> Result<PreparedCredentials, CredentialError> {
+    prepare_credentials_with_hook(user, password, None)
+}
+
+pub(crate) fn prepare_credentials_with_hook(
+    user: &str,
+    password: &str,
+    hook: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<PreparedCredentials, CredentialError> {
     if !(1..=32).contains(&user.len())
         || !user.bytes().all(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c)
@@ -71,10 +85,18 @@ pub fn set_credentials(store: &Store, user: &str, password: &str) -> Result<(), 
     let mut salt = [0; 16];
     getrandom::fill(&mut salt).map_err(|_| CredentialError::Storage)?;
     let params = Params::new(19_456, 2, 1, None).map_err(|_| CredentialError::Storage)?;
+    if let Some(hook) = hook {
+        hook();
+    }
     let hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_with_salt(password.as_bytes(), &salt)
         .map_err(|_| CredentialError::Storage)?
         .to_string();
+    Ok(PreparedCredentials { user: user.to_owned(), hash })
+}
+
+pub fn save_credentials(store: &Store, prepared: PreparedCredentials)
+    -> Result<(), CredentialError> {
     store.transaction(|store| {
         let current = store.get_setting(CREDENTIALS_KEY)?
             .map(|json| serde_json::from_str::<Credentials>(&json)
@@ -82,11 +104,15 @@ pub fn set_credentials(store: &Store, user: &str, password: &str) -> Result<(), 
             .transpose()?;
         let generation = current.map_or(Some(1), |value| value.generation.checked_add(1))
             .ok_or_else(|| crate::storage::Error::InvalidState("generation overflow".into()))?;
-        let value = Credentials { user: user.to_owned(), hash, generation };
+        let value = Credentials { user: prepared.user, hash: prepared.hash, generation };
         let json = serde_json::to_string(&value)
             .map_err(|error| crate::storage::Error::Corrupt(error.to_string()))?;
         store.set_setting(CREDENTIALS_KEY, &json)
     }).map_err(|_| CredentialError::Storage)
+}
+
+pub fn set_credentials(store: &Store, user: &str, password: &str) -> Result<(), CredentialError> {
+    save_credentials(store, prepare_credentials(user, password)?)
 }
 
 use std::collections::{HashMap, VecDeque};
@@ -106,6 +132,7 @@ struct Attempts {
 struct Limiter {
     by_addr: HashMap<IpAddr, Attempts>,
     global: VecDeque<u64>,
+    successful: HashMap<IpAddr, u64>,
     alerted_until: Option<u64>,
     alert_pending: bool,
 }
@@ -132,7 +159,10 @@ fn remaining(failures: &VecDeque<u64>, threshold: usize, now: u64) -> Option<u64
 impl Limiter {
     fn wait(&self, addr: IpAddr, now: u64) -> Option<u64> {
         let local = self.by_addr.get(&addr).and_then(|a| remaining(&a.failures, 5, now));
-        local.into_iter().chain(remaining(&self.global, 20, now)).max()
+        let recent = self.successful.get(&addr)
+            .is_some_and(|last| now.saturating_sub(*last) < 86_400);
+        let global = if recent { None } else { remaining(&self.global, 20, now) };
+        local.into_iter().chain(global).max()
     }
 
     fn failed(&mut self, addr: IpAddr, now: u64) {
@@ -155,8 +185,10 @@ impl Limiter {
         attempts.failures.push_back(now);
     }
 
-    fn succeeded(&mut self, addr: IpAddr) {
+    fn succeeded(&mut self, addr: IpAddr, now: u64) {
         self.by_addr.remove(&addr);
+        self.successful.retain(|_, last| now.saturating_sub(*last) < 86_400);
+        self.successful.insert(addr, now);
     }
 
     fn take_alert(&mut self) -> bool {
@@ -184,9 +216,32 @@ pub enum LoginError {
 }
 
 #[allow(dead_code)] // Used when T2 wires web authentication.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Session {
     pub user: String,
+    pub csrf: String,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session").field("user", &self.user).finish_non_exhaustive()
+    }
+}
+
+pub struct Ticket {
+    hash: String,
+    user: String,
+    addr: IpAddr,
+    generation: Option<u64>,
+    matching: bool,
+}
+
+impl Ticket {
+    pub fn generation(&self) -> Option<u64> { self.generation }
+}
+
+pub fn verify(ticket: &Ticket, password: &str) -> bool {
+    Argon2::default().verify_password(password.as_bytes(), ticket.hash.as_str()).is_ok()
 }
 
 #[allow(dead_code)] // Used when T2 wires web authentication.
@@ -194,6 +249,7 @@ struct SessionEntry {
     user: String,
     cookie: [u8; 32],
     csrf: [u8; 32],
+    csrf_token: String,
     created: u64,
     last_active: u64,
 }
@@ -264,8 +320,8 @@ impl WebAuth {
         self.generation = Some(generation);
     }
 
-    pub fn login(&mut self, stored: Option<&Credentials>, user: &str, password: &str,
-        addr: IpAddr) -> Result<Issued, LoginError> {
+    pub fn begin(&mut self, stored: Option<&Credentials>, user: &str, addr: IpAddr)
+        -> Result<Ticket, LoginError> {
         let now = (self.clock)();
         if let Some(wait) = self.limiter.wait(addr, now) {
             return Err(LoginError::Wait(wait));
@@ -277,18 +333,30 @@ impl WebAuth {
             self.generation = None;
         }
         let matching = stored.filter(|c| c.user == user);
-        let hash = matching.map_or(self.dummy_hash.as_str(), |c| c.hash.as_str());
-        let verifier = Argon2::new(Algorithm::Argon2id, Version::V0x13, self.params.clone());
         #[cfg(test)]
-        {
-            self.verify_count += 1;
-        }
-        let verified = verifier.verify_password(password.as_bytes(), hash).is_ok();
-        if matching.is_none() || !verified {
-            self.limiter.failed(addr, now);
+        { self.verify_count += 1; }
+        Ok(Ticket {
+            hash: matching.map_or(&self.dummy_hash, |c| &c.hash).clone(),
+            user: user.to_owned(),
+            addr,
+            generation: stored.map(|c| c.generation),
+            matching: matching.is_some(),
+        })
+    }
+
+    pub fn finish(&mut self, ticket: Ticket, verified: bool) -> Result<Issued, LoginError> {
+        let now = (self.clock)();
+        if ticket.generation != self.generation {
             return Err(LoginError::Rejected);
         }
-        self.limiter.succeeded(addr);
+        if let Some(wait) = self.limiter.wait(ticket.addr, now) {
+            return Err(LoginError::Wait(wait));
+        }
+        if !ticket.matching || !verified {
+            self.limiter.failed(ticket.addr, now);
+            return Err(LoginError::Rejected);
+        }
+        self.limiter.succeeded(ticket.addr, now);
         let cookie = token()?;
         let csrf = token()?;
         self.sessions.retain(|entry| now.saturating_sub(entry.last_active) < 1800
@@ -297,13 +365,21 @@ impl WebAuth {
             self.sessions.remove(0);
         }
         self.sessions.push(SessionEntry {
-            user: user.to_owned(),
+            user: ticket.user,
             cookie: digest(&cookie),
             csrf: digest(&csrf),
+            csrf_token: csrf.clone(),
             created: now,
             last_active: now,
         });
         Ok(Issued { cookie, csrf })
+    }
+
+    pub fn login(&mut self, stored: Option<&Credentials>, user: &str, password: &str,
+        addr: IpAddr) -> Result<Issued, LoginError> {
+        let ticket = self.begin(stored, user, addr)?;
+        let verified = verify(&ticket, password);
+        self.finish(ticket, verified)
     }
 
     fn check_inner(&mut self, generation: u64, cookie: &str, csrf: Option<&str>)
@@ -319,7 +395,7 @@ impl WebAuth {
                 && csrf.as_ref().is_none_or(|value| bool::from(entry.csrf.ct_eq(value)))
         })?;
         entry.last_active = now;
-        Some(Session { user: entry.user.clone() })
+        Some(Session { user: entry.user.clone(), csrf: entry.csrf_token.clone() })
     }
 
     pub fn check(&mut self, generation: u64, cookie: &str) -> Option<Session> {
@@ -378,6 +454,19 @@ mod tests {
         assert!(matches!(auth.login(Some(&credentials), "admin", "wrong", ip(1)),
             Err(LoginError::Wait(1))));
         assert_eq!(auth.verify_count, 5);
+    }
+
+    #[test]
+    fn simultaneous_tickets_do_not_bypass_wait() {
+        let (mut auth, _, credentials) = auth();
+        for _ in 0..4 {
+            assert!(matches!(auth.login(Some(&credentials), "admin", "wrong", ip(1)),
+                Err(LoginError::Rejected)));
+        }
+        let first = auth.begin(Some(&credentials), "admin", ip(1)).unwrap();
+        let second = auth.begin(Some(&credentials), "admin", ip(1)).unwrap();
+        assert!(matches!(auth.finish(first, false), Err(LoginError::Rejected)));
+        assert!(matches!(auth.finish(second, false), Err(LoginError::Wait(1))));
     }
 
     #[test]
@@ -473,6 +562,27 @@ mod tests {
     }
 
     #[test]
+    fn recent_success_bypasses_only_global_wait_for_24_hours() {
+        let (mut auth, clock, credentials) = auth();
+        clock.store(100, Ordering::SeqCst);
+        auth.login(Some(&credentials), "admin", "1234567890", ip(500)).unwrap();
+        let limiter = &mut auth.limiter;
+        for n in 0..20 {
+            limiter.failed(ip(n), 101);
+        }
+        assert_eq!(limiter.wait(ip(500), 101), None);
+        assert_eq!(limiter.wait(ip(501), 101), Some(1));
+        for _ in 0..5 {
+            limiter.failed(ip(500), 102);
+        }
+        assert_eq!(limiter.wait(ip(500), 102), Some(1));
+        for n in 0..20 {
+            limiter.failed(ip(n), 86_500);
+        }
+        assert_eq!(limiter.wait(ip(500), 86_500), Some(1));
+    }
+
+    #[test]
     fn limiter_global_and_success_is_local() {
         let mut limiter = Limiter::default();
         for n in 0..19 {
@@ -481,7 +591,7 @@ mod tests {
         assert_eq!(limiter.wait(ip(500), 100), None);
         limiter.failed(ip(19), 100);
         assert_eq!(limiter.wait(ip(500), 100), Some(1));
-        limiter.succeeded(ip(19));
+        limiter.succeeded(ip(19), 100);
         assert_eq!(limiter.wait(ip(500), 100), Some(1));
         assert_eq!(limiter.wait(ip(500), 101), None);
     }
@@ -493,7 +603,7 @@ mod tests {
             limiter.failed(ip(1), 0);
             limiter.failed(ip(2), 0);
         }
-        limiter.succeeded(ip(1));
+        limiter.succeeded(ip(1), 0);
         assert_eq!(limiter.wait(ip(1), 0), None);
         assert_eq!(limiter.wait(ip(2), 0), Some(1));
         assert_eq!(limiter.global.len(), 10);

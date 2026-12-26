@@ -322,6 +322,7 @@ pub(super) mod server {
         http_requests: Arc<tokio::sync::Semaphore>,
         http_replies: Arc<tokio::sync::Semaphore>,
         running_turn: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+        admin_status: crate::daemon::web::AdminStatus,
     ) {
         match stream.peer_cred() {
             Ok(cred) if same_uid(cred.uid(), rustix::process::geteuid().as_raw()) => {}
@@ -476,49 +477,75 @@ pub(super) mod server {
                     }
                     if matches!(op, Some(Op::WebStatus | Op::WebPassword)) {
                         let id = value.get("id").cloned().unwrap_or(Value::Null);
+                        use crate::services::web_auth::{self, CredentialError};
                         let response = if value["actor"] == "mcp" {
                             serde_json::json!({"id":id,"ok":false,"error":{
                                 "code":"forbidden","message":"Operación no permitida"}})
-                        } else if let Ok(guard) = shared.lock() {
-                            use crate::services::web_auth::{self, CredentialError};
-                            if op == Some(Op::WebStatus) {
-                                match web_auth::credentials(&guard.0) {
-                                    Ok(credentials) => serde_json::json!({"id":id,"ok":true,
+                        } else if op == Some(Op::WebStatus) {
+                            match shared.lock().map_err(|_| CredentialError::Storage)
+                                .and_then(|guard| web_auth::credentials(&guard.0)) {
+                                Ok(credentials) => {
+                                    let bound = *admin_status.bound.borrow();
+                                    let address = bound.or(admin_status.configured)
+                                        .map(|value| value.to_string());
+                                    let fingerprint = admin_status.fingerprint.borrow().clone();
+                                    let reason = if bound.is_some() {
+                                        None
+                                    } else if let Some(error) = admin_status.config_error {
+                                        Some(error)
+                                    } else if credentials.is_none() {
+                                        Some("sin contraseña")
+                                    } else if admin_status.configured.is_none() {
+                                        Some("dirección no configurada")
+                                    } else {
+                                        Some(*admin_status.reason.borrow())
+                                    };
+                                    serde_json::json!({"id":id,"ok":true,
                                         "configured":credentials.is_some(),
-                                        "user":credentials.map(|c| c.user),"listening":false}),
-                                    Err(_) => serde_json::json!({"id":id,"ok":false,"error":{
-                                        "code":"internal","message":"Almacenamiento no disponible"}}),
-                                }
-                            } else {
-                                let user = value["user"].as_str().unwrap_or("");
-                                let password = value["password"].as_str().unwrap_or("");
-                                match web_auth::set_credentials(&guard.0, user, password) {
-                                    Ok(()) => {
-                                        let audit = crate::storage::NewAuditEntry {
-                                            ts: now(), actor: "operator".into(),
-                                            action: "web.password".into(), target_node: None,
-                                            params_json: serde_json::json!({"user":user}).to_string(),
-                                            outcome: "ok".into(),
-                                        };
-                                        if guard.0.append_audit(&audit).is_err() {
-                                            eprintln!("web: no se pudo registrar la auditoría");
-                                        }
-                                        serde_json::json!({"id":id,"ok":true})
-                                    }
-                                    Err(error) => {
-                                        let message = match error {
-                                            CredentialError::InvalidUser => "Usuario inválido",
-                                            CredentialError::InvalidPassword => "La contraseña debe tener entre 10 y 256 caracteres",
-                                            CredentialError::Storage => "Almacenamiento no disponible",
-                                        };
-                                        serde_json::json!({"id":id,"ok":false,"error":{
-                                            "code":"invalid","message":message}})
-                                    }
-                                }
+                                        "user":credentials.map(|c| c.user),
+                                        "listening":bound.is_some(), "address":address,
+                                        "fingerprint":fingerprint,"reason":reason})
+                                },
+                                Err(_) => serde_json::json!({"id":id,"ok":false,"error":{
+                                    "code":"internal","message":"Almacenamiento no disponible"}}),
                             }
                         } else {
-                            serde_json::json!({"id":id,"ok":false,"error":{
-                                "code":"internal","message":"Almacenamiento no disponible"}})
+                            let user = value["user"].as_str().unwrap_or("").to_owned();
+                            let password = value["password"].as_str().unwrap_or("").to_owned();
+                            let hash_user = user.clone();
+                            let hook = admin_status.password_hash_hook.lock().ok()
+                                .and_then(|hook| hook.clone());
+                            let prepared = tokio::task::spawn_blocking(move || {
+                                web_auth::prepare_credentials_with_hook(
+                                    &hash_user, &password, hook.as_deref(),
+                                )
+                            }).await.unwrap_or(Err(CredentialError::Storage));
+                            let result = prepared.and_then(|prepared| {
+                                let guard = shared.lock().map_err(|_| CredentialError::Storage)?;
+                                web_auth::save_credentials(&guard.0, prepared)?;
+                                let audit = crate::storage::NewAuditEntry {
+                                    ts: now(), actor: "operator".into(),
+                                    action: "web.password".into(), target_node: None,
+                                    params_json: serde_json::json!({"user":user}).to_string(),
+                                    outcome: "ok".into(),
+                                };
+                                if guard.0.append_audit(&audit).is_err() {
+                                    eprintln!("web: no se pudo registrar la auditoría");
+                                }
+                                Ok(())
+                            });
+                            match result {
+                                Ok(()) => serde_json::json!({"id":id,"ok":true}),
+                                Err(error) => {
+                                    let (code, message) = match error {
+                                        CredentialError::InvalidUser => ("invalid", "Usuario inválido"),
+                                        CredentialError::InvalidPassword => ("invalid", "La contraseña debe tener entre 10 y 256 caracteres"),
+                                        CredentialError::Storage => ("internal", "Almacenamiento no disponible"),
+                                    };
+                                    serde_json::json!({"id":id,"ok":false,"error":{
+                                        "code":code,"message":message}})
+                                }
+                            }
                         };
                         let _ = write_json(&mut writer, &response).await;
                         break;

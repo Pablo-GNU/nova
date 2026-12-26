@@ -25,6 +25,27 @@ The core unit has no systemd filesystem sandbox: user-unit mount sandboxing uses
 
    Alternatively, rerun the installer with `--enable` **after** editing the env file. Without `--enable` the installer never enables or starts a service. Linger starts the user manager at boot without login; arrange it separately with an administrator.
 
+## Administration web
+
+The web is off by default and is for the home network only. Do not expose or forward its port
+on the internet or use a Tailscale address. As the core user:
+
+1. Add `NOVA_ADMIN_LISTEN=192.168.50.10:8443` to `~/.config/nova/core.env`, replacing the
+   address with the core's private LAN IPv4 address and the port with an available port.
+   The default peer network is the address's /24; set `NOVA_ADMIN_NET` to an IPv4 CIDR if needed.
+2. With core running, set the web user and password with `nova web password`. The password is
+   read without echo on a terminal and is never passed as a command argument.
+3. Restart the user service to load the listener configuration:
+
+   ```sh
+   systemctl --user restart nova-core.service
+   nova web status
+   ```
+
+4. Open the HTTPS address shown by `nova web status` from the home network. The browser will
+   warn about the self-signed certificate. Compare its SHA-256 fingerprint with the full
+   fingerprint printed by `nova web status` before accepting it.
+
 ## Server certificate renewal
 
 Core automatically renews its server certificate 30 days before expiry without interrupting

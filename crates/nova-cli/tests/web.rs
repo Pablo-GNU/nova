@@ -47,15 +47,41 @@ fn check(out: &std::process::Output, code: i32, stdout: &str, stderr: &str) {
 
 #[test]
 fn status_forms() {
-    for (configured, user, expected) in [
-        (false, json!(null), "Web de administración: sin contraseña. Ponla con: nova web password\n"),
-        (true, json!("ana"), "Web de administración: usuario ana, contraseña puesta. La web todavía no está activada.\n"),
+    for (configured, user, address, expected) in [
+        (false, json!(null), json!(null),
+            "Web de administración: no escucha (sin contraseña).\n"),
+        (false, json!(null), json!("192.168.50.5:8443"),
+            "Web de administración: https://192.168.50.5:8443\nNo escucha: sin contraseña.\n"),
+        (true, json!("ana"), json!(null),
+            "Web de administración: no escucha (dirección no configurada).\nUsuario: ana\n"),
+        (true, json!("ana"), json!("192.168.50.5:8443"),
+            "Web de administración: https://192.168.50.5:8443\nNo escucha: el puerto está ocupado.\nUsuario: ana\n"),
     ] {
         let (out, requests) = run(&["web", "status"], "", vec![json!({"id":1,"ok":true,
-            "configured":configured,"user":user,"listening":false})]);
+            "configured":configured,"user":user,"listening":false,"address":address})]);
         check(&out, 0, expected, "");
         assert_eq!(requests[0]["op"], "web.status");
     }
+}
+
+#[test]
+fn web_help_explains_activation() {
+    for args in [vec!["web", "--help"], vec!["web", "status", "--help"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nova")).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        assert!(String::from_utf8(out.stdout).unwrap().contains("Para activarla: nova web password"));
+    }
+}
+
+#[test]
+fn status_listening_shows_address_and_fingerprint() {
+    let (out, requests) = run(&["web", "status"], "", vec![json!({"id":1,"ok":true,
+        "configured":true,"user":"ana","listening":true,"address":"192.168.50.5:8443",
+        "fingerprint":"aabbccdd"})]);
+    check(&out, 0, "Web de administración: https://192.168.50.5:8443\n\
+        Huella del certificado: AA:BB:CC:DD\nUsuario: ana\n", "");
+    assert_eq!(requests[0]["op"], "web.status");
 }
 
 #[test]

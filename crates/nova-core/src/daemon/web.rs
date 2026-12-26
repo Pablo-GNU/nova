@@ -1,0 +1,1000 @@
+use std::{collections::{HashMap, VecDeque}, convert::Infallible, future::Future, io,
+    net::{IpAddr, Ipv4Addr, SocketAddr}, path::PathBuf, pin::Pin, sync::{Arc, Mutex, Weak},
+    task::{Context, Poll}, time::Duration};
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::{Bytes, Incoming}, service::service_fn, Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use sha2::{Digest, Sha256};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::TcpListener,
+    sync::{watch, Semaphore}, task::JoinSet};
+use tokio_rustls::{rustls, TlsAcceptor};
+
+pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
+    let address: SocketAddr = value.parse().map_err(|_| {
+        "admin listen must be an IPv4 address and port".to_owned()
+    })?;
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() => Ok(address),
+        _ => Err("admin listen must use a private IPv4 or loopback address".into()),
+    }
+}
+
+pub(crate) fn valid_admin_net(listen: SocketAddr, net: (Ipv4Addr, u8)) -> bool {
+    if net.1 > 32 { return false; }
+    let mask = u32::MAX.checked_shl(u32::from(32 - net.1)).unwrap_or(0);
+    let first = u32::from(net.0) & mask;
+    let last = first | !mask;
+    let mut ranges = vec![(0x0a00_0000, 0x0aff_ffff), (0xac10_0000, 0xac1f_ffff),
+        (0xc0a8_0000, 0xc0a8_ffff)];
+    if listen.ip().is_loopback() { ranges.push((0x7f00_0000, 0x7fff_ffff)); }
+    ranges.iter().any(|(start, end)| first <= *end && last >= *start)
+}
+
+pub(crate) fn peer_allowed(listen: SocketAddr, net: (Ipv4Addr, u8), peer: IpAddr) -> bool {
+    let IpAddr::V4(listen) = listen.ip() else { return false };
+    let peer = match peer {
+        IpAddr::V4(peer) => peer,
+        IpAddr::V6(peer) => match peer.to_ipv4_mapped() {
+            Some(peer) => peer,
+            None => return false,
+        },
+    };
+    if !(listen.is_private() || listen.is_loopback())
+        || !valid_admin_net(SocketAddr::new(IpAddr::V4(listen), 0), net)
+        || !(peer.is_private() || listen.is_loopback() && peer.is_loopback()) {
+        return false;
+    }
+    let mask = u32::MAX.checked_shl(u32::from(32 - net.1)).unwrap_or(0);
+    let network = u32::from(net.0) & mask;
+    u32::from(peer) & mask == network
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdminNet(pub Ipv4Addr, pub u8);
+
+impl AdminNet {
+    pub fn for_listen(listen: SocketAddr) -> Self {
+        match listen.ip() {
+            IpAddr::V4(ip) => Self(ip, 24),
+            IpAddr::V6(_) => Self(Ipv4Addr::UNSPECIFIED, 33),
+        }
+    }
+}
+
+impl std::str::FromStr for AdminNet {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (ip, prefix) = value.split_once('/').ok_or("admin network must be IPv4 CIDR")?;
+        let ip = ip.parse().map_err(|_| "admin network must be IPv4 CIDR")?;
+        let prefix: u8 = prefix.parse().map_err(|_| "invalid admin network prefix")?;
+        if prefix > 32 {
+            return Err("invalid admin network prefix".into());
+        }
+        Ok(Self(ip, prefix))
+    }
+}
+
+#[derive(Clone)]
+pub struct AdminLimits {
+    pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[doc(hidden)]
+    pub hash_observer_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub handshake: Duration,
+    pub headers: Duration,
+    pub idle: Duration,
+    pub credential_poll: Duration,
+    pub bind_retry: Duration,
+}
+
+impl std::fmt::Debug for AdminLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminLimits").field("handshake", &self.handshake)
+            .field("headers", &self.headers).field("idle", &self.idle)
+            .field("credential_poll", &self.credential_poll).field("bind_retry", &self.bind_retry)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AdminLimits {
+    fn default() -> Self {
+        Self { clock: Arc::new(|| super::serve::now().max(0) as u64), hash_observer_for_test: None,
+            handshake: Duration::from_secs(10), headers: Duration::from_secs(10),
+            idle: Duration::from_secs(30), credential_poll: Duration::from_secs(2),
+            bind_retry: Duration::from_secs(5) }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AdminConfig {
+    pub listen: SocketAddr,
+    pub net: AdminNet,
+    pub limits: AdminLimits,
+}
+
+pub(crate) struct WebConfig {
+    pub admin: AdminConfig,
+    pub state_dir: PathBuf,
+}
+
+pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+#[derive(Clone)]
+pub(crate) struct AdminStatus {
+    pub configured: Option<SocketAddr>,
+    pub bound: watch::Receiver<Option<SocketAddr>>,
+    pub fingerprint: watch::Receiver<Option<String>>,
+    pub reason: watch::Receiver<&'static str>,
+    pub config_error: Option<&'static str>,
+    pub password_hash_hook: PasswordHashHook,
+}
+
+fn tls_config(cfg: &WebConfig)
+    -> Result<(TlsAcceptor, String), Box<dyn std::error::Error + Send + Sync>> {
+    let now = super::serve::now();
+    let cert = crate::services::web_cert::load_or_create(&cfg.state_dir,
+        &[cfg.admin.listen.ip().to_string()], now)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?.with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der.into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der).into())?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok((TlsAcceptor::from(Arc::new(tls)), cert.sha256))
+}
+
+fn respond(status: StatusCode, body: impl Into<Bytes>, kind: &'static str)
+    -> Response<Full<Bytes>> {
+    Response::builder().status(status)
+        .header("content-type", kind)
+        .header("content-security-policy", concat!(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; ",
+            "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"))
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("cache-control", "no-store")
+        .header("cross-origin-opener-policy", "same-origin")
+        .header("permissions-policy", "")
+        .body(Full::new(body.into())).unwrap()
+}
+
+struct StaticFile {
+    path: &'static str,
+    kind: &'static str,
+    bytes: &'static [u8],
+}
+
+macro_rules! assets {
+    ($(($path:literal, $file:literal, $kind:literal)),+ $(,)?) => {
+        const STATIC_FILES: &[StaticFile] = &[$(StaticFile {
+            path: $path,
+            kind: $kind,
+            bytes: include_bytes!(concat!("../../web/", $file)),
+        }),+];
+    };
+}
+
+assets!(
+    ("/", "index.html", "text/html; charset=utf-8"),
+    ("/app.css", "app.css", "text/css; charset=utf-8"),
+    ("/app.js", "app.js", "text/javascript; charset=utf-8"),
+    ("/api.js", "api.js", "text/javascript; charset=utf-8"),
+    ("/login.js", "login.js", "text/javascript; charset=utf-8"),
+    ("/home.js", "home.js", "text/javascript; charset=utf-8"),
+    ("/brain.js", "brain.js", "text/javascript; charset=utf-8"),
+    ("/router.js", "router.js", "text/javascript; charset=utf-8"),
+    ("/polling.js", "polling.js", "text/javascript; charset=utf-8"),
+    ("/menu.js", "menu.js", "text/javascript; charset=utf-8"),
+    ("/balloon.js", "balloon.js", "text/javascript; charset=utf-8"),
+    ("/activity.js", "activity.js", "text/javascript; charset=utf-8"),
+    ("/devices.js", "devices.js", "text/javascript; charset=utf-8"),
+    ("/providers.js", "providers.js", "text/javascript; charset=utf-8"),
+    ("/restart.js", "restart.js", "text/javascript; charset=utf-8"),
+    ("/avatar-pablo.webp", "avatar-pablo.webp", "image/webp"),
+    ("/avatar-gentle.webp", "avatar-gentle.webp", "image/webp"),
+);
+
+fn serve_asset(request: &Request<Incoming>, file: &StaticFile) -> Response<Full<Bytes>> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        response.headers_mut().insert(hyper::header::ALLOW,
+            hyper::header::HeaderValue::from_static("GET, HEAD"));
+        response.headers_mut().insert(hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"));
+        return response;
+    }
+    let digest = Sha256::digest(file.bytes);
+    let etag = format!("\"{}\"", digest.iter().map(|b| format!("{b:02x}"))
+        .collect::<String>());
+    let unchanged = request.headers().get_all(hyper::header::IF_NONE_MATCH).iter()
+        .filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(','))
+        .map(str::trim).any(|value| value == "*" || value.strip_prefix("W/")
+            .unwrap_or(value) == etag);
+    let status = if unchanged { StatusCode::NOT_MODIFIED } else { StatusCode::OK };
+    let body = if unchanged || request.method() == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from_static(file.bytes)
+    };
+    let mut response = respond(status, body, file.kind);
+    let headers = response.headers_mut();
+    headers.insert(hyper::header::CACHE_CONTROL, hyper::header::HeaderValue::from_static("no-cache"));
+    headers.insert(hyper::header::ETAG, etag.parse().expect("valid ETag"));
+    if !unchanged {
+        headers.insert(hyper::header::CONTENT_LENGTH,
+            file.bytes.len().to_string().parse().expect("valid content length"));
+    }
+    response
+}
+
+struct WebState {
+    auth: Arc<Mutex<crate::services::web_auth::WebAuth>>,
+    hash_slots: Arc<Semaphore>,
+    hash_observer_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    shared: super::serve::Shared,
+    host: String,
+    instance: &'static str,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    wait_audits: Mutex<HashMap<IpAddr, WaitAudit>>,
+}
+
+struct WaitAudit {
+    until: u64,
+    count: u64,
+}
+
+fn json(status: StatusCode, value: serde_json::Value) -> Response<Full<Bytes>> {
+    respond(status, value.to_string(), "application/json")
+}
+
+fn error(status: StatusCode, reason: &'static str) -> Response<Full<Bytes>> {
+    json(status, serde_json::json!({"error": reason}))
+}
+
+fn audit_web(shared: &super::serve::Shared, action: &str, outcome: &str, peer: IpAddr,
+    user: Option<&str>, alert: bool) {
+    audit_web_count(shared, action, outcome, peer, user, alert, None);
+}
+
+fn audit_web_count(shared: &super::serve::Shared, action: &str, outcome: &str, peer: IpAddr,
+    user: Option<&str>, alert: bool, count: Option<u64>) -> bool {
+    let Ok(guard) = shared.lock() else {
+        eprintln!("admin web: audit store unavailable");
+        return false;
+    };
+    let at = super::serve::now();
+    let mut params = serde_json::json!({"address":peer.to_string()});
+    if let Some(count) = count {
+        params["count"] = count.into();
+    }
+    let entry = crate::storage::NewAuditEntry {
+        ts: at,
+        actor: user.map_or_else(|| "web".into(), |user| format!("web:{user}")),
+        action: action.into(),
+        target_node: None,
+        params_json: params.to_string(),
+        outcome: outcome.into(),
+    };
+    let saved = match guard.0.append_audit(&entry) {
+        Ok(_) => true,
+        Err(error) => { eprintln!("admin web: audit failed: {error}"); false },
+    };
+    if !alert { return saved; }
+    let result = guard.0.transaction(|store| {
+        if store.open_attention("core", "nova.web.login", "failed")?.is_some() {
+            return Ok(None);
+        }
+        let item = crate::storage::Attention {
+            id: 0, node: "core".into(), session: "nova.web.login".into(), kind: "failed".into(),
+            title: "Han intentado entrar varias veces en la web de Nova".into(),
+            cwd: String::new(), detail: None, question_id: None, options: None,
+            since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None,
+        };
+        let (item, _) = store.upsert_attention(&item)?;
+        super::serve::audit_attention(store, &item, "core", "attention.create", None, at)?;
+        Ok(Some(item))
+    });
+    match result {
+        Ok(Some(item)) => crate::services::attention::broadcast_change(&guard.0, &guard.8,
+            Some(&item), vec![]),
+        Ok(None) => (),
+        Err(error) => eprintln!("admin web: attention failed: {error}"),
+    }
+    saved
+}
+
+fn flush_wait_audits(state: &WebState, all: bool) {
+    let now = (state.clock)();
+    let Ok(mut waits) = state.wait_audits.lock() else { return };
+    waits.retain(|peer, wait| {
+        if !all && now < wait.until { return true; }
+        !audit_web_count(&state.shared, "web.login", "wait.summary", *peer, None, false,
+            Some(wait.count))
+    });
+}
+
+fn audit_wait(state: &WebState, peer: IpAddr, seconds: u64) {
+    flush_wait_audits(state, false);
+    let Ok(mut waits) = state.wait_audits.lock() else { return };
+    if let Some(wait) = waits.get_mut(&peer) {
+        wait.count = wait.count.saturating_add(1);
+        return;
+    }
+    waits.insert(peer, WaitAudit {
+        until: (state.clock)().saturating_add(seconds),
+        count: 1,
+    });
+    audit_web(&state.shared, "web.login", "wait", peer, None, false);
+}
+
+fn cookie(request: &Request<Incoming>) -> Option<String> {
+    let mut found = None;
+    for value in request.headers().get_all(hyper::header::COOKIE) {
+        for part in value.to_str().ok()?.split(';') {
+            if let Some(value) = part.trim().strip_prefix("__Host-nova=") {
+                if found.is_some() || value.is_empty() { return None; }
+                found = Some(value.to_owned());
+            }
+        }
+    }
+    found
+}
+
+fn authority_matches(value: &str, expected: &str) -> bool {
+    value == expected || expected.strip_suffix(":443").is_some_and(|host| value == host)
+}
+
+async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
+    -> Response<Full<Bytes>> {
+    use crate::services::web_auth::{self, LoginError};
+    let mut hosts = request.headers().get_all(hyper::header::HOST).iter();
+    if !hosts.next().and_then(|host| host.to_str().ok())
+        .is_some_and(|host| authority_matches(host, &state.host))
+        || hosts.next().is_some()
+        || request.uri().authority()
+            .is_some_and(|authority| !authority_matches(authority.as_str(), &state.host)) {
+        return error(StatusCode::MISDIRECTED_REQUEST, "host");
+    }
+    if let Some(file) = STATIC_FILES.iter().find(|file| file.path == request.uri().path()) {
+        return serve_asset(&request, file);
+    }
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let is_change = !matches!(method, Method::GET | Method::HEAD);
+    if is_change {
+        let mut origins = request.headers().get_all(hyper::header::ORIGIN).iter();
+        if !origins.next().and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("https://"))
+            .is_some_and(|value| authority_matches(value, &state.host))
+            || origins.next().is_some() {
+            return error(StatusCode::FORBIDDEN, "forbidden");
+        }
+        let empty_logout = method == Method::POST && path == "/api/logout"
+            && !request.headers().contains_key(hyper::header::TRANSFER_ENCODING)
+            && request.headers().get(hyper::header::CONTENT_LENGTH)
+                .is_none_or(|v| v.as_bytes() == b"0");
+        if !empty_logout {
+            let mut types = request.headers().get_all(hyper::header::CONTENT_TYPE).iter();
+            let valid = types.next().and_then(|v| v.to_str().ok()).is_some_and(|value| {
+                value.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case(
+                    "application/json"))
+            }) && types.next().is_none();
+            if !valid { return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type"); }
+        }
+    }
+    let credentials = match state.shared.lock() {
+        Ok(guard) => match web_auth::credentials(&guard.0) {
+            Ok(value) => value,
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+        },
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+    };
+    let token = cookie(&request);
+    let mut csrf_values = request.headers().get_all("x-nova-csrf").iter();
+    let csrf = csrf_values.next().and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let csrf = if csrf_values.next().is_none() { csrf } else { None };
+    let body = if is_change {
+        match tokio::time::timeout(Duration::from_secs(10),
+            Limited::new(request.into_body(), 16 * 1024).collect()).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Err(_) => {
+                let mut response = error(StatusCode::REQUEST_TIMEOUT, "timeout");
+                response.headers_mut().insert(hyper::header::CONNECTION,
+                    hyper::header::HeaderValue::from_static("close"));
+                return response;
+            }
+        }
+    } else {
+        Bytes::new()
+    };
+    match (method, path.as_str()) {
+        (Method::GET, "/api/session") => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            match session {
+                Some(session) => json(StatusCode::OK,
+                    serde_json::json!({"user":session.user, "csrf":session.csrf,
+                        "instance":state.instance})),
+                None => error(StatusCode::UNAUTHORIZED, "session"),
+            }
+        }
+        (Method::POST, "/api/login") => {
+            let Some(credentials) = credentials else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+            };
+            let parsed = match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(value) => value,
+                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid"),
+            };
+            let user = parsed.get("user").and_then(|value| value.as_str()).unwrap_or("");
+            let password = parsed.get("password").and_then(|value| value.as_str())
+                .unwrap_or("").to_owned();
+            let started = match state.auth.lock() {
+                Ok(mut auth) => auth.begin(Some(&credentials), user, peer),
+                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+            };
+            let ticket = match started {
+                Ok(ticket) => ticket,
+                Err(LoginError::Wait(seconds)) => {
+                    audit_wait(state, peer, seconds);
+                    return json(StatusCode::TOO_MANY_REQUESTS,
+                        serde_json::json!({"error":"wait", "seconds":seconds}));
+                }
+                Err(LoginError::Rejected) => {
+                    audit_web(&state.shared, "web.login", "rejected", peer, None, false);
+                    return error(StatusCode::UNAUTHORIZED, "rejected");
+                }
+            };
+            let Ok(permit) = state.hash_slots.clone().acquire_owned().await else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+            };
+            let observer = state.hash_observer_for_test.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let Some(observer) = &observer { observer(true); }
+                let verified = web_auth::verify(&ticket, &password);
+                if let Some(observer) = &observer { observer(false); }
+                (ticket, verified)
+            }).await;
+            let Ok((ticket, verified)) = result else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+            };
+            let current = state.shared.lock().ok().and_then(|guard|
+                web_auth::credentials(&guard.0).ok().flatten());
+            if current.as_ref().map(|value| value.generation) != ticket.generation() {
+                audit_web(&state.shared, "web.login", "rejected", peer, None, false);
+                return error(StatusCode::UNAUTHORIZED, "rejected");
+            }
+            let (issued, alert) = match state.auth.lock() {
+                Ok(mut auth) => {
+                    let issued = auth.finish(ticket, verified);
+                    (issued, auth.take_alert())
+                }
+                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+            };
+            let (outcome, actor) = match &issued {
+                Ok(_) => ("ok", Some(credentials.user.as_str())),
+                Err(LoginError::Rejected) => ("rejected", None),
+                Err(LoginError::Wait(_)) => ("wait", None),
+            };
+            if let Err(LoginError::Wait(seconds)) = &issued {
+                audit_wait(state, peer, *seconds);
+            } else {
+                audit_web(&state.shared, "web.login", outcome, peer, actor, alert);
+            }
+            match issued {
+                Ok(issued) => {
+                    let mut response = json(StatusCode::OK,
+                        serde_json::json!({"user": credentials.user, "csrf": issued.csrf,
+                            "instance":state.instance}));
+                    let cookie = format!("__Host-nova={}; Path=/; Secure; HttpOnly; \
+                        SameSite=Strict; Max-Age=43200", issued.cookie);
+                    response.headers_mut().insert(hyper::header::SET_COOKIE,
+                        cookie.parse().expect("generated cookie"));
+                    response
+                }
+                Err(LoginError::Rejected) => error(StatusCode::UNAUTHORIZED, "rejected"),
+                Err(LoginError::Wait(seconds)) => json(StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({"error":"wait", "seconds":seconds})),
+            }
+        }
+        (Method::POST, "/api/logout") => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
+                    .check_change(credentials.generation, token, csrf)));
+            let Some(session) = session else { return error(StatusCode::FORBIDDEN, "forbidden") };
+            if let (Some(token), Ok(mut auth)) = (token, state.auth.lock()) { auth.logout(&token); }
+            audit_web(&state.shared, "web.logout", "ok", peer, Some(&session.user), false);
+            let mut response = respond(StatusCode::NO_CONTENT, "", "application/json");
+            response.headers_mut().insert(hyper::header::SET_COOKIE,
+                hyper::header::HeaderValue::from_static("__Host-nova=; Path=/; Secure; HttpOnly; \
+                    SameSite=Strict; Max-Age=0"));
+            response
+        }
+        _ => error(StatusCode::NOT_FOUND, "not_found"),
+    }
+}
+
+// Hyper can emit parser errors without invoking the service. Buffer each response head until
+// it has been checked, so an automatically generated unprotected response never reaches TLS.
+struct ResponseGuard<T> {
+    inner: T,
+    methods: Arc<Mutex<VecDeque<bool>>>,
+    head: Vec<u8>,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    body_left: usize,
+}
+
+impl<T: AsyncWrite + Unpin> ResponseGuard<T> {
+    fn flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_pos < self.pending.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_pos..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => self.pending_pos += n,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.pending.clear();
+        self.pending_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn complete_head(&mut self) -> io::Result<()> {
+        if self.head == b"HTTP/1.1 100 Continue\r\n\r\n" {
+            self.pending = std::mem::take(&mut self.head);
+            return Ok(());
+        }
+        let text = std::str::from_utf8(&self.head)
+            .map_err(|_| io::Error::other("invalid response head"))?;
+        let mut lines = text.split("\r\n");
+        let code = lines.next().and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| io::Error::other("invalid response status"))?;
+        let mut protected = 0u8;
+        let mut length = None;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else { continue };
+            for (index, required) in ["content-security-policy", "x-content-type-options",
+                "referrer-policy", "cache-control", "cross-origin-opener-policy",
+                "permissions-policy"].iter().enumerate() {
+                if name.eq_ignore_ascii_case(required) { protected |= 1 << index; }
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>()
+                    .map_err(|_| io::Error::other("invalid response length"))?);
+            }
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(io::Error::other("unsupported response framing"));
+            }
+        }
+        if protected != 0b11_1111 {
+            return Err(io::Error::other("unprotected protocol response"));
+        }
+        let head_request = self.methods.lock().map_err(|_| io::Error::other("response lock"))?
+            .pop_front().ok_or_else(|| io::Error::other("unexpected protocol response"))?;
+        self.body_left = if head_request || matches!(code, 100..=199 | 204 | 304) {
+            0
+        } else {
+            length.ok_or_else(|| io::Error::other("response has no length"))?
+        };
+        self.pending = std::mem::take(&mut self.head);
+        Ok(())
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ResponseGuard<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>)
+        -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ResponseGuard<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8])
+        -> Poll<io::Result<usize>> {
+        match self.flush_pending(cx) {
+            Poll::Ready(Ok(())) => (),
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if self.body_left != 0 {
+            let limit = data.len().min(self.body_left);
+            return match Pin::new(&mut self.inner).poll_write(cx, &data[..limit]) {
+                Poll::Ready(Ok(n)) => { self.body_left -= n; Poll::Ready(Ok(n)) },
+                other => other,
+            };
+        }
+        for (index, byte) in data.iter().enumerate() {
+            self.head.push(*byte);
+            if self.head.len() > 65_536 {
+                return Poll::Ready(Err(io::Error::other("response head too large")));
+            }
+            if self.head.ends_with(b"\r\n\r\n") {
+                if let Err(error) = self.complete_head() { return Poll::Ready(Err(error)); }
+                return Poll::Ready(Ok(index + 1));
+            }
+        }
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.flush_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.flush_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
+    }
+}
+
+struct IdleStream<T> {
+    inner: T,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    idle: Duration,
+}
+
+impl<T> IdleStream<T> {
+    fn new(inner: T, idle: Duration) -> Self {
+        Self { inner, deadline: Box::pin(tokio::time::sleep(idle)), idle }
+    }
+
+    fn reset(&mut self) {
+        self.deadline.as_mut().reset(tokio::time::Instant::now() + self.idle);
+    }
+
+    fn timeout(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut,
+                "admin connection idle"))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleStream<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>)
+        -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(result) => {
+                if result.is_ok() && buf.filled().len() > before { self.reset(); }
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.timeout(cx),
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleStream<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8])
+        -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                if result.as_ref().is_ok_and(|n| *n > 0) { self.reset(); }
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout(cx) {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => self.timeout(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => self.timeout(cx),
+        }
+    }
+}
+
+pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
+    mut shutdown: watch::Receiver<bool>, bound: watch::Sender<Option<SocketAddr>>,
+    fingerprint: watch::Sender<Option<String>>, reason: watch::Sender<&'static str>) {
+    let mut logged_bind = false;
+    let mut logged_tls = false;
+    let (listener, (mut tls, initial_fingerprint)) = loop {
+        if *shutdown.borrow() { return; }
+        let ready = shared.lock().ok().and_then(|guard|
+            crate::services::web_auth::credentials(&guard.0).ok().flatten()).is_some();
+        if ready {
+            let tls = match tls_config(&cfg) {
+                Ok(tls) => tls,
+                Err(error) => {
+                    reason.send_replace("error TLS");
+                    if !logged_tls {
+                        eprintln!("admin web: TLS setup failed: {error}; retrying");
+                        logged_tls = true;
+                    }
+                    tokio::select! {
+                        _ = shutdown.changed() => return,
+                        _ = tokio::time::sleep(cfg.admin.limits.bind_retry) => (),
+                    }
+                    continue;
+                }
+            };
+            match TcpListener::bind(cfg.admin.listen).await {
+                Ok(listener) => {
+                    reason.send_replace("iniciando");
+                    break (listener, tls);
+                }
+                Err(error) => {
+                    reason.send_replace(if error.kind() == io::ErrorKind::AddrInUse {
+                        "el puerto está ocupado"
+                    } else { "no se pudo abrir la dirección" });
+                    if !logged_bind {
+                        eprintln!("admin web: bind {} failed: {error}; retrying", cfg.admin.listen);
+                        logged_bind = true;
+                    }
+                    tokio::select! {
+                        _ = shutdown.changed() => return,
+                        _ = tokio::time::sleep(cfg.admin.limits.bind_retry) => (),
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = tokio::time::sleep(cfg.admin.limits.credential_poll) => (),
+            }
+        }
+    };
+    fingerprint.send_replace(Some(initial_fingerprint));
+    let local = match listener.local_addr() { Ok(local) => local, Err(_) => return };
+    let clock = cfg.admin.limits.clock.clone();
+    let auth = match tokio::task::spawn_blocking(move || {
+        crate::services::web_auth::WebAuth::production(Box::new(move || clock()))
+    }).await {
+        Ok(auth) => auth,
+        Err(error) => {
+            reason.send_replace("error de autenticación");
+            eprintln!("admin web: authentication setup failed: {error}");
+            return;
+        }
+    };
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let instance = if let Some(instance) = INSTANCE.get() {
+        instance
+    } else {
+        let mut bytes = [0u8; 8];
+        if let Err(error) = getrandom::fill(&mut bytes) {
+            reason.send_replace("error de autenticación");
+            eprintln!("admin web: instance generation failed: {error}");
+            return;
+        }
+        let value = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        INSTANCE.get_or_init(|| value)
+    };
+    let state = Arc::new(WebState { auth: Arc::new(Mutex::new(auth)),
+        hash_slots: Arc::new(Semaphore::new(2)),
+        hash_observer_for_test: cfg.admin.limits.hash_observer_for_test.clone(),
+        clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
+        shared, host: local.to_string(), instance });
+    bound.send_replace(Some(local));
+    let total = Arc::new(Semaphore::new(32));
+    let addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>> = Mutex::new(HashMap::new());
+    let mut connections = JoinSet::new();
+    let mut renew = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(86400), Duration::from_secs(86400));
+    let mut audit_tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = audit_tick.tick() => flush_wait_audits(&state, false),
+            _ = renew.tick() => match tls_config(&cfg) {
+                Ok((next, hash)) => {
+                    tls = next;
+                    fingerprint.send_replace(Some(hash));
+                },
+                Err(error) => eprintln!("admin web: certificate renewal failed: {error}"),
+            },
+            accepted = listener.accept() => match accepted {
+                Ok((socket, peer)) => {
+                    if !peer_allowed(cfg.admin.listen, (cfg.admin.net.0, cfg.admin.net.1),
+                        peer.ip()) {
+                        continue;
+                    }
+                    let Ok(total_permit) = total.clone().try_acquire_owned() else { continue };
+                    let address = {
+                        let mut addresses = addresses.lock().unwrap();
+                        addresses.retain(|_, entry| entry.strong_count() > 0);
+                        match addresses.get(&peer.ip()).and_then(Weak::upgrade) {
+                            Some(entry) => entry,
+                            None => {
+                                let entry = Arc::new(Semaphore::new(8));
+                                addresses.insert(peer.ip(), Arc::downgrade(&entry));
+                                entry
+                            }
+                        }
+                    };
+                    let Ok(address_permit) = address.try_acquire_owned() else { continue };
+                    let tls = tls.clone();
+                    let limits = cfg.admin.limits.clone();
+                    let state = state.clone();
+                    connections.spawn(async move {
+                        let _total = total_permit;
+                        let _address = address_permit;
+                        let Ok(Ok(stream)) = tokio::time::timeout(limits.handshake,
+                            tls.accept(socket)).await else { return };
+                        let mut builder = hyper::server::conn::http1::Builder::new();
+                        builder.timer(TokioTimer::new()).header_read_timeout(limits.headers)
+                            .max_buf_size(16 * 1024);
+                        let methods = Arc::new(Mutex::new(VecDeque::new()));
+                        let stream = ResponseGuard { inner: IdleStream::new(stream, limits.idle),
+                            methods: methods.clone(), head: Vec::new(), pending: Vec::new(),
+                            pending_pos: 0, body_left: 0 };
+                        let service = service_fn(move |request: Request<Incoming>| {
+                            let state = state.clone();
+                            methods.lock().unwrap().push_back(request.method() == Method::HEAD);
+                            async move {
+                                Ok::<_, Infallible>(route(request, peer.ip(), &state).await)
+                            }
+                        });
+                        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                    });
+                }
+                Err(error) => {
+                    eprintln!("admin web: accept failed: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            _ = connections.join_next(), if !connections.is_empty() => (),
+        }
+    }
+    bound.send_replace(None);
+    reason.send_replace("servicio detenido");
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    flush_wait_audits(&state, true);
+    drop(listener);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn every_web_reference_is_embedded_and_tools_are_private() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+        assert!(STATIC_FILES.iter().all(|asset| !asset.path.starts_with("/tools/")));
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if !matches!(path.extension().and_then(|s| s.to_str()), Some("js" | "html")) {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap();
+            for (offset, quote) in content.char_indices()
+                .filter(|(_, c)| matches!(c, '\'' | '"')) {
+                let before = content[..offset].trim_end();
+                let import = before.strip_suffix("from").is_some_and(|prefix| {
+                    prefix.chars().last().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                });
+                let attribute = before.strip_suffix('=').is_some_and(|prefix| {
+                    let prefix = prefix.trim_end();
+                    ["src", "href"].iter().any(|name| prefix.strip_suffix(name)
+                        .is_some_and(|prefix| prefix.chars().last()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')))
+                });
+                if !import && !attribute { continue; }
+                let rest = &content[offset + quote.len_utf8()..];
+                let value = rest.split(quote).next().unwrap();
+                if value.starts_with('#') || value.is_empty() { continue; }
+                let value = value.strip_prefix("./").unwrap_or(value);
+                let target = format!("/{}", value.trim_start_matches('/'));
+                assert!(STATIC_FILES.iter().any(|asset| asset.path == target),
+                    "{} references unserved {value}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn default_https_port_may_be_omitted_from_authority() {
+        assert!(authority_matches("192.168.50.5:443", "192.168.50.5:443"));
+        assert!(authority_matches("192.168.50.5", "192.168.50.5:443"));
+        assert!(!authority_matches("192.168.50.5", "192.168.50.5:8443"));
+        assert!(!authority_matches("192.168.50.6", "192.168.50.5:443"));
+        assert!(!authority_matches("192.168.50.5:444", "192.168.50.5:443"));
+    }
+
+    #[test]
+    fn listen_accepts_only_private_ipv4_and_loopback() {
+        for (address, accepted) in [
+            ("10.1.2.3:1234", true),
+            ("172.16.5.4:1234", true),
+            ("172.31.255.1:1234", true),
+            ("192.168.50.7:1234", true),
+            ("127.0.0.1:1234", true),
+            ("100.64.0.1:1234", false),
+            ("8.8.8.8:1234", false),
+            ("172.32.0.1:1234", false),
+            ("0.0.0.0:1234", false),
+            ("[::1]:1234", false),
+            ("[::ffff:10.1.2.3]:1234", false),
+            ("invalid", false),
+        ] {
+            assert_eq!(parse_listen(address).is_ok(), accepted, "{address}");
+        }
+    }
+
+    #[test]
+    fn peers_use_private_boundaries_even_for_broad_networks() {
+        let listen = "192.168.50.5:8443".parse().unwrap();
+        let net = (Ipv4Addr::UNSPECIFIED, 0);
+        for (peer, allowed) in [
+            ("9.255.255.255", false), ("10.0.0.0", true), ("10.255.255.255", true),
+            ("11.0.0.0", false), ("172.15.255.255", false), ("172.16.0.0", true),
+            ("172.31.255.255", true), ("172.32.0.0", false), ("192.167.255.255", false),
+            ("192.168.0.0", true), ("192.168.255.255", true), ("192.169.0.0", false),
+            ("100.63.255.255", false), ("100.64.0.0", false), ("100.127.255.255", false),
+            ("100.128.0.0", false), ("127.0.0.1", false), ("::1", false),
+            ("::ffff:10.0.0.1", true), ("::ffff:100.64.0.1", false),
+        ] {
+            assert_eq!(peer_allowed(listen, net, peer.parse().unwrap()), allowed, "{peer}");
+        }
+        assert!(!peer_allowed("8.8.8.8:8443".parse().unwrap(), net,
+            "10.0.0.1".parse().unwrap()));
+        let loopback = "127.0.0.1:8443".parse().unwrap();
+        for (peer, allowed) in [("126.255.255.255", false), ("127.0.0.0", true),
+            ("127.255.255.255", true), ("128.0.0.0", false), ("10.0.0.1", true),
+            ("::ffff:127.0.0.1", true), ("::1", false)] {
+            assert_eq!(peer_allowed(loopback, net, peer.parse().unwrap()), allowed, "{peer}");
+        }
+    }
+
+    #[test]
+    fn peers_must_share_the_configured_private_network() {
+        let listen = "192.168.50.5:8443".parse().unwrap();
+        let net = (Ipv4Addr::new(192, 168, 50, 0), 24);
+        for (peer, accepted) in [
+            ("192.168.50.1", true),
+            ("192.168.50.254", true),
+            ("192.168.51.1", false),
+            ("10.1.2.3", false),
+            ("100.64.0.1", false),
+            ("8.8.8.8", false),
+            ("::ffff:192.168.50.1", true),
+            ("::1", false),
+        ] {
+            assert_eq!(peer_allowed(listen, net, peer.parse().unwrap()), accepted, "{peer}");
+        }
+        assert!(peer_allowed("10.1.2.3:1".parse().unwrap(),
+            (Ipv4Addr::new(10, 1, 0, 0), 16), "10.1.3.4".parse().unwrap()));
+        assert!(!peer_allowed("10.1.2.3:1".parse().unwrap(),
+            (Ipv4Addr::UNSPECIFIED, 0), "8.8.8.8".parse().unwrap()));
+        assert!(peer_allowed("127.0.0.1:1".parse().unwrap(),
+            (Ipv4Addr::new(127, 0, 0, 0), 8), "127.0.0.2".parse().unwrap()));
+        assert!(!peer_allowed("127.0.0.1:1".parse().unwrap(),
+            (Ipv4Addr::new(127, 0, 0, 0), 8), "192.168.50.1".parse().unwrap()));
+        assert!(peer_allowed(listen, (Ipv4Addr::new(192, 168, 60, 0), 24),
+            "192.168.60.9".parse().unwrap()));
+        assert!(!peer_allowed(listen, (Ipv4Addr::new(192, 168, 60, 0), 24),
+            "192.168.50.9".parse().unwrap()));
+        assert!(!peer_allowed(listen, (Ipv4Addr::UNSPECIFIED, 33),
+            "192.168.50.1".parse().unwrap()));
+        for (network, valid) in [
+            ("10.0.0.0/8", true), ("172.16.0.0/12", true), ("172.16.0.0/11", true),
+            ("192.168.60.0/24", true), ("100.64.0.0/10", false), ("8.8.8.0/24", false),
+            ("127.0.0.0/8", false), ("0.0.0.0/0", true),
+        ] {
+            let net: AdminNet = network.parse().unwrap();
+            assert_eq!(valid_admin_net(listen, (net.0, net.1)), valid, "{network}");
+        }
+    }
+}

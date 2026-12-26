@@ -55,6 +55,9 @@ enum Command {
         /// TCP addresses in advertised order (repeat or comma-separate; duplicates rejected; first required, others retried)
         #[arg(long, required = true, value_delimiter = ',')]
         listen: Vec<std::net::SocketAddr>,
+        /// Private IPv4 address and port; an invalid value disables only the web
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        admin_listen: Option<String>,
         /// Seconds of inactivity before proactive announcements
         #[arg(long, default_value_t = 120)]
         announcement_idle_secs: u64,
@@ -82,6 +85,23 @@ fn main() {
 #[cfg(test)]
 mod listen_tests {
     use super::*;
+
+    #[test]
+    fn serve_validates_admin_listen() {
+        let parse = |value| Cli::try_parse_from([
+            "nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443",
+            "--admin-listen", value,
+        ]);
+        assert!(parse("192.168.50.7:8443").is_ok());
+        assert!(parse("127.0.0.1:0").is_ok());
+        assert!(parse("100.64.0.1:8443").is_ok());
+        assert!(parse("0.0.0.0:8443").is_ok());
+        assert!(parse("[::1]:8443").is_ok());
+        assert!(Cli::try_parse_from([
+            "nova-core", "serve", "--state-dir", "state", "--listen", "127.0.0.1:7443",
+            "--admin-listen",
+        ]).is_ok());
+    }
 
     #[test]
     fn serve_accepts_single_and_ordered_multiple_addresses() {
@@ -166,10 +186,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve {
             state_dir,
             listen,
+            admin_listen,
             announcement_idle_secs,
         } => {
+            use nova_core::daemon::web::{AdminConfig, AdminLimits, AdminNet};
+            let listen_value = match admin_listen {
+                Some(value) => Ok(Some(value)),
+                None => match std::env::var("NOVA_ADMIN_LISTEN") {
+                    Ok(value) if value.is_empty() => Ok(None),
+                    Ok(value) => Ok(Some(value)),
+                    Err(std::env::VarError::NotPresent) => Ok(None),
+                    Err(_) => Err("dirección de administración no válida"),
+                },
+            };
+            let settings = listen_value.and_then(|value| {
+                let Some(value) = value else { return Ok(None) };
+                let address = nova_core::daemon::web::parse_listen(&value)
+                    .map_err(|_| "dirección de administración no válida")?;
+                let net = match std::env::var("NOVA_ADMIN_NET") {
+                    Ok(value) => value.parse::<AdminNet>()
+                        .map_err(|_| "red de administración no válida")?,
+                    Err(std::env::VarError::NotPresent) => AdminNet::for_listen(address),
+                    Err(_) => return Err("red de administración no válida"),
+                };
+                Ok(Some(AdminConfig { listen: address, net, limits: AdminLimits::default() }))
+            });
+            let (admin, admin_error) = match settings {
+                Ok(admin) => (admin, None),
+                Err(error) => (None, Some(error)),
+            };
             tokio::runtime::Runtime::new()?.block_on(async {
-                let mut server = nova_core::daemon::serve::start_multi_with_announcement_config(nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen, nova_core::daemon::serve::AnnouncementConfig { idle: std::time::Duration::from_secs(announcement_idle_secs) }).await.map_err(|e| e.to_string())?;
+                let mut server = nova_core::daemon::serve::start_with_admin_error(
+                    nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen,
+                    admin, nova_core::daemon::serve::AnnouncementConfig {
+                        idle: std::time::Duration::from_secs(announcement_idle_secs),
+                    }, admin_error).await.map_err(|e| e.to_string())?;
                 #[cfg(unix)]
                 {
                     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;

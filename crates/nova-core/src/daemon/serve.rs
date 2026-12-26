@@ -92,10 +92,45 @@ pub async fn start_multi_with_announcement_config(
         announcements,
     ).await
 }
+/// Start the core with an optional separate administration listener.
+pub async fn start_with_admin(
+    config: Config,
+    listens: Vec<SocketAddr>,
+    admin: Option<super::web::AdminConfig>,
+) -> Result<ServeHandle, Error> {
+    start_with_admin_and_announcements(config, listens, admin, AnnouncementConfig::default()).await
+}
+
+pub async fn start_with_admin_and_announcements(
+    config: Config,
+    listens: Vec<SocketAddr>,
+    admin: Option<super::web::AdminConfig>,
+    announcements: AnnouncementConfig,
+) -> Result<ServeHandle, Error> {
+    start_with_admin_error(config, listens, admin, announcements, None).await
+}
+
+/// Start core even when the administration settings could not be parsed.
+pub async fn start_with_admin_error(
+    config: Config,
+    listens: Vec<SocketAddr>,
+    admin: Option<super::web::AdminConfig>,
+    announcements: AnnouncementConfig,
+    admin_error: Option<&'static str>,
+) -> Result<ServeHandle, Error> {
+    let started = std::time::Instant::now();
+    start_with_cert_options(config, listens, None, None, SUBSCRIBER_CLEANUP_INTERVAL,
+        DISPATCH_SEND_TIMEOUT, HelloPolicy::default(), announcements,
+        Arc::new(move || (now(), started.elapsed())),
+        Duration::from_secs(12 * 3600), admin, admin_error).await
+}
+
 pub struct ServeHandle {
     pub local_addr: SocketAddr,
     /// Advertised addresses in configuration order; additional listeners may still be retrying.
     pub local_addrs: Vec<SocketAddr>,
+    admin_addr: watch::Receiver<Option<SocketAddr>>,
+    password_hash_hook: super::web::PasswordHashHook,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     shared: Shared,
@@ -120,6 +155,15 @@ pub struct Dispatched {
 }
 
 impl ServeHandle {
+    pub fn admin_addr(&self) -> Option<SocketAddr> {
+        *self.admin_addr.borrow()
+    }
+
+    #[doc(hidden)]
+    pub fn set_password_hash_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.password_hash_hook.lock().unwrap() = Some(hook);
+    }
+
     #[doc(hidden)]
     pub fn set_office_converter_for_test(&self, work: PathBuf, converter: Option<fn(&std::path::Path, &std::path::Path, Duration) -> Result<PathBuf, String>>) {
         crate::services::office_preview::set_converter_for_test(work, converter);
@@ -580,7 +624,7 @@ async fn start_with_hello_policy_and_announcements(
     start_with_cert_options(
         config, listens, gate, handoff, cleanup_interval, send_timeout, policy,
         announcements, Arc::new(move || (now(), started.elapsed())),
-        Duration::from_secs(12 * 3600),
+        Duration::from_secs(12 * 3600), None, None,
     ).await
 }
 
@@ -607,7 +651,7 @@ pub async fn start_with_server_cert_clocks(
     start_with_cert_options(
         config, listens, None, None, SUBSCRIBER_CLEANUP_INTERVAL,
         DISPATCH_SEND_TIMEOUT, HelloPolicy::default(), AnnouncementConfig::default(),
-        clock, period,
+        clock, period, None, None,
     ).await
 }
 
@@ -622,7 +666,25 @@ async fn start_with_cert_options(
     announcements: AnnouncementConfig,
     cert_clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     cert_period: Duration,
+    admin: Option<super::web::AdminConfig>,
+    supplied_admin_error: Option<&'static str>,
 ) -> Result<ServeHandle, Error> {
+    let admin_error = supplied_admin_error.or_else(|| admin.as_ref().and_then(|admin| {
+        if super::web::parse_listen(&admin.listen.to_string()).is_err() {
+            Some("dirección de administración no válida")
+        } else if !super::web::valid_admin_net(admin.listen, (admin.net.0, admin.net.1)) {
+            Some("red de administración no válida")
+        } else if admin.limits.handshake.is_zero() || admin.limits.headers.is_zero()
+            || admin.limits.idle.is_zero() || admin.limits.credential_poll.is_zero()
+            || admin.limits.bind_retry.is_zero() {
+            Some("tiempos de administración no válidos")
+        } else {
+            None
+        }
+    }));
+    if let Some(error) = admin_error {
+        eprintln!("admin web: {error}");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -830,6 +892,18 @@ async fn start_with_cert_options(
     ));
     let (acceptor_tx, acceptor_rx) = watch::channel(acceptor);
     let (stop, mut shutdown) = watch::channel(false);
+    let (admin_tx, admin_addr) = watch::channel(None);
+    let (fingerprint_tx, admin_fingerprint) = watch::channel(None);
+    let (reason_tx, admin_reason) = watch::channel("iniciando");
+    let password_hash_hook: super::web::PasswordHashHook = Arc::new(Mutex::new(None));
+    let admin_status = super::web::AdminStatus {
+        configured: admin.as_ref().map(|config| config.listen),
+        bound: admin_addr.clone(),
+        fingerprint: admin_fingerprint,
+        reason: admin_reason,
+        config_error: admin_error,
+        password_hash_hook: password_hash_hook.clone(),
+    };
     let state_dir = config.state_dir.clone();
     let reconciliation = tokio::task::spawn_blocking(move || {
         crate::brain::BrainEnv::new(&state_dir).reconcile_persona(&state_dir)
@@ -897,6 +971,12 @@ async fn start_with_cert_options(
     } else { eprintln!("file recovery: storage unavailable"); }
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
+        if let Some(admin) = admin.filter(|_| admin_error.is_none()) {
+            tasks.spawn(super::web::run(super::web::WebConfig {
+                admin,
+                state_dir: config.state_dir.clone(),
+            }, shared.clone(), shutdown.clone(), admin_tx, fingerprint_tx, reason_tx));
+        }
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
@@ -1193,7 +1273,7 @@ async fn start_with_cert_options(
                                 result = brain_operator.accept() => result.map(|(stream, _)| (stream, super::operator::Access::Brain)),
                             }
                         } => match result {
-                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone(), mcp_relays.clone(), http_requests.clone(), http_replies.clone(), running_turn.clone())); },
+                            Ok((stream, access)) => { delay = next_accept_delay(delay, true); last_log = None; connections.spawn(super::operator::connection(stream, access, operator_shared.clone(), pairing.clone(), operator_shutdown.clone(), brain_watch.clone(), brain_status.clone(), brain_override.clone(), speech.clone(), operator_desktop.clone(), schedule_wake.clone(), operator_state_dir.clone(), operator_brain_token.clone(), mcp_relays.clone(), http_requests.clone(), http_replies.clone(), running_turn.clone(), admin_status.clone())); },
                             Err(e) => {
                                 if last_log.is_none_or(|last: tokio::time::Instant| last.elapsed() >= Duration::from_secs(1)) {
                                     eprintln!("operator accept: {e}");
@@ -1315,6 +1395,8 @@ async fn start_with_cert_options(
     Ok(ServeHandle {
         local_addr,
         local_addrs,
+        admin_addr,
+        password_hash_hook,
         stop,
         task,
         shared: handle_shared,

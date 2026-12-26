@@ -41,6 +41,9 @@ hyper = { version = "1", features = ["http1", "client", "server"] }
 http-body-util = "0.1.5"
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 argon2 = "0.6.0"
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+time = "0.3"
+x509-parser = { version = "0.18", features = ["verify"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "fs"] }

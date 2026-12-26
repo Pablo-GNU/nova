@@ -134,8 +134,18 @@ Gentle Shell version, or the highest valid runtime when that version is unavaila
 
 ## Daemon: serve
 
-`nova-core serve --state-dir <dir> --listen <addr>[,<addr>...] [--announcement-idle-secs <seconds>]` loads the initialized identity and
+`nova-core serve --state-dir <dir> --listen <addr>[,<addr>...] [--admin-listen <ip:port>] [--announcement-idle-secs <seconds>]` loads the initialized identity and
 store, resets stale online presence, and accepts approved nodes over CNSA mTLS. `--listen` can also be repeated.
+
+The separate administration HTTPS listener is off by default. `--admin-listen` (or
+`NOVA_ADMIN_LISTEN` if the flag is absent) accepts a private IPv4 address, or loopback for tests.
+It binds only after web credentials exist. By default peers must share its /24 network;
+`NOVA_ADMIN_NET` selects an allowed peer IPv4 CIDR, which need not contain the listener.
+Only private home peers are accepted, plus loopback peers for a loopback listener. A CIDR may
+include other addresses, but it must overlap an accepted range. An empty `NOVA_ADMIN_LISTEN`
+disables the web; an invalid address or network disables only the web and is reported in the log and
+`nova web status`. The listener serves the administration pages and exposes login, session, and
+logout API routes. Successful login and session responses include the process-local `instance` ID.
 All listeners are bound before serving; failure to bind any address fails startup. Their actual addresses are
 included in the signed pairing bundle in configuration order, so put the LAN address first. Use explicit,
 reachable addresses rather than wildcard addresses for pairing. The Linux service passes `NOVA_LISTEN` to

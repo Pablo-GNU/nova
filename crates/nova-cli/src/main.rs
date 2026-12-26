@@ -43,6 +43,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Consultar o cambiar las credenciales de la web de administración
+    #[command(after_help = "Para activarla: nova web password")]
     Web { #[command(subcommand)] command: WebCommand },
     /// Manage approving devices and the trusted Home Assistant origin
     Approvals { #[command(subcommand)] command: ApprovalsCommand },
@@ -148,6 +149,7 @@ enum Command {
 #[derive(Subcommand)]
 enum WebCommand {
     /// Mostrar el estado de las credenciales
+    #[command(after_help = "Para activarla: nova web password")]
     Status,
     /// Cambiar la contraseña (desde la terminal o una línea de stdin)
     Password {
@@ -1415,15 +1417,33 @@ fn web(dir: &std::path::Path, command: WebCommand) -> Result<i32, Box<dyn std::e
     match command {
         WebCommand::Status => {
             let response = status()?;
-            if response["configured"].as_bool().ok_or("invalid web status")? {
-                let user = response["user"].as_str().ok_or("missing web user")?;
-                stdoutln!(
-                    concat!("Web de administración: usuario {}, contraseña puesta. ",
-                        "La web todavía no está activada."),
-                    safe(user)
-                );
+            let configured = response["configured"].as_bool().ok_or("invalid web status")?;
+            let listening = response["listening"].as_bool().ok_or("invalid web status")?;
+            let address = response["address"].as_str();
+            if let Some(address) = address {
+                stdoutln!("Web de administración: https://{}", safe(address));
+                if !listening {
+                    let fallback = if configured { "el puerto está ocupado" } else { "sin contraseña" };
+                    let reason = response["reason"].as_str().unwrap_or(fallback);
+                    stdoutln!("No escucha: {}.", safe(reason));
+                }
             } else {
-                stdoutln!("Web de administración: sin contraseña. Ponla con: nova web password");
+                let fallback = if configured { "dirección no configurada" } else { "sin contraseña" };
+                let reason = response["reason"].as_str().unwrap_or(fallback);
+                stdoutln!("Web de administración: no escucha ({}).", safe(reason));
+            }
+            if let Some(fingerprint) = response["fingerprint"].as_str() {
+                if fingerprint.len() % 2 != 0 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("invalid web fingerprint".into());
+                }
+                let fingerprint = fingerprint.as_bytes().chunks(2)
+                    .map(|pair| String::from_utf8_lossy(pair).to_ascii_uppercase())
+                    .collect::<Vec<_>>().join(":");
+                stdoutln!("Huella del certificado: {fingerprint}");
+            }
+            if configured {
+                let user = response["user"].as_str().ok_or("missing web user")?;
+                stdoutln!("Usuario: {}", safe(user));
             }
         }
         WebCommand::Password { user } => {
