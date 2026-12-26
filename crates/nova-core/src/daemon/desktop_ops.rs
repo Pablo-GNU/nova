@@ -1272,6 +1272,7 @@ mod race_tests {
                         let (sender, receiver) = tokio::sync::mpsc::channel(32);
                         receivers.push(receiver);
                         guard.1.insert(id.into(), crate::daemon::serve::SessionEntry {
+                            minor: 17,
                             screen: Some(nova_proto::Screen { width: 1, height: 1,
                                 color: "rgba".into(), fps_max: 1 }),
                             sender, replaced: Arc::new(tokio::sync::Notify::new()),
@@ -1459,6 +1460,7 @@ mod race_tests {
                 client_version: None, inventory_json: None,
             }).unwrap();
             guard.1.insert("screen".into(), crate::daemon::serve::SessionEntry {
+                minor: 17,
                 screen: Some(nova_proto::Screen { width: 1, height: 1, color: "rgba".into(), fps_max: 1 }),
                 sender, replaced: Arc::new(tokio::sync::Notify::new()),
                 revoked: Arc::new(tokio::sync::Notify::new()), announced: Default::default(),

@@ -581,7 +581,7 @@ mod notice_tests {
             let shared = email_shared(store);
             let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
             shared.lock().unwrap().1.insert("n".into(), crate::daemon::serve::SessionEntry {
-                screen:None, sender, replaced:Arc::new(tokio::sync::Notify::new()),
+                minor: 17, screen:None, sender, replaced:Arc::new(tokio::sync::Notify::new()),
                 revoked:Arc::new(tokio::sync::Notify::new()), announced:Default::default(),
                 child_online:tokio::sync::mpsc::unbounded_channel().0,
             });

@@ -140,6 +140,7 @@ impl Fixture {
             Ca::generate_next(now() + 60, &ca).unwrap().save_next(&dir.join("ca")).unwrap();
         } else if next == 2 {
             std::fs::create_dir(dir.join("ca/next")).unwrap();
+            std::fs::write(dir.join("ca/next/ca.key"), b"incomplete").unwrap();
         }
         let store = Store::open(dir.join("core.db")).unwrap();
         let key = PkiKey::generate().unwrap();

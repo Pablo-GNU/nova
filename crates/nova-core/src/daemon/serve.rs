@@ -719,7 +719,9 @@ async fn start_with_cert_options(
     Runtime::new(&store).reset_all_offline(now())?;
     let cert_expiry_wake = Arc::new(Notify::new());
     let trust_ca = nova_pki::Ca::load(&config.state_dir.join("ca"))?;
-    let trust = Arc::new(super::trust::TrustState::load(&config.state_dir, &trust_ca, now()));
+    let trust = Arc::new(Mutex::new(super::trust::TrustState::load(
+        &config.state_dir, &trust_ca, cert_now,
+    )));
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
@@ -746,6 +748,7 @@ async fn start_with_cert_options(
     )));
     let credible = !startup_clock_logged && nova_pki::cert_validity(&loaded.der)
         .is_ok_and(|(not_before, _)| cert_now >= not_before);
+    prepare_ca(&config.state_dir, cert_now, credible, &trust, &shared).await;
     if let Some(failed) = notice_state(
         loaded.not_after, credible, cert_now, startup_renewal_failed,
     ) {
@@ -866,6 +869,7 @@ async fn start_with_cert_options(
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
+            trust.clone(),
         ));
         #[cfg(unix)]
         {
@@ -1330,6 +1334,7 @@ async fn server_cert_worker(
     link_config: nova_link::Config,
     revocation: nova_link::Revocation,
     mut clock_logged: bool,
+    trust: Arc<Mutex<super::trust::TrustState>>,
 ) {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
@@ -1407,9 +1412,94 @@ async fn server_cert_worker(
         }
         let credible = !clock_invalid && nova_pki::cert_validity(&loaded.der)
             .is_ok_and(|(not_before, _)| at >= not_before);
+        prepare_ca(&state_dir, at, credible, &trust, &shared).await;
         if let Some(failed) = notice_state(loaded.not_after, credible, at, failed) {
             server_cert_notice(&shared, loaded.not_after, at, failed);
         }
+    }
+}
+
+async fn prepare_ca(
+    dir: &std::path::Path,
+    at: i64,
+    credible: bool,
+    trust: &Arc<Mutex<super::trust::TrustState>>,
+    shared: &Shared,
+) {
+    let dir = dir.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let Some((next, created)) = super::ca_preparation::prepare(&dir, at, credible)? else {
+            return Ok(None);
+        };
+        let current = nova_pki::Ca::load(&dir.join("ca"))?;
+        let offer = current.sign_offer(next.cert_der())?;
+        nova_pki::verify_offer(current.cert_der(), &offer, at)?;
+        Ok::<_, super::init::Error>(Some((offer, created)))
+    }).await;
+    match result {
+        Ok(Ok(Some((offer, _created)))) => {
+            let fingerprint = nova_pki::sha384_hex(&offer.next_ca);
+            let state = super::trust::TrustState::with_offer(offer);
+            let Ok(guard) = shared.lock() else { return };
+            let Ok(mut active) = trust.lock() else { return };
+            *active = state;
+            let entry = storage::NewAuditEntry {
+                ts: at, actor: "core".into(), action: "ca.next.created".into(),
+                target_node: None,
+                params_json: serde_json::json!({"fingerprint": fingerprint}).to_string(),
+                outcome: "ok".into(),
+            };
+            let audit = guard.0.transaction(|store| {
+                let already_recorded = store.list_audit()?.iter().any(|existing| {
+                    existing.action == entry.action && existing.params_json == entry.params_json
+                });
+                if !already_recorded {
+                    store.append_audit(&entry)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = audit {
+                eprintln!("next CA audit failed: {error}");
+            }
+            for (id, session) in &guard.1 {
+                if guard.0.trust_confirmed(id, &fingerprint).unwrap_or(false) {
+                    continue;
+                }
+                if let Ok(node) = guard.0.get_node(id) {
+                    if let Some(message) = active.offer_for(session.minor, &node) {
+                        let envelope = Envelope::new("trust-update", id.clone(), None, message);
+                        if session.sender.try_send(envelope).is_err() {
+                            eprintln!("next CA offer to {id} could not be queued");
+                        }
+                    }
+                }
+            }
+            for (id, session) in &guard.7 {
+                if guard.0.trust_confirmed(id, &fingerprint).unwrap_or(false) {
+                    continue;
+                }
+                if let Ok(node) = guard.0.get_node(id) {
+                    if let Some(message) = active.offer_for(session.minor, &node) {
+                        let envelope = Envelope::new("trust-update", id.clone(), None, message);
+                        if session.sender.try_send(envelope).is_err() {
+                            eprintln!("next CA offer to {id} could not be queued");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Ok(None)) => (),
+        Ok(Err(error)) => {
+            let kind = match &error {
+                super::init::Error::Io(error) => format!("{:?}", error.kind()),
+                super::init::Error::Pki(nova_pki::Error::Io(error)) => {
+                    format!("{:?}", error.kind())
+                }
+                _ => "invalid material or generation failure".into(),
+            };
+            eprintln!("next CA preparation failed: {kind}");
+        }
+        Err(_) => eprintln!("next CA preparation task failed"),
     }
 }
 
@@ -1489,6 +1579,7 @@ fn next_accept_delay(delay: Duration, success: bool) -> Duration {
 }
 
 pub(crate) struct SessionEntry {
+    pub(crate) minor: u64,
     pub(crate) screen: Option<nova_proto::Screen>,
     pub(crate) sender: mpsc::Sender<Envelope>,
     pub(crate) replaced: Arc<Notify>,
@@ -2409,7 +2500,7 @@ async fn connection(
     handoff: Option<Arc<tokio::sync::Notify>>,
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
-    trust: Arc<super::trust::TrustState>,
+    trust: Arc<Mutex<super::trust::TrustState>>,
     http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
@@ -2526,6 +2617,7 @@ async fn connection(
         guard.1.insert(
             id.clone(),
             SessionEntry {
+                minor: accepted_minor,
                 screen: caps.and_then(|caps| caps.screen),
                 sender,
                 replaced: replaced.clone(),
@@ -2545,7 +2637,7 @@ async fn connection(
     let mut pending = VecDeque::new();
     if let Ok(guard) = shared.lock() {
         if let Ok(node) = guard.0.get_node(&id) {
-            if let Some(message) = trust.offer_for(accepted_minor, &node) {
+            if let Some(message) = trust.lock().ok().and_then(|state| state.offer_for(accepted_minor, &node)) {
                 pending.push_back(Envelope::new("trust-update", id.clone(), None, message));
             }
         }
@@ -2658,7 +2750,9 @@ async fn connection(
                                     .is_some_and(|entry| entry.sender.same_channel(&sender)));
                                 if current {
                                     if let Ok(node) = guard.0.get_node(&id) {
-                                        trust.handle_result(&guard.0, &node, result, now());
+                                        if let Ok(state) = trust.lock() {
+                                            state.handle_result(&guard.0, &node, result, now());
+                                        }
                                     }
                                 }
                             }
@@ -3112,7 +3206,7 @@ async fn control_connection(
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
     renewal_peer: super::cert_renew::Peer,
-    trust: Arc<super::trust::TrustState>,
+    trust: Arc<Mutex<super::trust::TrustState>>,
     http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
@@ -3146,7 +3240,7 @@ async fn control_connection(
         let Ok(mut guard) = shared.lock() else { return };
         changes = guard.8.subscribe();
         if let Ok(node) = guard.0.get_node(&id) {
-            if let Some(message) = trust.offer_for(minor, &node) {
+            if let Some(message) = trust.lock().ok().and_then(|state| state.offer_for(minor, &node)) {
                 let _ = sender.try_send(Envelope::new("trust-update", id.clone(), None, message));
             }
         }
@@ -3540,7 +3634,9 @@ async fn control_connection(
                                     .is_some_and(|entry| entry.sender.same_channel(&sender));
                                 if current {
                                     if let Ok(node) = guard.0.get_node(&id) {
-                                        trust.handle_result(&guard.0, &node, result, now());
+                                        if let Ok(state) = trust.lock() {
+                                            state.handle_result(&guard.0, &node, result, now());
+                                        }
                                     }
                                 }
                             }
@@ -6237,7 +6333,7 @@ mod tests {
             let (old, _old_rx) = mpsc::channel(1);
             let (current, _current_rx) = mpsc::channel(1);
             let mut sessions = HashMap::new();
-            sessions.insert("parent".into(), SessionEntry { screen: None, sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
+            sessions.insert("parent".into(), SessionEntry { minor: 17, screen: None, sender: current.clone(), replaced: Arc::new(Notify::new()), revoked: Arc::new(Notify::new()), announced: HashSet::new(), child_online: mpsc::unbounded_channel().0 });
             let report = nova_proto::decode_frame(&serde_json::json!({"v":1,"id":"report","node":"parent/wsl","type":"inventory.report","ref":null,"payload":{"hostname":"wsl","os":"linux","os_version":"1","arch":"x","user":"u","cpu_cores":1,"ram_total_bytes":2,"disk_total_bytes":3,"ips":[],"tools":[]}}).to_string()).unwrap();
             assert!(session_inbound(&store, &sessions, &old.downgrade(), "parent", &report).is_none());
             assert_eq!(store.get_node("parent/wsl").unwrap().status, NodeStatus::Offline);

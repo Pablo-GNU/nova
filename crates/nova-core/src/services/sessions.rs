@@ -297,6 +297,7 @@ mod tests {
             guard.1.insert(
                 "node".into(),
                 SessionEntry {
+                    minor: 17,
                     screen: None,
                     sender,
                     replaced: Arc::new(tokio::sync::Notify::new()),
