@@ -1,3 +1,5 @@
+const NOVA_SUFFIX_EXCLUSIONS: &[&str] = &["casanova", "innova", "renova", "bossanova"];
+
 /// Remove a recognized wake phrase and up to three preceding words.
 pub fn strip(text: &str) -> Option<String> {
     let mut words = Vec::new();
@@ -42,7 +44,12 @@ pub fn strip(text: &str) -> Option<String> {
             _ => None,
         }
     };
-    let mut end = (0..=3).find_map(phrase_end)?;
+    let mut end = (0..=3).find_map(phrase_end).or_else(|| {
+        normalized.iter().take(3).position(|word| {
+            !NOVA_SUFFIX_EXCLUSIONS.contains(&word.as_str())
+                && ["nova", "noba", "nuova"].iter().any(|suffix| word.ends_with(suffix))
+        }).map(|index| index + 1)
+    })?;
     while end <= 3 {
         match phrase_end(end) {
             Some(next) => end = next,
@@ -73,14 +80,30 @@ mod tests {
             ("Ah, oye Nova", Some("")),
             ("Maple, te quiero mucho", None),
             ("Saluda a Magnet", None),
-            ("Hey Nova", None),
-            ("Hola Nova", None),
+            ("Hey Nova", Some("")),
+            ("Hola Nova", Some("")),
             ("Oye", None),
             ("Oye Nora", None),
             ("Oye, novia", None),
             ("Oye, nueva idea", None),
             ("Oye, no vamos", None),
-            ("Nova", None),
+            ("Nova", Some("")),
+            ("Hoy en Nova, ¿qué hora es?", Some("qué hora es?")),
+            ("Hoy de Nova. Pon música", Some("Pon música")),
+            ("Toge Nova. Pon música tranquila", Some("Pon música tranquila")),
+            ("Dolinoba. Enciende la luz", Some("Enciende la luz")),
+            ("Oye, no, Nova. Enciende la luz", Some("Enciende la luz")),
+            ("Poden Nova. ¿Qué hora es?", Some("Qué hora es?")),
+            ("Nova, enciende la luz", Some("enciende la luz")),
+            ("Hoy en Nova, oye Nova, para", Some("para")),
+            ("Oye, no. Pon música", None),
+            ("Polina", None),
+            ("Casanova era italiano", None),
+            ("Se innova mucho aquí", None),
+            ("renova algo", None),
+            ("bossanova música", None),
+            ("le dije a Nova que no", None),
+            ("la cosa nueva", None),
             ("", None),
             ("le dije oye Nova", Some("")),
             ("vale. Oye Nova, enciende la luz", Some("enciende la luz")),
