@@ -329,6 +329,179 @@ fn notice_detail(request: &Value, secrets: &Result<Vec<String>, String>) -> (Str
 mod notice_tests {
     use super::*;
 
+    use std::sync::{Arc, Mutex};
+    use crate::services::email_store::{EmailAccount, EmailInput, EmailStore};
+    use super::super::email_ops::{MailError, MailFactory, MailTransport, MailSummary, RawMail, MailSearchQuery};
+
+    #[derive(Clone, Default)]
+    struct FakeMail { sent: Arc<Mutex<Vec<Vec<u8>>>>, unknown: bool }
+    impl MailFactory for FakeMail {
+        type Transport = Self;
+        fn transport(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<Self, MailError> {
+            Ok(self.clone())
+        }
+        async fn test_connection(&self, _: &EmailStore<'_>, _: &EmailAccount) -> Result<(), MailError> { Ok(()) }
+    }
+    impl MailTransport for FakeMail {
+        async fn list_folders(&self) -> Result<Vec<String>, MailError> { Ok(vec![]) }
+        async fn search(&self, _: &str, _: &MailSearchQuery, _: usize) -> Result<Vec<MailSummary>, MailError> { Ok(vec![]) }
+        async fn fetch(&self, _: &str, _: u32) -> Result<RawMail, MailError> { Err(MailError::NotFound) }
+        async fn trash(&self, _: &str, _: u32) -> Result<(), MailError> {
+            if self.unknown { Err(MailError::Unknown) } else { Ok(()) }
+        }
+        async fn send(&self, raw: Vec<u8>) -> Result<(), MailError> {
+            self.sent.lock().unwrap().push(raw);
+            if self.unknown { Err(MailError::Unknown) } else { Ok(()) }
+        }
+    }
+    fn email_fixture(dir: &std::path::Path) -> Store {
+        let store = Store::open(dir.join("core.db")).unwrap();
+        let account = EmailAccount { id:"a".into(), name:"Principal".into(),
+            address:"me@example.com".into(), imap_host:"imap.example.com".into(), imap_port:993,
+            imap_tls:"tls".into(), smtp_host:"smtp.example.com".into(), smtp_port:465,
+            smtp_tls:"tls".into(), username:"me".into(), can_read:true, can_send:true,
+            can_reply:true, can_delete:true, created_at:1, updated_at:1 };
+        EmailStore::new(&store, dir).create(&EmailInput { account, password:Some("mail-password".into()) }).unwrap();
+        store
+    }
+    fn email_request() -> Value {
+        json!({"op":"email", "action":"send_request", "account_id":"a", "id":7,
+            "actor":"mcp", "brain_token":"sensitive", "to":["ana@example.com", "b@example.com"],
+            "cc":["c@example.com"], "subject":"Hola", "body":"El cuerpo"})
+    }
+    fn email_shared(store: Store) -> crate::daemon::serve::Shared {
+        use std::time::Duration;
+        Arc::new(Mutex::new((store, Default::default(), Default::default(), Default::default(),
+            Duration::from_secs(1), Default::default(), Duration::from_secs(1), Default::default(),
+            tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)))
+    }
+
+    #[tokio::test]
+    async fn pending_email_execution_success_and_unknown() {
+        for unknown in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = email_fixture(tmp.path());
+            let factory = FakeMail { unknown, ..Default::default() };
+            let request = email_request();
+            let id = hold_email(&store, tmp.path(), &request, "Pedido desde salón: «envía»", 1).unwrap();
+            let row = store.pending_action(id).unwrap().unwrap();
+            let saved: Value = serde_json::from_str(&row.request).unwrap();
+            for field in ["brain_token", "actor", "id"] { assert!(saved.get(field).is_none()); }
+            assert!(factory.sent.lock().unwrap().is_empty());
+            let mut duplicate = request.clone();
+            duplicate["id"] = json!(99);
+            assert_eq!(hold_email(&store, tmp.path(), &duplicate, "otro", 2).unwrap(), id);
+            let approved = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
+            assert!(decide(&store, id, "Permitir", "operator", 2).is_err());
+            let shared = email_shared(store);
+            run_with(shared.clone(), tmp.path().to_owned(), approved, id,
+                Arc::new(tokio::sync::Semaphore::new(1)), factory.clone()).await;
+            let guard = shared.lock().unwrap();
+            assert!(guard.0.pending_action(id).unwrap().is_none());
+            let notice = guard.0.list_attention(true).unwrap().into_iter()
+                .find(|a| a.session == format!("{PREFIX}outcome.{id}")).unwrap();
+            assert_eq!(notice.title, format!("{}: Enviar un correo a ana@example.com y 2 más",
+                if unknown { "No se sabe si se completó" } else { "Hecho" }));
+            recover(&guard.0, 3).unwrap();
+            let sent = factory.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let raw = String::from_utf8_lossy(&sent[0]);
+            for text in ["ana@example.com", "b@example.com", "c@example.com", "Hola", "El cuerpo"] {
+                assert!(raw.contains(text), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn pending_email_notices_and_nonexecution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        let factory = FakeMail::default();
+        let mut send = email_request();
+        send["subject"] = json!("Ho\u{202e}la");
+        let id = hold_email(&store, tmp.path(), &send, "Pedido desde salón: «envía»", 1).unwrap();
+        let item = store.get_attention(id).unwrap();
+        assert_eq!(item.title, "Enviar un correo a ana@example.com y 2 más");
+        assert_eq!(item.detail.unwrap(), format!("{}\nPedido desde salón: «envía»\nCuenta: Principal\nPara: ana@example.com\nPara: b@example.com\nCC: c@example.com\nAsunto: Ho�la [sha256:{}]\nCuerpo: El cuerpo\nincompleto: true", item.title, fingerprint("\u{202e}")));
+        assert!(decide(&store, id, "Rechazar", "operator", 2).unwrap().is_none());
+        assert!(decide(&store, id, "Permitir", "operator", 2).is_err());
+        let reply = json!({"op":"email", "action":"reply_request", "account_id":"a",
+            "folder":"INBOX", "uid":42, "reply_all":true, "body":"Respuesta"});
+        let id = hold_email(&store, tmp.path(), &reply, "", 3).unwrap();
+        let item = store.get_attention(id).unwrap();
+        assert_eq!(item.title, "Responder a un correo a todos");
+        assert_eq!(item.detail.unwrap(), "Responder a un correo a todos\nCuenta: Principal\nCarpeta: INBOX\nUID: 42\nNova no puede mostrar el mensaje original aquí.\nCuerpo: Respuesta");
+        expire(&store, 3603).unwrap();
+        assert!(decide(&store, id, "Permitir", "operator", 3603).is_err());
+        let delete = json!({"op":"email", "action":"delete", "account_id":"a", "folder":"INBOX", "uid":42});
+        let id = hold_email(&store, tmp.path(), &delete, "", 3604).unwrap();
+        let item = store.get_attention(id).unwrap();
+        assert_eq!(item.title, "Borrar un correo");
+        assert_eq!(item.detail.unwrap(), "Borrar un correo\nCuenta: Principal\nCarpeta: INBOX\nUID: 42\nNova no puede mostrar el mensaje original aquí.");
+        decide(&store, id, "Permitir", "operator", 3605).unwrap();
+        recover(&store, 3606).unwrap();
+        assert!(store.pending_action(id).unwrap().is_none());
+        assert!(store.list_attention(true).unwrap().iter().any(|a| a.title == "No se sabe si se completó: Borrar un correo"));
+        assert!(factory.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_email_delete_unknown_and_rejected_detail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        let delete = json!({"op":"email", "action":"delete", "account_id":"a", "folder":"INBOX", "uid":42});
+        let id = hold_email(&store, tmp.path(), &delete, "", 1).unwrap();
+        let approved = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
+        let shared = email_shared(store);
+        run_with(shared.clone(), tmp.path().to_owned(), approved, id,
+            Arc::new(tokio::sync::Semaphore::new(1)), FakeMail { unknown:true, ..Default::default() }).await;
+        let guard = shared.lock().unwrap();
+        assert!(guard.0.list_attention(true).unwrap().iter()
+            .any(|a| a.title == "No se sabe si se completó: Borrar un correo"));
+        let id = hold_email(&guard.0, tmp.path(), &delete, "", 3).unwrap();
+        decide(&guard.0, id, "Permitir", "operator", 4).unwrap();
+        finish(&guard.0, id, "Borrar un correo", &Outcome::Rejected(format!("\u{202e}{}", "x".repeat(400))), 5).unwrap();
+        let notice = guard.0.list_attention(true).unwrap().into_iter()
+            .find(|a| a.session == format!("{PREFIX}outcome.{id}")).unwrap();
+        assert_eq!(notice.detail.unwrap(), format!("�{}", "x".repeat(299)));
+    }
+
+    #[tokio::test]
+    async fn pending_email_permission_removed_before_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        let id = hold_email(&store, tmp.path(), &email_request(), "", 1).unwrap();
+        let email = EmailStore::new(&store, tmp.path());
+        let mut account = email.get("a").unwrap();
+        account.can_send = false;
+        email.update(&EmailInput { account, password:None }).unwrap();
+        let approved = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
+        let factory = FakeMail::default();
+        let shared = email_shared(store);
+        run_with(shared.clone(), tmp.path().to_owned(), approved, id,
+            Arc::new(tokio::sync::Semaphore::new(1)), factory.clone()).await;
+        let guard = shared.lock().unwrap();
+        let notice = guard.0.list_attention(true).unwrap().into_iter()
+            .find(|a| a.session == format!("{PREFIX}outcome.{id}")).unwrap();
+        assert_eq!(notice.title, "No se pudo: Enviar un correo a ana@example.com y 2 más");
+        assert_eq!(notice.detail.as_deref(), Some("La cuenta no tiene permiso para enviar"));
+        assert!(factory.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_email_rejects_plain_secret_without_storing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        crate::services::secret_store::SecretStore::new(&store, tmp.path())
+            .create("TOKEN", "private-value", vec![], "test", 1).unwrap();
+        let request = json!({"op":"email", "action":"send_request", "account_id":"a",
+            "to":["ana@example.com"], "subject":"Hola", "body":"private-value"});
+        assert_eq!(hold_email(&store, tmp.path(), &request, "", 1).unwrap_err(), CLEAR_SECRET);
+        assert!(store.list_pending_actions().unwrap().is_empty());
+        assert!(store.list_attention(true).unwrap().is_empty());
+        assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "action.refused"));
+    }
+
     #[test]
     fn pending_vault_reference_whitespace_is_visible() {
         let mut incomplete = false;
@@ -542,11 +715,15 @@ pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summar
         if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
         return Err(message.into());
     }
+    let (detail, entity_count) = notice_detail(request, &secrets);
+    let mut unused = false;
+    let summary = visible(summary, &secrets, &mut unused);
+    let title = if entity_count > 20 { format!("Nova pide permiso: {summary} ({entity_count} dispositivos)") } else { format!("Nova pide permiso: {summary}") };
+    hold_action(store, request, &summary, &title, &detail, now)
+}
+
+fn hold_action(store: &Store, request: &Value, summary: &str, title: &str, detail: &str, now: i64) -> Result<i64, String> {
     store.transaction(|store| {
-        let (detail, entity_count) = notice_detail(request, &secrets);
-        let mut unused = false;
-        let summary = visible(summary, &secrets, &mut unused);
-        let title = if entity_count > 20 { format!("Nova pide permiso: {summary} ({entity_count} dispositivos)") } else { format!("Nova pide permiso: {summary}") };
         let pending = store.list_pending_actions()?;
         let identity = request_identity(request);
         for action in &pending {
@@ -572,7 +749,7 @@ pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summar
             session: marker.clone(),
             kind: "needs_you".into(),
             detail: Some(format!("{title}\n{detail}")),
-            title,
+            title: title.into(),
             cwd: marker.clone(),
             question_id: Some(marker),
             options: Some(vec!["Permitir".into(), "Rechazar".into()]),
@@ -594,6 +771,76 @@ pub(crate) fn hold(store: &Store, dir: &std::path::Path, request: &Value, summar
         })?;
         Ok(item.id)
     }).map_err(|error| match error { Error::InvalidState(ref message) if message == QUEUE_FULL => QUEUE_FULL.into(), error => error.to_string() })
+}
+
+/// Holds an email request without retaining caller credentials.
+pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, asked: &str, now: i64) -> Result<i64, String> {
+    let mut request = request.clone();
+    let object = request.as_object_mut().ok_or("Solicitud inválida")?;
+    for key in ["brain_token", "actor", "id"] { object.remove(key); }
+    let action = request["action"].as_str().ok_or("Solicitud inválida")?;
+    if request["op"] != "email" || !matches!(action, "send_request" | "reply_request" | "delete") {
+        return Err("Solicitud inválida".into());
+    }
+    let required = |key: &str| request[key].as_str().filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("El campo {key} es obligatorio"));
+    let account_id = required("account_id")?;
+    let secrets = vault_values(store, dir);
+    let secrets_list = secrets.as_ref().map_err(|_| VAULT_UNREADABLE.to_owned())?;
+    for key in ["subject", "body", "to", "cc"] {
+        let value = &request[key];
+        let contains = match value {
+            Value::String(text) => has_secret(text, secrets_list),
+            Value::Array(values) => values.iter().filter_map(Value::as_str)
+                .any(|text| has_secret(text, secrets_list)),
+            _ => false,
+        };
+        if contains {
+            if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
+            return Err(CLEAR_SECRET.into());
+        }
+    }
+    let email = crate::services::email_store::EmailStore::new(store, dir);
+    let account = email.get(account_id)?;
+    let mut incomplete = false;
+    let mut lines = Vec::new();
+    if !asked.is_empty() { lines.push(visible(asked, &secrets, &mut incomplete)); }
+    lines.push(format!("Cuenta: {}", visible(&account.name, &secrets, &mut incomplete)));
+    let title = if action == "send_request" {
+        let recipients = |key: &str, mandatory: bool| -> Result<Vec<&str>, String> {
+            match request.get(key) {
+                None if !mandatory => Ok(vec![]),
+                Some(Value::Array(values)) if !mandatory || !values.is_empty() => values.iter()
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("{key} inválido")))
+                    .collect(),
+                _ => Err(format!("{key} inválido")),
+            }
+        };
+        let to = recipients("to", true)?;
+        let cc = recipients("cc", false)?;
+        for address in &to { lines.push(format!("Para: {}", visible(address, &secrets, &mut incomplete))); }
+        for address in &cc { lines.push(format!("CC: {}", visible(address, &secrets, &mut incomplete))); }
+        lines.push(format!("Asunto: {}", visible(required("subject")?, &secrets, &mut incomplete)));
+        let first = visible(to[0], &secrets, &mut incomplete);
+        let others = to.len() + cc.len() - 1;
+        format!("Enviar un correo a {first}{}", if others > 0 { format!(" y {others} más") } else { String::new() })
+    } else {
+        let folder = required("folder")?;
+        let uid = request["uid"].as_u64().filter(|n| *n > 0 && *n <= u32::MAX as u64).ok_or("UID inválido")?;
+        lines.push(format!("Carpeta: {}", visible(folder, &secrets, &mut incomplete)));
+        lines.push(format!("UID: {uid}"));
+        lines.push("Nova no puede mostrar el mensaje original aquí.".into());
+        if action == "delete" { "Borrar un correo".into() } else {
+            let all = match request.get("reply_all") { None => false, Some(v) => v.as_bool().ok_or("reply_all inválido")? };
+            format!("Responder a un correo{}", if all { " a todos" } else { "" })
+        }
+    };
+    if action != "delete" {
+        let body = request["body"].as_str().ok_or("El campo body es obligatorio")?;
+        lines.push(format!("Cuerpo: {}", visible(body, &secrets, &mut incomplete)));
+    }
+    if incomplete { lines.push("incompleto: true".into()); }
+    hold_action(store, &request, &title, &title, &lines.join("\n"), now)
 }
 
 pub(crate) fn decide(store: &Store, attention_id: i64, value: &str, actor: &str, now: i64) -> Result<Option<Value>, crate::services::ServiceError> {
@@ -636,20 +883,20 @@ pub(crate) fn decide(store: &Store, attention_id: i64, value: &str, actor: &str,
     })
 }
 
-pub(crate) enum Outcome { Status(u16), Failed, Busy, Unknown }
+pub(crate) enum Outcome { Status(u16), Failed, Busy, Unknown, Done, Rejected(String) }
 
 pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &Outcome, now: i64) -> Result<(), Error> {
     store.transaction(|store| {
         let row = store.pending_action(attention_id)?.ok_or_else(|| Error::InvalidState("Esta solicitud ya no está pendiente".into()))?;
         if row.state != "executing" { return Err(Error::InvalidState("Esta solicitud no se está ejecutando".into())); }
         store.delete_pending_action(attention_id)?;
-        let success = matches!(outcome, Outcome::Status(status) if (200..300).contains(status));
+        let success = matches!(outcome, Outcome::Done) || matches!(outcome, Outcome::Status(status) if (200..300).contains(status));
         let unknown = matches!(outcome, Outcome::Unknown);
-        let status = match outcome { Outcome::Status(status) => status.to_string(), _ => "error".into() };
+        let status = match outcome { Outcome::Status(status) => status.to_string(), Outcome::Done => "ok".into(), _ => "error".into() };
         let params = if unknown { json!({"attention_id":attention_id}) } else { json!({"attention_id":attention_id,"status":status}) };
         store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: if unknown { "action.unknown" } else { "action.executed" }.into(), target_node: None, params_json: params.to_string(), outcome: if unknown { "unknown" } else if success { "ok" } else { "error" }.into() })?;
         let marker = format!("{PREFIX}outcome.{attention_id}");
-        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}{}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }, if matches!(outcome, Outcome::Busy) { " (Nova está ocupada)" } else { "" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}{}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }, if matches!(outcome, Outcome::Busy) { " (Nova está ocupada)" } else { "" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else if let Outcome::Rejected(message) = outcome { Some(printable(message).chars().take(300).collect()) } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
         store.upsert_attention(&notice)?;
         Ok(())
     })
@@ -691,10 +938,34 @@ pub(crate) fn recover(store: &Store, now: i64) -> Result<(), Error> {
 }
 
 pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>) {
+    run_with(shared, dir, request, attention_id, permits, super::email_ops::NetworkFactory).await;
+}
+
+async fn run_email<F: super::email_ops::MailFactory + Send + 'static>(dir: std::path::PathBuf, request: Value, factory: F) -> Outcome {
+    let handle = tokio::runtime::Handle::current();
+    match tokio::task::spawn_blocking(move || {
+        let store = match Store::open(dir.join("core.db")) {
+            Ok(store) => store,
+            Err(_) => return Outcome::Rejected("Almacenamiento no disponible".into()),
+        };
+        let reply = handle.block_on(super::email_ops::request(&store, &dir, &factory, &request, "mcp", super::serve::now()));
+        if reply["ok"] == true { Outcome::Done }
+        else if reply["unknown"] == true { Outcome::Unknown }
+        else { Outcome::Rejected(reply["error"]["message"].as_str().unwrap_or("Operación de correo fallida").into()) }
+    }).await {
+        Ok(outcome) => outcome,
+        Err(_) => Outcome::Unknown,
+    }
+}
+
+async fn run_with<F: super::email_ops::MailFactory + Send + 'static>(shared: crate::daemon::serve::Shared, dir: std::path::PathBuf, request: Value, attention_id: i64, permits: std::sync::Arc<tokio::sync::Semaphore>, factory: F) {
     use super::http_request;
     let summary = shared.lock().ok().and_then(|guard| guard.0.pending_action(attention_id).ok().flatten()).map(|row| row.summary).unwrap_or_else(|| "la acción".into());
+    let outcome = if request["op"].as_str() == Some("email") {
+        run_email(dir.clone(), request, factory).await
+    } else {
     let actor = request.get("actor").and_then(Value::as_str).unwrap_or("operator").to_owned();
-    let outcome = async {
+    async {
         let request = http_request::parse(&request).map_err(|_| Outcome::Failed)?;
         let _permit = match tokio::time::timeout(std::time::Duration::from_secs(30), permits.acquire()).await {
             Ok(Ok(permit)) => permit,
@@ -714,7 +985,8 @@ pub(crate) async fn run(shared: crate::daemon::serve::Shared, dir: std::path::Pa
                 Err(if matches!(failure, http_request::Failure::Unknown | http_request::Failure::Timeout { sent: true }) || sent.load(std::sync::atomic::Ordering::Relaxed) { Outcome::Unknown } else { Outcome::Failed })
             }
         }
-    }.await.unwrap_or_else(|outcome| outcome);
+    }.await.unwrap_or_else(|outcome| outcome)
+    };
     if let Ok(guard) = shared.lock() {
         if finish(&guard.0, attention_id, &summary, &outcome, super::serve::now()).is_err() { eprintln!("pending action: could not record outcome"); }
         crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![]);

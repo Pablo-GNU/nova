@@ -97,16 +97,22 @@ pub async fn request<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: 
     if actor == "mcp" && matches!(action, "accounts_create" | "accounts_update" | "accounts_delete" | "accounts_test") {
         return json!({"id":id,"ok":false,"error":{"code":"forbidden","message":"Operación no permitida"}});
     }
-    let result = request_inner(store, dir, factory, v, actor, now).await;
-    match result {
+    let mut outcome = RequestOutcome::default();
+    let result = request_inner(store, dir, factory, v, actor, now, &mut outcome).await;
+    let mut response = match result {
         Ok(mut value) => { value["id"] = id; value["ok"] = json!(true); value }
         Err(Error::InvalidState(message)) if (action == "send_request" && message == MailError::Permission("enviar").user_message()) || (action == "reply_request" && message == MailError::Permission("responder").user_message()) || (action == "delete" && message == MailError::Permission("borrar").user_message()) => json!({"id":id,"ok":false,"error":{"code":"forbidden","message":message}}),
         Err(Error::InvalidState(message)) => json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}}),
         Err(_) => json!({"id":id,"ok":false,"error":{"code":"internal","message":"Error de almacenamiento"}}),
-    }
+    };
+    if outcome.unknown { response["unknown"] = json!(true); }
+    response
 }
 
-async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: &Value, actor: &str, now: i64) -> Result<Value, Error> {
+#[derive(Default)]
+struct RequestOutcome { unknown: bool }
+
+async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v: &Value, actor: &str, now: i64, outcome: &mut RequestOutcome) -> Result<Value, Error> {
     let email = EmailStore::new(store, dir);
     let action = v["action"].as_str().unwrap_or("");
     match action {
@@ -155,7 +161,10 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
             }
             if action == "delete" {
                 let uid = v["uid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(|| invalid("UID inválido"))?;
-                svc.trash(required(v,"folder")?, uid).await.map_err(mail_error)?;
+                svc.trash(required(v,"folder")?, uid).await.map_err(|error| {
+                    outcome.unknown = matches!(error, MailError::Timeout | MailError::Unknown);
+                    mail_error(error)
+                })?;
                 audit(store, actor, action, &a.id, None, now)?;
                 return Ok(json!({"status":"trashed"}));
             }
@@ -181,18 +190,20 @@ async fn request_inner<F: MailFactory>(store: &Store, dir: &Path, factory: &F, v
                 audit(store, actor, action, &a.id, Some(body), now)?;
                 Ok(())
             })?;
-            let outcome = svc.send_prepared(&prepared, body).await;
-            let (status, result) = match &outcome {
+            let send_result = svc.send_prepared(&prepared, body).await;
+            let (status, result) = match &send_result {
                 Ok(()) => ("sent", None),
                 Err(error @ (MailError::Timeout | MailError::Unknown)) => ("unknown", Some(error.user_message())),
                 Err(error) => ("failed", Some(error.user_message())),
             };
+            outcome.unknown = status == "sent" || status == "unknown";
             store.transaction(|store| {
                 store.guard_write()?;
                 store.conn.execute("UPDATE email_outbox SET status=?2,result=?3 WHERE id=?1", params![outbox_id,status,result])?;
                 audit(store, actor, &format!("{action}_{status}"), &a.id, None, now)?;
                 Ok(())
             })?;
+            outcome.unknown = status == "unknown";
             match result {
                 None => Ok(json!({"status":"sent"})),
                 Some(message) if status == "unknown" => Err(invalid(format!("No se sabe si el correo se envió: {message} Revisa la carpeta Enviados antes de volver a intentarlo."))),
