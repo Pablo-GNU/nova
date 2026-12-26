@@ -568,7 +568,7 @@ mod notice_tests {
     async fn pending_file_session_uncertain_and_explicit_rejection() {
         use crate::storage::{Node, NodeStatus, Role};
         use nova_proto::{Envelope, Message};
-        for mode in ["wait", "disconnect", "reject"] {
+        for mode in ["wait", "disconnect", "reject", "missing_path"] {
             let tmp = tempfile::tempdir().unwrap();
             let work = tmp.path().join("brain/root/work");
             std::fs::create_dir_all(&work).unwrap();
@@ -613,6 +613,17 @@ mod notice_tests {
                                 code:"denied".into(), message:"Rechazado".into() }),
                         Message::FileOffer(offer) => Message::FileAccept(nova_proto::FileAccept {
                             transfer_id:offer.transfer_id, offset:0 }),
+                        Message::FileChunk(chunk) if mode == "missing_path" => {
+                            Message::FileAck(nova_proto::FileAck {
+                                transfer_id:chunk.transfer_id,
+                                offset:5,
+                            })
+                        },
+                        Message::FileDone(done) if mode == "missing_path" => {
+                            Message::FileResult(nova_proto::FileResult {
+                                transfer_id:done.transfer_id, ok:true, path:None, error:None,
+                            })
+                        },
                         Message::FileChunk(_) if mode == "disconnect" => {
                             let mut guard = peer_shared.lock().unwrap();
                             crate::daemon::serve::close_subscriber(&mut guard.2, &envelope.id,
@@ -621,15 +632,17 @@ mod notice_tests {
                         },
                         _ => panic!("unexpected node request"),
                     };
+                    let finished = matches!(reply, Message::FileResult(_));
                     let tx = peer_shared.lock().unwrap().2.get(&envelope.id).cloned().unwrap();
                     tx.send(Envelope::new("reply", "n", Some(envelope.id), reply)).await.unwrap();
-                    if mode == "reject" && is_offer {
+                    if (mode == "reject" && is_offer) || (mode == "missing_path" && finished) {
                         break;
                     }
                 }
             });
-            let outcome = run_file_with_wait(&shared, tmp.path(), approved,
-                std::time::Duration::from_millis(60)).await;
+            let wait = if mode == "wait" { std::time::Duration::from_millis(60) }
+                else { std::time::Duration::from_secs(10) };
+            let outcome = run_file_with_wait(&shared, tmp.path(), approved, wait).await;
             let summary = "Enviar el archivo «doc.txt» a PC";
             finish(&shared.lock().unwrap().0, id, summary, &outcome, 3).unwrap();
             let guard = shared.lock().unwrap();

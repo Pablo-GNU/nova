@@ -193,10 +193,18 @@ impl<'a> FileStore<'a> {
             }).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         for (id, state) in ids {
-            if state == "delivering" { self.delivery_rejected(&id, "Resultado desconocido")?; }
-            else { self.cancel(&id)?; }
+            let result = if state == "delivering" {
+                self.delivery_rejected(&id, "Resultado desconocido")
+            } else {
+                self.cancel(&id)
+            };
+            if let Err(error) = result {
+                eprintln!("attachment recovery: failed to close approved transfer {id}: {error}");
+            }
         }
-        self.store.conn.execute("UPDATE file_transfers SET state='received' WHERE state='delivering'", []).map_err(|e|e.to_string())?;
+        self.store.conn.execute(concat!("UPDATE file_transfers SET state='received' ",
+            "WHERE state='delivering' AND (error IS NULL OR error != ?1)"),
+            [APPROVED_DELIVERY]).map_err(|e|e.to_string())?;
         if self.cleanup_terminal(now()).is_err() { eprintln!("attachment recovery: cleanup failed"); }
         Ok(())
     }
@@ -442,6 +450,27 @@ mod tests {
         store.recover_deliveries().unwrap();
         assert_ne!(store.get(&id).unwrap().state, "received");
         assert!(store.pending_deliveries(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_continues_when_approved_delivery_cannot_close() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Store::open_in_memory().unwrap();
+        let store = FileStore::new(&db, d.path());
+        received_file(&store, "approved", b"data");
+        store.begin_delivery_once("approved").unwrap();
+        received_file(&store, "ordinary", b"data");
+        store.begin_delivery("ordinary").unwrap();
+        db.conn.execute_batch(concat!(
+            "CREATE TRIGGER fail_approved BEFORE UPDATE ON file_transfers ",
+            "WHEN OLD.id='approved' BEGIN SELECT RAISE(FAIL, 'cannot close'); END;"
+        )).unwrap();
+        store.recover_deliveries().unwrap();
+        assert_eq!(store.get("approved").unwrap().state, "delivering");
+        assert_eq!(store.get("ordinary").unwrap().state, "received");
+        let pending = store.pending_deliveries(1).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].offer.transfer_id, "ordinary");
     }
 
     #[test]

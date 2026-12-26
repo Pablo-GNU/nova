@@ -63,22 +63,41 @@ async fn approvals_operator_settings_and_brain_refusal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn brain_socket_refuses_session_open_without_turn_and_audits() {
+async fn brain_socket_holds_session_open_without_turn_and_refuses_answer() {
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
-    let before = store.list_audit().unwrap().len();
-    let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
-    writeln!(stream, "{}", serde_json::json!({"id":7,"op":"session","action":"open","node":"missing"})).unwrap();
-    let mut line = String::new(); BufReader::new(stream).read_line(&mut line).unwrap();
-    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(reply, serde_json::json!({"id":7,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+    store.insert_node(&Node { id:"node".into(), display_name:"Node".into(), parent_id:None,
+        os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:"node-fp".into(),
+        role:Role::Node, status:NodeStatus::Offline, bound_at:1, last_seen:None,
+        client_version:None, inventory_json:None }).unwrap();
+    let call = |request: serde_json::Value| -> serde_json::Value {
+        let mut stream = UnixStream::connect(dir.join("brain/ipc/operator.sock")).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let invalid = call(serde_json::json!({"id":7,"op":"session","action":"open","node":"node"}));
+    assert_eq!(invalid["ok"], false);
+    assert_eq!(invalid["error"]["message"], "Solicitud inválida: missing field `cwd`");
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    let held = call(serde_json::json!({"id":8,"op":"session","action":"open",
+        "node":"node","cwd":"/tmp"}));
+    assert_eq!(held["pending_approval"], true);
+    assert_eq!(store.list_pending_actions().unwrap().len(), 1);
+    assert_eq!(store.list_attention(true).unwrap().len(), 1);
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "task.dispatched"));
+    let reply = call(serde_json::json!({"id":9,"op":"session","action":"answer",
+        "node":"node","session":"s","question_id":"q","answer":"yes"}));
+    assert_eq!(reply, serde_json::json!({"id":9,"ok":false,"error":{"code":"forbidden",
+        "message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
     let audits = store.list_audit().unwrap();
-    assert_eq!(audits.len(), before + 1);
     let audit = audits.last().unwrap();
     assert_eq!(audit.actor, "mcp"); assert_eq!(audit.action, "action.refused"); assert_eq!(audit.outcome, "denied");
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&audit.params_json).unwrap(), serde_json::json!({"op":"session","action":"open","origin":"unknown"}));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&audit.params_json).unwrap(),
+        serde_json::json!({"op":"session","action":"answer","origin":"unknown"}));
     server.shutdown().await;
 }
 

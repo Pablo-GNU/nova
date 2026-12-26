@@ -26,7 +26,9 @@ async fn request(shared: &Shared, node: &str, message: Message,
         Ok(Some(reply)) => {
             let definitive = match &reply.message {
                 Message::FileReject(value) => Some(&value.transfer_id) == transfer.as_ref(),
-                Message::FileResult(value) => Some(&value.transfer_id) == transfer.as_ref(),
+                Message::FileResult(value) => {
+                    !value.ok && Some(&value.transfer_id) == transfer.as_ref()
+                },
                 _ => false,
             };
             if reply.node == node && definitive {
@@ -56,11 +58,13 @@ pub(crate) async fn session_destination(shared: &Shared, actor: &crate::services
 }
 
 async fn wait_for_session_delivery<F>(delivery: F, wait: Duration, transfer_id: &str,
-    uncertain: &std::sync::atomic::AtomicBool, terminated: &std::sync::atomic::AtomicBool)
+    uncertain: &std::sync::atomic::AtomicBool, terminated: &std::sync::atomic::AtomicBool,
+    timed_out: &mut bool)
     -> Result<Option<String>, String>
 where F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static {
     let task = tokio::spawn(delivery);
     tokio::time::timeout(wait, task).await.map_err(|_| {
+        *timed_out = true;
         uncertain.store(true, std::sync::atomic::Ordering::Relaxed);
         format!("La entrega sigue en curso (transferencia {transfer_id})")
     })?.map_err(|error| {
@@ -205,11 +209,12 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path,
             let delivery_id = transfer_id.clone();
             let uncertain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let terminated = std::sync::atomic::AtomicBool::new(false);
+            let mut timed_out = false;
             let delivery_marker = expected_sha256.as_ref().map(|_| uncertain.clone());
             let result = wait_for_session_delivery(async move {
                 deliver(&delivery_shared, &delivery_dir, &delivery_id, FilePartyKind::Node,
                     delivery_marker).await
-            }, wait, &transfer_id, &uncertain, &terminated).await;
+            }, wait, &transfer_id, &uncertain, &terminated, &mut timed_out).await;
             if expected_sha256.is_some() && terminated.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Ok(guard) = shared.lock() {
                     let files = FileStore::new(&guard.0, state_dir);
@@ -228,7 +233,7 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path,
                     json!({"id":id,"ok":false,"unknown":true})
                 } else { fail("El envío ya está en curso; comprueba su estado") },
                 Err(_) if expected_sha256.is_some()
-                    && uncertain.load(std::sync::atomic::Ordering::Relaxed) => {
+                    && (timed_out || uncertain.load(std::sync::atomic::Ordering::Relaxed)) => {
                         json!({"id":id,"ok":false,"unknown":true})
                     },
                 Err(error) => fail(&error),
@@ -388,7 +393,7 @@ mod tests {
         let uncertain = std::sync::atomic::AtomicBool::new(false);
         let terminated = std::sync::atomic::AtomicBool::new(false);
         let result = wait_for_session_delivery(delivery, Duration::from_millis(10), "transfer-123",
-            &uncertain, &terminated).await;
+            &uncertain, &terminated, &mut false).await;
         assert!(uncertain.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(result.unwrap_err(), "La entrega sigue en curso (transferencia transfer-123)");
         release.send(()).expect("delivery was cancelled");
@@ -401,7 +406,7 @@ mod tests {
         let terminated = std::sync::atomic::AtomicBool::new(false);
         let delivery = async { panic!("delivery failed") };
         let result = wait_for_session_delivery(delivery, Duration::from_secs(1), "test",
-            &uncertain, &terminated).await;
+            &uncertain, &terminated, &mut false).await;
         assert!(terminated.load(std::sync::atomic::Ordering::Relaxed));
         assert!(result.is_err());
         assert!(uncertain.load(std::sync::atomic::Ordering::Relaxed));

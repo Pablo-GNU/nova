@@ -6795,7 +6795,7 @@ async fn operator_ask_turn_allows_brain_session_open() {
 }
 
 #[tokio::test]
-async fn late_terminal_tool_call_stays_refused_during_pc_turn_then_expires() {
+async fn late_terminal_tool_call_stays_held_during_pc_turn_then_expires() {
     use serde_json::{json, Value}; use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut terminal, mut node) = session_fixture().await;
     let mut pc = second_control(&tmp, &store, &server).await;
@@ -6815,8 +6815,16 @@ async fn late_terminal_tool_call_stays_refused_during_pc_turn_then_expires() {
     let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap(); assert_eq!(prompt["type"], "prompt");
     let socket = tmp.path().join("state/brain/ipc/operator.sock");
     let make = |id| json!({"id":id,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"});
-    let refused = desktop_call(&socket, make(1)).await;
-    assert_eq!(refused, json!({"id":1,"ok":false,"error":{"code":"forbidden","message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
+    let held = desktop_call(&socket, make(1)).await;
+    assert_eq!(held["pending_approval"], true);
+    assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
+    let notices = store.list_attention(true).unwrap();
+    assert!(notices.iter().any(|item| item.detail.as_deref().is_some_and(|detail|
+        detail.contains("Pedido desde control"))), "{notices:?}");
+    let refused = desktop_call(&socket, json!({"id":3,"op":"session","action":"answer",
+        "node":"node","session":"s","question_id":"q","answer":"yes"})).await;
+    assert_eq!(refused, json!({"id":3,"ok":false,"error":{"code":"forbidden",
+        "message":"Desde este dispositivo no puedo hacer eso. Pídemelo desde el móvil o el PC."}}));
     let audit = store.list_audit().unwrap().last().unwrap().clone(); assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap()["origin"], "control");
     tokio::time::advance(Duration::from_secs(11)).await;
     let mut open = tokio::spawn({ let socket = socket.clone(); async move { desktop_call(&socket, make(2)).await } });
