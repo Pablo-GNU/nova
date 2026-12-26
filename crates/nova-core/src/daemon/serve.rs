@@ -2770,6 +2770,18 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
     else { eprintln!("speak {stream_id}: chunk {}: end delivery channel closed", chunk_index.load(std::sync::atomic::Ordering::Relaxed)); }
 }
 
+enum Due { Speak, Quiet, Unavailable, Gone }
+
+fn notice_still_due(shared: &Shared, id: &str, keys: &[String]) -> Due {
+    let Ok(guard) = shared.lock() else { return Due::Unavailable };
+    let Ok(items) = guard.0.list_attention(true) else { return Due::Unavailable };
+    let pending = items.iter().any(|item| item.kind == "needs_you"
+        && keys.contains(&crate::services::ntfy::event_key(item)));
+    if !pending { return Due::Gone; }
+    let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+    if super::quiet_ops::is_quiet(&guard.0, id, now) { Due::Quiet } else { Due::Speak }
+}
+
 struct InFlightGuard {
     ids: Arc<Mutex<std::collections::HashSet<String>>>,
     id: String,
@@ -2809,6 +2821,7 @@ async fn control_connection(
     let mut speak_active_item = None;
     let mut pending_terminal_notice: Option<Vec<String>> = None;
     let mut active_terminal_notice: Option<(u32, Vec<String>)> = None;
+    let mut spoken_terminal_notices = Vec::new();
     let mut notice_check = true;
     let mut notice_quiet_changes = super::quiet_ops::subscribe_changes();
     let mut notice_retry_at = None;
@@ -2932,17 +2945,22 @@ async fn control_connection(
             }
         };
     }
+    macro_rules! retry_notice {
+        () => {
+            let delay = [5, 15, 60][notice_failures.min(2)];
+            let count = pending_terminal_notice.as_ref().map_or(0, Vec::len);
+            eprintln!("terminal notice {id}: {count} pending, retry in {delay}s");
+            notice_failures = (notice_failures + 1).min(2);
+            notice_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+            notice_check = false;
+        };
+    }
     let reason = loop {
         if !flush_speak_end(&priority_sender, &mut pending_speak_end) { break "speak end delivery failed"; }
         if speak_active.is_none() {
             if let Some((_, keys)) = active_terminal_notice.take() {
                 pending_terminal_notice.get_or_insert_with(Vec::new).extend(keys);
-                let delay = [5, 15, 60][notice_failures.min(2)];
-                let count = pending_terminal_notice.as_ref().map_or(0, Vec::len);
-                eprintln!("terminal notice {id}: {count} pending, retry in {delay}s");
-                notice_failures = (notice_failures + 1).min(2);
-                notice_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
-                notice_check = false;
+                retry_notice!();
             }
         }
         let mut queued_notice = None;
@@ -2969,7 +2987,7 @@ async fn control_connection(
                     }
                     Some((_, keys)) if keys.is_empty() => pending_terminal_notice = None,
                     Some((true, _)) => notice_check = false,
-                    _ => {},
+                    _ => { retry_notice!(); },
                 }
             }
         }
@@ -3006,7 +3024,6 @@ async fn control_connection(
                 match message {
                     ScheduledVoice::Notice(keys) => {
                         pending_terminal_notice.get_or_insert_with(Vec::new).extend(keys);
-                        notice_failures = 0;
                         notice_check = true;
                     },
                     ScheduledVoice::Scheduled(text) if voice_out => {
@@ -3329,7 +3346,15 @@ async fn control_connection(
                                 voice_out = set.speak;
                                 schedule_voice_enabled.store(voice_out, std::sync::atomic::Ordering::SeqCst);
                                 if voice_out { crate::services::terminal_notices::voice_enabled(); }
-                                if !voice_out { speak_queue.clear(); if let Some((sid, task)) = speak_active.take() { eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); task.abort(); if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "cancelled") { break "speak end delivery failed"; } } }
+                                if !voice_out {
+                                    yield_unstarted_notice!();
+                                    speak_queue.clear();
+                                    if let Some((sid, task)) = speak_active.take() {
+                                        eprintln!("speak {sid}: chunk {}: voice disabled", speak_chunk.load(std::sync::atomic::Ordering::Relaxed));
+                                        task.abort();
+                                        if !queue_speak_end(&priority_sender, &mut pending_speak_end, sid, "cancelled") { break "speak end delivery failed"; }
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -3712,12 +3737,36 @@ async fn control_connection(
                 Some(SpeakOut::Msg(sid, msg)) if speak_active.as_ref().is_some_and(|(active, _)| *active == sid) => {
                     if matches!(msg.message, Message::ControlSpeakEnd(_)) { speak_active = None; }
                     let started = matches!(msg.message, Message::ControlSpeakStart(_));
+                    if started {
+                        if let Some((active, keys)) = active_terminal_notice.as_ref() {
+                            if *active == sid {
+                                match notice_still_due(&shared, &id, keys) {
+                                    Due::Speak => {},
+                                    due => {
+                                        let (_, keys) = active_terminal_notice.take().unwrap();
+                                        if let Some((_, task)) = speak_active.take() { task.abort(); }
+                                        if !matches!(due, Due::Gone) {
+                                            pending_terminal_notice.get_or_insert_with(Vec::new)
+                                                .extend(keys);
+                                            if matches!(due, Due::Unavailable) {
+                                                retry_notice!();
+                                            } else {
+                                                notice_check = false;
+                                            }
+                                        }
+                                        continue;
+                                    },
+                                }
+                            }
+                        }
+                    }
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&msg)).await, Ok(Ok(()))) { eprintln!("speak {sid}: chunk {}: message delivery failed or timed out", speak_chunk.load(std::sync::atomic::Ordering::Relaxed)); break "speak delivery failed"; }
                     if started && active_terminal_notice.as_ref()
                         .is_some_and(|(active, _)| *active == sid) {
                         let (_, keys) = active_terminal_notice.take().unwrap();
                         notice_failures = 0;
                         notice_retry_at = None;
+                        spoken_terminal_notices.extend(keys.iter().cloned());
                         crate::services::terminal_notices::started(&shared, &id, conn, &keys);
                     }
                 },
@@ -3728,6 +3777,9 @@ async fn control_connection(
             Some(_) = requests.join_next(), if !requests.is_empty() => {},
         }
     };
+    if matches!(reason, "shutdown" | "replaced") && !spoken_terminal_notices.is_empty() {
+        crate::services::terminal_notices::persist_started(&shared, &id, &spoken_terminal_notices);
+    }
     if let Some(stream_id) = voice.active_stream() {
         eprintln!("control {id}: stream {stream_id} end {reason}, dropped {}", voice.dropped());
     }

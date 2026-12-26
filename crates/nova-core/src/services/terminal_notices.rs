@@ -108,6 +108,19 @@ fn persist_marker(
     Ok(())
 }
 
+pub(crate) fn persist_started(shared: &Shared, id: &str, keys: &[Key]) {
+    let Ok(guard) = shared.lock() else { return };
+    let Ok(items) = guard.0.list_attention(true) else { return };
+    let open = items.iter().filter(|item| item.kind == "needs_you")
+        .map(super::ntfy::event_key).collect();
+    let mut terminal = initial_terminal(&guard.0, id, &items, 0);
+    terminal.announced.extend(keys.iter().cloned());
+    terminal.persisted = false;
+    if let Err(error) = persist_marker(&guard.0, id, &mut terminal, &open) {
+        eprintln!("terminal notice {id}: persist: {error}");
+    }
+}
+
 pub(crate) fn started(shared: &Shared, id: &str, connection: u64, keys: &[Key]) {
     let Ok(mut guard) = shared.lock() else { return };
     if !guard.7.get(id).is_some_and(|entry| entry.notice_connection == connection) { return; }

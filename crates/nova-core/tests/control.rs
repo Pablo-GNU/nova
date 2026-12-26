@@ -4773,6 +4773,154 @@ async fn terminal_next_speech(client: &mut nova_link::Session) -> nova_proto::Co
     }
 }
 
+async fn terminal_gated_tts() -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Semaphore>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (observed, requests) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let fake = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let observed = observed.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let Ok(Some(line)) = lines.next_line().await else { return };
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if event["type"] != "synthesize" { return; }
+                let _ = observed.send(());
+                gate.acquire().await.unwrap().forget();
+                let _ = write.write_all(concat!(
+                    "{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n",
+                    "{\"type\":\"audio-chunk\",\"payload_length\":640}\n",
+                ).as_bytes()).await;
+                let _ = write.write_all(&[0; 640]).await;
+                let _ = write.write_all(b"{\"type\":\"audio-stop\"}\n").await;
+            });
+        }
+    });
+    (port, requests, release, fake)
+}
+
+#[tokio::test]
+async fn terminal_quiet_during_synthesis_defers_notice() {
+    let (port, mut requests, release, fake) = terminal_gated_tts().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node",
+        nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::timeout(Duration::from_secs(8), requests.recv()).await.unwrap().unwrap();
+    terminal_quiet(&mut terminal, true).await;
+    release.add_permits(1);
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+        .await.is_err(), "notice started during quiet");
+    terminal_quiet(&mut terminal, false).await;
+    release.add_permits(1);
+    let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_resolved_during_synthesis_is_silent() {
+    let (port, mut requests, release, fake) = terminal_gated_tts().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node",
+        nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::timeout(Duration::from_secs(8), requests.recv()).await.unwrap().unwrap();
+    node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(
+        nova_proto::AttentionEvent {
+            session: "one".into(), kind: nova_proto::AttentionKind::Cleared,
+            title: "".into(), cwd: "/tmp".into(), since: 2, detail: None,
+            question_id: None, options: None, update_only: false,
+        },
+    ))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !store.list_attention(true).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    release.add_permits(1);
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_voice_disabled_during_synthesis_retries_without_delay() {
+    let (port, mut requests, release, fake) = terminal_gated_tts().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node",
+        nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::timeout(Duration::from_secs(8), requests.recv()).await.unwrap().unwrap();
+    voice_set(&mut terminal, false).await;
+    voice_set(&mut terminal, true).await;
+    tokio::time::timeout(Duration::from_secs(3), requests.recv()).await.unwrap().unwrap();
+    release.add_permits(2);
+    let speech = tokio::time::timeout(Duration::from_secs(3), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_new_event_does_not_shorten_retry() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (attempts, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let fake = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let attempts = attempts.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stream).lines();
+                let Ok(Some(line)) = lines.next_line().await else { return };
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if event["type"] == "synthesize" {
+                    let _ = attempts.send(tokio::time::Instant::now());
+                }
+            });
+        }
+    });
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node",
+        nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    let first = tokio::time::timeout(Duration::from_secs(8), received.recv())
+        .await.unwrap().unwrap();
+    terminal_question(&mut node, "two").await;
+    let second = tokio::time::timeout(Duration::from_secs(8), received.recv())
+        .await.unwrap().unwrap();
+    assert!(second.duration_since(first) >= Duration::from_secs(5));
+    assert!(tokio::time::timeout(Duration::from_millis(100), terminal_next_speech(&mut terminal))
+        .await.is_err());
+    fake.abort();
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn terminal_quiet_holds_and_groups_pending_questions() {
     let (port, _, fake) = notification_speech_fixture().await;
@@ -4964,6 +5112,27 @@ async fn terminal_notice_reconnect_and_restart_preserve_started_only() {
     let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
         .await.unwrap();
     assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+    fake.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_shutdown_after_speech_started_does_not_repeat() {
+    let (port, _, fake) = notification_speech_fixture().await;
+    let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+    let mut node = add_attention_test_node(&tmp, &store, &server, "node",
+        nova_proto::PROTOCOL_MINOR).await;
+    voice_set(&mut terminal, true).await;
+    terminal_question(&mut node, "one").await;
+    tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+        .await.unwrap();
+    server.shutdown().await;
+    let server = serve::start(Config { state_dir: tmp.path().join("state"),
+        listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut terminal = reconnect_notice_terminal(&tmp, &store, &server).await;
+    voice_set(&mut terminal, true).await;
+    assert!(tokio::time::timeout(Duration::from_secs(5), terminal_next_speech(&mut terminal))
+        .await.is_err());
     fake.abort();
     server.shutdown().await;
 }
