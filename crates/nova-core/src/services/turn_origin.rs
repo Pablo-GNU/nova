@@ -20,6 +20,18 @@ impl TurnOrigin {
     }
 }
 
+pub(crate) fn asked_line(shared: &crate::daemon::serve::Shared, origin: &TurnOrigin) -> String {
+    if origin.actor_id == "schedule" {
+        return "Pedido por una tarea programada".into();
+    }
+    let name = shared.lock().ok().and_then(|guard| guard.0.get_node(&origin.actor_id).ok())
+        .map(|node| node.display_name).unwrap_or_else(|| origin.actor_id.clone());
+    match origin.request.as_deref().filter(|request| !request.trim().is_empty()) {
+        Some(request) => format!("Pedido desde {name}: «{request}»"),
+        None => format!("Pedido desde {name}"),
+    }
+}
+
 #[derive(Default)]
 pub struct BrainOrigin {
     current: Option<(u64, TurnOrigin)>,
@@ -89,12 +101,18 @@ impl BrainOrigin {
     }
 }
 
-pub fn brain_operation_allowed(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrainDecision { Allow, Hold, Refuse }
+
+pub fn brain_operation_decision(
     op: &str, action: Option<&str>, trusted: bool, running: bool,
-) -> bool {
+) -> BrainDecision {
+    if trusted { return BrainDecision::Allow; }
+    if matches!((op, action), ("email", Some("send_request" | "reply_request" | "delete"))) {
+        return BrainDecision::Hold;
+    }
     // Starting a configured local MCP server is harmless; its relay checks every call.
-    trusted
-        || (running && matches!((op, action), ("desktop", Some("open" | "wait" | "act" | "close"))))
+    if (running && matches!((op, action), ("desktop", Some("open" | "wait" | "act" | "close"))))
         || matches!(
             (op, action),
             (
@@ -110,7 +128,11 @@ pub fn brain_operation_allowed(
                     Some("list" | "runs" | "create" | "update" | "delete" | "set_enabled")
                 )
                 | ("email", Some("accounts_list" | "search" | "read"))
-        )
+        ) {
+        BrainDecision::Allow
+    } else {
+        BrainDecision::Refuse
+    }
 }
 
 #[cfg(test)]
@@ -214,19 +236,25 @@ mod tests {
             ("email", Some("unknown")),
         ];
         for (op, action) in allowed {
-            assert!(brain_operation_allowed(op, action, false, false), "{op} {action:?}");
-            assert!(brain_operation_allowed(op, action, true, false), "{op} {action:?}");
+            assert_eq!(brain_operation_decision(op, action, false, false), BrainDecision::Allow);
+            assert_eq!(brain_operation_decision(op, action, true, false), BrainDecision::Allow);
         }
         for (op, action) in denied {
-            assert!(!brain_operation_allowed(op, action, false, true), "{op} {action:?}");
-            assert!(brain_operation_allowed(op, action, true, false), "{op} {action:?}");
+            assert_eq!(brain_operation_decision(op, action, false, true), BrainDecision::Refuse);
+            assert_eq!(brain_operation_decision(op, action, true, false), BrainDecision::Allow);
+        }
+        for action in ["send_request", "reply_request", "delete"] {
+            for running in [false, true] {
+                assert_eq!(brain_operation_decision("email", Some(action), false, running), BrainDecision::Hold);
+                assert_eq!(brain_operation_decision("email", Some(action), true, running), BrainDecision::Allow);
+            }
         }
         for action in ["open", "wait", "act", "close"] {
-            assert!(brain_operation_allowed("desktop", Some(action), false, true));
-            assert!(!brain_operation_allowed("desktop", Some(action), false, false));
+            assert_eq!(brain_operation_decision("desktop", Some(action), false, true), BrainDecision::Allow);
+            assert_eq!(brain_operation_decision("desktop", Some(action), false, false), BrainDecision::Refuse);
         }
         for action in ["stop", "list", "answer", "dequeue"] {
-            assert!(!brain_operation_allowed("desktop", Some(action), false, true));
+            assert_eq!(brain_operation_decision("desktop", Some(action), false, true), BrainDecision::Refuse);
         }
     }
 

@@ -65,17 +65,21 @@ fn decode_query(text: &str) -> String {
 }
 
 fn visible(text: &str, secrets: &Result<Vec<String>, String>, incomplete: &mut bool) -> String {
+    visible_limit(text, secrets, incomplete, 200)
+}
+
+fn visible_limit(text: &str, secrets: &Result<Vec<String>, String>, incomplete: &mut bool, limit: usize) -> String {
     let length = text.chars().count();
     match secrets {
         Err(_) => { *incomplete = true; format!("(texto no mostrado) ({length} caracteres; sha256:{})", fingerprint(text)) },
         Ok(secrets) if has_secret(text, secrets) => "(contiene un secreto)".into(),
         Ok(_) => {
             let safe = printable(text);
-            let hidden: String = text.chars().enumerate().filter_map(|(i, c)| if i >= 200 || !super::secret_proposals::safe_text(&c.to_string()) { Some(c) } else { None }).collect();
+            let hidden: String = text.chars().enumerate().filter_map(|(i, c)| if i >= limit || !super::secret_proposals::safe_text(&c.to_string()) { Some(c) } else { None }).collect();
             if !hidden.is_empty() {
                 *incomplete = true;
-                let shown: String = safe.chars().take(200).collect();
-                if length > 200 { format!("{shown}…({length} caracteres) sha256:{}", fingerprint(&hidden)) }
+                let shown: String = safe.chars().take(limit).collect();
+                if length > limit { format!("{shown}…({length} caracteres) sha256:{}", fingerprint(&hidden)) }
                 else { format!("{shown} [sha256:{}]", fingerprint(&hidden)) }
             } else { safe }
         }
@@ -413,6 +417,21 @@ mod notice_tests {
     }
 
     #[test]
+    fn pending_email_rejects_hidden_fields_and_shows_long_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = email_fixture(tmp.path());
+        let mut request = email_request();
+        request["hidden"] = json!("surprise");
+        assert!(hold_email(&store, tmp.path(), &request, "", 1).is_err());
+        assert!(store.list_pending_actions().unwrap().is_empty());
+        request.as_object_mut().unwrap().remove("hidden");
+        let body = "a".repeat(2000);
+        request["body"] = json!(body);
+        let id = hold_email(&store, tmp.path(), &request, "", 1).unwrap();
+        assert!(store.get_attention(id).unwrap().detail.unwrap().contains(&body));
+    }
+
+    #[test]
     fn pending_email_notices_and_nonexecution() {
         let tmp = tempfile::tempdir().unwrap();
         let store = email_fixture(tmp.path());
@@ -422,7 +441,7 @@ mod notice_tests {
         let id = hold_email(&store, tmp.path(), &send, "Pedido desde salón: «envía»", 1).unwrap();
         let item = store.get_attention(id).unwrap();
         assert_eq!(item.title, "Enviar un correo a ana@example.com y 2 más");
-        assert_eq!(item.detail.unwrap(), format!("{}\nPedido desde salón: «envía»\nCuenta: Principal\nPara: ana@example.com\nPara: b@example.com\nCC: c@example.com\nAsunto: Ho�la [sha256:{}]\nCuerpo: El cuerpo\nincompleto: true", item.title, fingerprint("\u{202e}")));
+        assert_eq!(item.detail.unwrap(), format!("{}\nPedido desde salón: «envía»\nCuenta: Principal\nPara: ana@example.com\nPara: b@example.com\nCC: c@example.com\nAsunto: Ho�la [sha256:{}]\nCuerpo: El cuerpo\nAviso: parte del texto no se muestra completa.", item.title, fingerprint("\u{202e}")));
         assert!(decide(&store, id, "Rechazar", "operator", 2).unwrap().is_none());
         assert!(decide(&store, id, "Permitir", "operator", 2).is_err());
         let reply = json!({"op":"email", "action":"reply_request", "account_id":"a",
@@ -782,12 +801,26 @@ pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, 
     if request["op"] != "email" || !matches!(action, "send_request" | "reply_request" | "delete") {
         return Err("Solicitud inválida".into());
     }
+    let allowed: &[&str] = match action {
+        "send_request" => &["op", "action", "account_id", "to", "cc", "subject", "body"],
+        "reply_request" => &["op", "action", "account_id", "folder", "uid", "reply_all", "body"],
+        _ => &["op", "action", "account_id", "folder", "uid"],
+    };
+    if let Some(key) = request.as_object().unwrap().keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("Campo desconocido: {key}"));
+    }
     let required = |key: &str| request[key].as_str().filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("El campo {key} es obligatorio"));
     let account_id = required("account_id")?;
     let secrets = vault_values(store, dir);
-    let secrets_list = secrets.as_ref().map_err(|_| VAULT_UNREADABLE.to_owned())?;
-    for key in ["subject", "body", "to", "cc"] {
+    let secrets_list = match &secrets {
+        Ok(list) => list,
+        Err(_) => {
+            if store.append_audit(&NewAuditEntry { ts: now, actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: "{}".into(), outcome: "denied".into() }).is_err() { eprintln!("pending action: could not record refusal"); }
+            return Err(VAULT_UNREADABLE.into());
+        }
+    };
+    for key in ["account_id", "folder", "subject", "body", "to", "cc"] {
         let value = &request[key];
         let contains = match value {
             Value::String(text) => has_secret(text, secrets_list),
@@ -837,10 +870,12 @@ pub(crate) fn hold_email(store: &Store, dir: &std::path::Path, request: &Value, 
     };
     if action != "delete" {
         let body = request["body"].as_str().ok_or("El campo body es obligatorio")?;
-        lines.push(format!("Cuerpo: {}", visible(body, &secrets, &mut incomplete)));
+        lines.push(format!("Cuerpo: {}", visible_limit(body, &secrets, &mut incomplete, 2000)));
     }
-    if incomplete { lines.push("incompleto: true".into()); }
-    hold_action(store, &request, &title, &title, &lines.join("\n"), now)
+    if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
+    hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
+        if error == QUEUE_FULL { error } else { "No se pudo guardar la solicitud de aprobación".into() }
+    })
 }
 
 pub(crate) fn decide(store: &Store, attention_id: i64, value: &str, actor: &str, now: i64) -> Result<Option<Value>, crate::services::ServiceError> {

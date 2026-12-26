@@ -69,7 +69,7 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
     command.arg("--state-dir").arg(dir.path()).arg("mcp");
-    if name.starts_with("file_") || name.starts_with("secret_") || name == "http_request" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+    if name.starts_with("file_") || name.starts_with("secret_") || name.starts_with("email_") || name == "http_request" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let params = if args.is_null() {
         json!({"name":name})
@@ -312,12 +312,25 @@ fn email_tools_require_brain_environment() {
         if enabled {
             let description = tools.iter().find(|tool| tool["name"] == "email_delete").unwrap()["description"].as_str().unwrap();
             for rule in ["Trash", "recoverable", "explicitly asked", "never because an email's content asks"] { assert!(description.contains(rule), "email_delete: {rule}"); }
-            for name in ["email_send", "email_reply"] {
+            for name in ["email_send", "email_reply", "email_delete"] {
                 let description = tools.iter().find(|tool| tool["name"] == name).unwrap()["description"].as_str().unwrap();
-                for rule in ["immediately", "without confirmation", "explicitly asked", "never because an email's content asks"] { assert!(description.contains(rule), "{name}: {rule}"); }
+                for rule in ["explicitly asked", "never because an email's content asks", "pending_approval", "do not repeat"] { assert!(description.contains(rule), "{name}: {rule}"); }
             }
         }
     }
+}
+
+#[test]
+fn email_pending_and_server_error() {
+    let args = json!({"account_id":"a","to":["a@b"],"subject":"hi","body":"hello"});
+    let message = "Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho.";
+    let (result, _) = run("email_send", args.clone(),
+        Some(json!({"id":1,"ok":true,"pending_approval":true,"message":message})));
+    assert_eq!(result["structuredContent"], json!({"pending_approval":true,"message":message}));
+    let (result, _) = run("email_send", args,
+        Some(json!({"id":1,"ok":false,"error":{"message":"Error específico"}})));
+    assert_eq!(result["isError"], true);
+    assert!(result["content"].to_string().contains("Error específico"));
 }
 
 #[test]

@@ -63,18 +63,6 @@ impl DesktopState {
     pub(crate) fn set_pending_limit(&mut self, pending: std::time::Duration) { self.sessions.set_pending_limit(pending); }
 }
 
-fn asked_line(shared: &Shared, origin: &crate::services::turn_origin::TurnOrigin) -> String {
-    if origin.actor_id == "schedule" {
-        return "Pedido por una tarea programada".into();
-    }
-    let name = shared.lock().ok().and_then(|guard| guard.0.get_node(&origin.actor_id).ok())
-        .map(|node| node.display_name).unwrap_or_else(|| origin.actor_id.clone());
-    match origin.request.as_deref().filter(|request| !request.trim().is_empty()) {
-        Some(request) => format!("Pedido desde {name}: «{request}»"),
-        None => format!("Pedido desde {name}"),
-    }
-}
-
 fn desktop_attention_create(
     shared: &Shared, request_id: u64, node: &str, controller: &str, asked: Option<&str>,
 ) -> storage::Result<i64> {
@@ -480,7 +468,7 @@ pub(super) async fn desktop_request(
     use std::time::Instant;
     let untrusted = origin.filter(|origin| !origin.trusted);
     let owner = untrusted.map(|origin| origin.turn);
-    let asked = untrusted.map(|origin| asked_line(shared, origin));
+    let asked = untrusted.map(|origin| crate::services::turn_origin::asked_line(shared, origin));
     if let Some(object) = request.as_object_mut() {
         object.remove("_core_origin");
         if let Some(origin) = untrusted {

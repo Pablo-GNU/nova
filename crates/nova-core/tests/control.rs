@@ -483,6 +483,137 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn pending_email_brain_action_approval() {
+    use nova_core::{brain::BrainEnv, daemon::email_ops::{self, NetworkFactory}};
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const CHILD: &str = "NOVA_PENDING_EMAIL_CONTROL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executable = tmp.path().join("control-test");
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        std::fs::write(tmp.path().join("nova"), "test executable placeholder").unwrap();
+        let output = std::process::Command::new(executable)
+            .args(["--exact", "pending_email_brain_action_approval", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let (tmp, store, server, mut control) = chat_fixture_prepared(
+        Duration::from_secs(60), nova_proto::PROTOCOL_MINOR, |dir| {
+            let env = BrainEnv::new(dir);
+            std::fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+            std::fs::write(env.launcher(), "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+            std::fs::set_permissions(env.launcher(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let runtime = env.root.join(".gentle-shell/runtime/engram-test");
+            std::fs::create_dir_all(&runtime).unwrap();
+            std::fs::write(runtime.join("engram"), "").unwrap();
+        },
+    ).await;
+    let dir = tmp.path().join("state");
+    let config = BrainEnv::new(&dir).root.join(".gentle-shell/agent/mcp.json");
+    let token = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(&config) {
+                let config: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(token) = config["mcpServers"]["nova"]["env"]["NOVA_BRAIN_TOKEN"].as_str() {
+                    break token.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let account = email_ops::request(&store, &dir, &NetworkFactory, &json!({
+        "action":"accounts_create", "name":"Mail", "address":"a@b",
+        "imap_host":"127.0.0.1", "imap_port":1, "imap_tls":"tls",
+        "smtp_host":"127.0.0.1", "smtp_port":1, "smtp_tls":"tls",
+        "username":"a", "password":"secret", "can_send":false
+    }), "control:test", 1).await;
+    assert_eq!(account["ok"], true, "{account}");
+    let (stream, fake) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(stream);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(reader, writer));
+    let (reader, _writer) = tokio::io::split(fake);
+    let mut lines = BufReader::new(reader).lines();
+    send_turn(&mut control, "envía correo", None).await;
+    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let mut approver = second_control(&tmp, &store, &server).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    let socket = dir.join("brain/ipc/operator.sock");
+    let mut request = json!({"id":1,"op":"email","action":"send_request",
+        "brain_token":token,"account_id":account["account"]["id"],
+        "to":["ana@example.com"],"subject":"Hola","body":"Texto"});
+    let mut wrong = request.clone();
+    wrong["brain_token"] = json!("wrong");
+    assert_eq!(desktop_call(&socket, wrong).await["error"]["code"], "forbidden");
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    request["hidden"] = json!("surprise");
+    assert_eq!(desktop_call(&socket, request.clone()).await["ok"], false);
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    request.as_object_mut().unwrap().remove("hidden");
+    let reply = desktop_call(&socket, request.clone()).await;
+    assert_eq!(reply, json!({"id":1,"ok":true,"pending_approval":true,
+        "message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."}));
+    let rows = store.list_pending_actions().unwrap();
+    assert_eq!(rows.len(), 1);
+    let id = rows[0].attention_id;
+    let detail = store.get_attention(id).unwrap().detail.unwrap();
+    for text in ["Pedido desde", "«envía correo»", "ana@example.com", "Texto"] {
+        assert!(detail.contains(text), "{detail}");
+    }
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    let count = || db.query_row("SELECT count(*) FROM email_outbox", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count(), 0);
+    for (peer, actor, reference, value, accepted) in [
+        (&mut control, "control", "terminal-email", "Permitir", false),
+        (&mut approver, "control-b", "approve-email", "Permitir", true),
+    ] {
+        peer.send(&Envelope::new(reference, actor, None,
+            Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+                attention_id:id, value:value.into(),
+            }))).await.unwrap();
+        loop {
+            let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), peer.next()).await.unwrap().unwrap() else { continue };
+            if reply.r#ref.as_deref() == Some(reference) {
+                assert_eq!(matches!(reply.message, Message::ControlAttentionAnswerResult(_)), accepted);
+                break;
+            }
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.pending_action(id).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter().any(|a| a.title.starts_with("No se pudo:")));
+    assert_eq!(count(), 0);
+    assert_eq!(desktop_call(&socket, request.clone()).await["pending_approval"], true);
+    let rejected = store.list_pending_actions().unwrap()[0].attention_id;
+    approver.send(&Envelope::new("reject-email", "control-b", None,
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            attention_id:rejected, value:"Rechazar".into(),
+        }))).await.unwrap();
+    loop {
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), approver.next()).await.unwrap().unwrap() else { continue };
+        if reply.r#ref.as_deref() == Some("reject-email") {
+            assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(_)));
+            break;
+        }
+    }
+    assert_eq!(store.get_attention(rejected).unwrap().resolution.as_deref(), Some("rejected"));
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    assert_eq!(count(), 0);
+    let _trusted = trusted_brain_turn(&server, &dir).await;
+    assert_eq!(desktop_call(&socket, request).await["pending_approval"], Value::Null);
+    assert!(store.list_pending_actions().unwrap().is_empty());
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn pending_action_control_approval_executes_original_once() {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6100,7 +6231,6 @@ async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
         let socket = tmp.path().join("state/brain/ipc/operator.sock");
         let cases = [
             ("session", "open", json!({"id":1,"op":"session","action":"open","node":"node","cwd":"/tmp","prompt":"hello"})),
-            ("email", "send_request", json!({"id":2,"op":"email","action":"send_request"})),
             ("file", "send", json!({"id":3,"op":"file","action":"send"})),
             ("secret.propose", "", json!({"id":5,"op":"secret.propose","kind":"destination"})),
         ];
@@ -6111,6 +6241,9 @@ async fn unapproved_control_turn_refuses_brain_actions_and_allows_reads() {
             assert_eq!(audit.actor, "mcp"); assert_eq!(audit.action, "action.refused"); assert_eq!(audit.outcome, "denied");
             assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap(), json!({"op":op,"action":if action.is_empty() { Value::Null } else { json!(action) },"origin":"control"}));
         }
+        let email = desktop_call(&socket, json!({"id":2,"op":"email","action":"send_request"})).await;
+        assert_eq!(email["error"]["message"], "El correo solo está disponible para Nova");
+        assert!(store.list_pending_actions().unwrap().is_empty());
         assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err(), "refused action reached node");
         let list = tokio::spawn({ let socket = socket.clone(); async move { desktop_call(&socket, json!({"id":6,"op":"session","action":"list","node":"node"})).await } });
         let Event::Message(request) = node.next().await.unwrap() else { panic!("expected node request") };

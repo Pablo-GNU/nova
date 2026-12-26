@@ -362,9 +362,37 @@ pub(super) mod server {
                         );
                         let op_name = value.get("op").and_then(Value::as_str).unwrap_or("");
                         let action = value.get("action").and_then(Value::as_str);
-                        if !crate::services::turn_origin::brain_operation_allowed(
+                        let decision = crate::services::turn_origin::brain_operation_decision(
                             op_name, action, origin.trusted, origin.running,
-                        ) {
+                        );
+                        if decision == crate::services::turn_origin::BrainDecision::Hold {
+                            if let Some(response) = super::super::email_ops::operator_forbidden(&value, &brain_token) {
+                                let _ = write_json(&mut writer, &response).await;
+                                break;
+                            }
+                            let asked = crate::services::turn_origin::asked_line(&shared, &origin);
+                            let result = shared.lock().map_err(|_| "Almacenamiento no disponible".to_owned())
+                                .and_then(|guard| {
+                                    let id = super::super::pending_actions::hold_email(
+                                        &guard.0, &state_dir, &value, &asked, now(),
+                                    )?;
+                                    if let Ok(item) = guard.0.get_attention(id) {
+                                        crate::services::attention::broadcast_change(
+                                            &guard.0, &guard.8, Some(&item), vec![],
+                                        );
+                                    }
+                                    Ok(id)
+                                });
+                            let reply = match result {
+                                Ok(_) => serde_json::json!({"id":value.get("id"),"ok":true,
+                                    "pending_approval":true,"message":"Pendiente de tu aprobación en el móvil o en el PC. Todavía no se ha hecho."}),
+                                Err(message) => serde_json::json!({"id":value.get("id"),"ok":false,
+                                    "error":{"code":"failed","message":message}}),
+                            };
+                            let _ = write_json(&mut writer, &reply).await;
+                            break;
+                        }
+                        if decision == crate::services::turn_origin::BrainDecision::Refuse {
                             if let Ok(guard) = shared.lock() {
                                 let audit = crate::storage::NewAuditEntry { ts: super::super::serve::now(), actor: "mcp".into(), action: "action.refused".into(), target_node: None, params_json: serde_json::json!({"op":op_name,"action":action,"origin":origin.actor_id}).to_string(), outcome: "denied".into() };
                                 if guard.0.append_audit(&audit).is_err() { eprintln!("brain socket: could not audit refused action"); }
