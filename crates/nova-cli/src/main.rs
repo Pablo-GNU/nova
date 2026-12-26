@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 mod mcp;
+#[cfg(unix)]
+mod password;
 
 #[cfg(unix)]
 #[derive(Debug)]
@@ -40,6 +42,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Consultar o cambiar las credenciales de la web de administración
+    Web { #[command(subcommand)] command: WebCommand },
     /// Manage approving devices and the trusted Home Assistant origin
     Approvals { #[command(subcommand)] command: ApprovalsCommand },
     /// Show or change the shared avatar style
@@ -139,6 +143,17 @@ enum Command {
     Node {
         #[command(subcommand)]
         command: NodeCommand,
+    },
+}
+#[derive(Subcommand)]
+enum WebCommand {
+    /// Mostrar el estado de las credenciales
+    Status,
+    /// Cambiar la contraseña (desde la terminal o una línea de stdin)
+    Password {
+        /// Usuario; por defecto, el actual o nova
+        #[arg(long)]
+        user: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -365,6 +380,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         },
     }
     let command = match command {
+        Command::Web { command } => return web(&dir, command),
         Command::Approvals { command } => return approvals(&dir, command),
         Command::Style { command } => return style(&dir, command),
         Command::Quiet { json, command } => return quiet(&dir, json, command),
@@ -1391,6 +1407,40 @@ fn mcp_relay(dir: &std::path::Path, server: &str) -> Result<i32, Box<dyn std::er
 struct Operator {
     reader: std::io::BufReader<std::os::unix::net::UnixStream>,
 }
+#[cfg(unix)]
+fn web(dir: &std::path::Path, command: WebCommand) -> Result<i32, Box<dyn std::error::Error>> {
+    let status = || {
+        Operator::connect(dir, &serde_json::json!({"id":1,"op":"web.status"}))?.read()
+    };
+    match command {
+        WebCommand::Status => {
+            let response = status()?;
+            if response["configured"].as_bool().ok_or("invalid web status")? {
+                let user = response["user"].as_str().ok_or("missing web user")?;
+                stdoutln!(
+                    concat!("Web de administración: usuario {}, contraseña puesta. ",
+                        "La web todavía no está activada."),
+                    safe(user)
+                );
+            } else {
+                stdoutln!("Web de administración: sin contraseña. Ponla con: nova web password");
+            }
+        }
+        WebCommand::Password { user } => {
+            let password = password::read_new()?;
+            let user = match user {
+                Some(user) => user,
+                None => status()?["user"].as_str().unwrap_or("nova").to_owned(),
+            };
+            Operator::connect(dir, &serde_json::json!({
+                "id":1,"op":"web.password","user":user,"password":password
+            }))?.read()?;
+            stdoutln!("Contraseña guardada. Las sesiones abiertas se han cerrado.");
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(unix)]
 fn approvals(dir: &std::path::Path, command: ApprovalsCommand) -> Result<i32, Box<dyn std::error::Error>> {
     let (request, action) = match command {

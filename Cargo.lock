@@ -1904,6 +1904,7 @@ dependencies = [
  "nova-core",
  "nova-pair",
  "nova-proto",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",

@@ -47,6 +47,10 @@ pub enum Op {
     HttpRequest,
     #[serde(rename = "speech")]
     Speech,
+    #[serde(rename = "web.status")]
+    WebStatus,
+    #[serde(rename = "web.password")]
+    WebPassword,
 }
 
 fn secret_storage_log(op: Option<Op>, error: &crate::storage::Error) -> Option<String> {
@@ -296,7 +300,7 @@ pub(super) mod server {
                 Some("act") => matches!(value["request"]["type"].as_str(), Some("desktop.screenshot" | "desktop.pointer.move" | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type" | "desktop.launch" | "desktop.exec")),
                 _ => false,
             },
-            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk | Op::Speech | Op::Approvals) | None => false,
+            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk | Op::Speech | Op::Approvals | Op::WebStatus | Op::WebPassword) | None => false,
         }
     }
 
@@ -468,6 +472,55 @@ pub(super) mod server {
                         .is_some_and(|actor| !matches!(actor.as_str(), Some("operator" | "mcp")))
                     {
                         let _ = write_json(&mut writer, &serde_json::json!({"id":value.get("id"),"ok":false,"error":{"code":"invalid","message":"invalid actor"}})).await;
+                        break;
+                    }
+                    if matches!(op, Some(Op::WebStatus | Op::WebPassword)) {
+                        let id = value.get("id").cloned().unwrap_or(Value::Null);
+                        let response = if value["actor"] == "mcp" {
+                            serde_json::json!({"id":id,"ok":false,"error":{
+                                "code":"forbidden","message":"Operación no permitida"}})
+                        } else if let Ok(guard) = shared.lock() {
+                            use crate::services::web_auth::{self, CredentialError};
+                            if op == Some(Op::WebStatus) {
+                                match web_auth::credentials(&guard.0) {
+                                    Ok(credentials) => serde_json::json!({"id":id,"ok":true,
+                                        "configured":credentials.is_some(),
+                                        "user":credentials.map(|c| c.user),"listening":false}),
+                                    Err(_) => serde_json::json!({"id":id,"ok":false,"error":{
+                                        "code":"internal","message":"Almacenamiento no disponible"}}),
+                                }
+                            } else {
+                                let user = value["user"].as_str().unwrap_or("");
+                                let password = value["password"].as_str().unwrap_or("");
+                                match web_auth::set_credentials(&guard.0, user, password) {
+                                    Ok(()) => {
+                                        let audit = crate::storage::NewAuditEntry {
+                                            ts: now(), actor: "operator".into(),
+                                            action: "web.password".into(), target_node: None,
+                                            params_json: serde_json::json!({"user":user}).to_string(),
+                                            outcome: "ok".into(),
+                                        };
+                                        if guard.0.append_audit(&audit).is_err() {
+                                            eprintln!("web: no se pudo registrar la auditoría");
+                                        }
+                                        serde_json::json!({"id":id,"ok":true})
+                                    }
+                                    Err(error) => {
+                                        let message = match error {
+                                            CredentialError::InvalidUser => "Usuario inválido",
+                                            CredentialError::InvalidPassword => "La contraseña debe tener entre 10 y 256 caracteres",
+                                            CredentialError::Storage => "Almacenamiento no disponible",
+                                        };
+                                        serde_json::json!({"id":id,"ok":false,"error":{
+                                            "code":"invalid","message":message}})
+                                    }
+                                }
+                            }
+                        } else {
+                            serde_json::json!({"id":id,"ok":false,"error":{
+                                "code":"internal","message":"Almacenamiento no disponible"}})
+                        };
+                        let _ = write_json(&mut writer, &response).await;
                         break;
                     }
                     if op == Some(Op::McpRun) {

@@ -1,5 +1,12 @@
 # nova CLI
 
+## Administration web credentials
+
+`nova web status` shows whether credentials are configured. `nova web password [--user NAME]`
+sets them through the local operator socket; the default user is the current one, or `nova`.
+Enter the password twice without echo on a terminal, or provide one line on stdin. Passwords must
+have 10–256 characters. Changing credentials closes open sessions. The web is not yet active.
+
 ## Shared avatar style
 
 `nova style` shows the current avatar; `nova style set pablo` or `nova style set gentleman` changes it across connected controls. The avatar is independent of the brain persona. A control that reconnects should read the current value again.

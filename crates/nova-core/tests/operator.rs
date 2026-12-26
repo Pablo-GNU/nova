@@ -12,6 +12,58 @@ use std::{
     time::Duration,
 };
 
+#[tokio::test(flavor = "multi_thread")]
+async fn web_credentials_operator_socket() {
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let server = serve::start(Config {
+        state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+    }).await.unwrap();
+    let call = |socket: &str, request: Value| -> Value {
+        let mut stream = UnixStream::connect(dir.join(socket)).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(!line.contains("very-private-password"));
+        serde_json::from_str(&line).unwrap()
+    };
+    let status = call("operator.sock", json!({"id":1,"op":"web.status"}));
+    assert_eq!(status, json!({"id":1,"ok":true,"configured":false,"user":null,
+        "listening":false}));
+    for op in ["web.status", "web.password"] {
+        let response = call("brain/ipc/operator.sock", json!({"id":2,"op":op,
+            "user":"admin","password":"very-private-password"}));
+        assert_eq!(response["error"]["code"], "forbidden");
+    }
+    let saved = call("operator.sock", json!({"id":3,"op":"web.password",
+        "user":"admin","password":"very-private-password"}));
+    assert_eq!(saved["ok"], true);
+    let before = store.get_setting("web.credentials").unwrap();
+    let status = call("operator.sock", json!({"id":4,"op":"web.status"}));
+    assert_eq!(status["user"], "admin");
+    assert_eq!(status["configured"], true);
+    assert_eq!(status["listening"], false);
+    for (user, password) in [("INVALID", "very-private-password"), ("admin", "short"),
+        ("admin", &"a".repeat(257))] {
+        let response = call("operator.sock", json!({"id":5,"op":"web.password",
+            "user":user,"password":password}));
+        assert_eq!(response["ok"], false);
+        assert_eq!(store.get_setting("web.credentials").unwrap(), before);
+    }
+    let audits = store.list_audit().unwrap();
+    let audit = audits.iter().find(|entry| entry.action == "web.password").unwrap();
+    assert_eq!(audit.actor, "operator");
+    assert_eq!(serde_json::from_str::<Value>(&audit.params_json).unwrap(), json!({"user":"admin"}));
+    assert!(!format!("{audits:?}").contains("very-private-password"));
+    assert!(!std::fs::read(dir.join("core.db")).unwrap()
+        .windows(b"very-private-password".len()).any(|w| w == b"very-private-password"));
+    server.shutdown().await;
+}
+
 async fn trusted_brain_turn(server: &serve::ServeHandle, dir: &std::path::Path) -> (tokio::task::JoinHandle<()>, tokio::io::ReadHalf<tokio::io::DuplexStream>, tokio::io::WriteHalf<tokio::io::DuplexStream>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let (stream, peer) = tokio::io::duplex(8192);
