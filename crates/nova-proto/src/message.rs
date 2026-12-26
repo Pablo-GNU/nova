@@ -131,6 +131,8 @@ messages! {
     ControlSpeakEnd(ControlSpeakEnd) = "control.speak.end" ["stream_id", "reason"],
     CertRenew(CertRenew) = "cert.renew" ["csr", "nonce"],
     CertRenewResult(CertRenewResult) = "cert.renew.result" ["bundle", "reason"],
+    TrustUpdate(TrustUpdate) = "trust.update" ["next_ca", "signature"],
+    TrustUpdateResult(TrustUpdateResult) = "trust.update.result" ["fingerprint", "ok", "reason"],
     ControlFilesTargets(ControlFilesTargets) = "control.files.targets" [],
     ControlFilesTargetsResult(ControlFilesTargetsResult) = "control.files.targets.result" ["nodes", "controls"],
     ControlFilesAttachmentRead(ControlFilesAttachmentRead) = "control.files.attachment.read" ["path", "offset"],
@@ -808,6 +810,27 @@ pub struct ControlSpeakEnd {
     pub stream_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// A successor CA and its detached signature, both hex-encoded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustUpdate { pub next_ca: String, pub signature: String }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustRefusal {
+    Invalid,
+    Storage,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustUpdateResult {
+    pub fingerprint: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<TrustRefusal>,
 }
 
 /// Renewal CSR as hex-encoded DER, and an opaque request nonce.

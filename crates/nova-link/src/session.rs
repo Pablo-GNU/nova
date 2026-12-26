@@ -106,6 +106,8 @@ enum Class {
     Common,
     CertRenewRequest,
     CertRenewResult,
+    TrustUpdate,
+    TrustUpdateResult,
     /// File traffic travels in either direction on a core-to-peer session.
     FileRelay,
     /// Reports a node sends to core.
@@ -125,6 +127,8 @@ fn classify(t: &str) -> Class {
     match t {
         "cert.renew" => Class::CertRenewRequest,
         "cert.renew.result" => Class::CertRenewResult,
+        "trust.update" => Class::TrustUpdate,
+        "trust.update.result" => Class::TrustUpdateResult,
         "file.offer" | "file.accept" | "file.reject" | "file.chunk" | "file.ack" | "file.done" | "file.result" | "file.cancel" | "file.status" => Class::FileRelay,
         "control.files.targets" | "control.files.attachment.read" => Class::ControlRequest,
         "control.files.targets.result" | "control.files.attachment.result" => Class::ControlPush,
@@ -177,8 +181,9 @@ fn classify(t: &str) -> Class {
 /// accepted from a peer, and core never sends a request (or a node kind) to a control.
 fn inbound_allowed(role: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewRequest => true,
-        Class::CertRenewResult => false,
+        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewRequest
+        | Class::TrustUpdateResult => true,
+        Class::CertRenewResult | Class::TrustUpdate => false,
         Class::NodeReport => role == Role::Node,
         Class::NodeRequest | Class::ControlPush => false,
         Class::ControlOnly | Class::ControlRequest => role == Role::Control,
@@ -189,8 +194,9 @@ fn inbound_allowed(role: Role, c: &Class) -> bool {
 /// common kinds), a control takes control kinds; neither takes the other's, nor node reports.
 fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewResult => true,
-        Class::CertRenewRequest => false,
+        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewResult
+        | Class::TrustUpdate => true,
+        Class::CertRenewRequest | Class::TrustUpdateResult => false,
         Class::NodeRequest => local == Role::Node,
         Class::ControlOnly | Class::ControlPush => local == Role::Control,
         Class::NodeReport | Class::ControlRequest => false,
@@ -199,8 +205,9 @@ fn dialer_inbound_allowed(local: Role, c: &Class) -> bool {
 
 fn outbound_allowed(role: Role, c: &Class) -> bool {
     match c {
-        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewResult => true,
-        Class::CertRenewRequest => false,
+        Class::Common | Class::FileRelay | Class::Other | Class::CertRenewResult
+        | Class::TrustUpdate => true,
+        Class::CertRenewRequest | Class::TrustUpdateResult => false,
         Class::NodeReport | Class::NodeRequest => role == Role::Node,
         Class::ControlOnly | Class::ControlPush => role == Role::Control,
         Class::ControlRequest => false,
@@ -398,6 +405,17 @@ impl Session {
 
     async fn send_envelope(&mut self, env: &Envelope, scaled: bool) -> Result<(), LinkError> {
         let kind = env.message.type_name();
+        if matches!(kind, "trust.update" | "trust.update.result") {
+            let allowed = self.accepted_minor.is_some_and(|n| n >= TRUST_MINOR)
+                && match (&self.peer, self.local_role, kind) {
+                    (Some(p), _, "trust.update") => env.node == p.id,
+                    (None, Some(_), "trust.update.result") => env.node == self.cfg.node,
+                    _ => false,
+                };
+            if !allowed {
+                return Err(LinkError::AclDenied("trust message not permitted".into()));
+            }
+        }
         if kind.starts_with("control.secret.") {
             let allowed = self.accepted_minor.is_some_and(|n| n >= SECRETS_MINOR)
                 && match (&self.peer, self.local_role) {
@@ -630,6 +648,21 @@ impl Session {
         if kind.starts_with("control.secret.") && !self.accepted_minor.is_some_and(|n| n >= SECRETS_MINOR) {
             self.reply_error(h.id.as_deref(), ErrorCode::Unsupported, "secret messages require minor 13").await;
             return Ok(None);
+        }
+        if matches!(kind, "trust.update" | "trust.update.result") {
+            if !self.accepted_minor.is_some_and(|n| n >= TRUST_MINOR) {
+                self.reply_error(h.id.as_deref(), ErrorCode::Unsupported, "trust messages require minor 17").await;
+                return Ok(None);
+            }
+            let direct = match (&self.peer, self.local_role, h.node.as_deref()) {
+                (Some(p), _, Some(node)) => node == p.id,
+                (None, Some(_), Some(node)) => node == self.cfg.node,
+                _ => false,
+            };
+            if !direct {
+                self.reply_error(h.id.as_deref(), ErrorCode::Unauthorized, "trust message is not direct").await;
+                return Ok(None);
+            }
         }
         // Origin: what the peer says it is must be what the certificate / policy says it is.
         if let (Some(p), Some(node)) = (self.peer.clone(), h.node.as_deref()) {
@@ -870,6 +903,20 @@ mod tests {
             assert!(!dialer_inbound_allowed(Role::Node, &c), "{kind}");
             assert!(outbound_allowed(Role::Control, &c), "{kind}");
             assert!(!outbound_allowed(Role::Node, &c), "{kind}");
+        }
+    }
+
+    #[test]
+    fn trust_acl_both_roles_and_directions() {
+        let update = classify("trust.update");
+        let result = classify("trust.update.result");
+        for role in [Role::Node, Role::Control] {
+            assert!(!inbound_allowed(role, &update));
+            assert!(dialer_inbound_allowed(role, &update));
+            assert!(outbound_allowed(role, &update));
+            assert!(inbound_allowed(role, &result));
+            assert!(!dialer_inbound_allowed(role, &result));
+            assert!(!outbound_allowed(role, &result));
         }
     }
 

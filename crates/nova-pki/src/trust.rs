@@ -36,7 +36,10 @@ pub fn verify_offer(current_ca_der: &[u8], offer: &TrustOffer, now: i64) -> Resu
     let invalid = || Error::InvalidMaterial("invalid trust offer".into());
     let (rest, current) = x509_parser::parse_x509_certificate(current_ca_der)
         .map_err(|_| invalid())?;
-    if !rest.is_empty() || current.public_key().algorithm.algorithm.to_id_string() != ML_DSA_87_OID {
+    if !rest.is_empty()
+        || current.public_key().algorithm.algorithm.to_id_string() != ML_DSA_87_OID
+        || now > current.validity().not_after.timestamp()
+    {
         return Err(invalid());
     }
     verify_ca_signature(current_ca_der, &message(current_ca_der, &offer.next_ca), &offer.signature)?;
@@ -53,6 +56,11 @@ pub fn verify_offer(current_ca_der: &[u8], offer: &TrustOffer, now: i64) -> Resu
     }
     let constraints = next.basic_constraints().map_err(|_| invalid())?.ok_or_else(invalid)?;
     if !constraints.value.ca || constraints.value.path_len_constraint != Some(0) {
+        return Err(invalid());
+    }
+    if next.key_usage().map_err(|_| invalid())?
+        .is_some_and(|usage| !usage.value.key_cert_sign())
+    {
         return Err(invalid());
     }
     let validity = next.validity();

@@ -2,7 +2,7 @@ use nova_proto::{decode_frame, encode_frame, ErrorCode, Message, PROTOCOL_MINOR}
 
 #[test]
 fn style_wire_round_trip_and_unknown() {
-    assert_eq!(PROTOCOL_MINOR, 16);
+    assert_eq!(PROTOCOL_MINOR, 17);
     for (kind, payload) in [
         ("control.style.get", "{}"),
         ("control.style.set", "{\"avatar\":\"gentleman\"}"),

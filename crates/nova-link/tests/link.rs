@@ -1145,6 +1145,59 @@ async fn renewal_is_bound_to_the_authenticated_peer() {
 }
 
 #[tokio::test]
+async fn trust_messages_require_minor_direct_peer_and_direction() {
+    let w = world();
+    let update = || Message::TrustUpdate(TrustUpdate { next_ca: "aa".into(), signature: "bb".into() });
+    let result = || Message::TrustUpdateResult(TrustUpdateResult {
+        fingerprint: "ab".repeat(48), ok: true, reason: None,
+    });
+    for role in [PkiRole::Node, PkiRole::Control] {
+        for minor in [16, 17] {
+            let mut h = if role == PkiRole::Control { control_hello("n") } else { hello("n", minor, None) };
+            h.protocol_minor = minor;
+            let (mut client, mut server, _) = setup(&w, "n", role, h).await;
+            if minor == 16 {
+                assert!(matches!(server.send(&env("old", update())).await, Err(LinkError::AclDenied(_))));
+                assert!(matches!(client.send(&env("old", result())).await, Err(LinkError::AclDenied(_))));
+                continue;
+            }
+            server.send(&env("offer", update())).await.unwrap();
+            assert!(matches!(client.next().await.unwrap(), Event::Message(e) if e.id == "offer"));
+            client.send(&env("result", result())).await.unwrap();
+            assert!(matches!(server.next().await.unwrap(), Event::Message(e) if e.id == "result"));
+            assert!(matches!(client.send(&env("wrong", update())).await, Err(LinkError::AclDenied(_))));
+            assert!(matches!(server.send(&env("wrong", result())).await, Err(LinkError::AclDenied(_))));
+            assert!(matches!(server.send(&Envelope::new("child", "n/wsl", None, update())).await, Err(LinkError::AclDenied(_))));
+            assert!(matches!(client.send(&Envelope::new("child", "n/wsl", None, result())).await, Err(LinkError::AclDenied(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn trust_result_raw_peer_cannot_use_old_minor_or_child_origin() {
+    for minor in [16, 17] {
+        let (a, b) = tokio::io::duplex(65536);
+        let mut server = Session::from_io(a, Config::new("core"), Some(node_peer("n")));
+        let mut raw = BufReader::new(b);
+        put(raw.get_mut(), &line_env("hello", "n", Message::Hello(hello("n", minor, None)))).await;
+        let mut ack = String::new();
+        let policy = HelloPolicy::default();
+        let (result, _) = tokio::join!(server.serve_hello(&policy), raw.read_line(&mut ack));
+        result.unwrap();
+        let mut raw = raw.into_inner();
+        let result = Message::TrustUpdateResult(TrustUpdateResult {
+            fingerprint: "ab".repeat(48), ok: true, reason: None,
+        });
+        let origin = if minor == 16 { "n" } else { "n/wsl" };
+        put(&mut raw, &line_env("bad", origin, result)).await;
+        put(&mut raw, &line_env("after", "n", hb())).await;
+        assert!(matches!(server.next().await.unwrap(), Event::Message(e) if e.id == "after"));
+        let code = if minor == 16 { ErrorCode::Unsupported } else { ErrorCode::Unauthorized };
+        assert_eq!(errors(&mut raw, 1).await, vec![(code, Some("bad".into()))]);
+    }
+}
+
+#[tokio::test]
 async fn a_control_has_no_child_paths() {
     let w = world();
     let (mut c, mut s, _) = setup(&w, "n", PkiRole::Control, control_hello("n")).await;

@@ -80,6 +80,49 @@ fn offer_rejects_expired() {
 }
 
 #[test]
+fn offer_rejects_expired_current_ca_with_valid_successor() {
+    let now = 1_800_000_000;
+    let current = Ca::generate(now - 11 * 365 * 86_400).unwrap();
+    let next = Ca::generate_next(now, &current).unwrap();
+    let offer = current.sign_offer(next.cert_der()).unwrap();
+    assert!(nova_pki::verify_offer(current.cert_der(), &offer, now).is_err());
+}
+
+fn self_signed_successor(ca: bool, key_cert_sign: bool, now: i64) -> Vec<u8> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = if ca {
+        rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0))
+    } else {
+        rcgen::IsCa::ExplicitNoCa
+    };
+    params.key_usages = if key_cert_sign {
+        vec![rcgen::KeyUsagePurpose::KeyCertSign]
+    } else {
+        vec![rcgen::KeyUsagePurpose::DigitalSignature]
+    };
+    params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 1).unwrap();
+    params.not_after = time::OffsetDateTime::from_unix_timestamp(now + 11 * 365 * 86_400).unwrap();
+    params.self_signed(&key).unwrap().der().to_vec()
+}
+
+#[test]
+fn offer_rejects_self_signed_non_ca() {
+    let (current, _, now) = offer_fixture();
+    let next = self_signed_successor(false, true, now);
+    let offer = current.sign_offer(&next).unwrap();
+    assert!(nova_pki::verify_offer(current.cert_der(), &offer, now).is_err());
+}
+
+#[test]
+fn offer_rejects_ca_without_key_cert_sign() {
+    let (current, _, now) = offer_fixture();
+    let next = self_signed_successor(true, false, now);
+    let offer = current.sign_offer(&next).unwrap();
+    assert!(nova_pki::verify_offer(current.cert_der(), &offer, now).is_err());
+}
+
+#[test]
 fn offer_rejects_no_later_expiry() {
     let (current, _, now) = offer_fixture();
     let next = Ca::generate_next(now - 86_400, &current).unwrap();

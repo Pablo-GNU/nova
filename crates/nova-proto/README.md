@@ -8,7 +8,7 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
 {"v":1,"id":"<ULID>","node":"win-desktop/wsl","type":"exec.request","ref":null,"payload":{}}
 ```
 
-- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `16` (wire 1.16); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
+- `v`: protocol **major** (only `1`); other values decode to `ProtoError::UnsupportedVersion`. `PROTOCOL_MINOR` is `17` (wire 1.17); `hello.protocol_minor` is the sender's highest minor and `hello_ack.accepted_minor` is `min(both)`. Both fields are omitted from the wire when `0` and default to `0` when absent (phase-1 peers).
 - `ref`: id of the request answered/streamed for, else `null`.
 - `type`/`payload`: `Message` variants (`hello`, `hello_ack`, `heartbeat`, `inventory.report`, `exec.*`, `fs.*`, `error`). Any other `type` decodes to `Message::Unknown` keeping the raw type string and payload.
 - Optional envelope `crit`: payload fields the receiver must understand; `Envelope::unsupported_crit()` lists those it does not (non-empty = answer `error: unsupported`, do nothing). Prefer the single gate below.
@@ -60,6 +60,11 @@ Envelope, one JSON object per WebSocket text frame or per line (Unix socket, std
   Targets are `"all"`, `{"kind":"phone"}` (also terminal or desktop), or `{"device":"id"}`.
   Skips use `until_ms`; state contains active, source, schedule_name, and until_ms.
   Do not send these messages to peers negotiated below minor 15.
+- Wire minor 17 (`TRUST_MINOR`) adds core→node/control `trust.update` (`next_ca` and
+  `signature`, nonempty even-length hex, at most 32768 and 16384 characters) and
+  node/control→core `trust.update.result` (`fingerprint`: 96 lowercase hex digits, `ok`,
+  optional `reason`: `invalid`, `storage`, or unknown). These messages must not be sent
+  below minor 17 or relayed to or from children.
 - Permission bits are `unix_mode` (`FsWrite`, `FsMkdir`, `FsEntry`); `None` = platform default/umask, ignored on Windows.
 - `OFFLINE_MISSED_HEARTBEATS` (3) next to `PROTOCOL_VERSION`; the interval comes from `hello_ack`.
 - `error` payload `ref` mirrors the envelope `ref`, which is authoritative.

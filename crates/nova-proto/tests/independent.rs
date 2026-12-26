@@ -59,6 +59,8 @@ fn known_types_lists_every_typed_kind_and_decodes_to_it() {
         let payload = match *t {
             "cert.renew" => json!({"csr": "aa", "nonce": "n"}),
             "cert.renew.result" => json!({"bundle": "signed"}),
+            "trust.update" => json!({"next_ca": "aa", "signature": "bb"}),
+            "trust.update.result" => json!({"fingerprint": "ab".repeat(48), "ok": true}),
             _ => json!({}),
         };
         let line = json!({"v": 1, "id": "a", "node": "n", "type": t, "payload": payload}).to_string();
@@ -73,6 +75,6 @@ fn known_types_lists_every_typed_kind_and_decodes_to_it() {
             assert!(!matches!(e.message, Message::Unknown(_)), "{t}");
         }
     }
-    assert_eq!(Message::KNOWN_TYPES.len(), 158);
+    assert_eq!(Message::KNOWN_TYPES.len(), 160);
     assert!(Message::KNOWN_TYPES.contains(&"fs.result") && Message::KNOWN_TYPES.contains(&"error"));
 }

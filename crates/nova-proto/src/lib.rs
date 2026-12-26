@@ -64,7 +64,13 @@ pub const PROTOCOL_VERSION: u64 = 1;
 
 /// Highest minor version this crate speaks (wire 1.16).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 16;
+pub const PROTOCOL_MINOR: u64 = 17;
+/// Minimum minor for trust updates.
+pub const TRUST_MINOR: u64 = 17;
+/// Maximum encoded successor CA length.
+pub const MAX_TRUST_CA_HEX: usize = 2 * 16384;
+/// Maximum encoded signature length.
+pub const MAX_TRUST_SIGNATURE_HEX: usize = 2 * 8192;
 /// Minimum negotiated minor for wake phrase confirmation.
 pub const WAKE_CHECK_MINOR: u64 = 16;
 /// Minimum negotiated minor for quiet mode messages.
@@ -296,6 +302,14 @@ impl Envelope {
             Message::ControlSecretChanged(r) => r.secrets.iter().any(|s| !valid_secret_entry(s)),
             Message::CertRenew(r) => r.csr.is_empty() || r.csr.len() > MAX_CERT_RENEW_CSR_BYTES || r.csr.len() % 2 != 0 || !r.csr.bytes().all(|b| b.is_ascii_hexdigit()) || r.nonce.is_empty() || r.nonce.len() > MAX_CERT_RENEW_NONCE_BYTES,
             Message::CertRenewResult(r) => r.bundle.as_ref().is_some_and(|b| b.is_empty() || b.len() > MAX_CERT_RENEW_BUNDLE_BYTES) || r.bundle.is_some() == r.reason.is_some(),
+            Message::TrustUpdate(r) => {
+                let invalid = |s: &str, max| s.is_empty() || s.len() > max || s.len() % 2 != 0
+                    || !s.bytes().all(|b| b.is_ascii_hexdigit());
+                invalid(&r.next_ca, MAX_TRUST_CA_HEX)
+                    || invalid(&r.signature, MAX_TRUST_SIGNATURE_HEX)
+            }
+            Message::TrustUpdateResult(r) => r.fingerprint.len() != 96
+                || !r.fingerprint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             Message::ControlListenStart(r) => r.format != "pcm16" || !(8000..=48000).contains(&r.rate) || r.channels != 1,
             Message::ControlListenAccept(r) => r.codec != "pcm16" || !(8000..=48000).contains(&r.sample_rate),
             Message::ControlListenReject(r) => r.reason == ControlListenRejectReason::Unknown,
