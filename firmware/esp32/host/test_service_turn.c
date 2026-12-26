@@ -21,6 +21,10 @@ void nova_audio_report_begin(void)
 {
 }
 
+void turn_report_discard(void)
+{
+}
+
 bool turn_report_active(void)
 {
     return false;

@@ -257,6 +257,7 @@ static void interrupt_for_listen(nova_voice *voice)
 
 static void prepare_listen(nova_voice *voice)
 {
+    voice->info.recording_limit_reached = 0;
     voice->wake_turn = 0;
     voice->info.transcript[0] = 0;
     voice->info.reply[0] = 0;
@@ -784,6 +785,7 @@ static void handle_listen_end(nova_voice *voice, const nova_msg_t *parsed)
         voice->recording = 0;
         stop_mic(voice);
         if (!strcmp(parsed->data.listen_end.reason, "limit")) {
+            voice->info.recording_limit_reached = 1;
             voice->turn_open = 1;
             set_state(voice, NOVA_VOICE_THINKING, voice->info.reason);
             voice->thinking_started = voice->config.ticks_ms(voice->config.ctx);
@@ -1050,6 +1052,7 @@ void nova_voice_tick(nova_voice *voice)
     }
     if (voice->recording && voice->config.ticks_ms(voice->config.ctx) -
         voice->recording_started >= voice->recording_limit) {
+        voice->info.recording_limit_reached = 1;
         nova_voice_end(voice, 1);
     }
     if (voice->info.state == NOVA_VOICE_THINKING &&

@@ -54,7 +54,8 @@ is 80 MHz at the relevant operating points (see `docs/en/api-reference/system/in
 power_management_esp32s3.rst`). No power meter measurement, temperature measurement,
 or on-board latency or delivery test has been made. Compare the minute `power:`
 `idle_s`, `full_s`, `state`, `raises`, `cpu_mhz` line with `wake:` `avg_us`, `max_us` and
-`lost`, plus the user's impression. `cpu_mhz` is sampled by a running task and reads
+`lost`, plus the user's impression. `raises` counts IDLE-to-FULL transitions.
+`cpu_mhz` is sampled by a running task and reads
 the 160 MHz maximum, not the idle frequency or idle residency. Check wake response,
 server pushes and long-lived
 TLS explicitly before treating the policy as validated.

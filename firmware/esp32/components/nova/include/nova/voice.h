@@ -47,6 +47,7 @@ typedef struct {
     int muted;
     int follow_up;
     int notice;
+    int recording_limit_reached;
     char transcript[NOVA_TEXT_SIZE];
     char reply[NOVA_TEXT_SIZE];
     uint32_t reply_serial;

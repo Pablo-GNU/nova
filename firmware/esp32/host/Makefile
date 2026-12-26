@@ -165,6 +165,10 @@ build/test_prelisten: test_prelisten.c ../components/board/prelisten.c ../compon
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/board -I../components/ui/include $(filter %.c,$^) -o $@
 
+build/test_turn_integration: test_turn_integration.c ../components/board/nova_service_turn.c ../components/board/nova_audio.c ../components/board/prelisten.c ../components/board/turn_report.c ../components/nova/endpoint.c ../components/ui/voice_play.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/wake/include -I../components/power_policy/include -I../components/ui/include $(INCLUDES) $^ -o $@
+
 build/test_nova_audio: test_nova_audio.c ../components/board/nova_audio.c ../components/board/prelisten.c ../components/ui/voice_play.c
 	mkdir -p build
 	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/ui/include $(INCLUDES) $^ -o $@
@@ -217,7 +221,8 @@ build/test_turn_report: test_turn_report.c ../components/board/turn_report.c
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/board -I../components/nova/include $(filter %.c,$^) -o $@
 
-test: build/test_turn_report build/test_service_power build/test_power_board build/test_service_turn build/test_power_disabled build/test_power_runtime build/test_power_policy build/test_trust_cache build/test_trust_store build/test_identity_trust build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+test: build/test_turn_integration build/test_turn_report build/test_service_power build/test_power_board build/test_service_turn build/test_power_disabled build/test_power_runtime build/test_power_policy build/test_trust_cache build/test_trust_store build/test_identity_trust build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_turn_integration
 	./build/test_turn_report
 	./build/test_service_power
 	./build/test_power_board

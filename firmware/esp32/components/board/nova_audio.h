@@ -16,6 +16,7 @@ typedef enum {
 
 void nova_audio_report_begin(void);
 void nova_audio_report_stats(nova_endpoint_stats *stats);
+nova_endpoint_result nova_audio_report_result(void);
 
 esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx);
 bool nova_audio_prelisten(bool wake_allowed);

@@ -32,6 +32,11 @@ void nova_audio_report_stats(nova_endpoint_stats *stats)
         nova_endpoint_get_stats(endpoint, stats);
     }
 }
+nova_endpoint_result nova_audio_report_result(void)
+{
+    return endpoint && report_endpoint_started ? endpoint->result : NOVA_ENDPOINT_CONTINUE;
+}
+
 static void (*played_callback)(void *, uint32_t, int);
 static void *callback_ctx;
 static int requested;

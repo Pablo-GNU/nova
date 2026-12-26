@@ -24,13 +24,14 @@ nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean
         audio_preroll_stats(&result.preroll_samples, &result.copy_us);
         if (nova_wake_accept(mean, result.wake))
         {
+            turn_report_begin(1, mean, result.wake ? result.preroll_samples : 0);
+            nova_audio_report_begin();
             starting = true;
             result.started = result.wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
             starting = false;
-            if (result.started == 1)
+            if (result.started != 1)
             {
-                turn_report_begin(1, mean, result.wake ? result.preroll_samples : 0);
-                nova_audio_report_begin();
+                turn_report_discard();
             }
         }
         if (result.started != 1)
@@ -40,13 +41,17 @@ nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean
     }
     else if (nova_wake_accept(mean, false))
     {
+        turn_report_begin(1, mean, 0);
+        nova_audio_report_begin();
         starting = true;
         result.started = nova_voice_start(voice);
         starting = false;
+        if (result.started != 1)
+        {
+            turn_report_discard();
+        }
         if (result.started == 1)
         {
-            turn_report_begin(1, mean, 0);
-            nova_audio_report_begin();
             (void)nova_audio_prelisten(false);
             audio_preroll_stats(&result.preroll_samples, &result.copy_us);
         }

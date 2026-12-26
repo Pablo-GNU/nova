@@ -50,6 +50,11 @@ bool turn_report_active(void)
     return current.active;
 }
 
+void turn_report_discard(void)
+{
+    memset(&current, 0, sizeof(current));
+}
+
 void turn_report_begin(int wake, unsigned mean, size_t preroll_total)
 {
     if (current.active)

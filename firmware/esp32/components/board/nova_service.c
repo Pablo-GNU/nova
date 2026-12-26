@@ -176,9 +176,19 @@ static void voice_changed(void *ctx)
     {
         return;
     }
-    if (info->state == NOVA_VOICE_LISTENING && !nova_service_turn_starting() &&
-        !turn_report_active())
+    static nova_voice_state previous = NOVA_VOICE_OFFLINE;
+    nova_voice_state before = previous;
+    previous = info->state;
+    if (info->state == NOVA_VOICE_LISTENING && before != NOVA_VOICE_LISTENING &&
+        (!nova_service_turn_starting() || before == NOVA_VOICE_THINKING ||
+         before == NOVA_VOICE_SPEAKING))
     {
+        if (turn_report_active())
+        {
+            nova_endpoint_stats stats;
+            nova_audio_report_stats(&stats);
+            turn_report_end("replaced", &stats);
+        }
         turn_report_begin(0, 0, 0);
         nova_audio_report_begin();
     }
@@ -190,10 +200,23 @@ static void voice_changed(void *ctx)
             "connection_lost", "playback"
         };
         unsigned reason = (unsigned)info->reason;
+        const char *end = reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "none";
+        nova_endpoint_result endpoint_result = nova_audio_report_result();
+        if (endpoint_result == NOVA_ENDPOINT_HEARD)
+        {
+            end = "heard";
+        }
+        else if (endpoint_result == NOVA_ENDPOINT_NOTHING)
+        {
+            end = "nothing_heard";
+        }
+        else if (info->recording_limit_reached)
+        {
+            end = "limit";
+        }
         nova_endpoint_stats stats;
         nova_audio_report_stats(&stats);
-        turn_report_end(reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "none",
-                        &stats);
+        turn_report_end(end, &stats);
     }
 }
 
