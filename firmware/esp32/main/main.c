@@ -11,6 +11,7 @@
 #include "clock.h"
 #include "identity_store.h"
 #include "nova_service.h"
+#include "power_board.h"
 #include "nova/identity.h"
 #include "panel.h"
 #include "pair_alloc.h"
@@ -576,6 +577,7 @@ static int update_boot_button(app_state *app, uint64_t now)
     int was_down = app->boot.stable_down;
     boot_action action = boot_button_update(&app->boot, !gpio_get_level(0), now);
     if (!was_down && app->boot.stable_down) {
+        power_board_raise();
         app->last_activity = now;
     }
     if (action == BOOT_SHORT) {
@@ -805,6 +807,7 @@ static void ui_task(void *arg)
             app.consume_touch = 1;
         }
         if (touch_edge) {
+            power_board_raise();
             app.last_activity = now;
         }
         if (screen_panel_retry_due(&panel_retry, now)) {
@@ -817,6 +820,9 @@ static void ui_task(void *arg)
             }
         }
         if (!panel_retry.failed && power.level != level) {
+            if (power.level != SCREEN_OFF) {
+                power_board_raise();
+            }
             level_ms[level] += now - level_at;
             level_at = now;
             level = power.level;
@@ -844,6 +850,7 @@ static void ui_task(void *arg)
             apply_light = 0;
             dirty = 1;
         }
+        power_board_ui(level != SCREEN_OFF, app.setup_visible || !app.bound);
         if (error == ESP_OK && event && app.consume_touch) {
             if (phase == WIFI_UP) {
                 app.consume_touch = 0;

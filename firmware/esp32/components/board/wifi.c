@@ -1,4 +1,5 @@
 #include "wifi.h"
+#include "power_board.h"
 #include <stdlib.h>
 #include <string.h>
 #include "esp_event.h"
@@ -395,6 +396,9 @@ static void driver_task(void *arg)
     if (error == ESP_OK) error = esp_wifi_set_mode(WIFI_MODE_STA);
     if (error == ESP_OK) error = esp_wifi_start();
     if (error == ESP_OK) error = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (error == ESP_OK) {
+        power_board_init();
+    }
     if (error != ESP_OK) ESP_LOGE("net", "Radio initialization failed: %d", (int)error);
     for (;;) {
         message m = {0};

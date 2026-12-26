@@ -164,6 +164,11 @@ static int save(void *ctx, const uint8_t *data, size_t len)
     return identity_store_replace(IDENTITY_TRUST, data, len) == IDENTITY_OK ? 0 : -1;
 }
 
+int trust_pending(void)
+{
+    return pending != NULL;
+}
+
 void trust_step(nova_link *link, nova_link_state state, int quiet)
 {
     uint8_t *bound_data = NULL;

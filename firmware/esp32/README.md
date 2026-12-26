@@ -10,6 +10,55 @@ Build the synthetic wake measurement with `NOVA_WAKE_SELFTEST=ON bash
 firmware/esp32/build.sh`. The task logs feature and inference timings, reference
 agreement and memory use; it does not record audio. A normal build omits it.
 
+## CPU and radio power policy
+
+With `CONFIG_NOVA_POWER_SAVE=y`, a connected idle board whose screen is off can enter
+IDLE after five seconds. IDLE permits the CPU to run at 80 MHz and selects Wi-Fi
+minimum modem sleep. FULL holds the 160 MHz CPU lock and disables Wi-Fi modem sleep.
+Wake, touch, button, connection setup and active voice restore FULL; automatic light
+sleep is disabled. Wake detection and the TLS session remain enabled. On the installed
+board the detector previously measured 6.45 ms average and 13.9 ms maximum per 30 ms
+at 160 MHz. With DFS, the IDF RTOS creates a CPU_MAX lock per core (`components/esp_pm/
+pm_impl.c:949-956`), releases it in the idle hook (`:981-995`) and reacquires it on
+leaving idle via the ISR hook (`:720-725`, `:1005-1028`). Thus active tasks normally
+run at 160 MHz and only CPU idle time can drop to 80 MHz; measure again on the board.
+
+Disable `CONFIG_NOVA_POWER_SAVE` in the active `sdkconfig` (or use menuconfig) and
+rebuild to retain fixed-frequency operation and `WIFI_PS_NONE`. Existing `sdkconfig`
+values override `sdkconfig.defaults`. The default CPU frequency is 160 MHz and
+`CONFIG_PM_DFS_INIT_AUTO` must remain disabled for the disabled policy.
+
+The core uses the default 15-second application heartbeat (`crates/nova-core/src/
+daemon/serve.rs:823-829`, `crates/nova-link/src/session.rs:31-46`). It reports offline
+after three intervals without traffic, normally 45 seconds (`session.rs:22-33`,
+`:520-540`), not after a separately configured count of missed WebSocket pongs.
+The server has 10-second TLS/upgrade and hello deadlines and a 5-second base write
+deadline (`crates/nova-link/src/lib.rs:44-76`). The client accepts 1–3600-second
+heartbeat intervals and allows three intervals of silence (`components/nova/link.c:
+326-333`, `:389-391`); it answers WebSocket ping with pong (`session_tls.c:455`).
+The anticipated 100–300 ms DTIM delay is small relative to those defaults, but does
+not prove delivery of unsolicited style, notice or quiet updates. Verify on the board.
+
+Peripheral considerations for ESP-IDF 5.4.3 (paths below are relative to its root):
+
+| Peripheral | Source and assessment |
+| --- | --- |
+| I2S microphone/speaker and DMA | `docs/en/api-reference/peripherals/i2s.rst:231-236`: driver locks clock during reads/writes; check continuous DMA on hardware. |
+| SPI2 LCD and DMA | `docs/en/api-reference/system/power_management.rst:103-107` and `components/esp_driver_spi/src/gpspi/spi_master.c:1241`: SPI master takes an APB lock for transactions. |
+| Touch I2C | Legacy driver creates and acquires an APB lock (`components/driver/i2c/i2c.c:381`, `:1574`); verify on hardware. |
+| Octal PSRAM | `components/esp_psram/esp32s3/Kconfig.spiram:83-106,129-133` selects 40 MHz; `components/esp_psram/esp32s3/esp_psram_impl_octal.c:379-380` restores the selected MSPI clocks. Verify memory and inference on hardware. |
+| UART log | `components/esp_driver_uart/src/uart.c:1491-1496`: driver operations use an APB lock; verify console output across transitions. |
+
+The configured minimum is enforced in `components/esp_pm/pm_impl.c:452-455`; APB
+is 80 MHz at the relevant operating points (see `docs/en/api-reference/system/inc/
+power_management_esp32s3.rst`). No power meter measurement, temperature measurement,
+or on-board latency or delivery test has been made. Compare the minute `power:`
+`idle_s`, `full_s`, `state`, `raises`, `cpu_mhz` line with `wake:` `avg_us`, `max_us` and
+`lost`, plus the user's impression. `cpu_mhz` is sampled by a running task and reads
+the 160 MHz maximum, not the idle frequency or idle residency. Check wake response,
+server pushes and long-lived
+TLS explicitly before treating the policy as validated.
+
 ## Automatic certificate renewal
 
 The device renews its certificate automatically 20 days before expiry. The previous

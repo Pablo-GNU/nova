@@ -1,4 +1,5 @@
 #include "renewal.h"
+#include "power_board.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,7 @@ void renewal_step(nova_link *link, nova_link_state state, nova_link_reason reaso
          (!flight || current - sent_at < FLIGHT_MS))) {
         return;
     }
+    power_board_raise();
     poll_now = 0;
     last_poll = current;
     if (flight && current - sent_at >= FLIGHT_MS) {

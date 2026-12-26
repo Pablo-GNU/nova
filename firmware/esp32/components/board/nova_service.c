@@ -1,4 +1,6 @@
 #include "nova_service.h"
+#include "nova_service_turn.h"
+#include "power_board.h"
 #include "nova_service_wants.h"
 #include "nova_quiet_sync.h"
 
@@ -185,6 +187,7 @@ static void samples(void *ctx, const int16_t *data, size_t count)
 static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t length)
 {
     (void)ctx;
+    power_board_raise();
     if (renewal_message(type, data, length) || trust_message(type, data, length)) {
         return;
     }
@@ -431,6 +434,9 @@ static void service_task(void *arg)
         nova_voice_state state = nova_voice_status(voice)->state;
         uint32_t max_ms = state == NOVA_VOICE_LISTENING || state == NOVA_VOICE_SPEAKING ?
             10 : 20;
+        if (!connected_before_step) {
+            power_board_raise();
+        }
         (void)nova_link_step(link, max_ms);
         nova_link_reason reason;
         nova_link_state link_state = nova_link_status(link, &reason, NULL, NULL);
@@ -497,7 +503,7 @@ static void service_task(void *arg)
             !atomic_load(&pause_requested) &&
             (!atomic_load(&mute_requested) || nova_voice_status(voice)->state != NOVA_VOICE_IDLE) &&
             ticks_ms(NULL) - pressed <= 1000) {
-            nova_voice_press(voice);
+            nova_service_turn_press(voice);
         }
         unsigned wake_request = atomic_exchange(&wake_requested, 0);
         if (wake_request && connected_before_step && connected &&
@@ -505,29 +511,10 @@ static void service_task(void *arg)
             !atomic_load(&mute_requested) &&
             nova_voice_status(voice)->state == NOVA_VOICE_IDLE &&
             !nova_voice_follow_waiting(voice) && nova_audio_idle()) {
-            int started = 0;
-            bool wake = false;
-            unsigned mean = wake_request - 1;
-            unsigned preroll_samples = 0;
-            unsigned copy_us = 0;
-            if (nova_link_accepted_minor(link) >= 16) {
-                wake = nova_audio_prelisten(true);
-                audio_preroll_stats(&preroll_samples, &copy_us);
-                if (nova_wake_accept(mean, wake)) {
-                    started = wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
-                }
-                if (started != 1) {
-                    nova_audio_mic(0, 0, false);
-                }
-            } else if (nova_wake_accept(mean, false)) {
-                started = nova_voice_start(voice);
-                if (started == 1) {
-                    (void)nova_audio_prelisten(false);
-                    audio_preroll_stats(&preroll_samples, &copy_us);
-                }
-            }
-            ESP_LOGI("wake", "wake: preroll samples=%u copy_us=%u wake=%d", preroll_samples,
-                     copy_us, wake && started == 1);
+            nova_service_wake_result result = nova_service_turn_wake(
+                voice, wake_request - 1, nova_link_accepted_minor(link) >= 16);
+            ESP_LOGI("wake", "wake: preroll samples=%u copy_us=%u wake=%d",
+                     result.preroll_samples, result.copy_us, result.wake && result.started == 1);
         }
         if (!atomic_load(&pause_acknowledged)) {
             nova_audio_end end;
@@ -571,7 +558,18 @@ static void service_task(void *arg)
         int quiet = nova_voice_status(voice)->state == NOVA_VOICE_IDLE && !pausing &&
             !atomic_load(&pause_requested) && !pending_press && !pressed;
         renewal_step(link, link_state, reason, quiet);
+        if (trust_pending()) {
+            power_board_raise();
+        }
         trust_step(link, link_state, quiet);
+        power_inputs_t power = {
+            .voice = (power_voice)wake_info->state,
+            .link = link_state == NOVA_LINK_CONNECTED ? POWER_LINK_CONNECTED :
+                link_state == NOVA_LINK_CONNECTING ? POWER_LINK_CONNECTING : POWER_LINK_DOWN,
+            .wake = atomic_load(&wake_requested) != 0,
+            .trust_work = false
+        };
+        power_board_tick(&power);
         publish(link_state, reason);
         uint64_t now = ticks_ms(NULL);
         if (now - last_heap >= 60000) {
@@ -658,6 +656,7 @@ void nova_service_bound(int bound)
 
 void nova_service_press(void)
 {
+    power_board_raise();
     uint64_t now = ticks_ms(NULL);
     portENTER_CRITICAL(&press_lock);
     if (press_allowed && atomic_load(&network_up) && !atomic_load(&pause_requested)) {
@@ -669,6 +668,7 @@ void nova_service_press(void)
 
 void nova_service_wake(unsigned mean)
 {
+    power_board_raise();
     atomic_store(&wake_requested, mean + 1);
 }
 

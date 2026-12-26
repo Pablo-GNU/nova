@@ -1,0 +1,8 @@
+menu "Nova power policy"
+
+config NOVA_POWER_SAVE
+    bool "Enable Nova power saving"
+    default y
+    depends on PM_ENABLE
+
+endmenu
