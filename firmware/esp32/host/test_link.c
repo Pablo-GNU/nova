@@ -331,7 +331,7 @@ static void test_pending_heartbeat_silence(void)
 static void test_hello(void)
 {
     static const char ack[] = "{\"v\":1,\"id\":\"a\",\"node\":\"core\",\"type\":\"hello_ack\","
-        "\"ref\":null,\"payload\":{\"accepted_version\":1,\"accepted_minor\":16,"
+        "\"ref\":null,\"payload\":{\"accepted_version\":1,\"accepted_minor\":17,"
         "\"heartbeat_interval_secs\":1,\"server_time_ms\":0}}";
     fake f = {.now = 150, .clock_valid = 1, .have_credentials = 1, .socket_ok = 1};
     nova_link_config cfg = {credentials, release_credentials, open_socket, close_socket, clock_valid, now, ticks,
@@ -348,11 +348,11 @@ static void test_hello(void)
     assert(f.credential_calls == 1 && f.releases == 1);
     assert(nova_link_step(link, 0) == 0);
     assert(f.sends == 1 && strstr(f.sent, "\"type\":\"hello\""));
-    assert(strstr(f.sent, "\"protocol_minor\":16"));
+    assert(strstr(f.sent, "\"protocol_minor\":17"));
     f.event = ack;
     assert(nova_link_step(link, 0) == 0);
     assert(nova_link_status(link, NULL, NULL, NULL) == NOVA_LINK_CONNECTED);
-    assert(nova_link_accepted_minor(link) == 16);
+    assert(nova_link_accepted_minor(link) == 17);
     f.clock_valid = 0;
     f.have_credentials = 0;
     f.now = 300;

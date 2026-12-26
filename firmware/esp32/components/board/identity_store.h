@@ -5,6 +5,8 @@
 enum { IDENTITY_OK = 0, IDENTITY_ABSENT = 1, IDENTITY_ERROR = -1, IDENTITY_EXISTS = -2 };
 #define IDENTITY_PENDING 256u
 #define IDENTITY_RENEW_LIMIT 18000u
+#define IDENTITY_TRUST 257u
+#define IDENTITY_TRUST_LIMIT 26000u
 int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *length);
 int identity_store_create(unsigned type, const uint8_t *payload, size_t length);
 int identity_store_replace(unsigned type, const uint8_t *payload, size_t length);

@@ -151,6 +151,26 @@ static int read_slot(nova_renewer *r, int slot, nova_bundle *out)
     return ret ? ret : 1;
 }
 
+static int trust_anchors(nova_renewer *r, const nova_bundle *bound, int64_t now,
+    nova_renewal_anchor anchors[NOVA_RENEWAL_MAX_ANCHORS], size_t *count)
+{
+    anchors[0] = (nova_renewal_anchor){bound->ca_cert, bound->ca_cert_len};
+    *count = 1;
+    if (r->cfg.anchors && r->cfg.anchors(r->cfg.anchors_ctx, bound->ca_cert,
+            bound->ca_cert_len, now, anchors, count)) {
+        return -1;
+    }
+    if (!*count || *count > NOVA_RENEWAL_MAX_ANCHORS) {
+        return -1;
+    }
+    for (size_t i = 0; i < *count; i++) {
+        if (!anchors[i].der || !anchors[i].len) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int read_pair(nova_renewer *r, int64_t now, nova_bundle *bound,
     int64_t *bound_expiry, nova_bundle *pending, int64_t *pending_expiry)
 {
@@ -164,9 +184,19 @@ static int read_pair(nova_renewer *r, int64_t now, nova_bundle *bound,
     }
     ret = read_slot(r, NOVA_RENEWER_PENDING, pending);
     if (ret == 1) {
-        if (validate(r, pending, now, 1, pending_expiry) ||
-            pending->ca_cert_len != bound->ca_cert_len ||
-            memcmp(pending->ca_cert, bound->ca_cert, bound->ca_cert_len) ||
+        nova_renewal_anchor anchors[NOVA_RENEWAL_MAX_ANCHORS];
+        size_t count = 0;
+        size_t index = 0;
+        int invalid = trust_anchors(r, bound, now, anchors, &count);
+        if (!invalid) {
+            for (; index < count; index++) {
+                if (anchors[index].len == pending->ca_cert_len &&
+                    !memcmp(anchors[index].der, pending->ca_cert, pending->ca_cert_len)) {
+                    break;
+                }
+            }
+        }
+        if (invalid || index == count || validate(r, pending, now, 1, pending_expiry) ||
             strcmp(pending->node_id, bound->node_id) || *pending_expiry <= *bound_expiry) {
             nova_bundle_free(pending);
         }
@@ -441,6 +471,8 @@ int nova_renewer_reply(nova_renewer *r, const char *json, size_t len, int64_t no
     nova_bundle bound = {0};
     nova_renewal_result result = {0};
     nova_renewal_pin pin;
+    nova_renewal_anchor anchors[NOVA_RENEWAL_MAX_ANCHORS];
+    size_t anchor_count = 0;
     int64_t expiry;
     int ret;
     if (!r || !r->flight || unrelated(r, json, len)) {
@@ -458,8 +490,14 @@ int nova_renewer_reply(nova_renewer *r, const char *json, size_t len, int64_t no
         nova_bundle_free(&bound);
         return NOVA_RENEWER_FAILED;
     }
+    if (trust_anchors(r, &bound, now, anchors, &anchor_count)) {
+        r->flight = 0;
+        delay(r, now, 1);
+        nova_bundle_free(&bound);
+        return NOVA_RENEWER_FAILED;
+    }
     pin = (nova_renewal_pin){bound.ca_cert, bound.ca_cert_len, bound.node_id,
-        r->cfg.fingerprint, expiry, NULL, 0};
+        r->cfg.fingerprint, expiry, anchors, anchor_count};
     ret = nova_renewal_parse(json, len, r->id, &pin, r->nonce, now, &result);
     nova_bundle_free(&bound);
     if (ret == NOVA_RENEWAL_IGNORED) {

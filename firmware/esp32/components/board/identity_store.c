@@ -15,12 +15,27 @@ static const char *record_name(unsigned type)
     if (type == RECORD_KEY) return "key";
     if (type == RECORD_BOUND) return "bound";
     if (type == IDENTITY_PENDING) return "pending";
+    if (type == IDENTITY_TRUST) return "trust";
     return NULL;
 }
 
 static unsigned encoded_type(unsigned type)
 {
-    return type == IDENTITY_PENDING ? RECORD_BOUND : type;
+    return type == IDENTITY_PENDING || type == IDENTITY_TRUST ? RECORD_BOUND : type;
+}
+
+static size_t blob_entries(size_t size)
+{
+    /* Blob data entries hold 32 bytes; allow two metadata entries per page and one index. */
+    return (size + 31) / 32 + 2 * ((size + 3999) / 4000) + 1;
+}
+
+static int trust_space(size_t length)
+{
+    nvs_stats_t stats;
+    return nvs_get_stats(NULL, &stats) == ESP_OK &&
+        stats.free_entries >= blob_entries(length + RECORD_HEADER_SIZE) +
+            blob_entries(IDENTITY_RENEW_LIMIT + RECORD_HEADER_SIZE);
 }
 
 static void log_stats(void)
@@ -68,7 +83,8 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
         blob = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (blob && nvs_get_blob(handle, name, blob, &size) == ESP_OK &&
             record_decode(blob, size, encoded_type(type), &payload, &payload_size) &&
-            payload_size <= capacity) {
+            payload_size <= capacity &&
+            (type != IDENTITY_TRUST || payload_size <= IDENTITY_TRUST_LIMIT)) {
             memcpy(out, payload, payload_size);
             *length = payload_size;
             result = IDENTITY_OK;
@@ -91,11 +107,16 @@ int identity_store_create(unsigned type, const uint8_t *payload, size_t length)
     size_t size;
     size_t read_size;
     int result = IDENTITY_ERROR;
-    if (!name || !payload || !length || length > RECORD_MAX - RECORD_HEADER_SIZE) return result;
+    if (!name || !payload || !length || length > RECORD_MAX - RECORD_HEADER_SIZE ||
+        (type == IDENTITY_TRUST && (length > IDENTITY_TRUST_LIMIT || !trust_space(length)))) {
+        return result;
+    }
     size = length + RECORD_HEADER_SIZE;
     blob = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     verify = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!blob || !verify || !record_encode(blob, size, type, payload, length)) goto done;
+    if (!blob || !verify || !record_encode(blob, size, encoded_type(type), payload, length)) {
+        goto done;
+    }
     if (nvs_open("identity", NVS_READWRITE, &handle) != ESP_OK) goto done;
     read_size = 0;
     esp_err_t error = nvs_get_blob(handle, name, NULL, &read_size);
@@ -125,8 +146,10 @@ done:
 
 int identity_store_replace(unsigned type, const uint8_t *payload, size_t length)
 {
-    if ((type != RECORD_BOUND && type != IDENTITY_PENDING) || !payload || !length ||
-        length > IDENTITY_RENEW_LIMIT) {
+    if ((type != RECORD_BOUND && type != IDENTITY_PENDING && type != IDENTITY_TRUST) ||
+        !payload || !length ||
+        (type == IDENTITY_TRUST ? length > IDENTITY_TRUST_LIMIT || !trust_space(length) :
+            length > IDENTITY_RENEW_LIMIT)) {
         return IDENTITY_ERROR;
     }
     size_t size = length + RECORD_HEADER_SIZE;
@@ -155,7 +178,7 @@ int identity_store_replace(unsigned type, const uint8_t *payload, size_t length)
 
 int identity_store_erase(unsigned type)
 {
-    if (type != IDENTITY_PENDING) {
+    if (type != IDENTITY_PENDING && type != IDENTITY_TRUST) {
         return IDENTITY_ERROR;
     }
     nvs_handle_t handle;

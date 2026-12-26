@@ -54,5 +54,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     message.extend_from_slice(b.cert_der());
     println!("{}", hex(&current_trailing));
     println!("{}", hex(&a.sign_message(&message)?));
+    let later = Ca::generate_next(now + 86400, &b)?;
+    println!("{}", hex(later.cert_der()));
+    println!("{}", hex(&b.sign_offer(later.cert_der())?.signature));
+    println!("{}", hex(&a.sign_offer(later.cert_der())?.signature));
     Ok(())
 }

@@ -99,6 +99,20 @@ static void copy(nova_bundle *to, const nova_bundle *from)
     memcpy(to->client_cert, from->client_cert, to->client_cert_len);
 }
 
+static const uint8_t *additional_ca;
+static size_t additional_ca_len;
+
+static int trusted(void *ctx, const uint8_t *bound, size_t bound_len, int64_t now,
+    nova_renewal_anchor *out, size_t *count)
+{
+    (void)ctx;
+    (void)now;
+    out[0] = (nova_renewal_anchor){bound, bound_len};
+    out[1] = (nova_renewal_anchor){additional_ca, additional_ca_len};
+    *count = 2;
+    return 0;
+}
+
 static int load(void *ctx, int slot, const nova_bundle **out)
 {
     struct storage *s = ctx;
@@ -276,6 +290,9 @@ static void run(void)
     for (size_t i = 0; i < 4; i++) {
         cert[i] = read_hex(from, &cert_len[i]);
     }
+    size_t next_ca_len, next_cert_len;
+    uint8_t *next_ca = read_hex(from, &next_ca_len);
+    uint8_t *next_cert = read_hex(from, &next_cert_len);
     char *addresses[] = {"localhost:1234"};
     nova_bundle records[4];
     for (size_t i = 0; i < 4; i++) {
@@ -285,8 +302,36 @@ static void run(void)
     s.present[NOVA_RENEWER_BOUND] = 1;
     s.wall = now;
     nova_renewer_config cfg = {&s, load, save, erase, &rng, key, key_len, fingerprint,
-        wall, monotonic, &s};
+        wall, monotonic, &s, NULL, NULL};
+    additional_ca = next_ca;
+    additional_ca_len = next_ca_len;
     nova_renewer *r = nova_renewer_new(&cfg);
+    assert(r);
+    assert(fprintf(to, "MODE_B\n") > 0 && fflush(to) == 0);
+    assert(nova_renewer_poll(r, 12, now, &env, request, sizeof(request)) > 0);
+    nova_renewer_sent(r, now);
+    char *next_reply = reply(to, from, request);
+    assert(nova_renewer_reply(r, next_reply, strlen(next_reply), now) == NOVA_RENEWER_INVALID);
+    assert(!s.present[NOVA_RENEWER_PENDING]);
+    free(next_reply);
+    nova_renewer_free(r);
+    cfg.anchors = trusted;
+    r = nova_renewer_new(&cfg);
+    assert(r);
+    assert(nova_renewer_poll(r, 12, now, &env, request, sizeof(request)) > 0);
+    nova_renewer_sent(r, now);
+    next_reply = reply(to, from, request);
+    assert(nova_renewer_reply(r, next_reply, strlen(next_reply), now) == NOVA_RENEWER_STORED);
+    assert(s.slot[NOVA_RENEWER_PENDING].client_cert_len == next_cert_len &&
+        !memcmp(s.slot[NOVA_RENEWER_PENDING].client_cert, next_cert, next_cert_len));
+    free(next_reply);
+    assert(nova_renewer_dial(r, now, &creds) == 1 && creds.slot == NOVA_RENEWER_PENDING);
+    assert(nova_renewer_accepted(r) == 1);
+    nova_renewer_free(r);
+    assert(fprintf(to, "MODE_A\n") > 0 && fflush(to) == 0);
+    reset_storage(&s, &records[0], NULL);
+    cfg.anchors = NULL;
+    r = nova_renewer_new(&cfg);
     assert(r);
     assert(nova_renewer_dial(r, now, &creds) == 1 && creds.slot == NOVA_RENEWER_BOUND);
     assert(nova_renewer_poll(r, 11, now, &env, request, sizeof(request)) == 0);
@@ -542,6 +587,8 @@ static void run(void)
     for (size_t i = 0; i < 4; i++) {
         free(cert[i]);
     }
+    free(next_cert);
+    free(next_ca);
     free(ca);
     fclose(to);
     fclose(from);

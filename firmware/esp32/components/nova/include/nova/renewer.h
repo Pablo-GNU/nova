@@ -31,6 +31,10 @@ typedef struct nova_renewer_config {
     int64_t (*wall)(void *clock);
     uint64_t (*monotonic)(void *clock);
     void *clock;
+    /* Optional additional trusted CAs, borrowed until the next callback. */
+    int (*anchors)(void *, const uint8_t *, size_t, int64_t,
+        nova_renewal_anchor *, size_t *);
+    void *anchors_ctx;
 } nova_renewer_config;
 
 typedef struct nova_renewer_credentials {

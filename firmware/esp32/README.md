@@ -17,6 +17,12 @@ certificate is kept until core accepts the new one on a subsequent connection.
 For testing, build with `NOVA_RENEW_NOW=ON bash firmware/esp32/build.sh` to force one
 renewal per boot. A normal build disables the hook.
 
+With protocol minor 17 the board stores a signed successor CA in NVS and trusts both
+anchors on later connections and renewals. Storage is deferred while audio is active;
+repeated offers are acknowledged without rewriting. A further rotation is deferred
+until the identity has moved to the successor and the older CA has expired. Pairing
+clears the trust record; a full NVS erase also removes it.
+
 ## Board voice controls
 
 Once paired and connected, touch **Hablar** to start a voice turn. The screen shows

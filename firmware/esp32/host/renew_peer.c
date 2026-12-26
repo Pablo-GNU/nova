@@ -471,7 +471,7 @@ int main(int argc, char **argv)
     }
     c.cut_after_bound = argc == 4;
     nova_renewer_config renewal_cfg = {&c, load_record, save_record, erase_record,
-        &c.rng, key, key_len, fp, now, monotonic, NULL};
+        &c.rng, key, key_len, fp, now, monotonic, NULL, NULL, NULL};
     c.renewer = nova_renewer_new(&renewal_cfg);
     if (!c.renewer) {
         goto done;

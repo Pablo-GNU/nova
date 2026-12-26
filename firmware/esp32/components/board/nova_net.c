@@ -25,6 +25,7 @@
 #include "lwip/inet.h"
 #include "lwip/tcp.h"
 #include "nova/identity.h"
+#include "nova/trust_store.h"
 #include "ui/bound_record.h"
 #include "ui/record.h"
 
@@ -39,6 +40,8 @@ static int used_renewer;
 static char renewal_node[BOUND_MAX_TEXT + 1];
 static uint8_t *key_data;
 static uint8_t *record_data;
+static uint8_t *trust_data;
+static nova_session_anchor session_anchors[NOVA_SESSION_MAX_ANCHORS];
 static char node[BOUND_MAX_TEXT + 1];
 static char addresses[BOUND_MAX_ADDRS][BOUND_MAX_TEXT + 1];
 static char host_name[BOUND_MAX_TEXT + 1];
@@ -114,6 +117,61 @@ static uint64_t monotonic_seconds(void *ctx)
     return ticks_ms(ctx) / 1000;
 }
 
+static int board_anchors(void *ctx, const uint8_t *bound, size_t bound_len, int64_t at,
+    nova_renewal_anchor *anchors, size_t *count)
+{
+    nova_trust_anchor result[3];
+    size_t result_count = 0;
+    size_t record_len = 0;
+    (void)ctx;
+    if (!trust_data) {
+        trust_data = heap_caps_malloc(NOVA_TRUST_RECORD_MAX, PSRAM);
+    }
+    if (trust_data && identity_store_load(IDENTITY_TRUST, trust_data, NOVA_TRUST_RECORD_MAX,
+            &record_len) != IDENTITY_OK) {
+        record_len = 0;
+    }
+    if (nova_trust_anchors(bound, bound_len, trust_data, record_len, at, result,
+            &result_count)) {
+        return -1;
+    }
+    for (size_t i = 0; i < result_count; i++) {
+        anchors[i] = (nova_renewal_anchor){result[i].der, result[i].len};
+    }
+    *count = result_count;
+    return 0;
+}
+
+static void free_session_anchors(void)
+{
+    for (size_t i = 0; i < NOVA_SESSION_MAX_ANCHORS; i++) {
+        free((void *)session_anchors[i].der);
+        session_anchors[i] = (nova_session_anchor){0};
+    }
+}
+
+static int set_session_anchors(nova_session_config *session)
+{
+    nova_renewal_anchor anchors[NOVA_RENEWAL_MAX_ANCHORS];
+    size_t count = 0;
+    if (board_anchors(NULL, session->ca_der, session->ca_len, now(NULL), anchors, &count)) {
+        return -1;
+    }
+    free_session_anchors();
+    for (size_t i = 0; i < count; i++) {
+        uint8_t *copy = heap_caps_malloc(anchors[i].len, PSRAM);
+        if (!copy) {
+            free_session_anchors();
+            return -1;
+        }
+        memcpy(copy, anchors[i].der, anchors[i].len);
+        session_anchors[i] = (nova_session_anchor){copy, anchors[i].len};
+    }
+    session->anchors = session_anchors;
+    session->anchor_count = count;
+    return 0;
+}
+
 static int create_renewer(void)
 {
     renewal = heap_caps_calloc(1, sizeof(*renewal), PSRAM);
@@ -140,7 +198,8 @@ static int create_renewer(void)
         .key_len = key_length,
         .fingerprint = renewal->fingerprint,
         .wall = now,
-        .monotonic = monotonic_seconds
+        .monotonic = monotonic_seconds,
+        .anchors = board_anchors
     };
     renewal->renewer = nova_renewer_new(&config);
     if (!renewal->renewer) {
@@ -315,6 +374,9 @@ static int credentials(void *ctx, nova_link_credentials *out)
         out->session.step_timeout_ms = 10000;
         out->session.total_timeout_ms = 20000;
         out->session.keep_limit = SESSION_KEEP_LIMIT;
+        if (set_session_anchors(&out->session)) {
+            goto fallback;
+        }
         memcpy(renewal_node, node, strlen(node) + 1);
         used_renewer = 1;
         attempts++;
@@ -367,6 +429,9 @@ direct:
     out->session.step_timeout_ms = 10000;
     out->session.total_timeout_ms = 20000;
     out->session.keep_limit = SESSION_KEEP_LIMIT;
+    if (set_session_anchors(&out->session)) {
+        goto fail;
+    }
     memcpy(renewal_node, node, strlen(node) + 1);
     used_renewer = 0;
     attempts++;

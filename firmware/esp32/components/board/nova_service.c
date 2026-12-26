@@ -22,6 +22,7 @@
 #include "nova_audio.h"
 #include "nova_net.h"
 #include "renewal.h"
+#include "trust_service.h"
 #include "speech_total.h"
 #include "store.h"
 #include "wake_service.h"
@@ -184,7 +185,7 @@ static void samples(void *ctx, const int16_t *data, size_t count)
 static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t length)
 {
     (void)ctx;
-    if (renewal_message(type, data, length)) {
+    if (renewal_message(type, data, length) || trust_message(type, data, length)) {
         return;
     }
     if (type == NOVA_WS_TEXT && length <= 262144 && nova_service_wants(data, length) &&
@@ -570,6 +571,7 @@ static void service_task(void *arg)
         int quiet = nova_voice_status(voice)->state == NOVA_VOICE_IDLE && !pausing &&
             !atomic_load(&pause_requested) && !pending_press && !pressed;
         renewal_step(link, link_state, reason, quiet);
+        trust_step(link, link_state, quiet);
         publish(link_state, reason);
         uint64_t now = ticks_ms(NULL);
         if (now - last_heap >= 60000) {
