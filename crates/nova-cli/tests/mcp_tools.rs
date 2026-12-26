@@ -670,6 +670,25 @@ fn desktop_errors_and_disabled_gate() {
 }
 
 #[test]
+fn desktop_screenshot_formats_and_default_size() {
+    for (data, mime) in [("iVBORw==", Some("image/png")),
+        ("/9j/", Some("image/jpeg")), ("aGk=", None)] {
+        let response = json!({"id":1,"ok":true,"result":{
+            "png":data,"width":816,"height":341
+        }});
+        let (result, requests) = mutating("desktop_screenshot", json!({"node":"n","token":"s"}),
+            "--allow-desktop", vec![vec![response]]);
+        assert_eq!(requests[0]["request"]["payload"]["max_dimension"], 1568);
+        if let Some(mime) = mime {
+            assert_eq!(result["content"][0]["mimeType"], mime);
+        } else {
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["content"][0]["text"], "invalid screenshot result");
+        }
+    }
+}
+
+#[test]
 fn desktop_actions_forward() {
     for (name, args, kind, payload) in [
         ("desktop_move", json!({"x":12,"y":-3}), "desktop.pointer.move", json!({"x":12,"y":-3})),
@@ -699,14 +718,14 @@ fn desktop_open_close_and_screenshot_forward() {
     for (name, args, response, expected) in [
         ("desktop_open", json!({"node":"n","purpose":"test"}), json!({"id":1,"ok":true,"token":"secret"}), json!({"id":1,"op":"desktop","action":"open","actor":"mcp","node":"n","controller":"nova — test"})),
         ("desktop_close", json!({"node":"n","token":"secret"}), json!({"id":1,"ok":true}), json!({"id":1,"op":"desktop","action":"close","actor":"mcp","node":"n","token":"secret"})),
-        ("desktop_screenshot", json!({"node":"n","token":"secret","display":2,"max_dim":400}), json!({"id":1,"ok":true,"result":{"png":"aGk=","width":400,"height":200}}), json!({"id":1,"op":"desktop","action":"act","actor":"mcp","node":"n","token":"secret","request":{"type":"desktop.screenshot","payload":{"display":2,"max_dimension":400}}})),
+        ("desktop_screenshot", json!({"node":"n","token":"secret","display":2,"max_dim":400}), json!({"id":1,"ok":true,"result":{"png":"iVBORw==","width":400,"height":200}}), json!({"id":1,"op":"desktop","action":"act","actor":"mcp","node":"n","token":"secret","request":{"type":"desktop.screenshot","payload":{"display":2,"max_dimension":400}}})),
     ] {
         let (result, requests) = mutating(name, args, "--allow-desktop", vec![vec![response]]);
         assert_ne!(result["isError"], true, "{name}: {result}");
         assert_eq!(requests, vec![expected]);
         if name == "desktop_open" { assert_eq!(result["structuredContent"]["token"], "secret"); }
         if name == "desktop_screenshot" {
-            assert_eq!(result["content"][0], json!({"type":"image","data":"aGk=","mimeType":"image/png"}));
+            assert_eq!(result["content"][0], json!({"type":"image","data":"iVBORw==","mimeType":"image/png"}));
             assert!(result["content"][1]["text"].as_str().unwrap().contains("400"));
             assert!(result["content"][1]["text"].as_str().unwrap().contains("200"));
         }

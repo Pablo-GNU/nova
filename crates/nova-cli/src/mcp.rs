@@ -132,13 +132,13 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         for (name, description, properties, required) in [
             ("desktop_open", "The user confirms the first request on their control app; approval lasts 30 minutes for that device and computer. This call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
             ("desktop_wait", "Wait for a queued desktop ticket and return its session token.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
-            ("desktop_screenshot", "Capture the screen as a PNG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
-            ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
-            ("desktop_move", "Move the pointer.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
+            ("desktop_screenshot", "Capture the screen. Click and move coordinates are pixels of the last capture.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
+            ("desktop_click", "Click at coordinates in pixels of the last screenshot; move and click are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
+            ("desktop_move", "Move to coordinates in pixels of the last screenshot.", json!({"node":node,"token":token,"x":integer,"y":integer}), json!(["node","token","x","y"])),
             ("desktop_scroll", "Scroll the pointer by x and y.", json!({"node":node,"token":token,"x":{"type":"integer","minimum":-100,"maximum":100,"description":"Horizontal scroll delta."},"y":{"type":"integer","minimum":-100,"maximum":100,"description":"Vertical scroll delta."}}), json!(["node","token","x","y"])),
             ("desktop_key", "Press a key with optional modifiers.", json!({"node":node,"token":token,"key":string,"modifiers":{"type":"array","items":{"type":"string","enum":["shift","control","alt","meta"]}}}), json!(["node","token","key"])),
-            ("desktop_type", "Type text.", json!({"node":node,"token":token,"text":string}), json!(["node","token","text"])),
-            ("desktop_launch", "Launch a program.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
+            ("desktop_type", "Type text into the focused window; accents, symbols and emoji work. Take a screenshot to check the result.", json!({"node":node,"token":token,"text":string}), json!(["node","token","text"])),
+            ("desktop_launch", "Launch a program and bring its window to the front.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
             ("desktop_exec", "Execute a command inside the confirmed desktop session.", json!({"node":node,"token":token,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX}}), json!(["node","token","argv"])),
             ("desktop_close", "Close the desktop session.", json!({"node":node,"token":token}), json!(["node","token"])),
         ] { list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})); }
@@ -698,7 +698,7 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
         "desktop_wait" => json!({"id":1,"actor":"mcp","op":"desktop","action":"wait","ticket":args["ticket"]}),
         _ => {
             let (kind, payload) = match name {
-                "desktop_screenshot" => ("desktop.screenshot", json!({"display":args.get("display").cloned().unwrap_or(json!(0)),"max_dimension":args.get("max_dim").cloned().unwrap_or(Value::Null)})),
+                "desktop_screenshot" => ("desktop.screenshot", json!({"display":args.get("display").cloned().unwrap_or(json!(0)),"max_dimension":args.get("max_dim").cloned().unwrap_or(json!(1568))})),
                 "desktop_move" | "desktop_click" => ("desktop.pointer.move", json!({"x":args["x"],"y":args["y"]})),
                 "desktop_scroll" => ("desktop.pointer.scroll", json!({"x":args["x"],"y":args["y"]})),
                 "desktop_key" => ("desktop.key", json!({"key":args["key"],"modifiers":args.get("modifiers").cloned().unwrap_or(json!([]))})),
@@ -975,7 +975,17 @@ fn handle(
             match result {
                 Ok(data) if name == "desktop_screenshot" => {
                     match (data["png"].as_str(), data["width"].as_u64(), data["height"].as_u64()) {
-                        (Some(png), Some(width), Some(height)) => json!({"content":[{"type":"image","data":png,"mimeType":"image/png"},{"type":"text","text":format!("{width} × {height}")}]}),
+                        (Some(png), Some(width), Some(height)) => {
+                            let mime = STANDARD.decode(png).ok().and_then(|bytes| {
+                                if bytes.starts_with(b"\x89PNG") { Some("image/png") }
+                                else if bytes.starts_with(b"\xff\xd8\xff") { Some("image/jpeg") }
+                                else { None }
+                            });
+                            match mime {
+                                Some(mime) => json!({"content":[{"type":"image","data":png,"mimeType":mime},{"type":"text","text":format!("{width} × {height}")}]}),
+                                None => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
+                            }
+                        },
                         _ => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
                     }
                 }

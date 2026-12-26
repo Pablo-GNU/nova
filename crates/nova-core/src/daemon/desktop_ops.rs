@@ -29,6 +29,7 @@ pub(crate) struct DesktopState {
     tickets: std::collections::HashMap<u64, Slot>,
     shutdown: Option<watch::Receiver<bool>>,
     sessions: crate::services::desktop::DesktopSessions,
+    views: std::collections::HashMap<u64, (String, u32, u32, u32)>,
     ack_timeout: std::time::Duration,
     grant_timeout: std::time::Duration,
     terminal_ttl: std::time::Duration,
@@ -42,7 +43,7 @@ pub(crate) struct DesktopState {
 
 impl Default for DesktopState {
     fn default() -> Self {
-        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default(), permissions: Default::default(), askers: Default::default(), trusted_askers: Default::default() }
+        Self { tickets: Default::default(), shutdown: None, sessions: Default::default(), views: Default::default(), ack_timeout: std::time::Duration::from_secs(30), grant_timeout: std::time::Duration::from_secs(120), terminal_ttl: std::time::Duration::from_secs(300), waiters: Default::default(), opening: Default::default(), attention: Default::default(), permissions: Default::default(), askers: Default::default(), trusted_askers: Default::default() }
     }
 }
 
@@ -917,6 +918,11 @@ pub(crate) async fn desktop_expiry_worker(
                 ).into_iter().map(|(event, opening)| (event, opening, Some("trust_withdrawn"))));
                 if ended_turn.is_none() {
                     prune_terminal(&mut state);
+                    let sessions = &state.sessions;
+                    let stale: Vec<_> = state.views.iter().filter_map(|(id, (node, _, _, _))| {
+                        (!sessions.is_active(node, *id, now)).then_some(*id)
+                    }).collect();
+                    for id in stale { state.views.remove(&id); }
                     state.permissions.prune(now, std::time::SystemTime::now());
                     let stale: Vec<_> = state.askers.keys().copied()
                         .filter(|id| !state.sessions.ticket_owned_by(*id, None)).collect();
@@ -1067,6 +1073,33 @@ fn desktop_action_timeout(exec_timeout: Option<u64>) -> std::time::Duration {
     std::time::Duration::from_secs(exec_timeout.map_or(60, |seconds| seconds.saturating_add(5)))
 }
 
+fn desktop_map_point(point: (i32, i32), view: (u32, u32), screen: (u32, u32))
+    -> Option<(i32, i32)>
+{
+    if point.0 < 0 || point.1 < 0 || point.0 as u32 >= view.0 || point.1 as u32 >= view.1 {
+        return None;
+    }
+    let scale = |p: i32, from: u32, to: u32| {
+        (((p as f64 + 0.5) * to as f64 / from as f64 - 0.5).round())
+            .clamp(0.0, (to - 1).min(i32::MAX as u32) as f64) as i32
+    };
+    if screen.0 == 0 || screen.1 == 0 { return Some(point); }
+    Some((scale(point.0, view.0, screen.0), scale(point.1, view.1, screen.1)))
+}
+
+#[test]
+fn desktop_map_coordinates() {
+    let view = (816, 341);
+    let screen = (3440, 1440);
+    assert_eq!(desktop_map_point((0, 0), view, screen), Some((2, 2)));
+    assert_eq!(desktop_map_point((90, 83), view, screen), Some((381, 352)));
+    assert_eq!(desktop_map_point((815, 340), view, screen), Some((3437, 1437)));
+    assert_eq!(desktop_map_point((90, 83), view, view), Some((90, 83)));
+    assert_eq!(desktop_map_point((i32::MIN, 0), view, screen), None);
+    assert_eq!(desktop_map_point((i32::MAX, 0), view, screen), None);
+    assert_eq!(desktop_map_point((0, 341), view, screen), None);
+}
+
 #[test]
 fn desktop_exec_deadline_honors_resolved_timeout() {
     use std::time::Duration;
@@ -1099,6 +1132,36 @@ async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Deskt
         let _ = write_json(writer, &fail("invalid", "invalid desktop action")).await; return;
     }
     let Some(mut payload) = request["request"]["payload"].as_object().cloned() else { let _ = write_json(writer, &fail("invalid", "missing action payload")).await; return; };
+    let mut real_point = None;
+    if kind == "desktop.pointer.move" {
+        let point = payload.get("x").and_then(Value::as_i64)
+            .zip(payload.get("y").and_then(Value::as_i64))
+            .and_then(|(x, y)| Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?)));
+        let view = desktop.lock().ok().and_then(|state| {
+            session.parse::<u64>().ok().and_then(|id| state.views.get(&id).cloned())
+        });
+        if let (Some((x, y)), Some((_, width, height, display))) = (point, view) {
+            let screen = shared.lock().ok().and_then(|guard| {
+                guard.1.get(node).and_then(|entry| entry.screen.clone())
+            });
+            let size = screen.filter(|s| display == 0 && (s.width > width || s.height > height))
+                .map(|s| (s.width, s.height)).unwrap_or((width, height));
+            match desktop_map_point((x, y), (width, height), size) {
+                Some((rx, ry)) => {
+                    payload.insert("x".into(), serde_json::json!(rx));
+                    payload.insert("y".into(), serde_json::json!(ry));
+                    real_point = Some((rx, ry));
+                }
+                None => {
+                    let message = "Las coordenadas deben estar dentro de la última captura (ancho × alto)";
+                    let _ = write_json(writer, &fail("invalid", message)).await;
+                    return;
+                }
+            }
+        } else if let Some(point) = point {
+            real_point = Some(point);
+        }
+    }
     payload.insert("session".into(), Value::String(session.clone()));
     let mut random = [0u8; 16];
     if getrandom::fill(&mut random).is_err() { let _ = write_json(writer, &fail("internal", "task id generation failed")).await; return; }
@@ -1115,6 +1178,9 @@ async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Deskt
         }
     } else { 0 };
     let mut audit_payload = summarize_desktop(&request["request"]["payload"]);
+    if let (Some((x, y)), Some(payload)) = (real_point, audit_payload.as_object_mut()) {
+        payload.insert("real".into(), serde_json::json!({"x":x,"y":y}));
+    }
     if kind == "desktop.type" {
         if let (Some(text), Some(payload)) = (request["request"]["payload"]["text"].as_str(), audit_payload.as_object_mut()) {
             payload.insert("text".into(), serde_json::json!({"chars": text.chars().count()}));
@@ -1150,7 +1216,14 @@ async fn desktop_act(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Deskt
         match received {
             Ok(Some(envelope)) => match envelope.message {
                 Message::DesktopResult(v) if v.session == session && kind != "desktop.exec" && kind != "desktop.screenshot" => break serde_json::json!({"id":id,"ok":v.ok,"result":v}),
-                Message::DesktopScreenshotResult(v) if v.session == session && kind == "desktop.screenshot" => break serde_json::json!({"id":id,"ok":true,"result":v}),
+                Message::DesktopScreenshotResult(v) if v.session == session && kind == "desktop.screenshot" => {
+                    if let (Ok(mut state), Ok(session_id)) = (desktop.lock(), session.parse::<u64>()) {
+                        if state.sessions.is_active(node, session_id, Instant::now()) {
+                            state.views.insert(session_id, (node.into(), v.width, v.height, v.display));
+                        }
+                    }
+                    break serde_json::json!({"id":id,"ok":true,"result":v});
+                },
                 Message::DesktopExecStream(v) if v.session == session && kind == "desktop.exec" => {
                     let decoded = match STANDARD.decode(&v.stream.chunk) { Ok(bytes) => bytes, Err(_) => break fail("invalid", "invalid exec output") };
                     if decoded.is_empty() { continue; }

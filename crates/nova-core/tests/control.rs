@@ -1060,6 +1060,75 @@ async fn desktop_actions_do_not_push_snapshots() {
 }
 
 #[tokio::test]
+async fn desktop_screenshot_coordinates() {
+    use serde_json::json;
+    let (tmp, store, server, _control, mut node) = session_fixture_screen().await;
+    let path = tmp.path().join("state/operator.sock");
+    let open_path = path.clone();
+    let opened = tokio::spawn(async move {
+        desktop_call(&open_path, json!({"id":1,"op":"desktop","action":"open","node":"node"})).await
+    });
+    let request_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = desktop_call(&path, json!({"id":2,"op":"desktop","action":"list"})).await;
+            if let Some(id) = list["pending"][0]["request_id"].as_u64() { break id; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(desktop_call(&path, json!({"id":3,"op":"desktop","action":"answer",
+        "request_id":request_id,"accept":true})).await["ok"], true);
+    let Event::Message(envelope) = node.next().await.unwrap() else { panic!("expected open") };
+    let Message::DesktopOpen(open) = envelope.message else { panic!("expected open") };
+    node.send(&Envelope::new("opened", "node", Some(envelope.id),
+        Message::DesktopResult(nova_proto::DesktopResult {
+            session: open.session.clone(), ok: true,
+        }))).await.unwrap();
+    let token = opened.await.unwrap()["token"].as_str().unwrap().to_owned();
+    for (kind, payload, expected) in [
+        ("desktop.pointer.move", json!({"x":90,"y":83}), Some((90, 83))),
+        ("desktop.screenshot", json!({"display":0,"max_dimension":816}), None),
+        ("desktop.pointer.move", json!({"x":90,"y":83}), Some((381, 352))),
+    ] {
+        let call_path = path.clone();
+        let request = json!({"id":4,"op":"desktop","action":"act","node":"node",
+            "token":token,"request":{"type":kind,"payload":payload}});
+        let response = tokio::spawn(async move { desktop_call(&call_path, request).await });
+        let Event::Message(envelope) = tokio::time::timeout(Duration::from_secs(3), node.next())
+            .await.unwrap().unwrap() else { panic!("expected action") };
+        let reply = if let Some((x, y)) = expected {
+            assert!(matches!(envelope.message, Message::DesktopPointerMove(ref v)
+                if (v.x, v.y) == (x, y)));
+            Message::DesktopResult(nova_proto::DesktopResult {
+                session: open.session.clone(), ok: true,
+            })
+        } else {
+            Message::DesktopScreenshotResult(nova_proto::DesktopScreenshotResult {
+                session: open.session.clone(), png: "aGk=".into(), width: 816, height: 341,
+                display: 0,
+            })
+        };
+        node.send(&Envelope::new("reply", "node", Some(envelope.id), reply)).await.unwrap();
+        assert_eq!(response.await.unwrap()["ok"], true);
+    }
+    let rejected = desktop_call(&path, json!({"id":5,"op":"desktop","action":"act",
+        "node":"node","token":token,"request":{"type":"desktop.pointer.move",
+        "payload":{"x":816,"y":0}}})).await;
+    assert_eq!(rejected["error"]["code"], "invalid");
+    assert_eq!(rejected["error"]["message"],
+        "Las coordenadas deben estar dentro de la última captura (ancho × alto)");
+    assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
+    let audit = store.list_audit().unwrap();
+    let points: Vec<serde_json::Value> = audit.iter().filter(|row| row.action == "desktop.act")
+        .filter_map(|row| serde_json::from_str(&row.params_json).ok())
+        .filter(|value: &serde_json::Value| value["type"] == "desktop.pointer.move")
+        .collect();
+    assert_eq!(points.len(), 2);
+    assert!(points.iter().any(|value| value["payload"]["x"] == 90
+        && value["payload"]["y"] == 83 && value["payload"]["real"] == json!({"x":381,"y":352})));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn desktop_act_gates_and_dispatches() {
     use serde_json::json;
     let (tmp, store, server, _control, mut node) = session_fixture_screen().await;
@@ -5015,7 +5084,10 @@ async fn session_fixture_with_screen(idle: Duration, minor: u64, screen: bool) -
         child_nodes: vec![],
         protocol_minor: nova_proto::PROTOCOL_MINOR,
         app: None,
-        capabilities: screen.then(|| Capabilities { screen: Some(Default::default()), ..Default::default() }),
+        capabilities: screen.then(|| Capabilities {
+            screen: Some(nova_proto::Screen { width: 3440, height: 1440, ..Default::default() }),
+            ..Default::default()
+        }),
     };
     let (node, _) = dial.connect(&hello, Some(1)).await.unwrap();
     while store.get_node("node").unwrap().status != NodeStatus::Online {
