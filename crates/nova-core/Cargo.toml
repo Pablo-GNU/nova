@@ -40,6 +40,7 @@ subtle = "2.6.1"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 http-body-util = "0.1.5"
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+argon2 = "0.6.0"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "fs"] }
