@@ -166,23 +166,34 @@ pub fn status(config: &QuietConfig, device_id: &str, kind: Kind, now: DateTime<T
         .is_some_and(|r| r.on) {
         return QuietStatus { active: true, source: Source::Manual, until: None };
     }
-    for schedule in &config.schedules {
-        if !schedule.enabled || !schedule.devices.iter().any(|t| t.matches(device_id, kind)) {
-            continue;
+    let eligible = |schedule: &&QuietSchedule| schedule.enabled
+        && schedule.devices.iter().any(|t| t.matches(device_id, kind));
+    let unskipped = |schedule: &QuietSchedule, at: DateTime<Tz>| {
+        !config.skips.iter().any(|s| s.schedule_id == schedule.id
+            && s.until > at.timestamp() && s.target.matches(device_id, kind))
+    };
+    let active = config.schedules.iter().filter(eligible)
+        .filter_map(|s| window(s, now).filter(|_| unskipped(s, now)).map(|end| (s, end)))
+        .min_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+    let Some((source, mut until)) = active else {
+        return QuietStatus { active: false, source: Source::None, until: None };
+    };
+    // A gapless weekly cycle shows no end; active remains correct beyond this bound.
+    let limit = now + Duration::days(8);
+    loop {
+        let next = config.schedules.iter().filter(eligible)
+            .filter_map(|s| window(s, until).filter(|_| unskipped(s, until)))
+            .max().unwrap_or(until);
+        if next == until {
+            break;
         }
-        if let Some(until) = window(schedule, now) {
-            let skipped = config.skips.iter().any(|s| s.schedule_id == schedule.id
-                && s.until > now.timestamp() && s.target.matches(device_id, kind));
-            if !skipped {
-                return QuietStatus {
-                    active: true,
-                    source: Source::Schedule(schedule.name.clone()),
-                    until: Some(until),
-                };
-            }
+        until = next;
+        if until >= limit {
+            return QuietStatus { active: true, source: Source::Schedule(source.name.clone()),
+                until: None };
         }
     }
-    QuietStatus { active: false, source: Source::None, until: None }
+    QuietStatus { active: true, source: Source::Schedule(source.name.clone()), until: Some(until) }
 }
 
 fn overlaps(a: &Target, b: &Target, devices: &[(String, Kind)]) -> bool {
@@ -354,6 +365,32 @@ mod tests {
 
     fn time(day: u32, hour: u32, minute: u32) -> DateTime<Tz> {
         Madrid.with_ymd_and_hms(2027, 1, day, hour, minute, 0).unwrap()
+    }
+
+    #[test]
+    fn reviewer_overlap_chain_order_and_midnight() {
+        let mut c = config();
+        c.schedules[0].days = vec![1];
+        c.schedules[0].end = "02:00".into();
+        c.schedules[1].days = vec![1];
+        c.schedules[1].start = "01:00".into();
+        c.schedules[1].end = "07:00".into();
+        for _ in 0..2 {
+            let s = status(&c, "a", Kind::Phone, time(4, 1, 30));
+            assert!(s.active);
+            assert_eq!(s.until, Some(time(4, 7, 0)));
+            c.schedules.reverse();
+        }
+        c.schedules[0].start = "23:00".into();
+        c.schedules[0].end = "01:00".into();
+        c.schedules[1].days = vec![2];
+        c.schedules[1].start = "01:00".into();
+        c.schedules[1].end = "03:00".into();
+        for _ in 0..2 {
+            assert_eq!(status(&c, "a", Kind::Phone, time(4, 23, 30)).until,
+                Some(time(5, 3, 0)));
+            c.schedules.reverse();
+        }
     }
 
     #[test]

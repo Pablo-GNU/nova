@@ -111,7 +111,8 @@ pub fn classify_http(
     };
     let trusted = home_assistant.and_then(|s| Destination::parse(s).ok());
     let summary = if origin.is_some() && origin == trusted {
-        plain_ha_summary(method, clean_path, body).unwrap_or(summary)
+        let notice_path = if matches!(method, "GET" | "HEAD") { path } else { clean_path };
+        plain_ha_summary(method, notice_path, body).unwrap_or(summary)
     } else if let Some(host) = origin.as_ref() {
         match method {
             "POST" | "PUT" | "PATCH" => format!("Enviar datos a {host}"),
@@ -461,6 +462,10 @@ pub(crate) fn safe_segment(segment: &str) -> bool {
 fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Option<String> {
     let path = path?;
     if matches!(method, "GET" | "HEAD") {
+        if !safe_ha_read(Some(path)) {
+            return None;
+        }
+        let path = path.split('?').next().unwrap_or("");
         let path = if path.len() <= 80 && path.split('/').all(safe_segment) {
             path
         } else {
@@ -498,7 +503,8 @@ fn plain_ha_summary(method: &str, path: Option<&str>, body: Option<&[u8]>) -> Op
                     ("lock", "unlock") => Some("Abrir la cerradura"),
                     ("lock", "lock") => Some("Cerrar la cerradura"),
                     ("alarm_control_panel", "alarm_disarm") => Some("Desactivar la alarma"),
-                    ("alarm_control_panel", service) if service.starts_with("alarm_arm_") => {
+                    ("alarm_control_panel", "alarm_arm_away" | "alarm_arm_home"
+                        | "alarm_arm_night" | "alarm_arm_vacation") => {
                         Some("Activar la alarma")
                     }
                     ("script", "turn_on") => Some("Ejecutar el guion"),
@@ -578,6 +584,28 @@ mod tests {
         )
     }
     #[test]
+    fn reviewer_held_read_and_alarm_titles() {
+        for method in ["GET", "HEAD"] {
+            for path in ["/api/webhook/run", "/api/states?bad=1"] {
+                let v = classify_http(method, &format!("{HA}{path}"), None, Some(HA));
+                assert_eq!(v.decision, Decision::Hold);
+                assert!(!v.summary.starts_with("Consultar"), "{}", v.summary);
+            }
+            let v = classify_http(method, &format!("{HA}/api/states"), Some(b"x"), Some(HA));
+            assert!(v.summary.starts_with("Consultar"));
+        }
+        for service in ["alarm_arm_away", "alarm_arm_home", "alarm_arm_night",
+            "alarm_arm_vacation"] {
+            let path = format!("/api/services/alarm_control_panel/{service}");
+            assert_eq!(classify(&path, r#"{"entity_id":"alarm_control_panel.x"}"#).summary,
+                "Activar la alarma «x»");
+        }
+        let path = "/api/services/alarm_control_panel/alarm_arm_custom_bypass";
+        assert_eq!(classify(path, r#"{"entity_id":"alarm_control_panel.x"}"#).summary,
+            "Usar «alarm_control_panel.alarm_arm_custom_bypass» en Home Assistant");
+    }
+
+    #[test]
     fn action_policy_plain_held_titles() {
         for (path, body, expected) in [
             ("/api/services/lock/unlock", r#"{"entity_id":"lock.x"}"#,
@@ -644,7 +672,8 @@ mod tests {
         for method in ["GET", "HEAD"] {
             let verdict = classify_http(method, &format!("{HA}/other"), None, Some(HA));
             assert_eq!(verdict.decision, Decision::Hold);
-            assert_eq!(verdict.summary, "Consultar algo en Home Assistant (/other)");
+            assert_eq!(verdict.summary,
+                "Enviar una orden HTTP a una dirección de https://ha.example.test:443");
         }
         assert_eq!(
             classify("/api/services/automation/turn_on", r#"{"entity_id":"automation.x"}"#)

@@ -163,7 +163,15 @@ pub(crate) fn save_schedule(
     store: &Store, schedule: QuietSchedule, actor: &str, now: DateTime<Tz>,
 ) -> Result<String, ServiceError> {
     let now = now.with_timezone(&chrono_tz::Europe::Madrid);
-    change(store, actor, "schedule", now, |config, _| {
+    change(store, actor, "schedule", now, |config, devices| {
+        let previous = config.schedules.iter().find(|old| old.id == schedule.id);
+        if schedule.devices.iter().any(|target| match target {
+            Target::Device(id) => !devices.iter().any(|(known, _)| known == id)
+                && !previous.is_some_and(|old| old.devices.contains(target)),
+            _ => false,
+        }) {
+            return Err("unknown device".into());
+        }
         if schedule.id.is_empty() {
             if config.schedules.len() >= 20 {
                 return Err("limit".into());
@@ -380,6 +388,60 @@ mod tests {
             id: String::new(), name: name.into(), days, start: "00:00".into(),
             end: "07:30".into(), devices: vec![target], enabled: true,
         }
+    }
+
+    #[test]
+    fn reviewer_schedule_rejects_new_unknown_devices() {
+        let s = store();
+        let before = load(&s).unwrap();
+        let err = save_schedule(&s, schedule("x", vec![1], Target::Device("missing".into())),
+            "test", time(4)).unwrap_err();
+        assert_eq!((err.code.as_str(), err.message.as_str()),
+            ("invalid", "No conozco ese dispositivo"));
+        assert_eq!(load(&s).unwrap(), before);
+        let id = save_schedule(&s, schedule("x", vec![1], Target::Device("pc".into())),
+            "test", time(4)).unwrap();
+        let mut existing = load(&s).unwrap().1.schedules[0].clone();
+        existing.devices.push(Target::Device("missing".into()));
+        let before = load(&s).unwrap();
+        assert!(save_schedule(&s, existing.clone(), "test", time(4)).is_err());
+        assert_eq!(load(&s).unwrap(), before);
+        existing.devices.pop();
+        existing.name = "renamed".into();
+        assert_eq!(save_schedule(&s, existing, "test", time(4)).unwrap(), id);
+    }
+
+    #[test]
+    fn schedule_retains_revoked_device_only_until_removed() {
+        let s = store();
+        let pc = Target::Device("pc".into());
+        let phone = Target::Device("phone".into());
+        let mut schedule = schedule("original", vec![1], pc.clone());
+        schedule.devices.push(phone.clone());
+        let id = save_schedule(&s, schedule, "test", time(4)).unwrap();
+        s.set_node_status("pc", NodeStatus::Revoked).unwrap();
+        assert!(!devices(&s).unwrap().iter().any(|(id, _)| id == "pc"));
+
+        let mut edited = load(&s).unwrap().1.schedules[0].clone();
+        edited.name = "renamed".into();
+        assert_eq!(save_schedule(&s, edited.clone(), "test", time(4)).unwrap(), id);
+        assert_eq!(load(&s).unwrap().1.schedules[0].devices, vec![pc.clone(), phone.clone()]);
+
+        let before = s.get_setting(KEY).unwrap();
+        edited.devices.push(Target::Device("missing".into()));
+        let err = save_schedule(&s, edited.clone(), "test", time(4)).unwrap_err();
+        assert_eq!((err.code.as_str(), err.message.as_str()),
+            ("invalid", "No conozco ese dispositivo"));
+        assert_eq!(s.get_setting(KEY).unwrap(), before);
+
+        edited.devices = vec![phone];
+        save_schedule(&s, edited.clone(), "test", time(4)).unwrap();
+        let before = s.get_setting(KEY).unwrap();
+        edited.devices.push(pc);
+        let err = save_schedule(&s, edited, "test", time(4)).unwrap_err();
+        assert_eq!((err.code.as_str(), err.message.as_str()),
+            ("invalid", "No conozco ese dispositivo"));
+        assert_eq!(s.get_setting(KEY).unwrap(), before);
     }
 
     #[test]

@@ -32,7 +32,13 @@ pub const REFUSAL: &str = "Desde este dispositivo no puedo hacer eso. Pídemelo 
 
 pub(crate) fn sanitize_request(message: &str) -> String {
     message.chars().take(200).map(|character| {
-        if character.is_control() { ' ' } else { character }
+        if character.is_control() || matches!(character,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}') {
+            ' '
+        } else {
+            character
+        }
     }).collect()
 }
 
@@ -137,6 +143,17 @@ mod tests {
         let late = brain.effective(now);
         assert_eq!((late.actor_id.as_str(), late.turn, late.running, late.request),
             ("child", 42, false, None));
+    }
+
+    #[test]
+    fn reviewer_unicode_controls_are_hidden() {
+        for c in ['\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}',
+            '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
+            '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}',
+            '\u{2028}', '\u{2029}'] {
+            assert_eq!(sanitize_request(&format!("a{c}b")), "a b", "{c:?}");
+        }
+        assert_eq!(sanitize_request("niño é 😀"), "niño é 😀");
     }
 
     #[test]
