@@ -4695,7 +4695,7 @@ async fn terminal_notice_reconnect_and_restart_preserve_started_only() {
     terminal_question(&mut node, "one").await;
     assert!(tokio::time::timeout(Duration::from_secs(4), terminal_next_speech(&mut terminal))
         .await.is_err());
-    assert!(store.get_setting("terminal.notices.control").unwrap().is_none());
+    assert_eq!(store.get_setting("terminal.notices.control").unwrap().as_deref(), Some("[]"));
     drop(terminal);
     let mut terminal = reconnect_notice_terminal(&tmp, &store, &server).await;
     voice_set(&mut terminal, true).await;
@@ -4729,6 +4729,55 @@ async fn terminal_notice_reconnect_and_restart_preserve_started_only() {
     assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
     fake.abort();
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_quiet_old_pending_survives_reconnect_and_restart() {
+    for restart in [false, true] {
+        let (port, _, fake) = notification_speech_fixture().await;
+        let (tmp, store, server, mut terminal) = chat_fixture_terminal(port).await;
+        let mut node = add_attention_test_node(&tmp, &store, &server, "node",
+            nova_proto::PROTOCOL_MINOR).await;
+        terminal_quiet(&mut terminal, true).await;
+        voice_set(&mut terminal, true).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store.get_setting("terminal.notices.control").unwrap().is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(store.get_setting("terminal.notices.control").unwrap().as_deref(), Some("[]"));
+        terminal_question(&mut node, "held").await;
+        let mut item = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(item) = store.list_attention(true).unwrap().into_iter().next() {
+                    break item;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        item.updated_at = chrono::Utc::now().timestamp() - 601;
+        store.upsert_attention(&item).unwrap();
+        drop(terminal);
+        let server = if restart {
+            server.shutdown().await;
+            serve::start(Config { state_dir: tmp.path().join("state"),
+                listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap()
+        } else {
+            server
+        };
+        let mut terminal = reconnect_notice_terminal(&tmp, &store, &server).await;
+        voice_set(&mut terminal, true).await;
+        terminal_quiet(&mut terminal, false).await;
+        let speech = tokio::time::timeout(Duration::from_secs(8), terminal_next_speech(&mut terminal))
+            .await.unwrap();
+        assert_eq!(speech.turn_id, 0);
+        assert_eq!(speech.text, "Tienes una notificación pendiente en el móvil para revisar.");
+        assert!(tokio::time::timeout(Duration::from_secs(2), terminal_next_speech(&mut terminal))
+            .await.is_err());
+        fake.abort();
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]

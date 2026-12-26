@@ -51,26 +51,33 @@ fn plan(
     (ready, None)
 }
 
-fn load_announced(store: &crate::storage::Store, id: &str, items: &[Attention]) -> HashSet<Key> {
-    let fallback = || items.iter()
+fn read_marker(
+    store: &crate::storage::Store, id: &str,
+) -> crate::storage::Result<Option<HashSet<Key>>> {
+    let Some(value) = store.get_setting(&format!("terminal.notices.{id}"))? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<Vec<Key>>(&value) {
+        Ok(keys) if keys.len() <= 200 => Ok(Some(keys.into_iter().collect())),
+        _ => {
+            eprintln!("terminal notice {id}: invalid marker");
+            Ok(None)
+        }
+    }
+}
+
+fn load_announced(
+    store: &crate::storage::Store, id: &str, items: &[Attention],
+) -> crate::storage::Result<HashSet<Key>> {
+    if let Some(keys) = read_marker(store, id)? { return Ok(keys); }
+    let mut keys: Vec<Key> = items.iter()
         .filter(|item| item.updated_at < chrono::Utc::now().timestamp() - 600)
         .map(super::ntfy::event_key).collect();
-    match store.get_setting(&format!("terminal.notices.{id}")) {
-        Ok(None) => fallback(),
-        Ok(Some(value)) => match serde_json::from_str::<Vec<Key>>(&value) {
-            Ok(keys) if keys.len() <= 200 => keys.into_iter().collect(),
-            _ => {
-                static LOGGED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
-                    std::sync::OnceLock::new();
-                if LOGGED.get_or_init(Default::default).lock().ok()
-                    .is_some_and(|mut logged| logged.insert(id.to_string())) {
-                    eprintln!("terminal notice {id}: invalid marker");
-                }
-                fallback()
-            }
-        },
-        Err(error) => { eprintln!("terminal notice {id}: marker: {error}"); fallback() }
-    }
+    keys.sort();
+    keys.truncate(200);
+    let value = serde_json::to_string(&keys).expect("serializing marker keys");
+    store.set_setting(&format!("terminal.notices.{id}"), &value)?;
+    Ok(keys.into_iter().collect())
 }
 
 pub(crate) fn started(shared: &Shared, id: &str, connection: u64, keys: &[Key]) {
@@ -79,7 +86,10 @@ pub(crate) fn started(shared: &Shared, id: &str, connection: u64, keys: &[Key]) 
     let Ok(items) = guard.0.list_attention(true) else { return };
     let open: HashSet<Key> = items.iter().filter(|item| item.kind == "needs_you")
         .map(super::ntfy::event_key).collect();
-    let mut announced = load_announced(&guard.0, id, &items);
+    let mut announced = match read_marker(&guard.0, id) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(error) => { eprintln!("terminal notice {id}: marker: {error}"); return; }
+    };
     announced.extend(keys.iter().filter(|key| open.contains(*key)).cloned());
     announced.retain(|key| open.contains(key));
     let mut stored: Vec<_> = announced.into_iter().collect();
@@ -133,14 +143,27 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                         }
                         let entry = &guard.7[&id];
                         let connection = entry.notice_connection;
-                        let terminal = terminals.entry(id.clone()).or_insert_with(|| Terminal {
-                            announced: load_announced(&guard.0, &id, &items),
-                            in_flight: HashSet::new(), connection,
-                        });
+                        if !terminals.contains_key(&id) {
+                            let announced = match load_announced(&guard.0, &id, &items) {
+                                Ok(announced) => announced,
+                                Err(error) => {
+                                    eprintln!("terminal notice {id}: initialize: {error}");
+                                    continue;
+                                }
+                            };
+                            terminals.insert(id.clone(), Terminal {
+                                announced, in_flight: HashSet::new(), connection,
+                            });
+                        }
+                        let terminal = terminals.get_mut(&id).unwrap();
                         if terminal.connection != connection {
                             terminal.connection = connection;
                             terminal.in_flight.clear();
-                            terminal.announced.extend(load_announced(&guard.0, &id, &items));
+                            match read_marker(&guard.0, &id) {
+                                Ok(Some(keys)) => terminal.announced.extend(keys),
+                                Ok(None) => {},
+                                Err(error) => eprintln!("terminal notice {id}: marker: {error}"),
+                            }
                         }
                         let started =
                             std::mem::take(&mut guard.7.get_mut(&id).unwrap().notice_started);
@@ -203,14 +226,59 @@ mod tests {
         let store = crate::storage::Store::open_in_memory().unwrap();
         let now = chrono::Utc::now().timestamp();
         let items = vec![item(1, now - 601, "old"), item(2, now, "recent")];
-        let first = load_announced(&store, "board", &items);
+        let first = load_announced(&store, "board", &items).unwrap();
         assert_eq!(first, HashSet::from([super::super::ntfy::event_key(&items[0])]));
+        let old = vec![super::super::ntfy::event_key(&items[0])];
+        let seen = HashMap::from([(old[0].clone(), Instant::now() - Duration::from_secs(4))]);
+        assert!(plan(&old, &first, &HashSet::new(), &seen, false, true,
+            Instant::now()).0.is_empty());
         let key = super::super::ntfy::event_key(&items[1]);
         store.set_setting("terminal.notices.board", &serde_json::to_string(&vec![&key]).unwrap())
             .unwrap();
-        assert_eq!(load_announced(&store, "board", &items), HashSet::from([key]));
+        assert_eq!(load_announced(&store, "board", &items).unwrap(), HashSet::from([key]));
         store.set_setting("terminal.notices.board", "broken").unwrap();
-        assert_eq!(load_announced(&store, "board", &items), first);
+        assert_eq!(load_announced(&store, "board", &items).unwrap(), first);
+    }
+
+    #[test]
+    fn terminal_notices_first_sight_survives_reconnect_and_restart() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        assert!(load_announced(&store, "fresh", &[]).unwrap().is_empty());
+        assert_eq!(store.get_setting("terminal.notices.fresh").unwrap().as_deref(), Some("[]"));
+        let items = vec![item(1, now - 601, "held")];
+        assert!(load_announced(&store, "fresh", &items).unwrap().is_empty());
+        assert!(load_announced(&store, "fresh", &items).unwrap().is_empty());
+        let keys = vec![super::super::ntfy::event_key(&items[0])];
+        let seen = HashMap::from([(keys[0].clone(), Instant::now() - Duration::from_secs(4))]);
+        let announced = load_announced(&store, "fresh", &items).unwrap();
+        assert_eq!(plan(&keys, &announced, &HashSet::new(), &seen, false, true,
+            Instant::now()).0, keys);
+    }
+
+    #[test]
+    fn terminal_notices_invalid_marker_is_replaced_only_at_first_sight() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut items = vec![item(1, now - 601, "old"), item(2, now, "held")];
+        store.set_setting("terminal.notices.bad", "broken").unwrap();
+        let first = load_announced(&store, "bad", &items).unwrap();
+        assert_eq!(first, HashSet::from([super::super::ntfy::event_key(&items[0])]));
+        let marker = store.get_setting("terminal.notices.bad").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<HashSet<String>>(&marker).unwrap(), first);
+        items[1].updated_at = now - 601;
+        assert_eq!(load_announced(&store, "bad", &items).unwrap(), first);
+    }
+
+    #[test]
+    fn terminal_notices_failed_initial_write_retries_without_marker() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        store.conn.pragma_update(None, "query_only", true).unwrap();
+        assert!(load_announced(&store, "readonly", &[]).is_err());
+        assert!(store.get_setting("terminal.notices.readonly").unwrap().is_none());
+        store.conn.pragma_update(None, "query_only", false).unwrap();
+        assert!(load_announced(&store, "readonly", &[]).unwrap().is_empty());
+        assert_eq!(store.get_setting("terminal.notices.readonly").unwrap().as_deref(), Some("[]"));
     }
 
     #[test]
