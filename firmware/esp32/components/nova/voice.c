@@ -1089,6 +1089,11 @@ int nova_voice_follow_waiting(const nova_voice *voice)
     return voice && voice->follow_wait;
 }
 
+int nova_voice_wake_turn(const nova_voice *voice)
+{
+    return voice && voice->wake_turn;
+}
+
 const nova_voice_info *nova_voice_status(const nova_voice *voice)
 {
     return voice ? &voice->info : NULL;

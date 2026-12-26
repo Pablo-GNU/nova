@@ -116,7 +116,8 @@ static void voice_mic(void *ctx, int on)
     (void)ctx;
     if (!suppress_audio) {
         uint32_t no_speech_ms = nova_voice_status(voice)->follow_up ? 3000u : 6000u;
-        nova_audio_mic(on && !atomic_load(&mute_requested), no_speech_ms);
+        nova_audio_mic(on && !atomic_load(&mute_requested), no_speech_ms,
+                       nova_voice_wake_turn(voice));
     }
 }
 
@@ -381,7 +382,7 @@ static void service_task(void *arg)
         int muted = atomic_load(&mute_requested);
         nova_voice_mute(voice, muted);
         if (muted) {
-            nova_audio_mic(0, 0);
+            nova_audio_mic(0, 0, false);
         }
         int up = atomic_load(&network_up);
         int pause = atomic_load(&pause_requested);
@@ -510,7 +511,7 @@ static void service_task(void *arg)
                 audio_preroll_stats(&preroll_samples, &copy_us);
                 started = wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
                 if (started != 1) {
-                    nova_audio_mic(0, 0);
+                    nova_audio_mic(0, 0, false);
                 }
             } else {
                 started = nova_voice_start(voice);
@@ -536,7 +537,7 @@ static void service_task(void *arg)
         nova_voice_tick(voice);
         if (!atomic_load(&pause_acknowledged) &&
             nova_voice_status(voice)->state != NOVA_VOICE_LISTENING) {
-            nova_audio_mic(0, 0);
+            nova_audio_mic(0, 0, false);
             nova_audio_end ignored;
             (void)nova_audio_step(samples, &ignored);
         }

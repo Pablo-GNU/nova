@@ -1186,6 +1186,8 @@ typedef struct {
     int mic;
     int track_streams;
     int start_wake;
+    nova_voice *voice;
+    int mic_wake;
     int server_wait;
     int server_open;
     size_t count;
@@ -1208,6 +1210,7 @@ static void speaker_mic(void *ctx, int on)
     speaker_fixture *fixture = ctx;
     if (on) {
         assert(fixture->mic == 0);
+        fixture->mic_wake = nova_voice_wake_turn(fixture->voice);
     }
     fixture->mic = on;
 }
@@ -2530,6 +2533,7 @@ static nova_voice *overlap_connected(speaker_fixture *fixture)
     changed_count = 0;
     nova_voice *voice = nova_voice_new(&config);
     assert(voice != NULL);
+    fixture->voice = voice;
     nova_voice_connected(voice, 1);
     nova_voice_tick(voice);
     return voice;
@@ -3455,7 +3459,7 @@ static void test_wake_listen(void)
         nova_voice_tick(voice);
         assert(fixture.start_wake);
         overlap_message(voice, overlap_accept);
-        assert(fixture.mic);
+        assert(fixture.mic && fixture.mic_wake);
         if (thinking) {
             nova_voice_end(voice, 1);
             assert(nova_voice_status(voice)->state == NOVA_VOICE_THINKING);
@@ -3472,6 +3476,7 @@ static void test_wake_listen(void)
         nova_voice_tick(voice);
         assert(!fixture.start_wake);
         overlap_message(voice, overlap_accept);
+        assert(!fixture.mic_wake);
         nova_voice_end(voice, 1);
         overlap_message(voice, cancelled);
         assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
@@ -3480,14 +3485,21 @@ static void test_wake_listen(void)
     }
     speaker_fixture fixture = {0};
     nova_voice *voice = overlap_connected(&fixture);
+    static const char reject[] =
+        "{\"v\":1,\"id\":\"r\",\"node\":\"core\",\"ref\":null,"
+        "\"type\":\"control.listen.reject\",\"payload\":{\"reason\":\"busy\"}}";
     assert(nova_voice_start_wake(voice) == 1);
     nova_voice_tick(voice);
+    overlap_message(voice, reject);
+    nova_voice_press(voice);
     overlap_message(voice, overlap_accept);
+    assert(fixture.mic && !fixture.mic_wake);
     nova_voice_connected(voice, 0);
     nova_voice_connected(voice, 1);
     nova_voice_press(voice);
     assert(!fixture.start_wake);
     overlap_message(voice, overlap_accept);
+    assert(!fixture.mic_wake);
     nova_voice_end(voice, 1);
     overlap_message(voice, cancelled);
     assert(nova_voice_status(voice)->state == NOVA_VOICE_IDLE);
@@ -3509,6 +3521,8 @@ static void test_wake_listen(void)
     nova_voice_tick(voice);
     assert(nova_voice_status(voice)->follow_up);
     assert(!follow.start_wake);
+    overlap_message(voice, overlap_accept);
+    assert(!follow.mic_wake);
     nova_voice_free(voice);
 }
 

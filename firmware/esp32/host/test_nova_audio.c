@@ -141,7 +141,7 @@ static void setup(size_t before, size_t total)
 static void stop(void)
 {
     nova_audio_end end;
-    nova_audio_mic(0, 0);
+    nova_audio_mic(0, 0, false);
     assert(nova_audio_step(samples, &end) == 0);
     assert(end == NOVA_AUDIO_END_NONE);
 }
@@ -152,7 +152,7 @@ int main(void)
     nova_audio_end end;
     setup(12801, 13760);
     assert(nova_audio_prelisten(true));
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, true);
     while (position < available) {
         size_t prior = sent;
         assert(nova_audio_step(samples, &end) == 0);
@@ -165,7 +165,7 @@ int main(void)
 
     setup(12799, 13119);
     assert(!nova_audio_prelisten(true));
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, false);
     sent = 12799;
     while (position < available) {
         assert(nova_audio_step(samples, &end) == 0);
@@ -176,7 +176,7 @@ int main(void)
 
     setup(12800, 13120);
     assert(!nova_audio_prelisten(false));
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, false);
     sent = 12800;
     while (position < available) {
         assert(nova_audio_step(samples, &end) == 0);
@@ -189,9 +189,39 @@ int main(void)
     assert(nova_audio_prelisten(true));
     clock_us += 1900000;
     assert(nova_audio_step(samples, &end) == 0);
+    nova_audio_mic(1, 6000, false);
+    int abandoned_starts = starts;
+    assert(nova_audio_step(samples, &end) == 0);
+    assert(end == NOVA_AUDIO_END_NONE && starts == abandoned_starts + 1);
+    available += AUDIO_FRAME_SAMPLES;
+    for (size_t i = 12800; i < available; i++) {
+        input[i] = (int16_t)i;
+    }
+    sent = 12800;
+    assert(nova_audio_step(samples, &end) == 0);
+    assert(sent == available);
+    stop();
+
+    setup(12800, 12800);
+    assert(nova_audio_prelisten(true));
+    nova_audio_mic(1, 6000, false);
+    abandoned_starts = starts;
+    assert(nova_audio_step(samples, &end) == 0);
+    assert(end == NOVA_AUDIO_END_NONE && starts == abandoned_starts + 1 && sent == 0);
+    stop();
+
+    setup(12800, 12800);
+    assert(nova_audio_prelisten(true));
+    clock_us += 1900000;
+    assert(nova_audio_step(samples, &end) == 0);
     assert(end == NOVA_AUDIO_END_NONE);
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, true);
     int old_starts = starts;
+    assert(nova_audio_step(samples, &end) == 0);
+    assert(end == NOVA_AUDIO_END_NOTHING && starts == old_starts);
+    stop();
+
+    nova_audio_mic(1, 6000, true);
     assert(nova_audio_step(samples, &end) == 0);
     assert(end == NOVA_AUDIO_END_NOTHING && starts == old_starts);
     stop();
@@ -199,7 +229,7 @@ int main(void)
     setup(12800, 12800);
     assert(nova_audio_prelisten(true));
     overflow = 1;
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, true);
     assert(nova_audio_step(samples, &end) == 0);
     assert(end == NOVA_AUDIO_END_NOTHING && starts == old_starts);
     stop();
@@ -207,7 +237,7 @@ int main(void)
     setup(12800, 12800);
     assert(!nova_audio_prelisten(false));
     healthy = 0;
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, false);
     healthy = 1;
     assert(nova_audio_step(samples, &end) == 0);
     assert(end == NOVA_AUDIO_END_NONE && starts == old_starts + 1);
@@ -216,7 +246,7 @@ int main(void)
     setup(24000, 24000);
     prelisten_failure = 1;
     assert(!nova_audio_prelisten(true));
-    nova_audio_mic(1, 6000);
+    nova_audio_mic(1, 6000, false);
     assert(nova_audio_step(samples, &end) == 0);
     assert(end == NOVA_AUDIO_END_NONE && starts == old_starts + 2);
     stop();

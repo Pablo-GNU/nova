@@ -144,12 +144,19 @@ bool nova_audio_prelisten(bool wake_allowed)
     return wake_prelisten;
 }
 
-void nova_audio_mic(int on, uint32_t no_speech_ms)
+void nova_audio_mic(int on, uint32_t no_speech_ms, bool wake)
 {
     prelisten_action action = prelisten_event(&prelisten,
         on ? PRELISTEN_ACCEPT : PRELISTEN_CANCEL, now_ms(), capture_healthy());
-    if (on) {
-        action = prelisten_resolve_adoption(action, wake_prelisten);
+    if (on && wake) {
+        if (!wake_prelisten) {
+            action = PRELISTEN_END;
+        } else {
+            action = prelisten_resolve_adoption(action, 1);
+        }
+    } else if (on && wake_prelisten) {
+        wake_prelisten = 0;
+        action = PRELISTEN_RESTART;
     }
     requested = !!on;
     if (on) {
@@ -324,7 +331,7 @@ void nova_audio_play_stop(void *ctx)
 
 void nova_audio_release(void)
 {
-    nova_audio_mic(0, 0);
+    nova_audio_mic(0, 0, false);
     stop_capture();
     voice_play_stop(&playback);
 }
