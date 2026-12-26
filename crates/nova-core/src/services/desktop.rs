@@ -1,6 +1,6 @@
 //! In-memory desktop confirmation and session lifecycle. Call the expiry methods
 //! regularly and deliver their events; authorization also rejects stale sessions.
-use std::{collections::{HashMap, VecDeque}, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, time::{Duration, Instant, SystemTime}};
 use sha2::{Digest, Sha256};
 
 const PENDING_LIMIT: Duration = Duration::from_secs(120);
@@ -8,7 +8,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(1800);
 pub const PERMISSION_LIMIT: Duration = Duration::from_secs(1800);
 
 pub struct Permissions {
-    entries: HashMap<(String, String), (String, Instant)>,
+    entries: HashMap<(String, String), (String, Instant, SystemTime)>,
     limit: Duration,
 }
 
@@ -18,22 +18,24 @@ impl Default for Permissions {
 
 impl Permissions {
     pub fn new(limit: Duration) -> Self { Self { entries: HashMap::new(), limit } }
-    pub fn grant(&mut self, device: &str, node: &str, approver: &str, now: Instant) {
-        self.entries.insert((device.into(), node.into()), (approver.into(), now));
+    pub fn grant(&mut self, device: &str, node: &str, approver: &str, now: Instant, wall: SystemTime) {
+        self.entries.insert((device.into(), node.into()), (approver.into(), now, wall));
     }
-    pub fn valid(&self, device: &str, node: &str, now: Instant) -> Option<&str> {
+    pub fn valid(&self, device: &str, node: &str, now: Instant, wall: SystemTime) -> Option<&str> {
         self.entries.get(&(device.into(), node.into()))
-            .filter(|(_, granted)| now.saturating_duration_since(*granted) <= self.limit)
-            .map(|(approver, _)| approver.as_str())
+            .filter(|(_, granted, at)| now.saturating_duration_since(*granted) <= self.limit
+                && wall.duration_since(*at).is_ok_and(|elapsed| elapsed <= self.limit))
+            .map(|(approver, _, _)| approver.as_str())
     }
     pub fn revoke_node(&mut self, node: &str) {
         self.entries.retain(|(_, entry_node), _| entry_node != node);
     }
-    pub fn revoke_where(&mut self, predicate: impl Fn(&str, &str) -> bool) {
-        self.entries.retain(|(device, _), (approver, _)| !predicate(device, approver));
+    pub fn revoke_where(&mut self, predicate: impl Fn(&str, &str, &str) -> bool) {
+        self.entries.retain(|(device, node), (approver, _, _)| !predicate(device, node, approver));
     }
-    pub fn prune(&mut self, now: Instant) {
-        self.entries.retain(|_, (_, granted)| now.saturating_duration_since(*granted) <= self.limit);
+    pub fn prune(&mut self, now: Instant, wall: SystemTime) {
+        self.entries.retain(|_, (_, granted, at)| now.saturating_duration_since(*granted) <= self.limit
+            && wall.duration_since(*at).is_ok_and(|elapsed| elapsed <= self.limit));
     }
 }
 pub type RequestId = u64;
@@ -338,24 +340,39 @@ impl DesktopSessions {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn desktop_permission_requires_both_clocks() {
+        let mono = Instant::now();
+        let wall = std::time::SystemTime::now();
+        let mut permissions = Permissions::new(Duration::from_secs(2));
+        permissions.grant("phone", "pc", "operator", mono, wall);
+        assert_eq!(permissions.valid("phone", "pc", mono, wall + Duration::from_secs(2)), Some("operator"));
+        assert_eq!(permissions.valid("phone", "pc", mono, wall + Duration::from_secs(3)), None);
+        assert_eq!(permissions.valid("phone", "pc", mono, wall - Duration::from_secs(1)), None);
+        assert_eq!(permissions.valid("phone", "pc", mono + Duration::from_secs(3), wall), None);
+        permissions.prune(mono, wall - Duration::from_secs(1));
+        assert_eq!(permissions.valid("phone", "pc", mono, wall), None);
+    }
+
+    #[test]
     fn standing_permission_boundaries_and_revocation() {
         use super::*;
         let now = Instant::now();
+        let wall = SystemTime::now();
         let mut permissions = Permissions::new(Duration::from_secs(10));
-        permissions.grant("phone", "pc", "control:owner", now);
-        assert_eq!(permissions.valid("phone", "pc", now), Some("control:owner"));
-        assert_eq!(permissions.valid("other", "pc", now), None);
-        assert_eq!(permissions.valid("phone", "other", now), None);
-        assert_eq!(permissions.valid("phone", "pc", now + Duration::from_secs(10)), Some("control:owner"));
-        assert_eq!(permissions.valid("phone", "pc", now + Duration::from_secs(11)), None);
-        permissions.prune(now + Duration::from_secs(11));
-        assert_eq!(permissions.valid("phone", "pc", now), None);
-        permissions.grant("phone", "pc", "control:owner", now);
-        permissions.revoke_where(|device, approver| device == "phone" && approver == "control:owner");
-        assert_eq!(permissions.valid("phone", "pc", now), None);
-        permissions.grant("phone", "pc", "operator", now);
+        permissions.grant("phone", "pc", "control:owner", now, wall);
+        assert_eq!(permissions.valid("phone", "pc", now, wall), Some("control:owner"));
+        assert_eq!(permissions.valid("other", "pc", now, wall), None);
+        assert_eq!(permissions.valid("phone", "other", now, wall), None);
+        assert_eq!(permissions.valid("phone", "pc", now + Duration::from_secs(10), wall), Some("control:owner"));
+        assert_eq!(permissions.valid("phone", "pc", now + Duration::from_secs(11), wall), None);
+        permissions.prune(now + Duration::from_secs(11), wall);
+        assert_eq!(permissions.valid("phone", "pc", now, wall), None);
+        permissions.grant("phone", "pc", "control:owner", now, wall);
+        permissions.revoke_where(|device, _, approver| device == "phone" && approver == "control:owner");
+        assert_eq!(permissions.valid("phone", "pc", now, wall), None);
+        permissions.grant("phone", "pc", "operator", now, wall);
         permissions.revoke_node("pc");
-        assert_eq!(permissions.valid("phone", "pc", now), None);
+        assert_eq!(permissions.valid("phone", "pc", now, wall), None);
     }
     use super::*;
     use std::time::{Duration, Instant};

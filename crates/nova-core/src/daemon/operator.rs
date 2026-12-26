@@ -877,6 +877,41 @@ pub(super) mod server {
         quiet_response(id, result.and_then(|_| quiet_state(shared)))
     }
 
+    #[cfg(test)]
+    #[tokio::test]
+    async fn desktop_poison_does_not_prevent_approval_deny_or_node_revoke() {
+        let store = Store::open_in_memory().unwrap();
+        store.insert_node(&storage::Node {
+            id: "phone".into(), display_name: "phone".into(), parent_id: None,
+            os: "linux".into(), user: "u".into(), host: "h".into(), fingerprint: "f".into(),
+            role: Role::Control, status: NodeStatus::Online, bound_at: 0, last_seen: None,
+            client_version: None, inventory_json: None,
+        }).unwrap();
+        store.set_setting("approvals.device.phone", "1").unwrap();
+        let shared: Shared = Arc::new(Mutex::new((store, Default::default(), Default::default(),
+            Default::default(), std::time::Duration::from_secs(1), Default::default(),
+            std::time::Duration::from_secs(1), Default::default(),
+            tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
+        let desktop = Arc::new(Mutex::new(DesktopState::default()));
+        let poison = desktop.clone();
+        let _ = std::thread::spawn(move || { let _guard = poison.lock().unwrap(); panic!("poison"); }).join();
+        let response = approvals_request(&serde_json::json!({"action":"deny","node":"phone"}),
+            &shared, &desktop);
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(shared.lock().unwrap().0.get_setting("approvals.device.phone").unwrap().as_deref(), Some("0"));
+        let pairing = PairingState {
+            store: Mutex::new(Store::open_in_memory().unwrap()),
+            ca: nova_pki::Ca::generate(now()).unwrap(),
+            config: PairingConfig::new(Vec::new()),
+            cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        let request = serde_json::from_value(serde_json::json!({"id":1,"op":"node.revoke",
+            "node_id":"phone"})).unwrap();
+        let response = respond(request, &shared, &pairing, &desktop).await;
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(shared.lock().unwrap().0.get_node("phone").unwrap().status, NodeStatus::Revoked);
+    }
+
     fn approvals_request(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {
         use crate::services::secret_store::Destination;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -884,7 +919,7 @@ pub(super) mod server {
         if request["actor"].as_str().unwrap_or("operator") != "operator" { return fail("forbidden", "Solo el operador puede cambiar las aprobaciones"); }
         let action = request["action"].as_str().unwrap_or("");
         let mut desktop_guard = if action == "deny" {
-            match desktop.lock() { Ok(guard) => Some(guard), Err(_) => return fail("internal", "desktop state unavailable") }
+            Some(desktop.lock().unwrap_or_else(|error| error.into_inner()))
         } else { None };
         let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("internal", "Almacenamiento no disponible") };
         let result = guard.0.transaction(|store| -> storage::Result<Value> {
@@ -1683,10 +1718,7 @@ pub(super) mod server {
             let Some(node_id) = request.node_id else {
                 return failure(request.id, "invalid", "missing node_id");
             };
-            let mut desktop_guard = match desktop.lock() {
-                Ok(guard) => guard,
-                Err(_) => return failure(request.id, "internal", "desktop state unavailable"),
-            };
+            let mut desktop_guard = desktop.lock().unwrap_or_else(|error| error.into_inner());
             let mut guard = match shared.lock() {
                 Ok(guard) => guard,
                 Err(e) => {

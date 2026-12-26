@@ -49,7 +49,7 @@ impl Default for DesktopState {
 impl DesktopState {
     pub(crate) fn revoke_device_permissions(&mut self, device: &str) {
         let approver = format!("control:{device}");
-        self.permissions.revoke_where(|asker, owner| asker == device || owner == approver);
+        self.permissions.revoke_where(|asker, node, owner| asker == device || node == device || owner == approver);
         self.trusted_askers.remove(device);
     }
     pub(crate) fn set_permission_limit(&mut self, limit: std::time::Duration) { self.permissions = crate::services::desktop::Permissions::new(limit); }
@@ -138,7 +138,7 @@ fn control_device(shared: &Shared, device: &str) -> bool {
 
 /// The approver of a still valid standing permission, rechecked live.
 fn standing_approver(shared: &Shared, state: &DesktopState, device: &str, node: &str) -> Option<String> {
-    let approver = state.permissions.valid(device, node, std::time::Instant::now())?;
+    let approver = state.permissions.valid(device, node, std::time::Instant::now(), std::time::SystemTime::now())?;
     let guard = shared.lock().ok()?;
     let asker = guard.0.get_node(device).ok()?;
     if asker.role != storage::Role::Control || asker.status == NodeStatus::Revoked { return None; }
@@ -198,16 +198,16 @@ fn start_promotions(shared: &Shared, desktop: &Arc<Mutex<DesktopState>>, state: 
             Err(error) => {
                 eprintln!("desktop promotion socket: {error}");
                 if attention != 0 { state.attention.insert(request_id, attention); }
-                if standing.is_some() {
-                    if let Some(session_id) = state.opening.iter()
-                        .find_map(|(id, (request, _))| (*request == request_id).then_some(*id)) {
+                if let Some(mut receiver) = standing {
+                    if let Ok(Event::Accepted { session_id, token, .. }) = receiver.try_recv() {
                         state.opening.remove(&session_id);
-                        let _ = state.sessions.close(&node, None, std::time::Instant::now());
+                        let _ = state.sessions.close(&node, Some(&token), std::time::Instant::now());
                     }
                 }
                 desktop_attention_resolve(shared, state, request_id);
                 set_ticket(state, request_id, TicketState::Failed { code: "internal".into(), message: "desktop state unavailable".into() });
                 let _ = state.sessions.answer(request_id, false, std::time::Instant::now());
+                desktop_changed(shared, state);
                 continue;
             }
         };
@@ -415,7 +415,7 @@ pub(crate) fn desktop_answer(request: &Value, shared: &Shared, desktop: &Arc<Mut
                                 if accepted {
                                     if let Some((device, node, trusted)) = state.askers.remove(&request_id) {
                                         if trusted { state.trusted_askers.insert(device.clone()); }
-                                        state.permissions.grant(&device, &node, actor, Instant::now());
+                                        state.permissions.grant(&device, &node, actor, Instant::now(), std::time::SystemTime::now());
                                     }
                                 }
                                 serde_json::json!({"id":id,"ok":true})
@@ -906,7 +906,7 @@ pub(crate) async fn desktop_expiry_worker(
                 let distrusted: std::collections::HashSet<_> = state.trusted_askers.iter()
                     .filter(|device| !still_trusted(&shared, device)).cloned().collect();
                 state.trusted_askers.retain(|device| !distrusted.contains(device));
-                state.permissions.revoke_where(|device, approver| {
+                state.permissions.revoke_where(|device, _, approver| {
                     distrusted.contains(device) || !control_device(&shared, device)
                         || approver.strip_prefix("control:")
                             .is_some_and(|id| !still_trusted(&shared, id))
@@ -917,7 +917,7 @@ pub(crate) async fn desktop_expiry_worker(
                 ).into_iter().map(|(event, opening)| (event, opening, Some("trust_withdrawn"))));
                 if ended_turn.is_none() {
                     prune_terminal(&mut state);
-                    state.permissions.prune(now);
+                    state.permissions.prune(now, std::time::SystemTime::now());
                     let stale: Vec<_> = state.askers.keys().copied()
                         .filter(|id| !state.sessions.ticket_owned_by(*id, None)).collect();
                     for id in stale { state.askers.remove(&id); }
@@ -989,7 +989,7 @@ pub(crate) fn desktop_stop(request: &Value, shared: &Shared, desktop: &Arc<Mutex
     let events = match desktop.lock() {
         Ok(mut state) => {
             if let Some(node) = node { state.permissions.revoke_node(node); }
-            else { state.permissions.revoke_where(|_, _| true); }
+            else { state.permissions.revoke_where(|_, _, _| true); }
             let events = state.sessions.emergency_stop(node);
             for event in &events {
                 if let Event::Closed { session_id, .. } = event {
@@ -1037,7 +1037,7 @@ async fn desktop_close(request: &Value, shared: &Shared, desktop: &Arc<Mutex<Des
     let events = desktop.lock().map_err(|_| ()).map(|mut state| {
         let result = state.sessions.close(node.unwrap(), request["token"].as_str(), std::time::Instant::now()).map(|event| vec![event]);
         if result.is_ok() {
-            if request["actor"].as_str().is_some_and(|actor| actor.starts_with("control:")) {
+            if request["actor"].as_str() != Some("mcp") {
                 state.permissions.revoke_node(node.unwrap());
             }
             desktop_changed(shared, &state);
@@ -1281,12 +1281,63 @@ mod race_tests {
     }
 
     #[tokio::test]
+    async fn desktop_permission_revoked_for_each_identity() {
+        for revoked in ["board", "phone", "screen"] {
+            let fixture = PermissionFixture::new(Duration::from_secs(30));
+            assert!(fixture.open("board", "screen", 1, Some(true)).await);
+            fixture.desktop.lock().unwrap().revoke_device_permissions(revoked);
+            assert!(fixture.open("board", "screen", 2, None).await, "{revoked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_close_actor_policy() {
+        for (actor, revoked) in [(Some("operator"), true), (None, true),
+            (Some("control:phone"), true), (Some("mcp"), false)] {
+            let fixture = PermissionFixture::new(Duration::from_secs(30));
+            assert!(fixture.open("board", "screen", 1, Some(true)).await);
+            let token = {
+                let mut state = fixture.desktop.lock().unwrap();
+                let (id, _) = state.sessions.request("screen", "test", "mcp", std::time::Instant::now()).unwrap();
+                let crate::services::desktop::Event::Accepted { token, .. } =
+                    state.sessions.answer(id, true, std::time::Instant::now()).unwrap() else { unreachable!() };
+                token
+            };
+            let (reader, writer) = tokio::net::UnixStream::pair().unwrap();
+            let (_, mut writer) = writer.into_split();
+            let mut shutdown = fixture.shutdown.clone();
+            let shared = fixture.shared.clone();
+            let desktop = fixture.desktop.clone();
+            let task = tokio::spawn(async move {
+                desktop_close(&serde_json::json!({"action":"close","node":"screen","actor":actor,"token":token}),
+                    &shared, &desktop, &mut writer, &mut shutdown).await;
+            });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if fixture.desktop.lock().unwrap().sessions.list().1.is_empty() { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            task.abort();
+            let _ = task.await;
+            drop(reader);
+            assert_eq!(fixture.open("board", "screen", 2, None).await, revoked, "{actor:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn desktop_permission_reused_then_expires() {
-        let fixture = PermissionFixture::new(Duration::from_millis(300));
+        let fixture = PermissionFixture::new(Duration::from_secs(2));
         assert!(fixture.open("board", "screen", 1, Some(true)).await);
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let now = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        fixture.desktop.lock().unwrap().permissions.grant("board", "screen", "control:phone",
+            now - Duration::from_secs(1), wall - Duration::from_secs(1));
         assert!(!fixture.open("board", "screen", 2, None).await);
-        tokio::time::sleep(Duration::from_millis(170)).await;
+        assert_eq!(fixture.desktop.lock().unwrap().permissions.valid("board", "screen",
+            now + Duration::from_millis(1500), wall + Duration::from_millis(1500)), None);
+        fixture.desktop.lock().unwrap().permissions.grant("board", "screen", "control:phone",
+            now - Duration::from_secs(3), wall - Duration::from_secs(3));
         assert!(fixture.open("board", "screen", 3, None).await);
     }
 
