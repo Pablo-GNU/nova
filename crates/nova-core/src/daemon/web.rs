@@ -119,6 +119,10 @@ pub(crate) struct WebConfig {
     pub started_at: i64,
     pub brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
     pub brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    #[cfg(unix)]
+    pub pairing: Arc<super::operator::PairingState>,
+    #[cfg(unix)]
+    pub desktop: Arc<Mutex<super::operator::DesktopState>>,
 }
 
 pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -239,6 +243,8 @@ enum WebOperation {
     Devices,
     Home,
     Activity,
+    #[cfg(unix)]
+    Revoke,
 }
 
 impl WebOperation {
@@ -248,6 +254,8 @@ impl WebOperation {
         match self {
             Self::Home => &[Op::NodeList, Op::StyleGet],
             Self::Devices => &[Op::NodeList],
+            #[cfg(unix)]
+            Self::Revoke => &[Op::NodeRevoke],
             Self::Login | Self::Logout | Self::Session | Self::Activity => &[],
         }
     }
@@ -270,6 +278,9 @@ const WEB_ROUTES: &[WebRoute] = &[
     WebRoute { method: "GET", path: "/api/home", operation: WebOperation::Home, writes: false },
     WebRoute { method: "GET", path: "/api/activity", operation: WebOperation::Activity,
         writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/remove", operation: WebOperation::Revoke,
+        writes: true },
 ];
 
 struct WebState {
@@ -277,6 +288,10 @@ struct WebState {
     started_at: i64,
     brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
     brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    #[cfg(unix)]
+    pairing: Arc<super::operator::PairingState>,
+    #[cfg(unix)]
+    desktop: Arc<Mutex<super::operator::DesktopState>>,
     hash_slots: Arc<Semaphore>,
     hash_observer_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     shared: super::serve::Shared,
@@ -413,12 +428,26 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     let is_change = operation.map_or(!matches!(method, Method::GET | Method::HEAD),
         |entry| entry.writes);
     let query = request.uri().query().map(str::to_owned);
+    #[cfg(unix)]
+    let change_user = if operation.is_some_and(|entry| entry.writes
+        && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
+        state.shared.lock().ok().and_then(|guard| web_auth::credentials(&guard.0).ok().flatten())
+            .and_then(|credentials| cookie(&request).and_then(|token| state.auth.lock().ok()?
+                .check(credentials.generation, &token)))
+            .map(|session| session.user)
+    } else {
+        None
+    };
     if is_change {
         let mut origins = request.headers().get_all(hyper::header::ORIGIN).iter();
         if !origins.next().and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("https://"))
             .is_some_and(|value| authority_matches(value, &state.host))
             || origins.next().is_some() {
+            #[cfg(unix)]
+            if let Some(user) = change_user.as_deref() {
+                audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+            }
             return error(StatusCode::FORBIDDEN, "forbidden");
         }
         let empty_logout = method == Method::POST && path == "/api/logout"
@@ -431,7 +460,13 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 value.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case(
                     "application/json"))
             }) && types.next().is_none();
-            if !valid { return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type"); }
+            if !valid {
+                #[cfg(unix)]
+                if let Some(user) = change_user.as_deref() {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                }
+                return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type");
+            }
         }
     }
     let credentials = match state.shared.lock() {
@@ -449,8 +484,18 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
         match tokio::time::timeout(Duration::from_secs(10),
             Limited::new(request.into_body(), 16 * 1024).collect()).await {
             Ok(Ok(body)) => body.to_bytes(),
-            Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Ok(Err(_)) => {
+                #[cfg(unix)]
+                if let Some(user) = change_user.as_deref() {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                }
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+            }
             Err(_) => {
+                #[cfg(unix)]
+                if let Some(user) = change_user.as_deref() {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                }
                 let mut response = error(StatusCode::REQUEST_TIMEOUT, "timeout");
                 response.headers_mut().insert(hyper::header::CONNECTION,
                     hyper::header::HeaderValue::from_static("close"));
@@ -460,7 +505,56 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     } else {
         Bytes::new()
     };
+    #[cfg(unix)]
+    let change_input = if operation.is_some_and(|entry| entry.writes
+        && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
+        let Some(user) = change_user.as_deref() else {
+            return error(StatusCode::UNAUTHORIZED, "session");
+        };
+        let allowed = credentials.as_ref().and_then(|credentials| token.as_deref()
+            .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
+                .check_change(credentials.generation, token, csrf))).is_some();
+        if !allowed {
+            audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+            return error(StatusCode::FORBIDDEN, "forbidden");
+        }
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                audit_web(&state.shared, "web.revoke", "refused", peer, Some(user), false);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+            }
+        }
+    } else {
+        None
+    };
     match operation.map(|entry| entry.operation) {
+        #[cfg(unix)]
+        Some(WebOperation::Revoke) => {
+            let user = change_user.expect("validated change session");
+            let fields = change_input.as_ref().and_then(|input| {
+                Some((input.get("id")?.as_str()?, input.get("name")?.as_str()?))
+            });
+            let Some((id, name)) = fields.filter(|(id, name)| !id.is_empty() && !name.is_empty())
+                else {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(&user), false);
+                    return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+                };
+            match super::operator::revoke_device(&state.shared, &state.pairing, &state.desktop,
+                id, Some((&user, peer, name))) {
+                Ok(_) => respond(StatusCode::NO_CONTENT, "", "application/json"),
+                Err(error_value) => {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(&user), false);
+                    match error_value {
+                        crate::storage::Error::NotFound { .. } => error(StatusCode::NOT_FOUND,
+                            "not_found"),
+                        crate::storage::Error::InvalidState(ref message)
+                            if message == "name mismatch" => error(StatusCode::CONFLICT, "changed"),
+                        _ => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                    }
+                }
+            }
+        }
         Some(WebOperation::Home) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
@@ -957,6 +1051,10 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         hash_observer_for_test: cfg.admin.limits.hash_observer_for_test.clone(),
         clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
+        #[cfg(unix)]
+        pairing: cfg.pairing.clone(),
+        #[cfg(unix)]
+        desktop: cfg.desktop.clone(),
         shared, host: local.to_string(), instance });
     bound.send_replace(Some(local));
     let total = Arc::new(Semaphore::new(32));
@@ -1048,7 +1146,6 @@ mod tests {
         const FORBIDDEN: &[(Op, &str)] = &[
             (Op::NodeAdd, "pairing is not exposed yet"),
             (Op::NodeApprove, "pairing confirmation is not exposed yet"),
-            (Op::NodeRevoke, "revocation is not exposed yet"),
             (Op::Exec, "execution is not a web operation"),
             (Op::Fs, "filesystem access is not a web operation"),
             (Op::Desktop, "desktop control is not a web operation"),

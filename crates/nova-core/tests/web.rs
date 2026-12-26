@@ -381,6 +381,102 @@ async fn operator_operations_have_no_generic_web_dispatch() {
 }
 
 #[tokio::test]
+async fn revoke_confirms_name_audits_and_disconnects_the_live_device() {
+    use nova_core::storage::{Certificate, Node, NodeStatus, Role};
+    use nova_link::{Dialer, Event};
+    use nova_proto::Hello;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let ca = nova_pki::Ca::load(&dir.path().join("core/ca")).unwrap();
+    let key = nova_pki::PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "maple", nova_pki::Role::Node, now)
+        .unwrap();
+    store.insert_node(&Node {
+        id: "maple".into(), display_name: "Maple".into(), parent_id: None,
+        os: "linux".into(), user: "user".into(), host: "host".into(),
+        fingerprint: key.spki_fingerprint(), role: Role::Node, status: NodeStatus::Offline,
+        bound_at: now, last_seen: None, client_version: None, inventory_json: None,
+    }).unwrap();
+    store.insert_certificate(&Certificate {
+        serial: cert.serial.clone(), node_id: "maple".into(), role: Role::Node,
+        fingerprint: key.spki_fingerprint(), bundle_sent_at: Some(now),
+        not_before: cert.not_before, not_after: cert.not_after, revoked_at: None,
+        revoke_reason: None,
+    }).unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls),
+        nova_link::Config::new("maple"));
+    let hello = Hello {
+        node_id: "maple".into(), client_version: "1".into(), protocol_version: 1,
+        os: "linux".into(), child_nodes: vec![], protocol_minor: 12, app: None,
+        capabilities: None,
+    };
+    let (mut device, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let base = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, login) = request(address, "POST", "/api/login", &base,
+        r#"{"user":"admin","password":"test-password-123"}"#).await;
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap()
+        .split(';').next().unwrap();
+    let csrf = login["csrf"].as_str().unwrap();
+    let auth = format!("{base}Cookie: {cookie}\r\nX-Nova-CSRF: {csrf}\r\n");
+    let no_csrf = format!("{base}Cookie: {cookie}\r\n");
+    let wrong_origin = format!("Origin: https://foreign.invalid\r\n\
+        Content-Type: application/json\r\nCookie: {cookie}\r\nX-Nova-CSRF: {csrf}\r\n");
+    let before_node = store.get_node("maple").unwrap();
+    let before_cert = store.list_certificates("maple").unwrap();
+    for (headers, body, status) in [
+        (auth.as_str(), r#"{"id":"maple","name":"Magnet"}"#, 409),
+        (auth.as_str(), r#"{"id":"missing","name":"Maple"}"#, 404),
+        (no_csrf.as_str(), r#"{"id":"maple","name":"Maple"}"#, 403),
+        (wrong_origin.as_str(), r#"{"id":"maple","name":"Maple"}"#, 403),
+        (base.as_str(), r#"{"id":"maple","name":"Maple"}"#, 401),
+    ] {
+        let (head, response) = request(address, "POST", "/api/devices/remove", headers, body)
+            .await;
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head} {response}");
+        assert_eq!(store.get_node("maple").unwrap(), before_node);
+        assert_eq!(store.list_certificates("maple").unwrap(), before_cert);
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(30), device.next()).await {
+            assert!(!matches!(event, Err(_) | Ok(Event::Offline)), "device disconnected");
+        }
+    }
+    let refusals = store.list_audit().unwrap();
+    let refusals: Vec<_> = refusals.iter().filter(|row| row.actor == "web:admin"
+        && row.action == "web.revoke" && row.outcome == "refused").collect();
+    assert_eq!(refusals.len(), 4);
+    for row in refusals {
+        assert_eq!(row.params_json, r#"{"address":"127.0.0.1"}"#);
+    }
+    let (head, _) = request(address, "POST", "/api/devices/remove", &auth,
+        r#"{"id":"maple","name":"Maple"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(device.next().await, Err(_) | Ok(Event::Offline)) { break; }
+        }
+    }).await.expect("device connection was not closed");
+    assert!(dial.connect(&hello, Some(1)).await.is_err());
+    assert_eq!(store.get_node("maple").unwrap().status, NodeStatus::Revoked);
+    let audits = store.list_audit().unwrap();
+    assert_eq!(audits.iter().filter(|row| row.actor == "web:admin"
+        && row.action == "web.revoke" && row.outcome == "ok").count(), 1);
+    let (_, activity) = request(address, "GET", "/api/activity",
+        &format!("Cookie: {cookie}\r\n"), "").await;
+    assert!(activity["items"].as_array().unwrap().iter()
+        .any(|item| item["action"] == "device_removed" && item["result"] == "ok"));
+    let count = store.list_audit().unwrap().len();
+    let (head, _) = request(address, "POST", "/api/devices/remove", &auth,
+        r#"{"id":"maple","name":"Maple"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    assert_eq!(store.list_audit().unwrap().len(), count);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn login_session_logout_flow() {
     let address = "127.0.0.1:0".parse().unwrap();
     let (dir, _store, server) = start_fixture(address, AdminNet::for_listen(address),

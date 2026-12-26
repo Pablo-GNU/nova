@@ -43,12 +43,14 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
     back() { if (!busy) show('list'); },
     async confirmRemove() {
       if (busy || state !== 'confirm-remove') return;
-      await run(() => api.removeDevice(selected.id, csrf()), result => {
+      await run(() => api.removeDevice(selected.id, selected.name, csrf()), result => {
         if (result.status === 204) {
           devices = devices.filter(device => device.id !== selected.id);
           show('list');
         } else if (result.status === 409 && result.data?.error === 'children') {
           show('confirm-remove', problem('Primero quita los equipos que dependen de este.'));
+        } else if (result.status === 409 && result.data?.error === 'changed') {
+          show('confirm-remove', problem('El nombre ha cambiado. Vuelve a cargar los equipos.'));
         } else if (result.status === 404) {
           show('confirm-remove', problem('Ese equipo ya no está aquí.'));
         } else offline(start);

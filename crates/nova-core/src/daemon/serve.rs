@@ -979,6 +979,10 @@ async fn start_with_cert_options(
                 started_at,
                 brain: brain_watch.clone(),
                 brain_status: brain_status.clone(),
+                #[cfg(unix)]
+                pairing: pairing.clone(),
+                #[cfg(unix)]
+                desktop: desktop.clone(),
             }, shared.clone(), shutdown.clone(), admin_tx, fingerprint_tx, reason_tx));
         }
         tasks.spawn(server_cert_worker(

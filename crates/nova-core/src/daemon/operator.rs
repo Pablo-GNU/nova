@@ -1686,6 +1686,81 @@ pub(super) mod server {
             }),
         }
     }
+    pub(crate) fn revoke_device(
+        shared: &Shared,
+        state: &PairingState,
+        desktop: &Arc<Mutex<DesktopState>>,
+        node_id: &str,
+        web: Option<(&str, std::net::IpAddr, &str)>,
+    ) -> storage::Result<bool> {
+        let mut desktop_guard = desktop.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = shared.lock().map_err(|_| {
+            storage::Error::InvalidState("store unavailable".into())
+        })?;
+        let result = guard.0.transaction(|store| {
+            let node = store.get_node(node_id)?;
+            if let Some((_, _, name)) = web {
+                if node.display_name != name {
+                    return Err(storage::Error::InvalidState("name mismatch".into()));
+                }
+                if node.status == NodeStatus::Revoked {
+                    return Ok(None);
+                }
+            }
+            let mut failed = Vec::new();
+            let at = now();
+            let mut ids = vec![node_id.to_owned()];
+            ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
+                (node.parent_id.as_deref() == Some(node_id)).then_some(node.id)
+            }));
+            for id in &ids {
+                for cert in store.list_certificates(id)? {
+                    if cert.revoked_at.is_none() {
+                        store.revoke_certificate(&cert.serial, at, "operator")?;
+                    }
+                }
+                store.set_node_status(id, NodeStatus::Revoked)?;
+                if store.get_node(id)?.parent_id.is_some() {
+                    let tasks = store.running_interactive_task_ids(id)?;
+                    crate::runtime::Runtime::new(store).requeue_undelivered(id, &tasks, at)?;
+                    failed.extend(tasks);
+                }
+                if web.is_none() {
+                    store.append_audit(&storage::NewAuditEntry {
+                        ts: at, actor: "operator".into(), action: "node.revoke".into(),
+                        target_node: Some(id.clone()), params_json: "{}".into(),
+                        outcome: "ok".into(),
+                    })?;
+                }
+            }
+            if let Some((user, peer, _)) = web {
+                store.append_audit(&storage::NewAuditEntry {
+                    ts: at, actor: format!("web:{user}"), action: "web.revoke".into(),
+                    target_node: None,
+                    params_json: serde_json::json!({"address":peer.to_string()}).to_string(),
+                    outcome: "ok".into(),
+                })?;
+            }
+            Ok(Some((failed, ids)))
+        })?;
+        let Some((failed, ids)) = result else { return Ok(false) };
+        state.cert_expiry_wake.notify_one();
+        for task in failed {
+            crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
+        }
+        if let Some(session) = guard.1.get(node_id) {
+            session.revoked.notify_one();
+        }
+        if let Some(control) = guard.7.get(node_id) {
+            control.revoked.notify_one();
+        }
+        drop(guard);
+        for id in ids {
+            desktop_guard.revoke_device_permissions(&id);
+        }
+        Ok(true)
+    }
+
     async fn respond(request: Request, shared: &Shared, state: &PairingState, desktop: &Arc<Mutex<DesktopState>>) -> Response {
         let op = serde_json::from_value::<Op>(Value::String(request.op.clone())).ok();
         if matches!(op, Some(Op::NodeAdd | Op::NodeApprove)) {
@@ -1879,59 +1954,8 @@ pub(super) mod server {
             let Some(node_id) = request.node_id else {
                 return failure(request.id, "invalid", "missing node_id");
             };
-            let mut desktop_guard = desktop.lock().unwrap_or_else(|error| error.into_inner());
-            let mut guard = match shared.lock() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    eprintln!("operator {} lock: {e}", request.op);
-                    return failure(request.id, "internal", "store unavailable");
-                }
-            };
-            let result = guard.0.transaction(|store| {
-                store.get_node(&node_id)?;
-                let mut failed = Vec::new();
-                let at = now();
-                let mut ids = vec![node_id.clone()];
-                ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
-                    (node.parent_id.as_deref() == Some(node_id.as_str())).then_some(node.id)
-                }));
-                for id in &ids {
-                    for cert in store.list_certificates(id)? {
-                        if cert.revoked_at.is_none() {
-                            store.revoke_certificate(&cert.serial, at, "operator")?;
-                        }
-                    }
-                    store.set_node_status(id, NodeStatus::Revoked)?;
-                    if store.get_node(id)?.parent_id.is_some() {
-                        let tasks = store.running_interactive_task_ids(id)?;
-                        crate::runtime::Runtime::new(store).requeue_undelivered(id, &tasks, at)?;
-                        failed.extend(tasks);
-                    }
-                    store.append_audit(&storage::NewAuditEntry {
-                        ts: at,
-                        actor: "operator".into(),
-                        action: "node.revoke".into(),
-                        target_node: Some(id.clone()),
-                        params_json: "{}".into(),
-                        outcome: "ok".into(),
-                    })?;
-                }
-                Ok((failed, ids))
-            });
-            match result {
-                Ok((failed, ids)) => {
-                    state.cert_expiry_wake.notify_one();
-                    for task in failed {
-                        crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
-                    }
-                    if let Some(session) = guard.1.get(&node_id) {
-                        session.revoked.notify_one();
-                    }
-                    if let Some(control) = guard.7.get(&node_id) {
-                        control.revoked.notify_one();
-                    }
-                    drop(guard);
-                    for id in ids { desktop_guard.revoke_device_permissions(&id); }
+            match revoke_device(shared, state, desktop, &node_id, None) {
+                Ok(_) => {
                     return Response {
                         id: request.id,
                         ok: true,
@@ -2191,6 +2215,6 @@ pub(super) mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, Access, PairingState};
+pub(super) use server::{bind, connection, revoke_device, Access, PairingState};
 #[cfg(unix)]
 pub(super) use super::desktop_ops::{desktop_answer, desktop_attention_answer, desktop_expiry_worker, desktop_stop, DesktopState};

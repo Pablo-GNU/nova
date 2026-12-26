@@ -189,8 +189,8 @@ Use `nova web status` and `nova web password [--user NAME]` on the core host to 
 change the single web account. Passwords are read from the terminal without echo or from stdin,
 not arguments. The core stores an Argon2id hash; changing credentials closes open sessions.
 When enabled, the web shows home status, devices and paginated web activity after sign-in.
-Activity omits message contents and credentials. Pairing and revocation are not yet available
-through the web.
+Activity omits message contents and credentials. Removing a device requires confirming its
+current name and closes its active connection. Pairing is not yet available through the web.
 
 ## Operator socket
 

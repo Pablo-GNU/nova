@@ -25,7 +25,7 @@ test('device flow: list, removal, pairing and single-flight requests', async () 
   flow.remove('1'); assert.equal(views.at(-1).state, 'confirm-remove');
   flow.back(); assert.equal(views.at(-1).state, 'list');
   flow.remove('1'); await flow.confirmRemove();
-  assert.deepEqual(calls.shift(), ['remove', '1', 'token']);
+  assert.deepEqual(calls.shift(), ['remove', '1', 'PC', 'token']);
   assert.equal(views.at(-1).state, 'list');
   flow.beginPair(); assert.equal(views.at(-1).state, 'pair-address');
   const pending = flow.pair('192.0.2.50:7000');
