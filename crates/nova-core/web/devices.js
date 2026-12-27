@@ -106,6 +106,9 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
 }
 
 export function deviceMessage(devices) {
+  if (!devices.some(device => !device.revoked)) return {
+    title: 'Todavía no hay equipos.', detail: 'Vincula el primero cuando quieras.'
+  };
   const count = devices.filter(device => !device.revoked && device.online).length;
   const missing = devices.filter(device => !device.revoked && !device.online)
     .map(device => device.name);

@@ -31,7 +31,7 @@ test('brain states and bounded output', async () => {
   assert.equal(shouldPoll({ state: 'running' }), true);
   assert.equal(shouldPoll({ state: 'done' }), false);
   assert.equal(brainMessage({ state: 'failed' }).detail,
-    'Si algo falla, te lo diré aquí con el detalle.');
+    'La versión anterior sigue ahí. Puedes ver el detalle abajo.');
   assert.match(brainMessage({ state: 'refused' }).detail, /Hay una conversación en curso/);
   assert.equal(jobLines({ lines: Array.from({ length: 205 }, (_, i) => String(i)) }).split('\n').length, 200);
 });

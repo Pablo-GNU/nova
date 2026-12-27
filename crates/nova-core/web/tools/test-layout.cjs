@@ -3,6 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+test('favicon uses an inline empty icon', () => {
+  assert.match(read('index.html'), /<link rel="icon" href="data:,">/);
+});
 test('desktop scrolling and keyboard access stay in the content column', () => {
   const html = read('index.html');
   const css = read('app.css');

@@ -28,6 +28,7 @@ const controller = createLogin({
     clearTimeout(loadingTimer);
     byId('loading').hidden = true;
     signedIn = state === 'signed-in';
+    if (!signedIn) document.title = 'Nova · Entrar';
     document.querySelector('.frame').hidden = signedIn;
     byId('scene').hidden = !signedIn;
     byId('login-view').hidden = state === 'unconfigured';
@@ -367,7 +368,8 @@ const activityFlow = createActivity({ api, expire: () => controller.expire(),
     for (const item of view.items) {
       const date = activityDay(item.at);
       if (date !== day) { day = date; page.append(element('h2', day, 'activity-day')); }
-      const result = { ok: 'Hecho', failed: 'No salió bien', refused: 'Rechazado' }[item.result] || '';
+      const result = item.action === 'brain_update' && item.result === 'ok' ? 'Empezada' :
+        { ok: 'Hecho', failed: 'No salió bien', refused: 'Rechazado' }[item.result] || '';
       const time = new Date(item.at * 1000).toLocaleTimeString('es', {
         hour: '2-digit', minute: '2-digit' });
       page.append(card(actionName(item.action), `${time} · ${result} · ${item.address || ''}`));
@@ -427,6 +429,8 @@ const poller = createPoller({
 });
 function refresh() {
   const current = routeFor(location.hash);
+  document.title = `Nova · ${{ inicio: 'Inicio', dispositivos: 'Dispositivos', cerebro: 'Cerebro',
+    actividad: 'Actividad', reiniciar: 'Reiniciar' }[current]}`;
   if (PROVIDER_LOGIN && current === 'cerebro' && !providerActive) {
     providerActive = true; providerView = null; providerLastState = undefined;
     providerFlow.start();

@@ -1248,6 +1248,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                         "web.login" => "login",
                         "web.logout" => "logout",
                         "web.pair" | "web.pair.confirm" => "device_paired",
+                        "web.pair.start" if row.outcome == "refused" => "device_pair_start",
                         "web.revoke" => "device_removed",
                         "web.restart" => "restart",
                         "web.brain.job" => "brain_update",
@@ -1906,7 +1907,7 @@ mod tests {
                 if !import && !attribute { continue; }
                 let rest = &content[offset + quote.len_utf8()..];
                 let value = rest.split(quote).next().unwrap();
-                if value.starts_with('#') || value.is_empty() { continue; }
+                if value.starts_with('#') || value.is_empty() || value == "data:," { continue; }
                 let value = value.strip_prefix("./").unwrap_or(value);
                 let target = format!("/{}", value.trim_start_matches('/'));
                 assert!(STATIC_FILES.iter().any(|asset| asset.path == target),

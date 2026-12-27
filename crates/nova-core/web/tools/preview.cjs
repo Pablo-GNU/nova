@@ -19,10 +19,10 @@ let restartingUntil = 0;
 let instance = randomUUID();
 const actions = ['login', 'brain_update', 'extensions', 'upgrade', 'device_paired',
   'device_removed', 'provider_connected', 'provider_disconnected', 'restart', 'logout',
-  'login', 'brain_update'];
+  'login', 'device_pair_start'];
 const activity = actions.map((action, index) => ({ id: String(12 - index), action,
   at: Math.floor(Date.now() / 1000) - Math.floor(index / 4) * 86400 - index * 600,
-  result: index === 3 ? 'failed' : index === 6 ? 'refused' : 'ok',
+  result: index === 3 ? 'failed' : [6, 11].includes(index) ? 'refused' : 'ok',
   address: `192.0.2.${10 + index}` }));
 let paired = null;
 let nextId = 5;

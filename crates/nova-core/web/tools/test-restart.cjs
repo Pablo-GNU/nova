@@ -41,6 +41,29 @@ async function setup(instance = 'old') {
   return { flow, answers, advance, timers, view: () => view,
     posts: () => posts, expired };
 }
+test('restart distinguishes unsupported, busy and network errors', async () => {
+  const { createRestart } = await load();
+  for (const [response, expected] of [
+    [{ status: 503, data: { error: 'unsupported' } },
+      { title: 'No puedo reiniciarme desde aquí.',
+        detail: 'Nova no está funcionando como servicio en este servidor.' }],
+    [{ status: 409, data: { error: 'busy' } },
+      { title: 'Ahora no puedo reiniciarme.',
+        detail: 'Hay una actualización o un reinicio en marcha.' }],
+    [new Error('offline'),
+      { title: 'No puedo hablar con Nova.', detail: 'Comprueba la conexión.' }]
+  ]) {
+    let view;
+    const flow = createRestart({ api: {
+      restartStatus: async () => ({ status: 200, data: { running: [] } }),
+      session: async () => ({ status: 200, data: {} }),
+      restart: async () => { if (response instanceof Error) throw response; return response; }
+    }, render: value => { view = value; } });
+    await flow.start(); await flow.confirm();
+    assert.equal(view.state, 'error');
+    assert.deepEqual(view.message, expected);
+  }
+});
 test('restart API sends explicit confirmation with CSRF', async () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'api.js'), 'utf8');
   const encoded = Buffer.from(source).toString('base64');

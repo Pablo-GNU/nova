@@ -123,6 +123,38 @@ function harness(hash, search = '', providerLogin = true) {
     flush, fire };
 }
 
+test('titles follow navigation and return to sign-in on logout or expiry', async () => {
+  const h = harness('#inicio');
+  await h.flush();
+  for (const [hash, title] of [['#inicio', 'Inicio'], ['#dispositivos', 'Dispositivos'],
+    ['#cerebro', 'Cerebro'], ['#actividad', 'Actividad'], ['#reiniciar', 'Reiniciar']]) {
+    h.location.hash = hash; h.windowEvents.hashchange(); await h.flush();
+    assert.equal(h.document.title, `Nova · ${title}`);
+  }
+  h.nodes.logout.listeners.click(); await h.flush();
+  assert.equal(h.document.title, 'Nova · Entrar');
+  const expired = harness('#cerebro');
+  expired.statuses['/api/brain'] = 401;
+  await expired.flush();
+  assert.equal(expired.document.title, 'Nova · Entrar');
+});
+test('activity reports started updates and refused pairing', async () => {
+  const h = harness('#actividad');
+  h.data['/api/activity'] = { more: false, items: [
+    { at: 1, action: 'brain_update', result: 'ok' },
+    { at: 1, action: 'brain_update', result: 'refused' },
+    { at: 1, action: 'device_pair_start', result: 'refused' },
+    { at: 1, action: 'login', result: 'ok' }
+  ] };
+  await h.flush();
+  const rows = h.nodes.page.children.filter(node => node.tagName === 'SECTION');
+  assert.equal(rows[0].children[0].textContent, 'Actualización del cerebro');
+  assert.match(rows[0].children[1].textContent, /· Empezada ·/);
+  assert.match(rows[1].children[1].textContent, /· Rechazado ·/);
+  assert.equal(rows[2].children[0].textContent, 'Vincular un equipo');
+  assert.match(rows[2].children[1].textContent, /· Rechazado ·/);
+  assert.match(rows[3].children[1].textContent, /· Hecho ·/);
+});
 test('query parameters never cause a POST on startup', async () => {
   for (const hash of ['#reiniciar', '#dispositivos', '#cerebro']) {
     for (const search of ['?state=restarting&auto=1', '?state=slow', '?state=fingerprint',

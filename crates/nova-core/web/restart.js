@@ -4,6 +4,17 @@ export function createRestart({ api, render, expire = () => {}, csrf = () => nul
   function show(next, message) { state = next; render({ state, running, message }); }
   function error() { show('error', { title: 'No puedo hablar con Nova.',
     detail: 'Comprueba la conexión.' }); }
+  function responseError(result) {
+    if (result.status === 503 && result.data?.error === 'unsupported') {
+      return show('error', { title: 'No puedo reiniciarme desde aquí.',
+        detail: 'Nova no está funcionando como servicio en este servidor.' });
+    }
+    if (result.status === 409 && result.data?.error === 'busy') {
+      return show('error', { title: 'Ahora no puedo reiniciarme.',
+        detail: 'Hay una actualización o un reinicio en marcha.' });
+    }
+    show('error', { title: 'No he podido reiniciarme.', detail: 'Vuelve a intentarlo.' });
+  }
   function cancelWait() {
     if (!wait) return;
     clearTimer(wait.timer);
@@ -62,7 +73,9 @@ export function createRestart({ api, render, expire = () => {}, csrf = () => nul
         const result = await api.restartStatus();
         if (current !== generation) return;
         if (result.status === 401) return expire();
-        if (result.status !== 200 || !Array.isArray(result.data?.running)) return error();
+        if (result.status !== 200 || !Array.isArray(result.data?.running)) {
+          return responseError(result);
+        }
         running = result.data.running;
         show('confirm', { title: '¿Me reinicio?', detail: 'Esto interrumpirá lo que esté haciendo.' });
       } catch { if (current === generation) error(); }
@@ -81,7 +94,7 @@ export function createRestart({ api, render, expire = () => {}, csrf = () => nul
         const result = await api.restart(csrf());
         if (current !== generation) return;
         if (result.status === 401) return expire();
-        if (result.status !== 202) return error();
+        if (result.status !== 202) return responseError(result);
         beginWait(previousInstance);
       } catch { if (current === generation) error(); }
       finally { if (current === generation) busy = false; }

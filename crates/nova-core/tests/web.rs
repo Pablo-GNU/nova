@@ -783,6 +783,32 @@ async fn home_and_activity_are_private_authenticated_and_paginated() {
 }
 
 #[tokio::test]
+async fn activity_reports_job_and_refused_pair_start() {
+    use nova_core::storage::NewAuditEntry;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    for (action, outcome) in [("web.brain.job", "ok"), ("web.brain.job", "refused"),
+        ("web.pair.start", "refused"), ("web.pair.start", "ok")] {
+        store.append_audit(&NewAuditEntry { ts: 1, actor: "web:admin".into(),
+            action: action.into(), target_node: None, params_json: "{}".into(),
+            outcome: outcome.into() }).unwrap();
+    }
+    let (head, body) = request(address, "GET", "/api/activity", &headers, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {body}");
+    let items = body["items"].as_array().unwrap();
+    let kinds: Vec<_> = items.iter().take(4)
+        .map(|item| (item["action"].as_str().unwrap(), item["result"].as_str().unwrap()))
+        .collect();
+    assert_eq!(kinds, [("other", "ok"), ("device_pair_start", "refused"),
+        ("brain_update", "refused"), ("brain_update", "ok")]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn home_and_activity_handle_empty_data() {
     let listen = "127.0.0.1:0".parse().unwrap();
     let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
