@@ -1,4 +1,16 @@
 //! Crash-safe promotion of a successor certificate authority.
+//!
+//! Durable-state recovery table (each row includes a crash before its directory sync):
+//! marker absent: discard its temporary file; leave the pairs for a later retirement.
+//! marker present, old key rename done or undone: retry its same-directory rename.
+//! certificate copied partially, copied, or still present twice: retry the copy or remove the copy
+//! in the CA directory only after the archive is durable.
+//! successor pair absent or half saved: retain the complete successor in next and retry its save.
+//! successor pair present: verify it before overwriting and unlinking the retired key.
+//! next partially removed or absent: use the verified current pair and finish cleanup.
+//! marker removed or still present: the current pair has already been made durable.
+//!
+//! The caller serializes retirement against all other CA writers.
 use std::{
     fs, io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt}, path::Path,
@@ -87,8 +99,18 @@ fn stop(_step: u8) -> Result<(), Error> {
     Ok(())
 }
 
+fn remove_marker_temp(dir: &Path) -> Result<(), Error> {
+    let tmp = dir.join("retire.json.tmp");
+    if exists(&tmp, false)? {
+        fs::remove_file(tmp)?;
+        sync(dir)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn retire(dir: &Path) -> Result<Outcome, Error> {
     if !exists(dir, true)? { return Err(invalid("missing CA directory")); }
+    remove_marker_temp(dir)?;
     if marker(dir)?.is_some() { return recover(dir); }
     let next_dir = dir.join("next");
     if !exists(&next_dir, true)? { return Ok(Outcome::NothingToDo); }
@@ -106,7 +128,6 @@ pub(crate) fn retire(dir: &Path) -> Result<Outcome, Error> {
     stop(2)?;
     let data = serde_json::to_vec(&Marker { old, new }).map_err(|_| invalid("marker encoding"))?;
     let tmp = dir.join("retire.json.tmp");
-    if exists(&tmp, false)? { return Err(invalid("retirement marker temporary file exists")); }
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&tmp)?;
     file.write_all(&data)?;
@@ -134,15 +155,21 @@ fn overwrite(path: &Path) -> Result<(), Error> {
 
 pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
     if !exists(dir, true)? { return Err(invalid("missing CA directory")); }
+    remove_marker_temp(dir)?;
     let Some(m) = marker(dir)? else { return Ok(Outcome::NothingToDo) };
     let retired = dir.join("retired");
     if !exists(&retired, true)? { return Err(invalid("missing retired directory")); }
     let key = dir.join("ca.key");
     let cert = dir.join("ca.crt");
-    let dying = retired.join(format!("{}.key.dying", m.old));
+    let dying = dir.join(format!("{}.key.dying", m.old));
     let archive = retired.join(format!("{}.crt", m.old));
+    let archive_tmp = retired.join(format!("{}.crt.tmp", m.old));
     let next_dir = dir.join("next");
-    for path in [&key, &cert, &dying, &archive] { exists(path, false)?; }
+    for path in [&key, &cert, &dying, &archive, &archive_tmp] { exists(path, false)?; }
+    if exists(&next_dir, true)? {
+        exists(&next_dir.join("ca.key"), false)?;
+        exists(&next_dir.join("ca.crt"), false)?;
+    }
     let current = pair(dir).ok();
     let already_new = current.as_ref().is_some_and(|ca| fingerprint(ca) == m.new);
     let next = if already_new { None } else {
@@ -154,25 +181,53 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
         return Err(invalid("foreign archived certificate"));
     }
     if exists(&cert, false)? {
-        let id = cert_fingerprint(&cert)?;
-        if id != m.old && id != m.new { return Err(invalid("foreign current certificate")); }
+        let id = cert_fingerprint(&cert);
+        let partial_new = !already_new && exists(&archive, false)?
+            && read(&next_dir.join("ca.crt"))?.starts_with(&read(&cert)?);
+        if !matches!(id, Ok(ref id) if *id == m.old || *id == m.new) && !partial_new {
+            return Err(invalid("foreign current certificate"));
+        }
+    }
+    if exists(&archive_tmp, false)? {
+        fs::remove_file(&archive_tmp)?;
+        sync(&retired)?;
     }
     if !already_new && !exists(&dying, false)? {
         if !current.as_ref().is_some_and(|ca| fingerprint(ca) == m.old) {
             return Err(invalid("old CA pair not available"));
         }
         fs::rename(&key, &dying)?;
-        sync(&retired)?;
         sync(dir)?;
     } else if !already_new && exists(&key, false)? {
-        let existing = PkiKey::load(&key)?;
-        let successor = PkiKey::load(&next_dir.join("ca.key"))?;
-        if existing.spki_der() != successor.spki_der()
-            && !current.as_ref().is_some_and(|ca| fingerprint(ca) == m.old)
-        {
-            return Err(invalid("unexpected current key"));
+        use std::os::unix::fs::MetadataExt;
+        let same_inode = {
+            let a = fs::symlink_metadata(&key)?;
+            let b = fs::symlink_metadata(&dying)?;
+            a.dev() == b.dev() && a.ino() == b.ino()
+        };
+        if !same_inode {
+            let successor = PkiKey::load(&next_dir.join("ca.key"))?;
+            let a = read(&key)?;
+            let next_bytes = read(&next_dir.join("ca.key"))?;
+            let is_new = next_bytes.starts_with(&a)
+                || PkiKey::load(&key).is_ok_and(|k| k.spki_der() == successor.spki_der());
+            if !is_new {
+                let b = read(&dying)?;
+                let cert_bytes = read(&cert)?;
+                let cert_pem = pem::parse(cert_bytes).map_err(|_| invalid("invalid old CA"))?;
+                let (_, old_cert) = x509_parser::parse_x509_certificate(cert_pem.contents())
+                    .map_err(|_| invalid("invalid old CA"))?;
+                let old_key = PkiKey::load(&dying)?;
+                if nova_pki::sha384_hex(cert_pem.contents()) != m.old
+                    || old_cert.public_key().raw != old_key.spki_der()
+                    || a.len() != b.len()
+                    || !a.iter().zip(&b).all(|(a, b)| *a == 0 || a == b)
+                {
+                    return Err(invalid("unexpected current key"));
+                }
+                overwrite(&key)?;
+            }
         }
-        if existing.spki_der() != successor.spki_der() { overwrite(&key)?; }
         fs::remove_file(&key)?;
         sync(dir)?;
     }
@@ -182,8 +237,16 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
             fs::remove_file(&cert)?;
             sync(dir)?;
         } else {
-            fs::rename(&cert, &archive)?;
+            let tmp = &archive_tmp;
+            let bytes = read(&cert)?;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &archive)?;
             sync(&retired)?;
+            sync(dir)?;
+            fs::remove_file(&cert)?;
             sync(dir)?;
         }
     }
@@ -198,7 +261,7 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
     if exists(&dying, false)? {
         overwrite(&dying)?;
         fs::remove_file(&dying)?;
-        sync(&retired)?;
+        sync(dir)?;
     }
     stop(7)?;
     if exists(&next_dir, true)? {
@@ -230,6 +293,18 @@ mod tests {
     }
 
     #[test]
+    fn leftover_marker_temporary_file_is_retried() {
+        let (temp, _, next) = setup();
+        let dir = temp.path();
+        fs::write(dir.join("retire.json.tmp"), b"partial").unwrap();
+        assert_eq!(recover(dir).unwrap(), Outcome::NothingToDo);
+        assert!(!dir.join("retire.json.tmp").exists());
+        fs::write(dir.join("retire.json.tmp"), b"partial").unwrap();
+        assert!(matches!(retire(dir).unwrap(), Outcome::Retired { .. }));
+        assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+    }
+
+    #[test]
     fn lone_successor_key_is_recovered() {
         let (temp, _, next) = setup();
         let dir = temp.path();
@@ -250,12 +325,70 @@ mod tests {
         assert!(retire(dir).is_err());
         STOP.with(|s| s.set(0));
         let fingerprint = nova_pki::sha384_hex(old.cert_der());
-        fs::copy(dir.join("ca.key"), dir.join("retired").join(format!("{fingerprint}.key.dying")))
+        fs::copy(dir.join("ca.key"), dir.join(format!("{fingerprint}.key.dying")))
             .unwrap();
         fs::copy(dir.join("ca.crt"), dir.join("retired").join(format!("{fingerprint}.crt")))
             .unwrap();
         assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
         assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+    }
+
+    #[test]
+    fn partial_intermediate_states_complete() {
+        for state in 0..7 {
+            let (temp, old, next) = setup();
+            let dir = temp.path();
+            let id = fingerprint(&old);
+            let step = if state < 2 { 4 } else if state == 2 { 6 }
+                else if state == 3 { 7 } else if state == 4 { 3 } else { 5 };
+            STOP.with(|s| s.set(step));
+            assert!(retire(dir).is_err());
+            STOP.with(|s| s.set(0));
+            match state {
+                0 => fs::write(dir.join("retired").join(format!("{id}.crt.tmp")), b"partial")
+                    .unwrap(),
+                1 => {
+                    fs::copy(dir.join("ca.crt"), dir.join("retired").join(format!("{id}.crt")))
+                        .unwrap();
+                }
+                2 => overwrite(&dir.join(format!("{id}.key.dying"))).unwrap(),
+                3 => fs::remove_file(dir.join("next/ca.key")).unwrap(),
+                4 => {
+                    fs::copy(dir.join("ca.key"),
+                        dir.join(format!("{id}.key.dying"))).unwrap();
+                    let mut file = fs::OpenOptions::new().write(true).open(dir.join("ca.key"))
+                        .unwrap();
+                    file.write_all(&[0; 32]).unwrap();
+                    file.sync_all().unwrap();
+                }
+                5 => {
+                    let bytes = fs::read(dir.join("next/ca.key")).unwrap();
+                    fs::write(dir.join("ca.key"), &bytes[..64]).unwrap();
+                }
+                6 => {
+                    let bytes = fs::read(dir.join("next/ca.crt")).unwrap();
+                    fs::write(dir.join("ca.crt"), &bytes[..64]).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }), "state {state}");
+            assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+            assert!(!dir.join("retire.json").exists());
+            assert!(!dir.join(format!("{id}.key.dying")).exists());
+        }
+    }
+
+    #[test]
+    fn absent_successor_does_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = Ca::generate(1_800_000_000).unwrap();
+        old.save(temp.path()).unwrap();
+        let cert = fs::read(temp.path().join("ca.crt")).unwrap();
+        let key = fs::read(temp.path().join("ca.key")).unwrap();
+        assert_eq!(retire(temp.path()).unwrap(), Outcome::NothingToDo);
+        assert_eq!(fs::read(temp.path().join("ca.crt")).unwrap(), cert);
+        assert_eq!(fs::read(temp.path().join("ca.key")).unwrap(), key);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -313,6 +446,33 @@ mod tests {
     }
 
     #[test]
+    fn marker_and_retired_symlinks_are_refused() {
+        for name in ["retire.json", "retire.json.tmp", "retired"] {
+            let (temp, _, _) = setup();
+            let dir = temp.path();
+            symlink(dir.join("next"), dir.join(name)).unwrap();
+            assert!(retire(dir).is_err(), "{name}");
+            assert!(fs::symlink_metadata(dir.join(name)).unwrap().file_type().is_symlink());
+        }
+    }
+
+    #[test]
+    fn recovery_refuses_symlinks_in_retired_files() {
+        for suffix in ["crt", "crt.tmp", "key.dying"] {
+            let (temp, old, _) = setup();
+            let dir = temp.path();
+            STOP.with(|s| s.set(3));
+            assert!(retire(dir).is_err());
+            STOP.with(|s| s.set(0));
+            let parent = if suffix == "key.dying" { dir.to_path_buf() } else { dir.join("retired") };
+            let path = parent.join(format!("{}.{suffix}", fingerprint(&old)));
+            symlink(dir.join("next/ca.crt"), &path).unwrap();
+            assert!(recover(dir).is_err(), "{suffix}");
+            assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        }
+    }
+
+    #[test]
     fn every_stop_is_completed_later() {
         for step in 1..=8 {
             let temp = tempfile::tempdir().unwrap();
@@ -339,6 +499,10 @@ mod tests {
             assert!(dir.join("retired").join(format!("{fingerprint}.crt")).exists());
             assert!(!dir.join("retire.json").exists());
             assert!(!dir.join("next").exists());
+            assert_eq!(fs::metadata(dir.join("ca.key")).unwrap().permissions().mode() & 0o777,
+                0o600);
+            assert_eq!(fs::metadata(dir.join("retired")).unwrap().permissions().mode() & 0o777,
+                0o700);
             assert_eq!(retire(dir).unwrap(), Outcome::NothingToDo);
         }
     }
