@@ -610,7 +610,7 @@ impl super::LaunchWatch for X11LaunchWatch {
                 .unwrap_or_default();
             candidates.push(LaunchCandidate { window, pid, class });
         }
-        let reuse = super::helpers::reuse_allowed(
+        let reuse = super::reuse_allowed(
             last, process_ended(self.pid), self.started.elapsed(),
         );
         Ok(choose_launch_candidate_with_reuse(

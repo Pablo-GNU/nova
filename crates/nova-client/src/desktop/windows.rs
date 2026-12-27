@@ -1,7 +1,7 @@
 //! Windows desktop implementation. All overlay windows belong to the overlay thread.
 use super::{
-    encode_screenshot,
-    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input, choose_window,
+    encode_screenshot, choose_window,
+    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input,
         NamedKey, TypeAction, WindowInfo},
     DesktopBackend, LaunchWatch, Result,
 };
@@ -187,7 +187,7 @@ impl LaunchWatch for WindowsLaunchWatch {
             if !self.pids.contains(&pid) { self.pids.push(pid); }
         }
         let ended = self.child.try_wait().is_ok_and(|status| status.is_some());
-        let reuse = super::helpers::reuse_allowed(last, ended, self.started.elapsed());
+        let reuse = super::reuse_allowed(last, ended, self.started.elapsed());
         Ok(choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last, reuse)
             .map(|window| window as isize))
     }

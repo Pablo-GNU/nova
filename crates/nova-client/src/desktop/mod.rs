@@ -23,6 +23,63 @@ pub type DesktopError = (ErrorCode, String);
 type Result<T> = std::result::Result<T, DesktopError>;
 fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) }
 
+fn reuse_allowed(last: bool, ended: bool, elapsed: std::time::Duration) -> bool {
+    last || (ended && elapsed >= std::time::Duration::from_millis(700))
+}
+
+#[cfg(any(windows, test))]
+fn choose_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo], program: &str,
+    pids: &[u32], last: bool, reuse: bool) -> Option<usize> {
+    if let Some(window) = helpers::choose_window(before, after, program, pids, false) {
+        return Some(window);
+    }
+    let mut new = after.iter().filter(|w| !before.iter().any(|old| old.handle == w.handle)
+        && !w.image.eq_ignore_ascii_case("nova-client.exe")
+        && !w.image.eq_ignore_ascii_case("nova-control.exe"));
+    if let Some(first) = new.next() {
+        return if last && new.next().is_none() { Some(first.handle) } else { None };
+    }
+    if reuse { helpers::choose_window(before, after, program, pids, true) } else { None }
+}
+
+#[cfg(test)]
+mod launch_reuse_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn reuse_waits_for_grace_and_exit_or_last_attempt() {
+        assert!(!reuse_allowed(false, true, Duration::from_millis(699)));
+        assert!(reuse_allowed(false, true, Duration::from_millis(700)));
+        assert!(!reuse_allowed(false, false, Duration::from_secs(5)));
+        assert!(reuse_allowed(true, false, Duration::ZERO));
+    }
+
+    #[test]
+    fn new_window_prefers_child_and_ignores_existing_windows() {
+        let window = |handle, pid, image: &str| helpers::WindowInfo {
+            handle, pid, image: image.into(),
+        };
+        let before = vec![window(1, 10, "notepad.exe")];
+        let unrelated = vec![window(2, 20, "other.exe"), before[0].clone()];
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], false, false), None);
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], true, true), Some(2));
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], true, true), Some(1));
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], false, false), None);
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], false, true), Some(1));
+        let stacked = vec![window(5, 50, "NOTEPAD.EXE"), before[0].clone()];
+        assert_eq!(choose_window(&stacked, &stacked, "notepad", &[], false, true), Some(5));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[10], true, true), Some(1));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[], true, true), None);
+        let mut after = unrelated.clone();
+        after.insert(0, window(3, 30, "NOTEPAD.EXE"));
+        assert_eq!(choose_window(&before, &after, "notepad.exe", &[40], false, false), Some(3));
+        after.insert(0, window(4, 41, "child.exe"));
+        assert_eq!(choose_window(&before, &after, "otherapp", &[40, 41], false, false), Some(4));
+        assert_eq!(choose_window(&[], &after, "missing", &[], true, true), None);
+    }
+}
+
 /// Looks for the window of a launched program without touching session state.
 pub trait LaunchWatch: Send {
     /// Returns the window to raise; `last` marks the final attempt.
