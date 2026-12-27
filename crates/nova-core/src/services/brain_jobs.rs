@@ -1,8 +1,9 @@
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use crate::brain::{operator, BrainEnv};
@@ -39,6 +40,7 @@ struct State {
     status: Status,
     text: String,
     base: u64,
+    job_start: u64,
     next: u64,
     restart: bool,
     utf8: Vec<u8>,
@@ -75,6 +77,9 @@ impl State {
 
     fn append_text(&mut self, text: &str) {
         for c in text.chars() {
+            if c == '\n' && matches!(self.escape, 3 | 4) {
+                self.escape = 0;
+            }
             match self.escape {
                 1 => {
                     self.escape = match c { '[' => 2, ']' => 3, _ => 0 };
@@ -117,13 +122,13 @@ impl State {
         }).filter(|word| !word.is_empty())
             .any(|word| credential_name(word) || credential_value(word));
         let line = if self.long_line {
-            "[línea demasiado larga]"
+            "[línea demasiado larga]".to_owned()
         } else if contains_credential {
-            "[línea oculta: podía contener una clave]"
+            "[línea oculta: podía contener una clave]".to_owned()
         } else {
-            &self.line
+            redact_paths_and_urls(&self.line)
         };
-        self.text.push_str(line);
+        self.text.push_str(&line);
         self.next += line.len() as u64;
         if newline {
             self.text.push('\n');
@@ -138,6 +143,45 @@ impl State {
             self.base += drop as u64;
         }
     }
+}
+
+fn redact_paths_and_urls(line: &str) -> String {
+    let mut homes = String::new();
+    let mut rest = line;
+    loop {
+        let next = ["/home/", "/Users/"].iter().filter_map(|prefix| {
+            rest.find(prefix).map(|index| (index, *prefix))
+        }).min_by_key(|(index, _)| *index);
+        let Some((index, prefix)) = next else { break };
+        let tail = &rest[index + prefix.len()..];
+        let end = tail.find(|c: char| c == '/' || c.is_whitespace());
+        match end {
+            Some(end) if end > 0 && tail.as_bytes()[end] == b'/' => {
+                homes.push_str(&rest[..index]);
+                homes.push_str("~/");
+                rest = &tail[end + 1..];
+            }
+            _ => {
+                homes.push_str(&rest[..index + prefix.len()]);
+                rest = tail;
+            }
+        }
+    }
+    homes.push_str(rest);
+    let mut result = String::new();
+    let mut rest = homes.as_str();
+    while let Some(index) = rest.find("://") {
+        let authority = &rest[index + 3..];
+        let end = authority.find(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>')
+        }).unwrap_or(authority.len());
+        result.push_str(&rest[..index + 3]);
+        let host = &authority[..end];
+        result.push_str(host.rsplit_once('@').map_or(host, |(_, host)| host));
+        rest = &authority[end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 pub struct BrainJobs {
@@ -160,7 +204,7 @@ impl BrainJobs {
         let version_env = lock_path.parent().and_then(Path::parent).map(BrainEnv::new);
         Self {
             state: Arc::new(Mutex::new(State { status: Status::Idle, text: String::new(),
-                base: 0, next: 0, restart: false, utf8: Vec::new(), escape: 0,
+                base: 0, job_start: 0, next: 0, restart: false, utf8: Vec::new(), escape: 0,
                 line: String::new(), long_line: false })), 
             runner: Arc::new(runner),
             busy: Arc::new(busy),
@@ -224,6 +268,7 @@ impl BrainJobs {
         let started = (self.clock)();
         state.text.clear();
         state.base = state.next;
+        state.job_start = state.next;
         state.utf8.clear();
         state.escape = 0;
         state.line.clear();
@@ -262,7 +307,7 @@ impl BrainJobs {
         let mut index = cursor.saturating_sub(state.base).min(state.text.len() as u64) as usize;
         while index < state.text.len() && !state.text.is_char_boundary(index) { index += 1; }
         Snapshot { status: state.status.clone(), output: state.text[index..].to_owned(),
-            next_cursor: state.next, dropped: cursor < state.base }
+            next_cursor: state.next, dropped: state.base > state.job_start && cursor < state.base }
     }
 
     pub fn is_running(&self) -> bool {
@@ -302,6 +347,98 @@ pub fn production_versions(env: &BrainEnv) -> Result<serde_json::Value, String> 
         "pi": pi, "extensions": "no se sabe"}))
 }
 
+#[derive(Clone, Copy)]
+struct Limits {
+    idle: Duration,
+    total: Duration,
+    grace: Duration,
+}
+
+fn run_command(mut command: Command, limits: Limits, sink: &mut dyn FnMut(&[u8])) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match crate::brain::retry_busy(|| command.spawn()) {
+        Ok(child) => child,
+        Err(error) => {
+            sink(error.to_string().as_bytes());
+            return 1;
+        }
+    };
+    #[cfg(unix)]
+    let group = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (send, receive) = std::sync::mpsc::sync_channel(8);
+    for mut input in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
+        let send = send.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 8192];
+            while let Ok(n) = input.read(&mut buf) {
+                if n == 0 { break; }
+                if send.send(buf[..n].to_vec()).is_err() { break; }
+            }
+        });
+    }
+    drop(send);
+    let started = Instant::now();
+    let mut last_output = started;
+    let mut ended = None;
+    let mut disconnected = false;
+    loop {
+        if ended.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => ended = Some((status, Instant::now())),
+                Ok(None) => (),
+                Err(error) => {
+                    sink(error.to_string().as_bytes());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return 1;
+                }
+            }
+        }
+        let now = Instant::now();
+        if let Some((status, at)) = ended {
+            if disconnected || now.duration_since(at) >= Duration::from_secs(2) {
+                return status.code().unwrap_or(1);
+            }
+        } else if now.duration_since(started) >= limits.total
+            || now.duration_since(last_output) >= limits.idle {
+            #[cfg(unix)]
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            std::thread::sleep(limits.grace);
+            #[cfg(unix)]
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            let _ = child.wait();
+            sink("\nLa actualización no respondía y se ha detenido.\n".as_bytes());
+            return 1;
+        }
+        let deadline = match ended {
+            Some((_, at)) => at + Duration::from_secs(2),
+            None => (started + limits.total).min(last_output + limits.idle),
+        };
+        let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
+        if disconnected {
+            std::thread::sleep(wait);
+        } else {
+            match receive.recv_timeout(wait) {
+                Ok(bytes) => {
+                    last_output = Instant::now();
+                    sink(&bytes);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
+}
+
 pub fn production_runner(
     env: BrainEnv,
     nova: PathBuf,
@@ -312,31 +449,12 @@ pub fn production_runner(
             Kind::Upgrade => vec!["upgrade".into()],
             Kind::Extensions => vec!["update".into(), "--extensions".into()],
         };
-        let mut command = match operator::command(&env, Path::new(&nova), &args) {
+        let command = match operator::command(&env, Path::new(&nova), &args) {
             Ok(command) => command,
             Err(error) => { emit(error.to_string().as_bytes()); return 1; }
         };
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = match crate::brain::retry_busy(|| command.spawn()) {
-            Ok(child) => child,
-            Err(error) => { emit(error.to_string().as_bytes()); return 1; }
-        };
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let (send, receive) = std::sync::mpsc::sync_channel(8);
-        for mut input in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
-            let send = send.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0; 8192];
-                while let Ok(n) = input.read(&mut buf) {
-                    if n == 0 { break; }
-                    if send.send(buf[..n].to_vec()).is_err() { break; }
-                }
-            });
-        }
-        drop(send);
-        for chunk in receive { emit(&chunk); }
-        child.wait().ok().and_then(|status| status.code()).unwrap_or(1)
+        run_command(command, Limits { idle: Duration::from_secs(15 * 60),
+            total: Duration::from_secs(60 * 60), grace: Duration::from_secs(5) }, emit)
     }
 }
 
@@ -400,6 +518,133 @@ mod tests {
         drop(held);
         assert_eq!(jobs.start(Kind::Update), Start::Started);
         wait(&jobs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runner_limits_output_exit_and_descendant_pipes() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher");
+        let limits = Limits { idle: Duration::from_millis(150), total: Duration::from_millis(500),
+            grace: Duration::from_millis(30) };
+        let run = |script: &str, limits| {
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut output = Vec::new();
+            let started = Instant::now();
+            let code = run_command(Command::new(&path), limits, &mut |chunk| {
+                output.extend_from_slice(chunk);
+            });
+            (code, String::from_utf8(output).unwrap(), started.elapsed())
+        };
+        let (code, output, _) = run("echo stdout; echo stderr >&2; exit 7", limits);
+        assert_eq!(code, 7);
+        assert!(output.contains("stdout\n"));
+        assert!(output.contains("stderr\n"));
+        let (code, output, elapsed) = run("exec /bin/sleep 5", limits);
+        assert_ne!(code, 0);
+        assert!(output.contains("La actualización no respondía y se ha detenido."));
+        assert!(elapsed < Duration::from_secs(3));
+        let (code, output, elapsed) = run("while :; do echo x; /bin/sleep 0.02; done", limits);
+        assert_ne!(code, 0);
+        assert!(output.contains("La actualización no respondía y se ha detenido."));
+        assert!(elapsed >= limits.total);
+        assert!(elapsed < Duration::from_secs(3));
+        let longer = Limits { idle: Duration::from_secs(10), total: Duration::from_secs(10),
+            grace: limits.grace };
+        let (code, output, elapsed) = run("/bin/sleep 4 & echo finished; exit 0", longer);
+        assert_eq!(code, 0);
+        assert!(output.contains("finished\n"));
+        assert!(elapsed < Duration::from_secs(3));
+        let mut output = Vec::new();
+        let code = run_command(Command::new(dir.path().join("missing")), limits,
+            &mut |chunk| output.extend_from_slice(chunk));
+        assert_ne!(code, 0);
+        assert!(!output.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_job_fails_and_releases_lock_and_turn_gate() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stall");
+        fs::write(&script, "#!/bin/sh\ntrap '' TERM\nwhile :; do /bin/sleep 1; done\n")
+            .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let lock = dir.path().join("lock");
+        let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
+            run_command(Command::new(&script), Limits { idle: Duration::from_millis(100),
+                total: Duration::from_secs(3), grace: Duration::from_millis(30) }, output)
+        }, || false, lock.clone(), || 42).with_turn_gate(gate.clone());
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        let snapshot = wait(&jobs);
+        assert!(matches!(snapshot.status, Status::Failed { .. }));
+        assert!(snapshot.output.contains("La actualización no respondía y se ha detenido."));
+        assert!(operator::lock(&lock).is_ok());
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_runner_passes_kind_arguments_to_operator() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("bwrap");
+        fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let env = BrainEnv::new(dir.path()).with_bwrap(stub);
+        fs::create_dir_all(&env.root).unwrap();
+        let runner = production_runner(env, dir.path().join("nova"));
+        for (kind, expected) in [(Kind::Update, "update\n"), (Kind::Upgrade, "upgrade\n"),
+            (Kind::Extensions, "update\n--extensions\n")] {
+            let mut output = Vec::new();
+            assert_eq!(runner(kind, &mut |chunk| output.extend_from_slice(chunk)), 0);
+            assert!(String::from_utf8(output).unwrap().ends_with(expected));
+        }
+    }
+
+    #[test]
+    fn fresh_reader_does_not_report_previous_job_output_as_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = BrainJobs::new(|_, output: &mut dyn FnMut(&[u8])| {
+            output(b"hello\n");
+            0
+        }, || false, dir.path().join("lock"), || 42);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        wait(&jobs);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        let result = wait(&jobs);
+        assert_eq!(result.output, "hello\n");
+        assert!(!result.dropped);
+    }
+
+    #[test]
+    fn home_and_url_credentials_are_redacted_across_every_split() {
+        let input = b"/home/maple/file /Users/pablo/file https://user:pass@example.test/x\n";
+        for split in 0..=input.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
+                output(&input[..split]);
+                output(&input[split..]);
+                0
+            }, || false, dir.path().join("lock"), || 42);
+            assert_eq!(jobs.start(Kind::Update), Start::Started);
+            assert_eq!(wait(&jobs).output, "~/file ~/file https://example.test/x\n");
+        }
+    }
+
+    #[test]
+    fn unterminated_osc_ends_at_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = BrainJobs::new(|_, output: &mut dyn FnMut(&[u8])| {
+            output(b"before\x1b]unfinished\nafter\n");
+            0
+        }, || false, dir.path().join("lock"), || 42);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        assert_eq!(wait(&jobs).output, "before\nafter\n");
     }
 
     #[test]
