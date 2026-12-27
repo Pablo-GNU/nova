@@ -98,9 +98,21 @@ async fn session_delivery_notifies_and_reports_failure() {
         assert!(matches!(call(&mut control, &format!("offer-{index}"), Message::FileOffer(o)).await, Message::FileAccept(_)));
         assert!(matches!(call(&mut control, &format!("chunk-{index}"), Message::FileChunk(FileChunk { transfer_id:id.clone(), offset:0, data:STANDARD.encode(b"x") })).await, Message::FileAck(_)));
         if index == 3 { db.execute_batch("CREATE TRIGGER fail_notification BEFORE UPDATE OF error ON file_transfers WHEN OLD.state='delivered' AND NEW.error IS NOT NULL BEGIN SELECT RAISE(FAIL, 'notification write failed'); END;").unwrap(); }
-        assert!(matches!(call(&mut control, &format!("done-{index}"), Message::FileDone(FileDone { transfer_id:id.clone() })).await, Message::FileResult(FileResult { ok:true, .. })));
+        let request_id = format!("done-{index}");
+        control.send(&Envelope::new(&request_id, "control", None, Message::FileDone(FileDone { transfer_id:id.clone() }))).await.unwrap();
+        let (result, status) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut result = None;
+            let mut status = None;
+            while result.is_none() || status.is_none() {
+                if let Event::Message(e) = control.next().await.unwrap() {
+                    if e.r#ref.as_deref() == Some(request_id.as_str()) { result = Some(e.message); }
+                    else if let Message::FileStatus(s) = e.message { if s.transfer_id == id { status = Some(s); } }
+                }
+            }
+            (result.unwrap(), status.unwrap())
+        }).await.unwrap();
+        assert!(matches!(result, Message::FileResult(FileResult { ok:true, .. })));
 
-        let status = loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(5),control.next()).await.unwrap().unwrap() { if let Message::FileStatus(s) = e.message { if s.transfer_id == id { break s; } } } };
         assert_eq!(status.state, "delivered"); assert_eq!(status.path.as_deref(), Some("/workspace/test (1).pdf"));
         if index >= 2 { assert!(status.error.as_deref().unwrap().starts_with("Archivo entregado, pero no se pudo avisar a la sesión:")); } else { assert_eq!(status.error,None); }
         let (state,error):(String,Option<String>) = db.query_row("SELECT state,error FROM file_transfers WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
