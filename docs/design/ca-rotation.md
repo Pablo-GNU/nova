@@ -1,5 +1,20 @@
 # Client CA trust during rotation
 
+## Core rotation clock safeguards
+
+The 24-hour switch agreement is stored with the successor fingerprint, reason and start time
+when the kernel clock is synchronized. A matching agreement can survive a restart; an invalid,
+future or different agreement starts a new wait. Unsynchronized checks use only the in-memory
+gate. A credible stay decision and a successful synchronized switch clear the stored agreement.
+The first periodic check runs within five minutes. Time while core is stopped counts toward the
+wait, so a server used only a few hours each day can complete rotation. Time suspended while
+core is running is excluded and the adjusted agreement is persisted before later checks, matching
+the in-memory gate and keeping the exclusion across a restart.
+
+An unexplained wall-clock jump blocks successor preparation until synchronization returns,
+except during the current CA's last 365 days. The preparation wait then starts again. This
+sticky preparation safeguard does not change the server certificate switch decision.
+
 The bound CA is always returned, regardless of the local clock. Other authorised CAs are
 filtered by their validity at the time of each dial; the unfiltered set remains in memory so a
 clock correction can restore them. TLS independently validates certificates at handshake.

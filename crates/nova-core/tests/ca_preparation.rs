@@ -59,6 +59,71 @@ async fn prepares_at_threshold_without_restart() {
 }
 
 #[tokio::test]
+async fn unsynchronized_forward_jump_does_not_start_preparation_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let ca = nova_pki::Ca::load(&dir.join("ca")).unwrap();
+    let (_, expiry) = nova_pki::cert_validity(ca.cert_der()).unwrap();
+    let threshold = expiry - 3 * 365 * 86_400;
+    let (clock, calls, provider) = test_clock(threshold - 1);
+    let synchronized = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sync_source = synchronized.clone();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        provider, Arc::new(move || sync_source.load(Ordering::SeqCst)), Duration::from_millis(50),
+    ).await.unwrap();
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    *clock.lock().unwrap() = (threshold + 86_400, Duration::ZERO);
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    *clock.lock().unwrap() = (threshold + 2 * 86_400, Duration::from_secs(86_400));
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    assert!(!dir.join("ca/next").exists(), "jump started the preparation wait");
+    *clock.lock().unwrap() = (threshold + 3 * 86_400, Duration::from_secs(2 * 86_400));
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    assert!(!dir.join("ca/next").exists(), "jump remained untrusted");
+    synchronized.store(true, Ordering::SeqCst);
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    *clock.lock().unwrap() = (threshold + 4 * 86_400, Duration::from_secs(3 * 86_400));
+    assert!(wait_next(&dir).await);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsynchronized_jump_does_not_block_preparation_in_last_year() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let ca = nova_pki::Ca::load(&dir.join("ca")).unwrap();
+    let (_, expiry) = nova_pki::cert_validity(ca.cert_der()).unwrap();
+    let at = expiry - 365 * 86_400;
+    let (clock, calls, provider) = test_clock(at - 2 * 86_400);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        provider, Arc::new(|| false), Duration::from_millis(50),
+    ).await.unwrap();
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    *clock.lock().unwrap() = (at, Duration::ZERO);
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    *clock.lock().unwrap() = (at + 86_400, Duration::from_secs(86_400));
+    let count = calls.load(Ordering::SeqCst);
+    wait_checks(&calls, count + 6).await;
+    *clock.lock().unwrap() = (at + 2 * 86_400, Duration::from_secs(2 * 86_400));
+    let prepared = wait_next(&dir).await;
+    server.shutdown().await;
+    assert!(prepared, "last-year preparation remained blocked");
+}
+
+#[tokio::test]
 async fn first_due_check_does_not_create() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
