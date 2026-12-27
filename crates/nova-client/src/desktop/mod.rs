@@ -27,7 +27,11 @@ fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) 
 pub trait LaunchWatch: Send {
     /// Returns the window to raise; `last` marks the final attempt.
     fn poll(&mut self, last: bool) -> Result<Option<isize>>;
-    fn raise(&mut self, window: isize) -> Result<()>;
+    /// Submits the focus change without waiting. Called with the desktop mutex held, right after
+    /// the session check, so a close either prevents it or finds it already authorized.
+    fn focus(&mut self, window: isize) -> Result<()>;
+    /// Tells whether the window is in front. May wait; never called with the mutex held.
+    fn front(&mut self, window: isize) -> Result<bool>;
 }
 
 pub trait DesktopBackend: Send {

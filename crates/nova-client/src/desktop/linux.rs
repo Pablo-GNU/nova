@@ -292,14 +292,11 @@ impl Drop for LinuxBackend {
         if !self.pending_held.get_mut().is_empty() { let _ = self.x11(); }
     }
 }
-struct WaylandLaunchWatch;
-impl super::LaunchWatch for WaylandLaunchWatch {
-    fn poll(&mut self, _: bool) -> super::Result<Option<isize>> {
-        Err((nova_proto::ErrorCode::Internal, "Wayland does not allow checking the window".into()))
-    }
-    fn raise(&mut self, _: isize) -> super::Result<()> {
-        unreachable!()
-    }
+struct FailedLaunchWatch(super::DesktopError);
+impl super::LaunchWatch for FailedLaunchWatch {
+    fn poll(&mut self, _: bool) -> super::Result<Option<isize>> { Err(self.0.clone()) }
+    fn focus(&mut self, _: isize) -> super::Result<()> { unreachable!() }
+    fn front(&mut self, _: isize) -> super::Result<bool> { Ok(false) }
 }
 impl super::DesktopBackend for LinuxBackend {
     fn recovery_key(&self) -> Option<(String, u16)> { super::discovery::endpoint_key(&self.display_env()) }
@@ -399,9 +396,21 @@ impl super::DesktopBackend for LinuxBackend {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if let Some(window) = watch.poll(left.is_zero())? {
-                return watch.raise(window);
+                watch.focus(window)?;
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                let mut seen = 0;
+                while std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if watch.front(window).unwrap_or(false) { seen += 1; } else { seen = 0; }
+                    if seen == 2 { return Ok(()); }
+                }
+                return Err((nova_proto::ErrorCode::Internal,
+                    "application opened but could not be brought to the front".into()));
             }
-            if left.is_zero() { return Ok(()) }
+            if left.is_zero() {
+                return Err((nova_proto::ErrorCode::Internal,
+                    "application started but no window was verified in front".into()));
+            }
             std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
         }
     }
@@ -411,20 +420,19 @@ impl super::DesktopBackend for LinuxBackend {
         use std::{os::unix::process::CommandExt, process::Stdio};
         let env = self.display_env();
         let before = if env.display.is_some() {
-            Some(self.with_x11(|x11| x11.launch_snapshot())?)
+            self.with_x11(|x11| x11.launch_snapshot())
         } else {
-            None
+            Err((nova_proto::ErrorCode::Internal,
+                "Wayland does not allow checking the window".into()))
         };
         let mut command = super::discovery::launch_command(&env, program);
         let child = command.args(args).process_group(0).stdin(Stdio::null())
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn()
             .map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
-        match before {
-            Some(before) => self.with_x11(|x11| {
-                Ok(Some(x11.launch_watch(before, program.into(), child.id())))
-            }),
-            None => Ok(Some(Box::new(WaylandLaunchWatch))),
-        }
+        let watch = before.map(|before| {
+            super::x11::X11::launch_watch(env, before, program.into(), child.id())
+        });
+        Ok(Some(watch.unwrap_or_else(|error| Box::new(FailedLaunchWatch(error)))))
     }
     fn border(&mut self, show: bool) -> super::Result<()> {
         let s = self.session();
@@ -468,6 +476,24 @@ pub(super) fn x11_pixels(data: &[u8], width: u32, height: u32, bpp: u8, pad: u8,
 mod tests {
     use super::*;
     use std::{fs, os::unix::net::UnixListener};
+
+    #[test]
+    fn launch_starts_even_when_x11_snapshot_fails() {
+        use super::super::DesktopBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let env = SessionEnv { display: Some("not-a-display".into()), ..Default::default() };
+        let mut backend = LinuxBackend::with_session(env);
+        let args = vec!["-c".into(), "printf started > \"$1\"".into(), "sh".into(),
+            marker.to_string_lossy().into_owned()];
+        let mut watch = backend.launch_start("/bin/sh", &args).unwrap().unwrap();
+        assert!(watch.poll(false).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(fs::read_to_string(marker).unwrap(), "started");
+    }
 
     #[test]
     fn x11_keysyms_cover_named_and_unicode_keys() {

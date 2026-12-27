@@ -102,7 +102,6 @@ fn descendant_pids(root: u32) -> Vec<u32> {
 struct ForegroundWindow {
     hwnd: HWND,
     attached: Option<(u32, u32)>,
-    deadline: std::time::Instant,
 }
 impl super::foreground::Foreground for ForegroundWindow {
     fn iconic(&mut self) -> bool {
@@ -111,20 +110,15 @@ impl super::foreground::Foreground for ForegroundWindow {
     }
     fn restore(&mut self) {
         // SAFETY: Win32 validates the window handle.
-        unsafe { ShowWindow(self.hwnd, SW_RESTORE); }
+        unsafe { ShowWindowAsync(self.hwnd, SW_RESTORE); }
     }
     fn set(&mut self) {
         // SAFETY: Win32 validates the window handle.
         unsafe { SetForegroundWindow(self.hwnd); }
     }
     fn front(&mut self) -> bool {
-        // SAFETY: These APIs accept window handles, including a null foreground handle.
-        unsafe {
-            let front = GetForegroundWindow();
-            let root = GetAncestor(self.hwnd, GA_ROOTOWNER);
-            !front.is_null() && (front == self.hwnd
-                || (!root.is_null() && GetAncestor(front, GA_ROOTOWNER) == root))
-        }
+        // SAFETY: GetForegroundWindow has no preconditions.
+        unsafe { GetForegroundWindow() == self.hwnd }
     }
     fn neutral_input(&mut self) {
         let input = INPUT {
@@ -136,6 +130,10 @@ impl super::foreground::Foreground for ForegroundWindow {
         };
         // SAFETY: The input points to one initialized mouse event for this call.
         unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32); }
+    }
+    fn hung(&mut self) -> bool {
+        // SAFETY: Win32 accepts window handles, including a null foreground handle.
+        unsafe { IsHungAppWindow(self.hwnd) != 0 || IsHungAppWindow(GetForegroundWindow()) != 0 }
     }
     fn attach(&mut self) -> bool {
         // SAFETY: The thread IDs are obtained from Win32; only successful attachments are saved.
@@ -162,17 +160,17 @@ impl super::foreground::Foreground for ForegroundWindow {
             unsafe { AttachThreadInput(current, foreground, 0); }
         }
     }
-    fn wait(&mut self) {
-        let left = self.deadline.saturating_duration_since(std::time::Instant::now());
-        thread::sleep(left.min(std::time::Duration::from_millis(50)));
-    }
 }
+#[cfg(test)]
 fn foreground_window(hwnd: HWND) -> bool {
-    super::foreground::raise(&mut ForegroundWindow {
-        hwnd,
-        attached: None,
-        deadline: std::time::Instant::now() + std::time::Duration::from_millis(500),
-    })
+    let mut system = ForegroundWindow { hwnd, attached: None };
+    super::foreground::raise(&mut system);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        if super::foreground::Foreground::front(&mut system) { return true; }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
 }
 
 struct WindowsLaunchWatch {
@@ -189,12 +187,14 @@ impl LaunchWatch for WindowsLaunchWatch {
         Ok(choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last)
             .map(|window| window as isize))
     }
-    fn raise(&mut self, window: isize) -> Result<()> {
-        if foreground_window(window as HWND) {
-            Ok(())
-        } else {
-            Err(internal("application opened but could not be brought to the front"))
-        }
+    fn focus(&mut self, window: isize) -> Result<()> {
+        super::foreground::raise(&mut ForegroundWindow { hwnd: window as HWND, attached: None });
+        Ok(())
+    }
+    fn front(&mut self, window: isize) -> Result<bool> {
+        Ok(super::foreground::Foreground::front(&mut ForegroundWindow {
+            hwnd: window as HWND, attached: None,
+        }))
     }
 }
 
@@ -298,12 +298,21 @@ impl DesktopBackend for WindowsBackend {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if let Some(window) = watch.poll(remaining.is_zero())? {
-                return watch.raise(window);
+                watch.focus(window)?;
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                let mut seen = 0;
+                while std::time::Instant::now() < end {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    if watch.front(window).unwrap_or(false) { seen += 1; } else { seen = 0; }
+                    if seen == 2 { return Ok(()); }
+                }
+                return Err(internal("application opened but could not be brought to the front"));
             }
-            if remaining.is_zero() { break; }
+            if remaining.is_zero() {
+                return Err(internal("application started but no window was verified in front"));
+            }
             thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
         }
-        Ok(())
     }
     fn launch_start(
         &mut self, program: &str, args: &[String],

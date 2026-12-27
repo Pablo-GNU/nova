@@ -799,6 +799,17 @@ fn desktop_capture_other_actions_and_validation() {
         assert_eq!(requests[1]["request"]["payload"]["max_dimension"], 1568);
         assert_eq!(result["content"][1]["mimeType"], "image/png");
     }
+    for (key, value) in [("settle_ms", json!(0)), ("max_dimension", json!(400))] {
+        for screenshot in [None, Some(false)] {
+            let mut args = json!({"node":"n","token":"s","x":1,"y":2});
+            args[key] = value.clone();
+            if let Some(value) = screenshot { args["screenshot"] = json!(value); }
+            let (result, requests) = mutating("desktop_move", args, "--allow-desktop", vec![]);
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["content"][0]["text"], format!("{key} requires screenshot: true"));
+            assert!(requests.is_empty());
+        }
+    }
     for (key, value) in [("screenshot", json!(1)), ("settle_ms", json!(2001)),
         ("max_dimension", json!(0))] {
         let mut args = json!({"node":"n","token":"s","x":1,"y":2});

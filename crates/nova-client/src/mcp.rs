@@ -137,6 +137,13 @@ fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
                 max_dimension = Some(value);
             }
         }
+        if capture_action(name) && !capture {
+            for key in ["settle_ms", "max_dimension"] {
+                if args.get(key).is_some() {
+                    return Err(format!("{key} requires screenshot: true"));
+                }
+            }
+        }
         let data = desktop_call(dir, name, &action_args, caller)?;
         if name == "desktop_screenshot" {
             let (image, text) = screenshot_content(&data)?;

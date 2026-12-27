@@ -10,22 +10,38 @@ struct Watch {
     polled: channel::Sender<()>,
     raised: Arc<Mutex<Vec<isize>>>,
     slow: Option<(channel::Sender<()>, channel::Receiver<()>)>,
+    fronts: usize,
 }
 impl LaunchWatch for Watch {
     fn poll(&mut self, _: bool) -> Result<Option<isize>> {
         let _ = self.polled.send(());
-        match self.receiver.try_recv().ok() {
+        let window = self.receiver.try_recv().ok();
+        if window == Some(43) {
+            if let Some((started, release)) = self.slow.take() {
+                started.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        }
+        match window {
             Some(-1) => Err((ErrorCode::Internal, "poll failed".into())),
             value => Ok(value),
         }
     }
-    fn raise(&mut self, window: isize) -> Result<()> {
+    fn focus(&mut self, window: isize) -> Result<()> {
+        self.raised.lock().unwrap().push(window);
+        Ok(())
+    }
+    fn front(&mut self, window: isize) -> Result<bool> {
         if let Some((started, release)) = self.slow.take() {
             started.send(()).unwrap();
             release.recv().unwrap();
         }
-        self.raised.lock().unwrap().push(window);
-        Ok(())
+        self.fronts += 1;
+        Ok(match window {
+            44 => self.fronts != 2,
+            45 => self.fronts == 1,
+            _ => true,
+        })
     }
 }
 struct Backend {
@@ -49,7 +65,8 @@ impl DesktopBackend for Backend {
     fn launch(&mut self, _: &str, _: &[String]) -> Result<()> { Ok(()) }
     fn launch_start(&mut self, _: &str, _: &[String]) -> Result<Option<Box<dyn LaunchWatch>>> {
         Ok(Some(Box::new(Watch { receiver: self.receiver.take().unwrap(),
-            polled: self.polled.clone(), raised: self.raised.clone(), slow: self.slow.take() })))
+            polled: self.polled.clone(), raised: self.raised.clone(), slow: self.slow.take(),
+            fronts: 0 })))
     }
     fn border(&mut self, b: bool) -> Result<()> { self.fake.border(b) }
     fn release_all(&mut self) -> Result<()> { self.fake.release_all() }
@@ -144,7 +161,7 @@ async fn failed_poll(error: bool) {
 async fn no_window_reports_started_but_unverified() { failed_poll(false).await; }
 #[tokio::test]
 async fn poll_error() { failed_poll(true).await; }
-async fn during_raise(close_session: bool) {
+async fn during_raise(close_session: bool, before_focus: bool) {
     let (tx, mut rx) = mpsc::channel(16);
     let (window_tx, window_rx) = channel::channel();
     let (poll_tx, _) = channel::channel();
@@ -161,7 +178,8 @@ async fn during_raise(close_session: bool) {
             DesktopLaunch { session: "old".into(), program: "app".into(), args: vec![] }
         ))).await;
     });
-    window_tx.send(42).unwrap();
+    let window = if before_focus { 43 } else { 42 };
+    window_tx.send(window).unwrap();
     started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let request = if close_session { close() } else {
         Message::DesktopScreenshot(DesktopScreenshot {
@@ -177,12 +195,39 @@ async fn during_raise(close_session: bool) {
     let reply = rx.recv().await.unwrap().message;
     if close_session { assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Denied)); }
     else { assert!(matches!(reply, Message::DesktopResult(r) if r.ok)); }
-    assert_eq!(*raised.lock().unwrap(), vec![42]);
+    assert_eq!(*raised.lock().unwrap(), if before_focus { vec![] } else { vec![window] });
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn close_during_raise() { during_raise(true).await; }
+async fn close_before_focus() { during_raise(true, true).await; }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn screenshot_during_raise() { during_raise(false).await; }
+async fn close_during_raise() { during_raise(true, false).await; }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screenshot_during_raise() { during_raise(false, false).await; }
+async fn stolen(window: isize) {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (window_tx, window_rx) = channel::channel();
+    let (poll_tx, _) = channel::channel();
+    let raised = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend { fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
+        raised: raised.clone(), slow: None };
+    let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
+    send(&h, &mut rx, open("old")).await;
+    window_tx.send(window).unwrap();
+    let reply = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
+        session: "old".into(), program: "app".into(), args: vec![],
+    })).await;
+    if window == 44 {
+        assert!(matches!(reply, Message::DesktopResult(r) if r.ok));
+    } else {
+        assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
+            && e.message == "application opened but could not be brought to the front"));
+    }
+    assert_eq!(*raised.lock().unwrap(), vec![window, window]);
+}
+#[tokio::test]
+async fn focus_stolen_and_recovered() { stolen(44).await; }
+#[tokio::test]
+async fn focus_stolen_for_good() { stolen(45).await; }
 #[tokio::test]
 async fn close_during_wait() { scenario(0).await; }
 #[tokio::test]

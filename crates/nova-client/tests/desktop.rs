@@ -90,6 +90,18 @@ async fn no_screen_errors_for_desktop_requests() {
     }
 }
 
+#[tokio::test]
+async fn launch_without_screen_does_not_start_program() {
+    let (h, fake, mut rx) = setup();
+    send(&h, &mut rx, open("s")).await;
+    fake.set_screen_missing(true);
+    let result = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
+        session: "s".into(), program: "app".into(), args: vec![],
+    })).await;
+    assert!(matches!(result, Message::Error(e) if e.code == ErrorCode::NoScreen));
+    assert_eq!(fake.calls(), vec!["border:true"]);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn active_exec_is_session_tagged_and_existing_exec_is_preserved() {

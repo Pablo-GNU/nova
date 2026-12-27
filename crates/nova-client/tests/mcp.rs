@@ -208,6 +208,21 @@ async fn desktop_click_with_capture() {
                 format!("invalid argument: {key}"));
         }
         fake.await.unwrap();
+        for (key, value) in [("settle_ms", json!(0)), ("max_dimension", json!(400))] {
+            for screenshot in [None, Some(false)] {
+                let mut args = json!({"node":"n","token":"s","x":1,"y":2});
+                args[key] = value.clone();
+                if let Some(value) = screenshot { args["screenshot"] = json!(value); }
+                let request = json!({"jsonrpc":"2.0","id":30,"method":"tools/call",
+                    "params":{"name":"desktop_move","arguments":args}});
+                input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+                let line = output.next_line().await.unwrap().unwrap();
+                let response: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(response["result"]["isError"], true);
+                assert_eq!(response["result"]["content"][0]["text"],
+                    format!("{key} requires screenshot: true"));
+            }
+        }
         drop(input);
         assert!(child.wait().await.unwrap().success());
     }).await.unwrap();

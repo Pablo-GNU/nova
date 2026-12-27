@@ -225,12 +225,37 @@ impl Handler {
                             "application started but its window could not be checked: {error}")));
                                 }
                                 if let Some(window) = window? {
-                                    handler.desktop.lock().expect("desktop mutex poisoned")
-                                        .launch_check(&wait)?;
-                                    let result = watch.raise(window);
-                                    handler.desktop.lock().expect("desktop mutex poisoned")
-                                        .launch_check(&wait)?;
-                                    result?;
+                                    let check = || handler.desktop.lock()
+                                        .expect("desktop mutex poisoned").launch_check(&wait);
+                                    let submit = |watch: &mut Box<dyn desktop::LaunchWatch>| {
+                                        let desktop = handler.desktop.lock()
+                                            .expect("desktop mutex poisoned");
+                                        desktop.launch_check(&wait)?;
+                                        watch.focus(window)
+                                    };
+                                    submit(&mut watch)?;
+                                    let end = std::time::Instant::now()
+                                        + Duration::from_millis(600);
+                                    let (mut seen, mut retried) = (0, false);
+                                    while seen < 2 {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                        check()?;
+                                        match watch.front(window) {
+                                            Ok(true) => seen += 1,
+                                            _ if seen > 0 && !retried => {
+                                                seen = 0;
+                                                retried = true;
+                                                submit(&mut watch)?;
+                                            }
+                                            _ => seen = 0,
+                                        }
+                                        if seen < 2 && std::time::Instant::now() >= end {
+                                            check()?;
+                                            return Err((ErrorCode::Internal,
+                                "application opened but could not be brought to the front".into()));
+                                        }
+                                    }
+                                    check()?;
                                     break;
                                 }
                                 wait.watch = Some(watch);

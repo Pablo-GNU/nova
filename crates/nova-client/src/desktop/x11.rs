@@ -294,12 +294,25 @@ impl X11 {
         client_windows(&self.conn, self.root().root)
     }
     pub(super) fn launch_watch(
-        &self, before: Vec<u32>, program: String, pid: u32,
+        env: super::discovery::DisplayEnv, before: Vec<u32>, program: String, pid: u32,
     ) -> Box<dyn super::LaunchWatch> {
-        Box::new(X11LaunchWatch {
-            conn: self.conn.clone(), root: self.root().root, before, program, pid,
-            pids: vec![pid],
-        })
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = X11::connect(&env).and_then(|mut x11| {
+                x11.bounded(std::time::Duration::from_secs(2), |x11| {
+                    let window_atom = atom(&x11.conn, b"_NET_ACTIVE_WINDOW")?;
+                    let supported = atom(&x11.conn, b"_NET_SUPPORTED")?;
+                    let value = property(
+                        &x11.conn, x11.root().root, supported, AtomEnum::ATOM.into(),
+                    )?;
+                    let managed = value.value32().is_some_and(|mut v| v.any(|v| v == window_atom));
+                    Ok(X11LaunchWatch { conn: x11.conn.clone(), root: x11.root().root,
+                        before, program, pid, pids: vec![pid], window_atom, managed })
+                })
+            }).map_err(|error| error.error);
+            let _ = send.send(result);
+        });
+        Box::new(PendingLaunchWatch { receive, watch: None })
     }
     pub(super) fn server_pid(&self) -> Option<i32> { self.server_pid }
     pub(super) fn is_xwayland(&self) -> bool { self.xwayland }
@@ -535,8 +548,29 @@ fn descendants(root: u32, known: &mut Vec<u32>) {
     }
 }
 
+struct PendingLaunchWatch {
+    receive: std::sync::mpsc::Receiver<super::Result<X11LaunchWatch>>,
+    watch: Option<X11LaunchWatch>,
+}
+impl super::LaunchWatch for PendingLaunchWatch {
+    fn poll(&mut self, last: bool) -> super::Result<Option<isize>> {
+        if self.watch.is_none() {
+            self.watch = Some(self.receive.recv()
+                .map_err(|e| (ErrorCode::Internal, e.to_string()))??);
+        }
+        self.watch.as_mut().unwrap().poll(last)
+    }
+    fn focus(&mut self, window: isize) -> super::Result<()> {
+        self.watch.as_mut().unwrap().focus(window)
+    }
+    fn front(&mut self, window: isize) -> super::Result<bool> {
+        self.watch.as_mut().unwrap().front(window)
+    }
+}
 struct X11LaunchWatch {
     conn: SharedConnection,
+    window_atom: u32,
+    managed: bool,
     root: u32,
     before: Vec<u32>,
     program: String,
@@ -568,57 +602,59 @@ impl super::LaunchWatch for X11LaunchWatch {
         Ok(choose_launch_candidate(&self.before, &candidates, &self.pids, &self.program, last)
             .map(|window| window as isize))
     }
-    fn raise(&mut self, window: isize) -> super::Result<()> {
-        let mut calls = X11Raise { conn: &self.conn, root: self.root, window: window as u32,
-            deadline: std::time::Instant::now() + std::time::Duration::from_millis(450) };
-        raise_checked(&mut calls).map_err(|_| (ErrorCode::Internal,
-            "application opened but could not be brought to the front".into()))
+    fn focus(&mut self, window: isize) -> super::Result<()> {
+        let stream = self.conn.stream();
+        *stream.deadline.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
+        let result = (|| -> Result<()> {
+            let window = window as u32;
+            focus_route(self.managed, &self.conn, |conn| {
+                let event = ClientMessageEvent::new(32, window, self.window_atom, [2, 0, 0, 0, 0]);
+                conn.send_event(false, self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)
+                    .map_err(connection)?.ignore_error();
+                Ok(())
+            }, |conn| {
+                conn.map_window(window).map_err(connection)?.ignore_error();
+                conn.configure_window(
+                    window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                ).map_err(connection)?.ignore_error();
+                conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)
+                    .map_err(connection)?.ignore_error();
+                Ok(())
+            })?;
+            self.conn.flush().map_err(connection)
+        })();
+        *stream.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        result.map_err(|e| e.error)
+    }
+    fn front(&mut self, window: isize) -> super::Result<bool> {
+        let stream = self.conn.stream();
+        *stream.deadline.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
+        let result = (|| -> Result<bool> {
+            let window = window as u32;
+            let attrs = self.conn.get_window_attributes(window).map_err(connection)?
+                .reply().map_err(reply);
+            if attrs.is_err() { return Ok(false); }
+            if self.managed {
+                let value = property(
+                    &self.conn, self.root, self.window_atom, AtomEnum::WINDOW.into(),
+                )?;
+                Ok(value.value32().and_then(|mut values| values.next()) == Some(window))
+            } else {
+                Ok(self.conn.get_input_focus().map_err(connection)?.reply().map_err(reply)?.focus
+                    == window)
+            }
+        })();
+        *stream.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        result.map_err(|e| e.error)
     }
 }
 
-struct X11Raise<'a> {
-    conn: &'a SharedConnection,
-    root: u32,
-    window: u32,
-    deadline: std::time::Instant,
-}
-impl RaiseCalls for X11Raise<'_> {
-    fn supported(&mut self) -> Result<bool> {
-        let supported = atom(self.conn, b"_NET_SUPPORTED")?;
-        let active = atom(self.conn, b"_NET_ACTIVE_WINDOW")?;
-        let value = property(self.conn, self.root, supported, AtomEnum::ATOM.into())?;
-        Ok(value.value32().is_some_and(|mut values| values.any(|value| value == active)))
-    }
-    fn activate(&mut self) -> Result<()> {
-        let active = atom(self.conn, b"_NET_ACTIVE_WINDOW")?;
-        let event = ClientMessageEvent::new(32, self.window, active, [2, 0, 0, 0, 0]);
-        self.conn.send_event(false, self.root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)
-            .map_err(connection)?.check().map_err(reply)
-    }
-    fn fallback(&mut self) -> Result<()> {
-        self.conn.map_window(self.window).map_err(connection)?.check().map_err(reply)?;
-        self.conn.configure_window(
-            self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        ).map_err(connection)?.check().map_err(reply)?;
-        self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.window, x11rb::CURRENT_TIME)
-            .map_err(connection)?.check().map_err(reply)
-    }
-    fn front(&mut self, managed: bool) -> Result<bool> {
-        self.conn.get_window_attributes(self.window).map_err(connection)?.reply().map_err(reply)?;
-        if managed {
-            let active = atom(self.conn, b"_NET_ACTIVE_WINDOW")?;
-            let value = property(self.conn, self.root, active, AtomEnum::WINDOW.into())?;
-            Ok(value.value32().and_then(|mut values| values.next()) == Some(self.window))
-        } else {
-            Ok(self.conn.get_input_focus().map_err(connection)?.reply().map_err(reply)?.focus
-                == self.window)
-        }
-    }
-    fn wait(&mut self) {
-        let left = self.deadline.saturating_duration_since(std::time::Instant::now());
-        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
-    }
+fn focus_route<T>(managed: bool, calls: &T, activate: impl FnOnce(&T) -> Result<()>,
+    fallback: impl FnOnce(&T) -> Result<()>) -> Result<()> {
+    if managed { activate(calls) } else { fallback(calls) }
 }
 
 #[derive(Clone, Debug)]
@@ -645,43 +681,84 @@ fn choose_launch_candidate(
     if last && new.len() == 1 { Some(new[0].window) } else { None }
 }
 
-trait RaiseCalls {
-    fn supported(&mut self) -> Result<bool>;
-    fn activate(&mut self) -> Result<()>;
-    fn fallback(&mut self) -> Result<()>;
-    fn front(&mut self, managed: bool) -> Result<bool>;
-    fn wait(&mut self);
-}
-
-fn raise_checked(calls: &mut impl RaiseCalls) -> Result<()> {
-    let attempt = (|| {
-        let managed = calls.supported()?;
-        if managed {
-            calls.activate()?;
-        } else {
-            calls.fallback()?;
-        }
-        if calls.front(managed)? {
-            return Ok(());
-        }
-        for _ in 0..10 {
-            calls.wait();
-            if calls.front(managed)? {
-                return Ok(());
-            }
-        }
-        Err(internal("not foreground"))
-    })();
-    attempt.map_err(|error: XError| {
-        if error.connection { error } else {
-            internal("application opened but could not be brought to the front")
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_server_focus_does_not_block_close() {
+        use super::super::{DesktopSessions, Fake, LaunchWatch};
+        use nova_proto::{DesktopClose, DesktopCloseReason, DesktopLaunch, DesktopOpen, Message};
+        use std::{io::{Read, Write}, net::TcpListener, sync::{mpsc, Arc, Mutex}, time::Duration};
+        use x11rb::{protocol::xproto::{QueryExtensionReply, Screen, Setup},
+            reexports::x11rb_protocol::x11_utils::Serialize};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port > 6000);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut hello = [0; 12];
+            socket.read_exact(&mut hello).unwrap();
+            let name = u16::from_le_bytes([hello[6], hello[7]]) as usize;
+            let data = u16::from_le_bytes([hello[8], hello[9]]) as usize;
+            let mut auth = vec![0; name.div_ceil(4) * 4 + data.div_ceil(4) * 4];
+            socket.read_exact(&mut auth).unwrap();
+            let mut setup = Setup { status: 1, protocol_major_version: 11,
+                resource_id_base: 0x100000, resource_id_mask: 0xfffff,
+                maximum_request_length: u16::MAX,
+                roots: vec![Screen { root: 1, root_depth: 24, width_in_pixels: 640,
+                    height_in_pixels: 480, ..Default::default() }], ..Default::default() };
+            setup.length = ((setup.serialize().len() - 8) / 4) as u16;
+            socket.write_all(&setup.serialize()).unwrap();
+            let mut header = [0; 4];
+            socket.read_exact(&mut header).unwrap();
+            let len = u16::from_le_bytes([header[2], header[3]]) as usize * 4;
+            let mut request = vec![0; len - 4];
+            socket.read_exact(&mut request).unwrap();
+            let mut reply = QueryExtensionReply { sequence: 1, ..Default::default() }
+                .serialize().to_vec();
+            reply.resize(32, 0);
+            socket.write_all(&reply).unwrap();
+            stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(format!("127.0.0.1:{}", port - 6000)), allow_tcp: true,
+            xauthority: Some(dir.path().join("missing")), ..Default::default()
+        };
+        let x11 = X11::connect(&env).unwrap();
+        let mut watch = X11LaunchWatch { conn: x11.conn.clone(), root: 1, window_atom: 2,
+            managed: true, before: vec![], program: String::new(), pid: 0, pids: vec![] };
+        let mut sessions = DesktopSessions::new(Box::new(Fake::default()));
+        sessions.dispatch(Message::DesktopOpen(DesktopOpen {
+            session: "old".into(), controller: "test".into(), purple_border: true,
+        })).unwrap();
+        let wait = sessions.launch_begin(&DesktopLaunch {
+            session: "old".into(), program: "app".into(), args: vec![],
+        }).unwrap();
+        let sessions = Arc::new(Mutex::new(sessions));
+        let shared = sessions.clone();
+        let (started, focus_started) = mpsc::channel();
+        let focus = std::thread::spawn(move || {
+            let desktop = shared.lock().unwrap();
+            desktop.launch_check(&wait).unwrap();
+            started.send(()).unwrap();
+            let start = std::time::Instant::now();
+            watch.focus(42).unwrap();
+            assert!(start.elapsed() < Duration::from_millis(300));
+        });
+        focus_started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = std::time::Instant::now();
+        sessions.lock().unwrap().dispatch(Message::DesktopClose(DesktopClose {
+            session: "old".into(), reason: DesktopCloseReason::EmergencyStop,
+        })).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(300));
+        focus.join().unwrap();
+        stop.send(()).unwrap();
+        server.join().unwrap();
+    }
 
     #[test]
     fn launch_candidate_prefers_pid_then_class_then_unique_last() {
@@ -698,38 +775,18 @@ mod tests {
     }
 
     #[test]
-    fn launch_raise_selects_route_and_verifies() {
-        struct Fake { managed: bool, success: bool, calls: Vec<&'static str> }
-        impl RaiseCalls for Fake {
-            fn supported(&mut self) -> Result<bool> {
-                self.calls.push("supported");
-                Ok(self.managed)
-            }
-            fn activate(&mut self) -> Result<()> {
-                self.calls.push("activate");
-                Ok(())
-            }
-            fn fallback(&mut self) -> Result<()> {
-                self.calls.push("fallback");
-                Ok(())
-            }
-            fn front(&mut self, _: bool) -> Result<bool> {
-                self.calls.push("front");
-                Ok(self.success)
-            }
-            fn wait(&mut self) { self.calls.push("wait"); }
-        }
+    fn launch_focus_selects_route() {
         for managed in [false, true] {
-            let mut fake = Fake { managed, success: true, calls: vec![] };
-            assert!(raise_checked(&mut fake).is_ok());
-            assert_eq!(fake.calls, [
-                "supported", if managed { "activate" } else { "fallback" }, "front",
-            ]);
+            let calls = std::cell::RefCell::new(Vec::new());
+            focus_route(managed, &calls, |calls| {
+                calls.borrow_mut().push("activate");
+                Ok(())
+            }, |calls| {
+                calls.borrow_mut().push("fallback");
+                Ok(())
+            }).unwrap();
+            assert_eq!(*calls.borrow(), [if managed { "activate" } else { "fallback" }]);
         }
-        let mut fake = Fake { managed: false, success: false, calls: vec![] };
-        assert_eq!(raise_checked(&mut fake).unwrap_err().error.1,
-            "application opened but could not be brought to the front");
-        assert_eq!(fake.calls.iter().filter(|call| **call == "wait").count(), 10);
     }
     fn xvfb_connection() -> X11 {
         let env = super::super::discovery::DisplayEnv {
@@ -755,10 +812,14 @@ mod tests {
         let x11 = xvfb_connection();
         let first = xvfb_window(&x11);
         let before = x11.launch_snapshot().unwrap();
-        let mut watch = x11.launch_watch(before, "not-a-real-program".into(), u32::MAX);
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(std::env::var("DISPLAY").unwrap()), ..Default::default()
+        };
+        let mut watch = X11::launch_watch(env, before, "not-a-real-program".into(), u32::MAX);
         let second = xvfb_window(&x11);
         assert_eq!(watch.poll(true).unwrap(), Some(second as isize));
-        watch.raise(second as isize).unwrap();
+        watch.focus(second as isize).unwrap();
+        assert!(watch.front(second as isize).unwrap());
         let children = x11.conn.query_tree(x11.root().root).unwrap().reply().unwrap().children;
         assert!(children.iter().position(|window| *window == second).unwrap()
             > children.iter().position(|window| *window == first).unwrap());
@@ -770,26 +831,17 @@ mod tests {
     #[test]
     #[ignore = "requires private Xvfb without a window manager"]
     fn xvfb_window_disappears_during_raise() {
-        struct Disappear<'a>(X11Raise<'a>);
-        impl RaiseCalls for Disappear<'_> {
-            fn supported(&mut self) -> Result<bool> { self.0.supported() }
-            fn activate(&mut self) -> Result<()> { self.0.activate() }
-            fn fallback(&mut self) -> Result<()> {
-                self.0.conn.destroy_window(self.0.window).map_err(connection)?
-                    .check().map_err(reply)?;
-                self.0.fallback()
-            }
-            fn front(&mut self, managed: bool) -> Result<bool> { self.0.front(managed) }
-            fn wait(&mut self) { self.0.wait(); }
-        }
         let x11 = xvfb_connection();
+        let before = x11.launch_snapshot().unwrap();
         let window = xvfb_window(&x11);
-        let mut calls = Disappear(X11Raise {
-            conn: &x11.conn, root: x11.root().root, window,
-            deadline: std::time::Instant::now() + std::time::Duration::from_millis(500),
-        });
-        assert_eq!(raise_checked(&mut calls).unwrap_err().error.1,
-            "application opened but could not be brought to the front");
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(std::env::var("DISPLAY").unwrap()), ..Default::default()
+        };
+        let mut watch = X11::launch_watch(env, before, "missing".into(), u32::MAX);
+        assert_eq!(watch.poll(true).unwrap(), Some(window as isize));
+        x11.conn.destroy_window(window).unwrap().check().unwrap();
+        watch.focus(window as isize).unwrap();
+        assert!(!watch.front(window as isize).unwrap());
     }
 
     #[test]
