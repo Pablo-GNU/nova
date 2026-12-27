@@ -2018,10 +2018,10 @@ fn reconcile_switch_intents(
 }
 
 fn clear_switch_agreement(store: &storage::Store, gate: &mut super::ca_switch::SwitchGate) {
-    let result = store.get_setting("ca.switch.agreed").and_then(|saved| {
-        if saved.as_deref().is_none_or(str::is_empty) { Ok(()) }
-        else { store.set_setting("ca.switch.agreed", "") }
-    });
+    let result = match store.get_setting("ca.switch.agreed") {
+        Ok(saved) if saved.as_deref().is_none_or(str::is_empty) => Ok(()),
+        _ => store.set_setting("ca.switch.agreed", ""),
+    };
     match result {
         Ok(()) => {
             gate.clear_pending = false;
@@ -2095,8 +2095,14 @@ fn execute_ca_switch(
     };
     let before_gate = || -> Result<_, super::init::Error> {
         let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-        let saved = if gate.needs_record() { guard.0.get_setting("ca.switch.agreed")? }
-            else { None };
+        let saved = if gate.needs_record() {
+            match guard.0.get_setting("ca.switch.agreed") {
+                Ok(saved) => saved,
+                Err(storage::Error::Sqlite(rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..))) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else { None };
         let audit = if saved.is_some() { guard.0.list_ca_switch_audit()? } else { Vec::new() };
         Ok((guard, saved, audit))
     };

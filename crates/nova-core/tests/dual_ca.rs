@@ -1552,6 +1552,125 @@ async fn unreadable_server_key_breaks_agreement() {
     unreadable_material_breaks_agreement("server").await;
 }
 
+async fn malformed_agreement_recovers(missing_successor: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "peer", now, false);
+    store.confirm_trust("peer", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let clock = TestTime::new(now);
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    if missing_successor {
+        let server = serve::start_with_server_cert_clocks_and_sync(
+            config(), clock.source(), Arc::new(|| true), Duration::from_millis(50),
+        ).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }).await.unwrap();
+        std::fs::rename(dir.join("ca/next"), dir.join("ca/next-held")).unwrap();
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        db.execute_batch("INSERT OR REPLACE INTO settings(key,value)
+            VALUES ('ca.switch.agreed', x'ff')").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(store.get_setting("ca.switch.agreed"), Ok(Some(s)) if s.is_empty()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }).await.expect("malformed agreement was not cleared");
+        std::fs::rename(dir.join("ca/next-held"), dir.join("ca/next")).unwrap();
+        wait_for_fresh_agreement_and_switch(&store, &clock).await;
+        server.shutdown().await;
+    } else {
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        db.execute_batch("INSERT OR REPLACE INTO settings(key,value)
+            VALUES ('ca.switch.agreed', x'ff')").unwrap();
+        let server = serve::start_with_server_cert_clocks_and_sync(
+            config(), clock.source(), Arc::new(|| true), Duration::from_millis(50),
+        ).await.unwrap();
+        wait_for_fresh_agreement_and_switch(&store, &clock).await;
+        server.shutdown().await;
+    }
+}
+
+async fn wait_for_fresh_agreement_and_switch(store: &Store, clock: &TestTime) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(Some(value)) = store.get_setting("ca.switch.agreed") {
+                if serde_json::from_str::<serde_json::Value>(&value).is_ok() { break; }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("fresh agreement was not recorded");
+    clock.advance(86_399);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    clock.advance(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("fresh agreement did not switch after 24 hours");
+}
+
+#[tokio::test]
+async fn malformed_agreement_does_not_prevent_recovery() {
+    malformed_agreement_recovers(true).await;
+}
+
+#[tokio::test]
+async fn malformed_agreement_at_start_does_not_prevent_recovery() {
+    malformed_agreement_recovers(false).await;
+}
+
+#[tokio::test]
+async fn audit_read_failure_ends_agreement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "peer", now, false);
+    let fp = nova_pki::sha384_hex(next.cert_der());
+    store.confirm_trust("peer", &fp, now).unwrap();
+    store.set_setting("ca.switch.agreed", &serde_json::json!({
+        "fingerprint": fp, "reason": "all_confirmed", "elapsed": 86_399, "seen": now,
+    }).to_string()).unwrap();
+    let clock = TestTime::new(now);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_millis(500),
+    ).await.unwrap();
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch("ALTER TABLE audit_log RENAME TO test_held_audit_log").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().as_deref() == Some("") { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("audit read failure did not clear the agreement");
+    db.execute_batch("ALTER TABLE test_held_audit_log RENAME TO audit_log").unwrap();
+    wait_for_fresh_agreement_and_switch(&store, &clock).await;
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn no_successor_does_not_write_agreement() {
     let tmp = tempfile::tempdir().unwrap();
