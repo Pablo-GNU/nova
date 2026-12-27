@@ -736,6 +736,135 @@ async fn pairing_logout_cancels_an_inflight_device_exchange() {
     server.shutdown().await;
 }
 
+// Proxy a real pairing device and pause before forwarding the confirm connection.
+async fn paused_pair_device(endpoint: std::net::SocketAddr, fail: bool) -> (
+    std::net::SocketAddr, tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = proxy.local_addr().unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (mut first, _) = proxy.accept().await.unwrap();
+        let mut device = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut first, &mut device).await;
+        let (mut second, _) = proxy.accept().await.unwrap();
+        started_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        if !fail {
+            let mut device = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut second, &mut device).await;
+        }
+    });
+    (address, started_rx, release_tx, task)
+}
+
+async fn confirm_interruption(mode: &str) {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, logout) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&dir.path().join("device"),
+        nova_pair::App::Control, nova_pair::ClientInfo {
+            name: "Device".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listener = client.start(Arc::new(PairNoop), "127.0.0.1:0".parse().unwrap())
+        .await.unwrap();
+    let (proxy, started, release, device_task) = paused_pair_device(listener.endpoint,
+        mode == "fail").await;
+    let body = serde_json::json!({"address":proxy.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    let confirm = serde_json::json!({"request":pair["request"]}).to_string();
+    let confirm_auth = auth.clone();
+    let task = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair/confirm", &confirm_auth, &confirm).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
+    let mut server = Some(server);
+    let mut shutdown = None;
+    if mode == "logout" {
+        let (head, result) = request(address, "POST", "/api/logout", &logout, "").await;
+        assert!(head.starts_with("HTTP/1.1 204"), "{head} {result}");
+    } else if mode == "disconnect" {
+        task.abort();
+    } else if mode == "shutdown" {
+        let server = server.take().unwrap();
+        shutdown = Some(tokio::spawn(async move { server.shutdown().await }));
+        tokio::task::yield_now().await;
+        assert!(!shutdown.as_ref().unwrap().is_finished());
+    }
+    release.send(()).unwrap();
+    if mode != "disconnect" && mode != "shutdown" {
+        let (head, result) = task.await.unwrap();
+        if mode == "fail" {
+            assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
+            assert_eq!(result["error"], "expired");
+        } else {
+            assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+        }
+    }
+    device_task.await.unwrap();
+    if let Some(shutdown) = shutdown {
+        tokio::time::timeout(Duration::from_secs(5), shutdown).await.unwrap().unwrap();
+        assert!(store.get_node("device").is_ok());
+        return;
+    }
+    if mode == "fail" {
+        assert!(store.get_node("device").is_err());
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store.list_audit().unwrap().iter().any(|row| row.actor == "web:admin"
+                    && row.action == "web.pair.confirm" && row.outcome == "ok") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("successful pairing not audited");
+        assert_eq!(store.get_node("device").unwrap().role, nova_core::storage::Role::Control);
+        let (other, _) = pairing_login(address).await;
+        let cookie = other.split("Cookie: ").nth(1).unwrap().split("\r\n").next().unwrap();
+        let (_, devices) = request(address, "GET", "/api/devices",
+            &format!("Cookie: {cookie}\r\n"), "").await;
+        assert_eq!(devices["devices"][0]["approver"], false);
+    }
+    let (other, _) = pairing_login(address).await;
+    let second = nova_pair::PairingClient::open(&dir.path().join("second"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Second".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let second_listener = second.start(Arc::new(PairNoop), "127.0.0.1:0".parse().unwrap())
+        .await.unwrap();
+    let body = serde_json::json!({"address":second_listener.endpoint.to_string()}).to_string();
+    let (head, result) = request(address, "POST", "/api/devices/pair", &other, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {result}");
+    server.unwrap().shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_logout_during_confirm_still_binds_the_device() {
+    confirm_interruption("logout").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_disconnect_during_confirm_still_binds_the_device() {
+    confirm_interruption("disconnect").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_shutdown_waits_for_a_running_confirm() {
+    confirm_interruption("shutdown").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_failed_confirm_frees_the_slot() {
+    confirm_interruption("fail").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pairing_operator_approval_blocks_web_start() {
     use nova_core::storage::{App, PendingNode, PendingSource};
