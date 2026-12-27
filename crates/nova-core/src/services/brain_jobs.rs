@@ -16,7 +16,7 @@ type Runner = dyn Fn(Kind, &mut dyn FnMut(&[u8])) -> i32 + Send + Sync;
 pub enum Kind { Update, Upgrade, Extensions }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start { Started, Busy(Option<Kind>), TurnRunning }
+pub enum Start { Started, Busy(Option<Kind>), TurnRunning, Unavailable }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -213,7 +213,13 @@ impl BrainJobs {
         if (self.busy)() { return Start::TurnRunning; }
         let lock = match operator::lock(&self.lock_path) {
             Ok(lock) => lock,
-            Err(_) => return Start::Busy(None),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Start::Busy(None);
+            }
+            Err(error) => {
+                eprintln!("brain job lock unavailable: {error}");
+                return Start::Unavailable;
+            }
         };
         let started = (self.clock)();
         state.text.clear();

@@ -538,6 +538,36 @@ async fn brain_jobs_over_https() {
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_job_lock_error_is_unavailable() {
+    use nova_core::brain_jobs::BrainJobs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let jobs = BrainJobs::new(move |_, _: &mut dyn FnMut(&[u8])| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        0
+    }, || false, dir.path().join("missing/lock"), || 42);
+    server.set_brain_jobs_for_test(Arc::new(jobs));
+    let (head, body) = request(address, "POST", "/api/brain/job", &headers,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(body["error"], "unavailable");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.brain.job").collect();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].outcome, "refused");
+    server.shutdown().await;
+}
+
 fn asset_references(path: &str, source: &str) -> Vec<String> {
     let mut found = Vec::new();
     if path == "/" || path.ends_with(".html") {

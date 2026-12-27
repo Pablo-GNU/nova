@@ -1041,6 +1041,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     }
                     Start::Busy(_) => (error(StatusCode::CONFLICT, "busy"), "refused"),
                     Start::TurnRunning => (error(StatusCode::CONFLICT, "turn"), "refused"),
+                    Start::Unavailable =>
+                        (error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "refused"),
                     }
                 }
             };

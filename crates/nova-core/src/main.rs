@@ -87,6 +87,13 @@ fn main() {
     }
 }
 
+async fn restart_code(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<i32>) -> i32 {
+    match receiver.recv().await {
+        Some(code) => code,
+        None => std::future::pending().await,
+    }
+}
+
 async fn finish_serve(code: i32, shutdown: impl std::future::Future<Output = ()>) -> i32 {
     shutdown.await;
     code
@@ -105,6 +112,17 @@ mod listen_tests {
         assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(code, 75);
         assert_eq!(finish_serve(0, async {}).await, 0);
+    }
+
+    #[tokio::test]
+    async fn closed_restart_channel_does_not_end_serve() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(sender);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20),
+            restart_code(&mut receiver)).await.is_err());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender.send(75).unwrap();
+        assert_eq!(restart_code(&mut receiver).await, 75);
     }
 
     #[test]
@@ -250,7 +268,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     tokio::select! {
                         result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; 0 },
                         _ = term.recv() => 0,
-                        code = restart.recv() => code.unwrap_or(0),
+                        code = restart_code(&mut restart) => code,
                         result = server.finished() => {
                             return Err(format!("server stopped unexpectedly: {result:?}"));
                         }
@@ -259,7 +277,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 #[cfg(not(unix))]
                 let code = tokio::select! {
                     result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; 0 },
-                    code = restart.recv() => code.unwrap_or(0),
+                    code = restart_code(&mut restart) => code,
                     result = server.finished() => {
                         return Err(format!("server stopped unexpectedly: {result:?}"));
                     }
