@@ -21,6 +21,12 @@ pub type DesktopError = (ErrorCode, String);
 type Result<T> = std::result::Result<T, DesktopError>;
 fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) }
 
+/// Looks for the window of a launched program without touching session state.
+pub trait LaunchWatch: Send {
+    /// Returns the window to raise; `last` marks the final attempt.
+    fn poll(&mut self, last: bool) -> Option<isize>;
+}
+
 pub trait DesktopBackend: Send {
     /// A separate capture instance must not share the input/overlay lock.
     fn capture_backend(&self) -> Box<dyn DesktopBackend>;
@@ -41,6 +47,13 @@ pub trait DesktopBackend: Send {
     fn key(&mut self, key: &str, modifiers: &[DesktopModifier]) -> Result<()>;
     fn type_text(&mut self, text: &str) -> Result<()>;
     fn launch(&mut self, program: &str, args: &[String]) -> Result<()>;
+    fn launch_start(
+        &mut self, program: &str, args: &[String],
+    ) -> Result<Option<Box<dyn LaunchWatch>>> {
+        self.launch(program, args)?;
+        Ok(None)
+    }
+    fn launch_raise(&mut self, _window: isize) -> Result<()> { Ok(()) }
     fn border(&mut self, show: bool) -> Result<()>;
     fn release_all(&mut self) -> Result<()>;
 }
@@ -138,6 +151,12 @@ impl OwedBackend {
         log();
         self.backend.forget_pending_inputs();
     }
+}
+
+pub struct LaunchWait {
+    pub watch: Option<Box<dyn LaunchWatch>>,
+    session: String,
+    generation: u64,
 }
 
 pub struct DesktopSessions {
@@ -285,6 +304,21 @@ impl DesktopSessions {
         if self.active.as_deref() != Some(session) { return Err((ErrorCode::Denied, "desktop session not active".into())); }
         Ok(())
     }
+    pub fn launch_begin(&mut self, r: &DesktopLaunch) -> Result<LaunchWait> {
+        self.check(&r.session)?;
+        let watch = self.backend.launch_start(&r.program, &r.args)?;
+        Ok(LaunchWait { watch, session: r.session.clone(), generation: self.generation })
+    }
+    pub fn launch_check(&self, wait: &LaunchWait) -> Result<()> {
+        if self.active.as_deref() != Some(&wait.session) || self.generation != wait.generation {
+            return Err((ErrorCode::Denied, "desktop session not active".into()));
+        }
+        self.check(&wait.session)
+    }
+    pub fn launch_finish(&mut self, wait: &LaunchWait, window: isize) -> Result<()> {
+        self.launch_check(wait)?;
+        self.backend.launch_raise(window)
+    }
     pub fn dispatch(&mut self, message: Message) -> Result<Message> {
         if !(matches!(message, Message::DesktopClose(_)) && self.active.is_some()) && self.backend.screen().is_none() { return no_screen(); }
         let session = match &message {
@@ -422,6 +456,12 @@ mod selection_tests {
             fn key(&mut self, k: &str, m: &[DesktopModifier]) -> Result<()> { self.0.key(k, m) }
             fn type_text(&mut self, t: &str) -> Result<()> { self.0.type_text(t) }
             fn launch(&mut self, p: &str, a: &[String]) -> Result<()> { self.0.launch(p, a) }
+            fn launch_start(
+                &mut self, p: &str, a: &[String],
+            ) -> Result<Option<Box<dyn LaunchWatch>>> {
+                self.0.launch_start(p, a)
+            }
+            fn launch_raise(&mut self, w: isize) -> Result<()> { self.0.launch_raise(w) }
             fn border(&mut self, b: bool) -> Result<()> { self.0.border(b) }
             fn release_all(&mut self) -> Result<()> { self.0.release_all() }
         }

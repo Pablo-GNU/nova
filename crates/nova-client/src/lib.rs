@@ -206,6 +206,37 @@ impl Handler {
                 if generation.is_some_and(|generation| generation != handler.desktop_generation()) { return None; }
                 let result = match envelope.message {
                     Message::DesktopExec(r) => desktop.check(&r.session).and_then(|()| handler.start_exec(&task_reference, r.request, Some(r.session))).map(|()| None),
+                    Message::DesktopLaunch(r) => {
+                        let wait = desktop.launch_begin(&r);
+                        drop(desktop);
+                        let result = wait.and_then(|mut wait| {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+                            while let Some(mut watch) = wait.watch.take() {
+                                handler.desktop.lock().expect("desktop mutex poisoned")
+                                    .launch_check(&wait)?;
+                                let remaining = deadline.saturating_duration_since(
+                                    std::time::Instant::now(),
+                                );
+                                let window = watch.poll(remaining.is_zero());
+                                wait.watch = Some(watch);
+                                if let Some(window) = window {
+                                    handler.desktop.lock().expect("desktop mutex poisoned")
+                                        .launch_finish(&wait, window)?;
+                                    break;
+                                }
+                                if remaining.is_zero() {
+                                    handler.desktop.lock().expect("desktop mutex poisoned")
+                                        .launch_check(&wait)?;
+                                    break;
+                                }
+                                std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                            }
+                            Ok(Message::DesktopResult(nova_proto::DesktopResult {
+                                session: r.session, ok: true,
+                            }))
+                        });
+                        return Some(result.map(Some));
+                    }
                     Message::DesktopScreenshot(r) => {
                         let backend = desktop.prepare_capture(&r.session);
                         let session = r.session.clone();

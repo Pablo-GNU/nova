@@ -3,7 +3,7 @@ use super::{
     encode_screenshot,
     helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input, choose_window,
         NamedKey, TypeAction, WindowInfo},
-    DesktopBackend, Result,
+    DesktopBackend, LaunchWatch, Result,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
@@ -122,6 +122,22 @@ fn foreground_window(hwnd: HWND) {
     }
 }
 
+struct WindowsLaunchWatch {
+    before: Vec<WindowInfo>,
+    program: String,
+    pid: u32,
+    pids: Vec<u32>,
+}
+impl LaunchWatch for WindowsLaunchWatch {
+    fn poll(&mut self, last: bool) -> Option<isize> {
+        for pid in descendant_pids(self.pid) {
+            if !self.pids.contains(&pid) { self.pids.push(pid); }
+        }
+        choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last)
+            .map(|window| window as isize)
+    }
+}
+
 pub(super) struct WindowsBackend {
     input: Option<Enigo>,
     held_keys: Vec<Key>,
@@ -217,36 +233,36 @@ impl DesktopBackend for WindowsBackend {
         Ok(())
     }
     fn launch(&mut self, program: &str, args: &[String]) -> Result<()> {
+        let Some(mut watch) = self.launch_start(program, args)? else { return Ok(()); };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(window) = watch.poll(remaining.is_zero()) {
+                return self.launch_raise(window);
+            }
+            if remaining.is_zero() { break; }
+            thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+        }
+        Ok(())
+    }
+    fn launch_start(
+        &mut self, program: &str, args: &[String],
+    ) -> Result<Option<Box<dyn LaunchWatch>>> {
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         let before = visible_windows();
         let child = Command::new(program).args(args)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map_err(internal)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        let mut pids = vec![child.id()];
-        loop {
-            for pid in descendant_pids(child.id()) {
-                if !pids.contains(&pid) { pids.push(pid); }
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let selected = choose_window(&before, &visible_windows(), program, &pids, remaining.is_zero());
-            if let Some(hwnd) = selected {
-                let hwnd = hwnd as HWND;
-                foreground_window(hwnd);
-                let check_until = std::time::Instant::now() + std::time::Duration::from_millis(500);
-                while std::time::Instant::now() < check_until {
-                    thread::sleep(std::time::Duration::from_millis(50));
-                    // SAFETY: GetForegroundWindow has no preconditions.
-                    if unsafe { GetForegroundWindow() } != hwnd {
-                        foreground_window(hwnd);
-                        break;
-                    }
-                }
-                break;
-            }
-            if remaining.is_zero() { break; }
-            thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
-        }
+        let pid = child.id();
+        Ok(Some(Box::new(WindowsLaunchWatch {
+            before, program: program.into(), pid, pids: vec![pid],
+        })))
+    }
+    fn launch_raise(&mut self, window: isize) -> Result<()> {
+        let hwnd = window as HWND;
+        foreground_window(hwnd);
+        // SAFETY: GetForegroundWindow has no preconditions.
+        if unsafe { GetForegroundWindow() } != hwnd { foreground_window(hwnd); }
         Ok(())
     }
     fn border(&mut self, show: bool) -> Result<()> {
