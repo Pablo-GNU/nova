@@ -111,7 +111,9 @@ function renderHome(data) {
   }
   devices.append(list); page.append(devices);
 }
+let brainJob;
 function renderBrain(data) {
+  brainJob = data.job;
   const page = byId('page');
   const existing = byId('provider-card');
   const keep = existing && (existing.contains(document.activeElement) ||
@@ -284,7 +286,8 @@ function renderProvider(view) {
     node.append(element('p', 'Reinicia Nova para que use el cambio.'));
     const link = element('a', 'Reiniciar Nova'); link.href = '#reiniciar'; node.append(link);
   }
-  if (view.state !== 'list' || view.message.title === 'No ha salido bien.') speech(view.message);
+  speech(view.state === 'list' && view.message.title === 'Mi cerebro' ?
+    brainMessage(brainJob) : view.message);
   if (view.state === 'list') {
     if (!view.providers.length) node.append(element('p', 'No hay proveedores disponibles.'));
     for (const item of view.providers) {
@@ -435,7 +438,7 @@ function refresh() {
   document.title = `Nova · ${{ inicio: 'Inicio', dispositivos: 'Dispositivos', cerebro: 'Cerebro',
     actividad: 'Actividad', reiniciar: 'Reiniciar' }[current]}`;
   if (PROVIDER_LOGIN && current === 'cerebro' && !providerActive) {
-    providerActive = true; providerView = null; providerLastState = undefined;
+    providerActive = true; providerView = null; providerLastState = undefined; brainJob = null;
     providerFlow.start();
   } else if (current !== 'cerebro') {
     providerActive = false; clearTimeout(providerTimer);

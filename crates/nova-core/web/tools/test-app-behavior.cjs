@@ -177,6 +177,49 @@ test('default configuration shows provider controls', async () => {
   assert.ok(h.document.getElementById('provider-card'));
   assert.equal(h.calls.some(call => call.url === '/api/providers'), true);
 });
+test('disconnect immediately announces the provider was disconnected', async () => {
+  const h = harness('#cerebro');
+  const provider = { id: 'a', name: 'Proveedor A', connected: true };
+  h.data['/api/providers'] = { providers: [provider], login: null };
+  h.handlers['/api/providers/logout'] = async () => {
+    provider.connected = false;
+    return { status: 204, json: async () => null };
+  };
+  await h.flush();
+  const card = () => h.document.getElementById('provider-card');
+  card().querySelector('button').listeners.click();
+  assert.equal(h.nodes['speech-title'].textContent, '¿Desconecto este proveedor?');
+  card().querySelector('button').listeners.click();
+  await h.flush();
+  assert.ok(card().children.some(node => node.textContent === 'Proveedor A · No conectado'));
+  assert.equal(h.nodes['speech-title'].textContent, 'Ya no uso ese proveedor.');
+});
+test('returning from a completed connection immediately restores the brain message', async () => {
+  const h = harness('#cerebro');
+  h.data['/api/brain'].job = { state: 'running' };
+  h.data['/api/providers'] = { providers: [], login: { id: 'l', state: 'done' } };
+  await h.flush();
+  assert.equal(h.nodes['speech-title'].textContent, 'Ya estoy conectado.');
+  h.document.getElementById('provider-card').querySelector('button').listeners.click();
+  assert.equal(h.nodes['speech-title'].textContent, 'Estoy trabajando…');
+  assert.equal(h.nodes['speech-detail'].textContent, 'Puedes seguir el progreso aquí.');
+});
+test('canceling either provider choice immediately restores the brain message', async () => {
+  for (const connected of [true, false]) {
+    const h = harness('#cerebro');
+    h.data['/api/providers'] = { providers: [{ id: 'a', name: 'A', connected, oauth: true }],
+      login: null };
+    await h.flush();
+    const card = () => h.document.getElementById('provider-card');
+    card().querySelector('button').listeners.click();
+    assert.equal(h.nodes['speech-title'].textContent,
+      connected ? '¿Desconecto este proveedor?' : 'Vamos a conectar.');
+    const cancel = card().querySelectorAll('button').find(button => button.textContent === 'Cancelar');
+    cancel.listeners.click();
+    assert.equal(h.nodes['speech-title'].textContent, 'Mi cerebro');
+    assert.equal(h.nodes['speech-detail'].textContent, 'Aquí puedes cuidar de mi cerebro.');
+  }
+});
 test('provider changes show a link to restart Nova', async () => {
   const h = harness('#cerebro');
   h.data['/api/providers'] = { providers: [], login: null, restart_required: true };

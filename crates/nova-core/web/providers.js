@@ -27,7 +27,7 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
     render({ state, providers, login, selected, message, restartRequired,
       url: safeProviderUrl(login?.url) });
   }
-  async function fetchState(current, text) {
+  async function fetchState(current, text, listText) {
     const result = await api.providers();
     if (current !== generation) return;
     if (result.status === 401) { expire(); return; }
@@ -36,8 +36,9 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
     providers = result.data.providers; login = result.data.login;
     restartRequired = result.data.restart_required === true;
     const next = login?.state;
-    show(['working', 'open', 'code', 'device', 'choose', 'done', 'failed'].includes(next) ?
-      next : 'list', text);
+    const nextState = ['working', 'open', 'code', 'device', 'choose', 'done', 'failed']
+      .includes(next) ? next : 'list';
+    show(nextState, nextState === 'list' && listText ? listText : text);
   }
   async function run(action) {
     if (busy) return;
@@ -83,7 +84,8 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
       return;
     }
     if (result.status < 200 || result.status >= 300) throw Error('unavailable');
-    await fetchState(current);
+    const listText = kind === 'logout' ? { title: 'Ya no uso ese proveedor.', detail: '' } : null;
+    await fetchState(current, undefined, listText);
   }
   return {
     start: refresh, refresh,
