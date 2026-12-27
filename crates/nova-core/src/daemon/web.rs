@@ -86,6 +86,7 @@ pub struct AdminLimits {
     pub idle: Duration,
     pub credential_poll: Duration,
     pub bind_retry: Duration,
+    pub pair_probe: Duration,
 }
 
 impl std::fmt::Debug for AdminLimits {
@@ -102,7 +103,7 @@ impl Default for AdminLimits {
         Self { clock: Arc::new(|| super::serve::now().max(0) as u64), hash_observer_for_test: None,
             handshake: Duration::from_secs(10), headers: Duration::from_secs(10),
             idle: Duration::from_secs(30), credential_poll: Duration::from_secs(2),
-            bind_retry: Duration::from_secs(5) }
+            bind_retry: Duration::from_secs(5), pair_probe: Duration::from_secs(15) }
     }
 }
 
@@ -369,6 +370,25 @@ struct WebState {
     wait_audits: Mutex<HashMap<IpAddr, WaitAudit>>,
     #[cfg(unix)]
     commits: Arc<Semaphore>,
+    #[cfg(unix)]
+    pair_probe: Duration,
+}
+
+#[cfg(unix)]
+struct StartGuard {
+    state: Arc<WebState>,
+    owner: [u8; 32],
+    request: String,
+    delivered: bool,
+}
+
+#[cfg(unix)]
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.delivered {
+            cancel_web_pair(&self.state, self.owner, Some(&self.request), "cancelled");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -505,6 +525,7 @@ fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, out
             if let Some(pair) = slot.as_ref() {
                 *pair.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
                 pair.cancel.send_replace(true);
+                if let Some(task) = &pair.probe_task { task.abort(); }
                 if pair.created {
                     if let Some(pending) = &pair.pending {
                         if let Ok(store) = state.pairing.store.lock() {
@@ -537,8 +558,6 @@ fn expire_pair(state: &WebState) {
         let live = generation.is_some_and(|generation| state.auth.lock().ok()
             .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)));
         if expired || !live { cancel_web_pair(state, owner, Some(&request), "expired"); }
-    } else if expired {
-        super::operator::expire_operator_pair(&state.pairing, (state.clock)() as i64);
     }
 }
 
@@ -773,6 +792,12 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             }
             let request_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
             let owner: [u8; 32] = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            let replace = state.pairing.slot.lock().ok().and_then(|slot| slot.as_ref()
+                .filter(|pair| pair.owner == Some(owner) && !pair.committing)
+                .map(|pair| pair.request.clone()));
+            if let Some(old) = replace {
+                cancel_web_pair(state, owner, Some(&old), "replaced");
+            }
             let (cancel, mut cancelled) = watch::channel(false);
             {
                 let Ok(mut slot) = state.pairing.slot.lock() else {
@@ -786,65 +811,94 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 *slot = Some(super::operator::PairSlot {
                     owner: Some(owner), request: request_id.clone(), pending: None,
                     created: false, busy: true, committing: false, user: user.clone(), peer,
-                    cancel,
-                    active: Arc::new(Mutex::new(true)),
+                    cancel, probe_task: None, active: Arc::new(Mutex::new(true)),
                 });
             }
-            let pairing = state.pairing.pairing();
-            let probe = tokio::select! {
-                biased;
-                _ = cancelled.wait_for(|cancelled| *cancelled) => {
-                    return error(StatusCode::NOT_FOUND, "expired");
-                }
-                result = crate::pairing::Pairing::probe(address) => result,
-            };
-            let result = match probe {
-                Ok(hello) => {
-                    let Ok(mut slot) = state.pairing.slot.lock() else {
-                        return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
-                    };
-                    let Some(slot) = slot.as_mut().filter(|slot|
-                        slot.request == request_id && slot.owner == Some(owner)) else {
-                        return error(StatusCode::NOT_FOUND, "expired");
-                    };
-                    let result = pairing.add_hello(address, &hello, (state.clock)() as i64);
-                    if let Ok((pending, created)) = &result {
-                        slot.pending = Some(pending.clone());
-                        slot.created = *created;
-                        slot.busy = false;
+            let guard = StartGuard { state: state.clone(), owner, request: request_id.clone(),
+                delivered: false };
+            let address = address.to_owned();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let task_request = request_id.clone();
+            let task = tokio::spawn(async move {
+                let request_id = task_request;
+                let mut guard = guard;
+                let state = &guard.state;
+                let pairing = state.pairing.pairing();
+                let probe = tokio::select! {
+                    biased;
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+                    result = tokio::time::timeout(state.pair_probe,
+                        crate::pairing::Pairing::probe(&address)) => Some(result),
+                };
+                let response = match probe {
+                    None => error(StatusCode::NOT_FOUND, "expired"),
+                    Some(Err(_)) => {
+                        audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                        error(StatusCode::UNPROCESSABLE_ENTITY, "unreachable")
                     }
-                    result
-                }
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok((pending, _)) => {
-                    let response = serde_json::json!({"request":request_id,
-                        "fingerprint":pending.fingerprint,"name":pending.name,
-                        "kind":if pending.app == crate::storage::App::Control {
-                            "control"
-                        } else { "node" }});
-                    audit_web(&state.shared, "web.pair.start", "ok", peer, Some(&user), false);
-                    json(StatusCode::ACCEPTED, response)
-                }
-                Err(error_value) => {
-                    if let Ok(mut slot) = state.pairing.slot.lock() {
-                        if slot.as_ref().is_some_and(|slot| slot.request == request_id) {
-                            *slot = None;
+                    Some(Ok(probe)) => {
+                        let result = match probe {
+                            Ok(hello) => {
+                                let Ok(mut slot) = state.pairing.slot.lock() else { return };
+                                let Some(pair) = slot.as_mut().filter(|pair|
+                                    pair.request == request_id && pair.owner == Some(owner)) else {
+                                    return;
+                                };
+                                let in_progress = crate::pairing::hello_id(&hello).is_some_and(|id|
+                                    state.pairing.approving.lock().unwrap_or_else(|e| e.into_inner())
+                                        .contains(&id));
+                                if in_progress {
+                                    drop(slot);
+                                    audit_web(&state.shared, "web.pair.start", "refused", peer,
+                                        Some(&user), false);
+                                    let _ = send.send(error(StatusCode::CONFLICT, "busy"));
+                                    return;
+                                }
+                                let result = pairing.add_hello(&address, &hello, (state.clock)() as i64);
+                                if let Ok((pending, created)) = &result {
+                                    pair.pending = Some(pending.clone());
+                                    pair.created = *created;
+                                    pair.busy = false;
+                                }
+                                result
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match result {
+                            Ok((pending, _)) => {
+                                let body = serde_json::json!({"request":request_id,
+                                    "fingerprint":pending.fingerprint,"name":pending.name,
+                                    "kind":if pending.app == crate::storage::App::Control {
+                                        "control"
+                                    } else { "node" }});
+                                audit_web(&state.shared, "web.pair.start", "ok", peer, Some(&user), false);
+                                json(StatusCode::ACCEPTED, body)
+                            }
+                            Err(error_value) => {
+                                audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                                let reason = match error_value {
+                                    crate::pairing::PairingError::AddUnreachable { .. }
+                                    | crate::pairing::PairingError::Unreachable { .. } => "unreachable",
+                                    crate::pairing::PairingError::Pair(nova_pair::PairError::AlreadyBound)
+                                        => "already",
+                                    _ => "invalid",
+                                };
+                                error(StatusCode::UNPROCESSABLE_ENTITY, reason)
+                            }
                         }
                     }
-                    audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
-                    let reason = match error_value {
-                        crate::pairing::PairingError::AddUnreachable { .. }
-                        | crate::pairing::PairingError::Unreachable { .. } => "unreachable",
-                        crate::pairing::PairingError::Pair(nova_pair::PairError::AlreadyBound) => {
-                            "already"
-                        }
-                        _ => "invalid",
-                    };
-                    error(StatusCode::UNPROCESSABLE_ENTITY, reason)
-                }
-            }
+                };
+                let success = response.status() == StatusCode::ACCEPTED;
+                if send.send(response).is_ok() && success { guard.delivered = true; }
+            });
+            let registered = state.pairing.slot.lock().ok().is_some_and(|mut slot| {
+                if let Some(pair) = slot.as_mut().filter(|pair| pair.request == request_id) {
+                    pair.probe_task = Some(task.abort_handle());
+                    true
+                } else { false }
+            });
+            if !registered { task.abort(); }
+            receive.await.unwrap_or_else(|_| error(StatusCode::NOT_FOUND, "expired"))
         }
         #[cfg(unix)]
         Some(WebOperation::PairConfirm | WebOperation::PairCancel) => {
@@ -855,7 +909,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             if operation.is_some_and(|entry| entry.operation == WebOperation::PairCancel) {
                 let owns = state.pairing.slot.lock().ok().is_some_and(|slot|
                     slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
-                        && Some(pair.request.as_str()) == requested));
+                        && (Some(pair.request.as_str()) == requested
+                            || requested.is_none() && pair.busy && pair.pending.is_none())));
                 if !owns {
                     audit_web(&state.shared, action, "refused", peer, Some(&user), false);
                     return error(StatusCode::NOT_FOUND, "expired");
@@ -887,20 +942,27 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     Some(pair) if pair.owner == Some(owner) && !pair.busy
                         && Some(pair.request.as_str()) == requested => {
                         let pending = pair.pending.clone();
-                        pair.busy = pending.is_some();
-                        pair.committing = pending.is_some();
-                        pending.map(|pending| (pending, pair.request.clone()))
+                        if let Some(pending) = &pending {
+                            let Some(approval) = state.pairing.begin_approval(&pending.id) else {
+                                audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                                return error(StatusCode::CONFLICT, "busy");
+                            };
+                            pair.busy = true;
+                            pair.committing = true;
+                            Some((pending.clone(), pair.request.clone(), approval))
+                        } else { None }
                     }
                     _ => None,
                 }
             };
-            let Some((pending, request_id)) = pending else {
+            let Some((pending, request_id, approval)) = pending else {
                 audit_web(&state.shared, action, "refused", peer, Some(&user), false);
                 return error(StatusCode::NOT_FOUND, "expired");
             };
             let guard = CommitGuard { state: state.clone(), owner, request: request_id,
                 _permit: permit };
             let task = tokio::spawn(async move {
+                let _approval = approval;
                 let state = &guard.state;
                 let pairing = state.pairing.pairing_with(issuer.as_ref());
                 let result = pairing.approve_web(&pending.id, &pending.fingerprint,
@@ -1540,6 +1602,8 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
         #[cfg(unix)]
         commits: Arc::new(Semaphore::new(1)),
+        #[cfg(unix)]
+        pair_probe: cfg.admin.limits.pair_probe,
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
         brain_jobs: cfg.brain_jobs.clone(), brain_jobs_override: cfg.brain_jobs_override.clone(),
         restart: cfg.restart.clone(), restart_override: cfg.restart_override.clone(),

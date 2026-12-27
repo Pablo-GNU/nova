@@ -203,6 +203,18 @@ pub(super) mod server {
         pub config: PairingConfig,
         pub cert_expiry_wake: Arc<tokio::sync::Notify>,
         pub slot: Mutex<Option<PairSlot>>,
+        pub approving: Arc<Mutex<std::collections::HashSet<String>>>,
+    }
+
+    pub(crate) struct ApprovalGuard {
+        approving: Arc<Mutex<std::collections::HashSet<String>>>,
+        id: String,
+    }
+
+    impl Drop for ApprovalGuard {
+        fn drop(&mut self) {
+            self.approving.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
     }
 
     pub(crate) struct PairSlot {
@@ -215,6 +227,7 @@ pub(super) mod server {
         pub user: String,
         pub peer: std::net::IpAddr,
         pub cancel: tokio::sync::watch::Sender<bool>,
+        pub probe_task: Option<tokio::task::AbortHandle>,
         pub active: Arc<Mutex<bool>>,
     }
 
@@ -226,6 +239,12 @@ pub(super) mod server {
     }
 
     impl PairingState {
+        pub(crate) fn begin_approval(&self, id: &str) -> Option<ApprovalGuard> {
+            let mut approving = self.approving.lock().unwrap_or_else(|e| e.into_inner());
+            if !approving.insert(id.to_owned()) { return None; }
+            Some(ApprovalGuard { approving: self.approving.clone(), id: id.to_owned() })
+        }
+
         /// The CA that signs a pairing approved now: the one that core presents.
         pub(crate) fn issuer(&self, at: i64) -> Result<Option<Issuer>, IssuerError> {
             let (Some(dir), Some(presented)) = (&self.state_dir, &self.presented) else {
@@ -262,40 +281,6 @@ pub(super) mod server {
         }
     }
 
-    pub(crate) fn expire_operator_pair(state: &PairingState, at: i64) {
-        let pair = state.slot.lock().ok().and_then(|mut slot| {
-            if slot.as_ref().is_some_and(|pair| pair.owner.is_none() && !pair.committing
-                && pair.pending.as_ref().is_some_and(|pending| pending.expires_at <= at)) {
-                if let Some(pair) = slot.as_ref() {
-                    *pair.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
-                    pair.cancel.send_replace(true);
-                    if pair.created {
-                        if let Some(pending) = &pair.pending {
-                            if let Ok(store) = state.store.lock() {
-                                let _ = store.delete_pending_if_fingerprint(
-                                    &pending.id, &pending.fingerprint);
-                            }
-                        }
-                    }
-                }
-                slot.take()
-            } else {
-                None
-            }
-        });
-        drop(pair);
-    }
-
-    pub(crate) async fn pairing_expiry_worker(state: Arc<PairingState>,
-        mut shutdown: tokio::sync::watch::Receiver<bool>) {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = tick.tick() => expire_operator_pair(&state, now()),
-            }
-        }
-    }
     use std::{
         io,
         os::unix::{
@@ -1165,6 +1150,7 @@ pub(super) mod server {
             config: PairingConfig::new(Vec::new()),
             cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
             slot: Mutex::new(None),
+            approving: Arc::new(Mutex::new(std::collections::HashSet::new())),
         };
         let request = serde_json::from_value(serde_json::json!({"id":1,"op":"node.revoke",
             "node_id":"phone"})).unwrap();
@@ -1883,39 +1869,10 @@ pub(super) mod server {
                     return failure(id, "invalid", "missing address");
                 };
                 let pairing = state.pairing();
-                {
-                    let mut slot = state.slot.lock().unwrap_or_else(|error| error.into_inner());
-                    if slot.is_some() {
-                        return failure(id, "conflict", "pairing already in progress");
-                    }
-                    let (cancel, _) = tokio::sync::watch::channel(false);
-                    *slot = Some(PairSlot { owner: None, request: String::new(), pending: None,
-                        created: false, busy: true, committing: false, user: String::new(),
-                        peer: std::net::Ipv4Addr::LOCALHOST.into(),
-                        cancel, active: Arc::new(Mutex::new(true)) });
-                }
-                match pairing.add_with_ownership(&address, now()).await {
-                    Ok((pending, created)) => {
-                        if let Ok(mut slot) = state.slot.lock() {
-                            if let Some(slot) = slot.as_mut() {
-                                slot.pending = Some(pending.clone());
-                                slot.created = created;
-                                slot.busy = false;
-                            }
-                        }
-                        response.pending_node = Some(pending_node(pending));
-                        Ok(())
-                    }
-                    Err(error) => {
-                        if let Ok(mut slot) = state.slot.lock() { *slot = None; }
-                        Err(error)
-                    }
-                }
+                pairing.add(&address, now()).await.map(|p| {
+                    response.pending_node = Some(pending_node(p));
+                })
             } else {
-                if state.slot.lock().ok().and_then(|slot| slot.as_ref()
-                    .and_then(|slot| slot.owner)).is_some() {
-                    return failure(id, "conflict", "pairing already in progress");
-                }
                 let Some(node_id) = request.node_id else {
                     return failure(id, "invalid", "missing node_id or fingerprint");
                 };
@@ -2050,50 +2007,11 @@ pub(super) mod server {
                         return failure(id, "internal", "No se pudo leer el certificado");
                     }
                 };
+                let Some(_approval) = state.begin_approval(&node_id) else {
+                    return failure(id, "conflict", "pairing already in progress");
+                };
                 let pairing = state.pairing_with(issuer.as_ref());
-                let (ephemeral, active, mut cancelled) = {
-                    let mut slot = state.slot.lock().unwrap_or_else(|error| error.into_inner());
-                    match slot.as_mut() {
-                        Some(pair) if pair.owner.is_none() && !pair.busy
-                            && pair.pending.as_ref().is_some_and(|p| p.id == node_id) => {
-                            pair.busy = true;
-                            (false, pair.active.clone(), pair.cancel.subscribe())
-                        }
-                        Some(_) => return failure(id, "conflict", "pairing already in progress"),
-                        None => {
-                            let pending = state.store.lock().ok()
-                                .and_then(|store| store.get_pending(&node_id).ok());
-                            let (cancel, _) = tokio::sync::watch::channel(false);
-                            let active = Arc::new(Mutex::new(true));
-                            let cancelled = cancel.subscribe();
-                            *slot = Some(PairSlot { owner: None, request: String::new(), pending,
-                                created: false, busy: true, committing: false, user: String::new(),
-                                peer: std::net::Ipv4Addr::LOCALHOST.into(), cancel,
-                                active: active.clone() });
-                            (true, active, cancelled)
-                        }
-                    }
-                };
-                let result = tokio::select! {
-                    biased;
-                    _ = cancelled.wait_for(|cancelled| *cancelled) => {
-                        Err(PairingError::Conflict("pairing expired".into()))
-                    }
-                    result = pairing.approve_operator_slot(&node_id, &fingerprint, role, now(),
-                        &active) => result,
-                };
-                if let Ok(mut slot) = state.slot.lock() {
-                    if slot.as_ref().is_some_and(|pair| Arc::ptr_eq(&pair.active, &active)) {
-                        if result.is_ok() || ephemeral
-                            || matches!(result, Err(PairingError::CertificateChanged))
-                        {
-                            *slot = None;
-                        } else if let Some(pair) = slot.as_mut() {
-                            pair.busy = false;
-                        }
-                    }
-                }
-                result.map(|n| {
+                pairing.approve(&node_id, &fingerprint, role, now()).await.map(|n| {
                     state.cert_expiry_wake.notify_one();
                     response.node = Some(ApprovedNode {
                         id: n.id,
@@ -2410,7 +2328,6 @@ pub(super) mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, expire_operator_pair, pairing_expiry_worker,
-    revoke_device, Access, PairingState, PairSlot};
+pub(super) use server::{bind, connection, revoke_device, Access, PairingState, PairSlot};
 #[cfg(unix)]
 pub(super) use super::desktop_ops::{desktop_answer, desktop_attention_answer, desktop_expiry_worker, desktop_stop, DesktopState};

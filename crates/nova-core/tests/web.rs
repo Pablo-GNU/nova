@@ -1139,6 +1139,218 @@ async fn web_pair_success_wakes_certificate_expiry_worker() {
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_disconnected_slow_start_releases_slot() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let slow = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let body = serde_json::json!({"address":slow.local_addr().unwrap().to_string()}).to_string();
+    let auth_clone = auth.clone();
+    let start = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair", &auth_clone, &body).await
+    });
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(3), slow.accept())
+        .await.unwrap().unwrap();
+    start.abort();
+    let client = nova_pair::PairingClient::open(&dir.path().join("second"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Second".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listener.endpoint.to_string()}).to_string();
+    let (head, pair) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+            if response.0.starts_with("HTTP/1.1 202") { break response; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("disconnected probe retained slot");
+    assert!(head.starts_with("HTTP/1.1 202"));
+    let cancel = serde_json::json!({"request":pair["request"]}).to_string();
+    assert!(request(address, "POST", "/api/devices/pair/cancel", &auth, &cancel).await.0
+        .starts_with("HTTP/1.1 204"));
+    let added = operator_request_for_pair(&dir.path().join("core"),
+        serde_json::json!({"id":1,"op":"node.add","address":listener.endpoint.to_string()}))
+        .await;
+    assert_eq!(added["ok"], true, "{added}");
+    assert!(store.get_pending("second").is_ok());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_cancel_aborts_inflight_probe() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let slow = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let body = serde_json::json!({"address":slow.local_addr().unwrap().to_string()}).to_string();
+    let start_auth = auth.clone();
+    let task = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair", &start_auth, &body).await
+    });
+    let (mut socket, _) = slow.accept().await.unwrap();
+    let (head, result) = request(address, "POST", "/api/devices/pair/cancel", &auth, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head} {result}");
+    let mut buffer = [0; 1024];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => (),
+            }
+        }
+    }).await.expect("probe survived cancellation");
+    assert!(store.list_pending(0).unwrap().is_empty());
+    assert!(task.await.unwrap().0.starts_with("HTTP/1.1 404"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_shutdown_aborts_inflight_probe() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let slow = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let body = serde_json::json!({"address":slow.local_addr().unwrap().to_string()}).to_string();
+    let task = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair", &auth, &body).await
+    });
+    let (mut socket, _) = slow.accept().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await.unwrap();
+    let mut buffer = [0; 1024];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => (),
+            }
+        }
+    }).await.expect("probe survived shutdown");
+    assert!(store.list_pending(0).unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_other_session_waits_only_for_probe_bound() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let limits = AdminLimits { pair_probe: Duration::from_millis(400), ..Default::default() };
+    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (first_auth, _) = pairing_login(address).await;
+    let (other_auth, _) = pairing_login(address).await;
+    let slow = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let body = serde_json::json!({"address":slow.local_addr().unwrap().to_string()}).to_string();
+    let task = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair", &first_auth, &body).await
+    });
+    let (_socket, _) = slow.accept().await.unwrap();
+    let client = nova_pair::PairingClient::open(&dir.path().join("other"), nova_pair::App::Client,
+        nova_pair::ClientInfo { name: "Other".into(), os: "linux".into(), user: "user".into() })
+        .unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listener.endpoint.to_string()}).to_string();
+    let added = operator_request_for_pair(&dir.path().join("core"),
+        serde_json::json!({"id":1,"op":"node.add","address":listener.endpoint.to_string()}))
+        .await;
+    assert_eq!(added["ok"], true, "{added}");
+    assert!(request(address, "POST", "/api/devices/pair", &other_auth, &body).await.0
+        .starts_with("HTTP/1.1 409"));
+    let (head, result) = task.await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 422"), "{head} {result}");
+    assert_eq!(result["error"], "unreachable");
+    let (head, result) = request(address, "POST", "/api/devices/pair", &other_auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {result}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_other_session_recovers_after_disconnected_probe() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let limits = AdminLimits { pair_probe: Duration::from_millis(400), ..Default::default() };
+    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (first_auth, _) = pairing_login(address).await;
+    let (other_auth, _) = pairing_login(address).await;
+    let slow = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let body = serde_json::json!({"address":slow.local_addr().unwrap().to_string()}).to_string();
+    let task = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair", &first_auth, &body).await
+    });
+    let (_socket, _) = slow.accept().await.unwrap();
+    task.abort();
+    let client = nova_pair::PairingClient::open(&dir.path().join("other"), nova_pair::App::Client,
+        nova_pair::ClientInfo { name: "Other".into(), os: "linux".into(), user: "user".into() })
+        .unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listener.endpoint.to_string()}).to_string();
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = request(address, "POST", "/api/devices/pair", &other_auth, &body).await;
+            if response.0.starts_with("HTTP/1.1 202") { break response; }
+            assert!(response.0.starts_with("HTTP/1.1 409"), "{:?}", response);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("disconnected probe outlived its bound");
+    assert!(result.0.starts_with("HTTP/1.1 202"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_replacement_removes_only_owned_pending() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let a = nova_pair::PairingClient::open(&dir.path().join("a"), nova_pair::App::Client,
+        nova_pair::ClientInfo { name: "Alpha".into(), os: "linux".into(), user: "user".into() })
+        .unwrap();
+    let b = nova_pair::PairingClient::open(&dir.path().join("b"), nova_pair::App::Client,
+        nova_pair::ClientInfo { name: "Bravo".into(), os: "linux".into(), user: "user".into() })
+        .unwrap();
+    let al = a.start(Arc::new(PairNoop), listen).await.unwrap();
+    let bl = b.start(Arc::new(PairNoop), listen).await.unwrap();
+    let first = serde_json::json!({"address":al.endpoint.to_string()}).to_string();
+    let second = serde_json::json!({"address":bl.endpoint.to_string()}).to_string();
+    assert!(request(address, "POST", "/api/devices/pair", &auth, &first).await.0
+        .starts_with("HTTP/1.1 202"));
+    assert!(request(address, "POST", "/api/devices/pair", &auth, &second).await.0
+        .starts_with("HTTP/1.1 202"));
+    assert!(store.get_pending("alpha").is_err());
+    let core = dir.path().join("core");
+    let added = operator_request_for_pair(&core,
+        serde_json::json!({"id":1,"op":"node.add","address":al.endpoint.to_string()})).await;
+    assert_eq!(added["ok"], true, "{added}");
+    assert!(request(address, "POST", "/api/devices/pair", &auth, &first).await.0
+        .starts_with("HTTP/1.1 202"));
+    assert!(request(address, "POST", "/api/devices/pair", &auth, &second).await.0
+        .starts_with("HTTP/1.1 202"));
+    assert!(store.get_pending("alpha").is_ok());
+    server.shutdown().await;
+}
+
+async fn operator_request_for_pair(dir: &std::path::Path, command: serde_json::Value)
+    -> serde_json::Value {
+    use tokio::io::AsyncBufReadExt;
+    let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+    socket.write_all(format!("{command}\n").as_bytes()).await.unwrap();
+    let line = tokio::io::BufReader::new(socket).lines().next_line().await.unwrap().unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
 struct PairNoop;
 
 impl nova_pair::Announcer for PairNoop {
@@ -1159,7 +1371,7 @@ async fn pairing_login(address: std::net::SocketAddr) -> (String, String) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pairing_web_and_operator_share_one_slot() {
+async fn pairing_web_pending_allows_operator_add() {
     use tokio::io::AsyncBufReadExt;
     let listen = "127.0.0.1:0".parse().unwrap();
     let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
@@ -1184,9 +1396,22 @@ async fn pairing_web_and_operator_share_one_slot() {
     operator.write_all(format!("{op}\n").as_bytes()).await.unwrap();
     let line = tokio::io::BufReader::new(operator).lines().next_line().await.unwrap().unwrap();
     let result: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(result["ok"], false, "{result}");
-    assert_eq!(result["error"]["code"], "conflict");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["pending_node"]["id"], "maple");
     assert_eq!(store.list_pending(0).unwrap(), before);
+    let other = nova_pair::PairingClient::open(&dir.path().join("other"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Other".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let other_listener = other.start(Arc::new(PairNoop), listen).await.unwrap();
+    let core = dir.path().join("core");
+    let added = operator_request_for_pair(&core, serde_json::json!({"id":2,"op":"node.add",
+        "address":other_listener.endpoint.to_string()})).await;
+    assert_eq!(added["ok"], true, "{added}");
+    let approved = operator_request_for_pair(&core, serde_json::json!({"id":3,
+        "op":"node.approve","node_id":"other","fingerprint":other.fingerprint()})).await;
+    assert_eq!(approved["ok"], true, "{approved}");
+    other_listener.wait().await;
     let cancel = serde_json::json!({"request":pair["request"]}).to_string();
     assert!(request(address, "POST", "/api/devices/pair/cancel", &auth, &cancel).await.0
         .starts_with("HTTP/1.1 204"));
@@ -1389,7 +1614,24 @@ async fn confirm_interruption(mode: &str) {
     tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
     let mut server = Some(server);
     let mut shutdown = None;
-    if mode == "busy" {
+    if mode == "operator" {
+        let core = dir.path().join("core");
+        let same = operator_request_for_pair(&core, serde_json::json!({"id":1,
+            "op":"node.approve","node_id":"device","fingerprint":client.fingerprint()})).await;
+        assert_eq!(same["error"]["code"], "conflict", "{same}");
+        let other = nova_pair::PairingClient::open(&dir.path().join("other"),
+            nova_pair::App::Client, nova_pair::ClientInfo {
+                name: "Other".into(), os: "linux".into(), user: "user".into(),
+            }).unwrap();
+        let other_listener = other.start(Arc::new(PairNoop), listen).await.unwrap();
+        let added = operator_request_for_pair(&core, serde_json::json!({"id":2,"op":"node.add",
+            "address":other_listener.endpoint.to_string()})).await;
+        assert_eq!(added["ok"], true, "{added}");
+        let approved = operator_request_for_pair(&core, serde_json::json!({"id":3,
+            "op":"node.approve","node_id":"other","fingerprint":other.fingerprint()})).await;
+        assert_eq!(approved["ok"], true, "{approved}");
+        other_listener.wait().await;
+    } else if mode == "busy" {
         let before = refused_pair_confirms(&store);
         let pending = store.list_pending(0).unwrap();
         let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth,
@@ -1459,6 +1701,11 @@ async fn confirm_interruption(mode: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pairing_web_commit_allows_other_operator_device_only() {
+    confirm_interruption("operator").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pairing_busy_confirm_is_audited_and_original_succeeds() {
     confirm_interruption("busy").await;
 }
@@ -1485,7 +1732,6 @@ async fn pairing_failed_confirm_frees_the_slot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pairing_operator_approval_blocks_web_start() {
-    use nova_core::storage::{App, PendingNode, PendingSource};
     use std::sync::atomic::{AtomicU64, Ordering};
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let clock = Arc::new(AtomicU64::new(now));
@@ -1497,40 +1743,33 @@ async fn pairing_operator_approval_blocks_web_start() {
     set_password(dir.path(), "test-password-123").await;
     let address = bound(&server).await;
     let (auth, _) = pairing_login(address).await;
-    let device = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pending = PendingNode { id: "maple".into(), parent_id: None, name: "Maple".into(),
-        address: "127.0.0.1".into(), pairing_endpoint: device.local_addr().unwrap().to_string(),
-        inventory_json: None, os: "linux".into(), user: "user".into(),
-        fingerprint: "a".repeat(96), app: App::Client, role: None,
-        source: PendingSource::Mdns, first_seen: now as i64, expires_at: now as i64 + 60 };
-    store.insert_pending(&pending, now as i64).unwrap();
-    let mut operator = tokio::net::UnixStream::connect(dir.path().join("core/operator.sock"))
-        .await.unwrap();
-    let command = serde_json::json!({"id":1,"op":"node.approve","node_id":"maple",
-        "fingerprint":pending.fingerprint});
-    operator.write_all(format!("{command}\n").as_bytes()).await.unwrap();
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), device.accept())
-        .await.unwrap().unwrap();
-    let body = serde_json::json!({"address":device.local_addr().unwrap().to_string()}).to_string();
-    let response = tokio::time::timeout(Duration::from_secs(2),
-        request(address, "POST", "/api/devices/pair", &auth, &body)).await;
-    assert!(response.is_ok(), "web start blocked instead of refusing an operator pairing");
-    let (head, result) = response.unwrap();
+    let client = nova_pair::PairingClient::open(&dir.path().join("maple"), nova_pair::App::Client,
+        nova_pair::ClientInfo { name: "Maple".into(), os: "linux".into(), user: "user".into() })
+        .unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let (proxy, started, release, relay) = paused_pair_device(listener.endpoint, false).await;
+    let core = dir.path().join("core");
+    let added = operator_request_for_pair(&core,
+        serde_json::json!({"id":1,"op":"node.add","address":proxy.to_string()})).await;
+    assert_eq!(added["ok"], true, "{added}");
+    let fingerprint = client.fingerprint();
+    let task = tokio::spawn(async move {
+        operator_request_for_pair(&core, serde_json::json!({"id":2,"op":"node.approve",
+            "node_id":"maple","fingerprint":fingerprint})).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), started).await.unwrap().unwrap();
+    let body = serde_json::json!({"address":listener.endpoint.to_string()}).to_string();
+    let (head, result) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
     assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
-    assert_eq!(store.get_pending("maple").unwrap(), pending);
-    assert!(store.get_node("maple").is_err());
     clock.store(now + 60, Ordering::SeqCst);
-    let mut buffer = [0; 1024];
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match socket.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => (),
-            }
-        }
-    }).await.expect("expired operator exchange remained open");
-    assert_eq!(store.get_pending("maple").unwrap(), pending);
+    assert!(tokio::time::timeout(Duration::from_millis(300), async {
+        while !task.is_finished() { tokio::task::yield_now().await; }
+    }).await.is_err(), "expiry cancelled the CLI approval");
     assert!(store.get_node("maple").is_err());
+    release.send(()).unwrap();
+    assert_eq!(task.await.unwrap()["ok"], true);
+    relay.await.unwrap();
+    listener.wait().await;
     server.shutdown().await;
 }
 

@@ -125,6 +125,10 @@ fn app_of(a: nova_pair::App) -> App {
     }
 }
 
+pub(crate) fn hello_id(hello: &nova_pair::Hello) -> Option<String> {
+    slug(&hello.name, app_of(hello.app))
+}
+
 fn default_role(a: App) -> Role {
     match a {
         App::Client => Role::Node,
@@ -340,7 +344,7 @@ impl<'a> Pairing<'a> {
         role: Option<Role>,
         now: i64,
     ) -> Result<Node> {
-        self.approve_inner(id, expected_fingerprint, role, now, false, None).await
+        self.approve_inner(id, expected_fingerprint, role, now, false).await
     }
 
     pub(crate) async fn approve_web(
@@ -349,18 +353,7 @@ impl<'a> Pairing<'a> {
         expected_fingerprint: &str,
         now: i64,
     ) -> Result<Node> {
-        self.approve_inner(id, expected_fingerprint, None, now, true, None).await
-    }
-
-    pub(crate) async fn approve_operator_slot(
-        &self,
-        id: &str,
-        expected_fingerprint: &str,
-        role: Option<Role>,
-        now: i64,
-        active: &Mutex<bool>,
-    ) -> Result<Node> {
-        self.approve_inner(id, expected_fingerprint, role, now, false, Some(active)).await
+        self.approve_inner(id, expected_fingerprint, None, now, true).await
     }
 
     async fn approve_inner(
@@ -370,7 +363,6 @@ impl<'a> Pairing<'a> {
         role: Option<Role>,
         now: i64,
         web: bool,
-        active: Option<&Mutex<bool>>,
     ) -> Result<Node> {
         let expected: String = expected_fingerprint
             .chars()
@@ -424,11 +416,6 @@ impl<'a> Pairing<'a> {
         }
         match self.exchange(&p, role, now).await {
             Ok((issued, recovered, _guard, confirmation)) => {
-                let active_guard = active.map(|active| active.lock());
-                if active_guard.as_ref().is_some_and(|guard|
-                    guard.as_ref().map_or(true, |guard| !**guard)) {
-                    return Err(PairingError::Conflict("pairing cancelled".into()));
-                }
                 self.record(&p, role, &issued, recovered, confirmation.as_deref(), now, web)
                     .inspect_err(|e| {
                         // The client is Bound but the store has no record: leave a trace with

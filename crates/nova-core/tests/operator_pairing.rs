@@ -115,6 +115,52 @@ async fn stale_socket_is_replaced_and_live_socket_refused() {
     .unwrap();
 }
 
+async fn op(dir: &std::path::Path, command: Value) -> Value {
+    let mut socket = tokio::net::UnixStream::connect(dir.join("operator.sock")).await.unwrap();
+    socket.write_all(format!("{command}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_multiple_pending_repeat_and_reverse_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let a = PairingClient::open(&tmp.path().join("a"), App::Client,
+        ClientInfo { name: "Alpha".into(), os: "linux".into(), user: "user".into() }).unwrap();
+    let b = PairingClient::open(&tmp.path().join("b"), App::Client,
+        ClientInfo { name: "Bravo".into(), os: "linux".into(), user: "user".into() }).unwrap();
+    let al = a.start(Arc::new(Noop), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let bl = b.start(Arc::new(Noop), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let add_a = json!({"id":1,"op":"node.add","address":al.endpoint.to_string()});
+    let first = op(&dir, add_a.clone()).await;
+    assert_eq!(first["ok"], true, "{first}");
+    let added = op(&dir, json!({"id":2,"op":"node.add","address":bl.endpoint.to_string()})).await;
+    assert_eq!(added["ok"], true, "{added}");
+    let repeated = op(&dir, add_a).await;
+    assert_eq!(repeated["pending_node"], first["pending_node"]);
+    let denied = op(&dir, json!({"id":3,"op":"node.approve","node_id":"alpha",
+        "fingerprint":"0".repeat(96)})).await;
+    assert_eq!(denied["ok"], false, "{denied}");
+    let repeated = op(&dir, json!({"id":4,"op":"node.add","address":al.endpoint.to_string()})).await;
+    assert_eq!(repeated["ok"], true, "{repeated}");
+    for (id, fingerprint) in [("bravo", b.fingerprint()), ("alpha", a.fingerprint())] {
+        let result = op(&dir, json!({"id":5,"op":"node.approve","node_id":id,
+            "fingerprint":fingerprint})).await;
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    al.wait().await;
+    bl.wait().await;
+    assert_eq!(a.state(), State::Bound);
+    assert_eq!(b.state(), State::Bound);
+    server.shutdown().await;
+}
+
 struct Noop;
 impl Announcer for Noop {
     fn announce(&self, _: &Announcement) -> std::io::Result<()> {

@@ -178,6 +178,7 @@ impl ServeHandle {
         *self.restart_override.lock().unwrap() = Some(restart);
     }
 
+    /// The binary receives the exit code and performs an orderly shutdown before exiting.
     pub fn take_restart_receiver(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<i32> {
         let (_, replacement) = crate::restart::shutdown_channel();
         std::mem::replace(&mut self.restart_rx, replacement)
@@ -868,6 +869,7 @@ async fn start_with_cert_options(
         config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
         cert_expiry_wake: cert_expiry_wake.clone(),
         slot: Mutex::new(None),
+        approving: Arc::new(Mutex::new(std::collections::HashSet::new())),
     });
     #[cfg(unix)]
     let renewal_issuer = pairing.clone();
@@ -1346,7 +1348,6 @@ async fn start_with_cert_options(
         let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]
         {
-            tasks.spawn(super::operator::pairing_expiry_worker(pairing.clone(), shutdown.clone()));
             let operator_shared = shared.clone();
             let operator_desktop = desktop.clone();
             let schedule_wake = schedule_wake.clone();
