@@ -54,6 +54,8 @@ pub enum PairingError {
     IssuedKeyMismatch(String),
     #[error("El certificado cambió; comienza el emparejamiento de nuevo")]
     CertificateChanged,
+    #[error("El certificado está cambiando; vuelve a intentarlo")]
+    CertificateBusy,
     #[error("No se pudo leer el certificado")]
     IssuerUnavailable,
     #[error("conflict: {0}")]
@@ -74,6 +76,12 @@ pub enum PairingError {
 
 type Result<T> = std::result::Result<T, PairingError>;
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_ISSUER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 async fn send_bundle_bounded<F>(send: F) -> std::result::Result<(), PairError>
 where
     F: std::future::Future<Output = std::result::Result<(), PairError>>,
@@ -85,6 +93,56 @@ where
 #[cfg(test)]
 mod bundle_timeout_tests {
     use super::*;
+
+    struct Noop;
+
+    impl nova_pair::Announcer for Noop {
+        fn announce(&self, _: &nova_pair::Announcement) -> std::io::Result<()> { Ok(()) }
+        fn withdraw(&self) {}
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn renewal_busy_after_csr_allows_retry() {
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        crate::daemon::init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let ca = Ca::load(&dir.join("ca")).unwrap();
+        let leaf = crate::daemon::server_cert::load(&dir).unwrap().der;
+        let store = Mutex::new(Store::open(dir.join("core.db")).unwrap());
+        let pairing = Pairing::new(&store, &ca, PairingConfig::new(vec!["127.0.0.1:1".into()]))
+            .with_server_guard(dir.clone(), leaf);
+        let client = nova_pair::PairingClient::open(
+            &tmp.path().join("client"), nova_pair::App::Client,
+            nova_pair::ClientInfo { name: "node".into(), os: "linux".into(), user: "user".into() },
+        ).unwrap();
+        let listener = client.start(Arc::new(Noop), "127.0.0.1:0".parse().unwrap())
+            .await.unwrap();
+        let pending = pairing.add(&listener.endpoint.to_string(), now).await.unwrap();
+        let held = Arc::new(Mutex::new(None));
+        let hook_held = held.clone();
+        BEFORE_ISSUER.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+                .open(dir.join("server/renew.lock")).unwrap();
+            file.lock().unwrap();
+            *hook_held.lock().unwrap() = Some(file);
+        })));
+        let error = pairing.approve(&pending.id, &pending.fingerprint, None, now)
+            .await.unwrap_err();
+        assert!(matches!(error, PairingError::CertificateBusy), "{error:?}");
+        {
+            let db = store.lock().unwrap();
+            assert!(db.list_nodes().unwrap().is_empty());
+            assert!(db.list_certificates(&pending.id).unwrap().is_empty());
+            assert!(db.get_pending(&pending.id).is_ok());
+        }
+        assert_eq!(client.state(), nova_pair::State::Announcing);
+        drop(held.lock().unwrap().take());
+        pairing.approve(&pending.id, &pending.fingerprint, None, now).await.unwrap();
+        listener.wait().await;
+        assert_eq!(client.state(), nova_pair::State::Bound);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn bundle_exchange_is_limited_to_ten_seconds() {
@@ -547,11 +605,15 @@ impl<'a> Pairing<'a> {
             );
         }
         let csr = c.fetch_csr().await?;
+        #[cfg(test)]
+        BEFORE_ISSUER.with(|hook| if let Some(hook) = hook.borrow_mut().take() { hook() });
         let (guard, confirmation) = if let Some((dir, leaf)) = &self.server_guard {
             let (guard, issuer) = match crate::daemon::server_cert::issuing_ca(dir, leaf, now) {
                 Ok(value) => value,
-                Err(crate::daemon::init::Error::RenewalBusy
-                    | crate::daemon::init::Error::ReloadPending) => {
+                Err(crate::daemon::init::Error::RenewalBusy) => {
+                    return Err(PairingError::CertificateBusy);
+                }
+                Err(crate::daemon::init::Error::ReloadPending) => {
                     return Err(PairingError::CertificateChanged);
                 }
                 Err(error) => {

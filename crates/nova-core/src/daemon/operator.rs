@@ -2033,6 +2033,7 @@ pub(super) mod server {
                         | PairingError::CertificateChanged
                         | PairingError::Conflict(_)
                         | PairingError::BoundUnrecorded => "conflict",
+                        PairingError::CertificateBusy => "busy",
                         PairingError::InvalidFingerprint => "invalid",
                         PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. } => {
                             "offline"
