@@ -340,8 +340,23 @@ pub(crate) fn recover(
     dir: &Path, record: &dyn Fn(&str) -> Result<(), Error>,
 ) -> Result<Outcome, Error> {
     if !exists(dir, true)? { return Err(invalid("missing CA directory")); }
+    let Some(m) = marker(dir)? else {
+        remove_marker_temp(dir)?;
+        return Ok(Outcome::NothingToDo);
+    };
+    let current = pair(dir).ok();
+    if current.as_ref().is_some_and(|ca| {
+        let id = fingerprint(ca);
+        id != m.old && id != m.new
+    }) {
+        return Err(invalid("foreign current CA pair"));
+    }
+    let has_successor = current.as_ref().is_some_and(|ca| fingerprint(ca) == m.new)
+        || [dir.join("next"), dir.join("promoted")].iter().any(|path| {
+            pair(path).is_ok_and(|ca| fingerprint(&ca) == m.new)
+        });
+    if !has_successor { return Err(invalid("successor CA pair not available")); }
     remove_marker_temp(dir)?;
-    let Some(m) = marker(dir)? else { return Ok(Outcome::NothingToDo) };
     let retired = dir.join("retired");
     if !exists(&retired, true)? { return Err(invalid("missing retired directory")); }
     let key = dir.join("ca.key");
@@ -528,6 +543,150 @@ mod tests {
         let next = Ca::generate_next(1_800_000_001, &old).unwrap();
         next.save_next(temp.path()).unwrap();
         (temp, old, next)
+    }
+
+    #[test]
+    fn every_file_state_with_a_marker_is_completed() {
+        let (source, old, next) = setup();
+        let old_id = fingerprint(&old);
+        let new_id = fingerprint(&next);
+        let old_key = fs::read(source.path().join("ca.key")).unwrap();
+        let old_cert = fs::read(source.path().join("ca.crt")).unwrap();
+        let new_key = fs::read(source.path().join("next/ca.key")).unwrap();
+        let new_cert = fs::read(source.path().join("next/ca.crt")).unwrap();
+        let marker = serde_json::to_vec(&Marker { old: old_id.clone(), new: new_id }).unwrap();
+        let mut failures = Vec::new();
+        let mut count = 0;
+        let write = |path: &Path, state: usize, old: &[u8], new: &[u8]| {
+            let bytes = match state {
+                0 => return,
+                1 => &[][..],
+                2 => &new[..new.len() / 2],
+                3 => old,
+                4 => new,
+                _ => unreachable!(),
+            };
+            fs::write(path, bytes).unwrap();
+        };
+        for key in [0, 1, 2, 3, 4] {
+            for cert in [0, 1, 2, 3, 4] {
+                for dying in [0, 2, 3] {
+                    for staged in 0..65 {
+                        for archive in [0, 2, 3] {
+                            let (sk, sc, so) = if staged == 0 { (0, 0, 0) } else {
+                                let n = staged - 1;
+                                ([0, 1, 2, 4][n / 16], [0, 1, 2, 4][n / 4 % 4],
+                                    [0, 1, 2, 3][n % 4])
+                            };
+                            for has_next in [true, false] {
+                            // Without a complete successor, recovery must refuse, not complete.
+                            if !has_next && (sk != 4 || sc != 4) && (key != 4 || cert != 4) {
+                                continue;
+                            }
+                            count += 1;
+                            let state = format!("key={key} cert={cert} dying={dying} \
+                                staged={staged} archive={archive} next={has_next}");
+                            let temp = tempfile::tempdir().unwrap();
+                            let dir = temp.path();
+                            if has_next {
+                                fs::create_dir(dir.join("next")).unwrap();
+                                fs::write(dir.join("next/ca.key"), &new_key).unwrap();
+                                fs::write(dir.join("next/ca.crt"), &new_cert).unwrap();
+                            }
+                            fs::create_dir(dir.join("retired")).unwrap();
+                            fs::write(dir.join("retire.json"), &marker).unwrap();
+                            write(&dir.join("ca.key"), key, &old_key, &new_key);
+                            write(&dir.join("ca.crt"), cert, &old_cert, &new_cert);
+                            let mut half_dying = old_key.clone();
+                            half_dying[..old_key.len() / 2].fill(0);
+                            let dying_path = dir.join(format!("{old_id}.key.dying"));
+                            match dying {
+                                2 => fs::write(&dying_path, &half_dying).unwrap(),
+                                _ => write(&dying_path, dying, &old_key, &half_dying),
+                            }
+                            if staged != 0 {
+                                fs::create_dir(dir.join("promoted")).unwrap();
+                                write(&dir.join("promoted/ca.key"), sk, &old_key, &new_key);
+                                write(&dir.join("promoted/ca.crt"), sc, &old_cert, &new_cert);
+                                write(&dir.join("promoted/old.crt"), so, &old_cert, &old_cert);
+                            }
+                            let archived = dir.join("retired").join(format!("{old_id}.crt"));
+                            write(&archived, archive, &old_cert, &old_cert);
+                            let calls = std::cell::Cell::new(0);
+                            let record = |id: &str| {
+                                assert_eq!(id, old_id);
+                                calls.set(calls.get() + 1);
+                                Ok(())
+                            };
+                            let result = super::recover(dir, &record);
+                            let error = if !matches!(result, Ok(Outcome::Retired { .. })) {
+                                Some(format!("recovery: {result:?}"))
+                            } else if pair(dir).is_err_and(|_| true)
+                                || pair(dir).is_ok_and(|ca| ca.cert_der() != next.cert_der()) {
+                                Some("current pair".into())
+                            } else if snapshot(dir).iter().any(|(_, _, bytes)| {
+                                bytes.windows(old_key.len()).any(|window| window == old_key)
+                            }) {
+                                Some("old key retained".into())
+                            } else if dir.join("retire.json").exists()
+                                || dir.join("promoted").exists() || dir.join("next").exists() {
+                                Some("cleanup incomplete".into())
+                            } else if (cert == 3 || so == 3 || archive == 3)
+                                && fs::read(&archived).ok().as_deref() != Some(&old_cert) {
+                                Some("old certificate not archived".into())
+                            } else if calls.get() != 1 {
+                                Some(format!("record calls: {}", calls.get()))
+                            } else if !matches!(
+                                super::recover(dir, &record), Ok(Outcome::NothingToDo)
+                            ) {
+                                Some("second recovery".into())
+                            } else { None };
+                            if let Some(error) = error {
+                                failures.push(format!("{state}: {error}"));
+                            }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("retirement file states: {count}; failures: {}", failures.len());
+        assert!(count >= 3000 && failures.is_empty(),
+            "{count} states, {} failures; first ten:\n{}", failures.len(),
+            failures.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
+    }
+
+    #[test]
+    fn recovery_without_a_successor_does_not_change_anything() {
+        let (temp, old, next) = setup();
+        let dir = temp.path();
+        fs::remove_file(dir.join("next/ca.key")).unwrap();
+        fs::create_dir(dir.join("retired")).unwrap();
+        fs::write(dir.join("retire.json"), serde_json::to_vec(&Marker {
+            old: fingerprint(&old), new: fingerprint(&next),
+        }).unwrap()).unwrap();
+        fs::write(dir.join("retire.json.tmp"), b"partial").unwrap();
+        let before = snapshot(dir);
+        assert!(super::recover(dir, &|_| panic!("unexpected record")).is_err());
+        assert!(snapshot(dir) == before, "rejected recovery changed files");
+    }
+
+    #[test]
+    fn recovery_refuses_a_foreign_current_pair_without_changes() {
+        let (temp, old, _) = setup();
+        let dir = temp.path();
+        let successor = pair(&dir.join("next")).unwrap();
+        let foreign = Ca::generate_next(1_800_000_100, &old).unwrap();
+        fs::remove_file(dir.join("ca.key")).unwrap();
+        fs::remove_file(dir.join("ca.crt")).unwrap();
+        foreign.save(dir).unwrap();
+        fs::create_dir(dir.join("retired")).unwrap();
+        fs::write(dir.join("retire.json"), serde_json::to_vec(&Marker {
+            old: fingerprint(&old), new: fingerprint(&successor),
+        }).unwrap()).unwrap();
+        let before = snapshot(dir);
+        assert!(super::recover(dir, &|_| panic!("unexpected record")).is_err());
+        assert!(snapshot(dir) == before, "foreign recovery changed files");
     }
 
     #[test]
