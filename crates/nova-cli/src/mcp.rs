@@ -5,7 +5,6 @@ use std::{
     path::Path,
 };
 
-const STEP_LIMIT: usize = 20;
 const MAX_READ: u64 = 1024 * 1024;
 const WRITE_CHUNK: usize = 32 * 1024;
 const OUTPUT_CAP: usize = 256 * 1024;
@@ -850,7 +849,7 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
     if args.get("settle_ms").is_some_and(|v| !v.as_u64().is_some_and(|n| n <= 2000)) {
         return Err("invalid argument: settle_ms".into());
     }
-    let steps = args["steps"].as_array().filter(|v| !v.is_empty() && v.len() <= STEP_LIMIT)
+    let steps = args["steps"].as_array().filter(|v| !v.is_empty() && v.len() <= nova_proto::DESKTOP_STEPS_MAX)
         .ok_or("steps must contain between 1 and 20 steps")?;
     let mut result = Vec::new();
     let mut total_wait = 0;
@@ -874,10 +873,12 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
             if fields.keys().any(|key| key != "action" && key != "ms") {
                 return Err("invalid wait step".into());
             }
-            let ms = step["ms"].as_u64().filter(|n| *n <= 2000)
+            let ms = step["ms"].as_u64().filter(|n| *n <= nova_proto::DESKTOP_STEPS_WAIT_MAX_MS)
                 .ok_or("invalid argument: ms")?;
             total_wait += ms;
-            if total_wait > 10000 { return Err("total wait exceeds 10000 ms".into()); }
+            if total_wait > nova_proto::DESKTOP_STEPS_WAIT_TOTAL_MAX_MS {
+                return Err("total wait exceeds 10000 ms".into());
+            }
             Some(std::time::Duration::from_millis(ms))
         } else {
             check_desktop(name, &action)?;
@@ -891,7 +892,8 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
 }
 
 fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
-    desktop_steps_with_limit(dir, args, caller, std::time::Duration::from_secs(35))
+    desktop_steps_with_limit(dir, args, caller,
+        std::time::Duration::from_secs(nova_proto::DESKTOP_STEPS_START_LIMIT_SECS))
 }
 
 fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,

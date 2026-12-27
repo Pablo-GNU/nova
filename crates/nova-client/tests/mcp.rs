@@ -60,6 +60,22 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let steps = &schema["properties"]["steps"];
         assert_eq!(steps["minItems"], 1);
         assert_eq!(steps["maxItems"], 20);
+        assert_eq!((nova_proto::DESKTOP_STEPS_MAX, nova_proto::DESKTOP_STEPS_WAIT_MAX_MS,
+            nova_proto::DESKTOP_STEPS_WAIT_TOTAL_MAX_MS,
+            nova_proto::DESKTOP_STEPS_START_LIMIT_SECS), (20, 2000, 10000, 35));
+        assert_eq!(steps["items"], json!({"type":"object","required":["action"],
+            "additionalProperties":false,"properties":{
+                "action":{"type":"string","enum":["move","click","scroll","key",
+                    "type","launch","wait"]},
+                "x":{"type":"integer","description":"Move, click or scroll x."},
+                "y":{"type":"integer","description":"Move, click or scroll y."},
+                "button":{"type":"string","enum":["left","middle","right"]},
+                "count":{"type":"integer","minimum":1,"maximum":10},
+                "key":{"type":"string"},"modifiers":{"type":"array","items":{
+                    "type":"string","enum":["shift","control","alt","meta"]}},
+                "text":{"type":"string"},"program":{"type":"string"},
+                "args":{"type":"array","items":{"type":"string"}},
+                "ms":{"type":"integer","minimum":0,"maximum":2000}}}));
         assert_eq!(steps["items"]["properties"]["action"]["enum"],
             json!(["move", "click", "scroll", "key", "type", "launch", "wait"]));
         for name in ["desktop_click", "desktop_move", "desktop_scroll", "desktop_key",
@@ -112,6 +128,109 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let result = child.wait_with_output().await.unwrap();
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_steps_execute_and_stop() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            let ok = json!({"ok":true,"result":{"ok":true}});
+            let image = json!({"ok":true,"result":{
+                "png":"iVBORw0KGgo=","width":1,"height":2}});
+            let bad = json!({"ok":false,"error":{"code":"invalid","message":"bad"}});
+            let closed = json!({"ok":false,"error":{"code":"no_session","message":"closed"}});
+            let launch = json!({"ok":false,"error":{"code":"internal",
+                "message":"application started but no window was verified in front"}});
+            for (kind, payload, response) in [
+                ("desktop.pointer.move", json!({"x":1,"y":2}), ok.clone()),
+                ("desktop.pointer.move", json!({"x":3,"y":4}), ok.clone()),
+                ("desktop.pointer.click", json!({"button":"right","count":2}), ok.clone()),
+                ("desktop.type", json!({"text":"hi"}), ok.clone()),
+                ("desktop.key", json!({"key":"a","modifiers":["control"]}), ok.clone()),
+                ("desktop.screenshot", json!({"display":0,"max_dimension":null}), image.clone()),
+                ("desktop.pointer.move", json!({"x":1,"y":2}), ok.clone()),
+                ("desktop.type", json!({"text":"hi"}), bad.clone()),
+                ("desktop.screenshot", json!({"display":0,"max_dimension":null}), image),
+                ("desktop.launch", json!({"program":"app","args":[]}), launch.clone()),
+                ("desktop.launch", json!({"program":"app","args":[]}), launch),
+                ("desktop.type", json!({"text":"hi"}), ok.clone()),
+                ("desktop.pointer.move", json!({"x":1,"y":2}), ok.clone()),
+                ("desktop.type", json!({"text":"hi"}), closed),
+                ("desktop.type", json!({"text":"hi"}), ok.clone()),
+                ("desktop.type", json!({"text":"hi"}), ok),
+                ("desktop.screenshot", json!({"display":0,"max_dimension":null}), bad),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request, json!({"caller":"agent","op":"act","args":{
+                    "node":"n","token":"s","request":{"type":kind,"payload":payload}}}));
+                write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await.is_err());
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["--state-dir", dir.path().to_str().unwrap(), "mcp", "--caller", "agent"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let cases = [
+            (json!({"node":"n","token":"s","settle_ms":0,"steps":[
+                {"action":"move","x":1,"y":2},
+                {"action":"click","x":3,"y":4,"button":"right","count":2},
+                {"action":"type","text":"hi"},
+                {"action":"key","key":"a","modifiers":["control"]},
+                {"action":"wait","ms":0}]}),
+                false, "5 steps done.", true),
+            (json!({"node":"n","token":"s","settle_ms":0,"steps":[
+                {"action":"move","x":1,"y":2},{"action":"type","text":"hi"},
+                {"action":"key","key":"a"}]}),
+                true, "1 of 3 steps done. Step 2 (type) failed: invalid: bad. Not run: 3.", true),
+            (json!({"node":"n","token":"s","screenshot":false,"steps":[
+                {"action":"launch","program":"app"},{"action":"type","text":"hi"}]}),
+                false, concat!("1 of 2 steps done. application started but no window was ",
+                    "verified in front; do not launch it again Not run: 2."), false),
+            (json!({"node":"n","token":"s","screenshot":false,"steps":[
+                {"action":"launch","program":"app"},{"action":"wait","ms":0},
+                {"action":"type","text":"hi"}]}),
+                false, concat!("3 steps done.\napplication started but no window was verified ",
+                    "in front; do not launch it again"), false),
+            (json!({"node":"n","token":"s","steps":[{"action":"move","x":1,"y":2},
+                {"action":"type","text":"hi"},{"action":"key","key":"a"}]}),
+                true, concat!("1 of 3 steps done. Step 2 (type) failed: ",
+                    "la sesión de escritorio ya no está activa. Not run: 3."), false),
+            (json!({"node":"n","token":"s","screenshot":false,"steps":[
+                {"action":"type","text":"hi"}]}), false, "1 steps done.", false),
+            (json!({"node":"n","token":"s","settle_ms":0,"steps":[
+                {"action":"type","text":"hi"}]}),
+                false, "1 steps done.\nscreenshot failed: invalid: bad", false),
+        ];
+        for (index, (args, is_error, text, image)) in cases.into_iter().enumerate() {
+            let request = json!({"jsonrpc":"2.0","id":index + 1,"method":"tools/call",
+                "params":{"name":"desktop_steps","arguments":args}});
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap())
+                .unwrap();
+            let result = &response["result"];
+            assert_eq!(result["isError"], is_error);
+            assert_eq!(result["content"][0]["text"], text);
+            if image {
+                assert_eq!(result["content"][1], json!({"type":"image","mimeType":"image/png",
+                    "data":"iVBORw0KGgo="}));
+            } else { assert_eq!(result["content"].as_array().unwrap().len(), 1); }
+        }
+        fake.await.unwrap();
+        drop(input);
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
     }).await.unwrap();
 }
 

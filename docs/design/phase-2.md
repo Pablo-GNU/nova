@@ -67,6 +67,20 @@ nonzero exit code is returned in the `exec` result, not converted into an
 operator error. The CLI README describes stdout closure behavior and transfer
 details: [nova CLI](../../crates/nova-cli/README.md).
 
+For desktop control, `nova mcp --allow-desktop` and the local `nova-client mcp`
+server offer `desktop_steps` after a desktop session is approved. It runs 1–20
+steps in order in one call, avoiding round trips, and captures the screen by
+default unless `screenshot` is false. Waits are at most 2,000 ms each and
+10 seconds total. For example:
+
+```json
+{"node":"win-desktop","token":"SESSION_TOKEN","steps":[{"action":"click","x":100,"y":200},{"action":"type","text":"hello"}]}
+```
+
+It stops on an action failure or session closure and reports completed and
+unrun steps. A launch whose focus could not be verified is a notice; subsequent
+steps run only if the next step is a wait. No new step starts after 35 seconds.
+
 ## 4. Safety and audit
 
 | Rule | Current behavior / planned change |

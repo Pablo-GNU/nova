@@ -1117,7 +1117,23 @@ fn desktop_tools_listing() {
             let list = &schema["properties"]["steps"];
             assert_eq!(list["minItems"], 1);
             assert_eq!(list["maxItems"], 20);
+            assert_eq!((nova_proto::DESKTOP_STEPS_MAX, nova_proto::DESKTOP_STEPS_WAIT_MAX_MS,
+                nova_proto::DESKTOP_STEPS_WAIT_TOTAL_MAX_MS,
+                nova_proto::DESKTOP_STEPS_START_LIMIT_SECS), (20, 2000, 10000, 35));
             let item = &list["items"];
+            assert_eq!(*item, json!({"type":"object","required":["action"],
+                "additionalProperties":false,"properties":{
+                    "action":{"type":"string","enum":["move","click","scroll","key",
+                        "type","launch","wait"]},
+                    "x":{"type":"integer","description":"Move, click or scroll x."},
+                    "y":{"type":"integer","description":"Move, click or scroll y."},
+                    "button":{"type":"string","enum":["left","middle","right"]},
+                    "count":{"type":"integer","minimum":1,"maximum":10},
+                    "key":{"type":"string"},"modifiers":{"type":"array","items":{
+                        "type":"string","enum":["shift","control","alt","meta"]}},
+                    "text":{"type":"string"},"program":{"type":"string"},
+                    "args":{"type":"array","items":{"type":"string"}},
+                    "ms":{"type":"integer","minimum":0,"maximum":2000}}}));
             assert_eq!(item["properties"]["action"]["enum"],
                 json!(["move", "click", "scroll", "key", "type", "launch", "wait"]));
             for field in ["x", "y", "button", "count", "key", "modifiers", "text",

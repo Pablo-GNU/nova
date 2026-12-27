@@ -59,6 +59,15 @@ fn valid_quiet_snapshot(snapshot: &QuietSnapshot) -> bool {
         && snapshot.state.source != QuietSource::Unknown
 }
 
+/// Maximum number of desktop steps in one MCP request.
+pub const DESKTOP_STEPS_MAX: usize = 20;
+/// Maximum duration of an individual wait in milliseconds.
+pub const DESKTOP_STEPS_WAIT_MAX_MS: u64 = 2_000;
+/// Maximum total wait in milliseconds.
+pub const DESKTOP_STEPS_WAIT_TOTAL_MAX_MS: u64 = 10_000;
+/// No new desktop step begins after this many seconds.
+pub const DESKTOP_STEPS_START_LIMIT_SECS: u64 = 35;
+
 /// Prefixes for launch outcomes where the program started but could not be verified.
 pub const LAUNCH_STARTED_UNVERIFIED: &str = "application started but ";
 pub const LAUNCH_OPENED_UNVERIFIED: &str = "application opened but ";

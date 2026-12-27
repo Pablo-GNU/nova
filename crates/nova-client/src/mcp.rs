@@ -3,7 +3,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{io::{self, BufRead, Write}, path::Path, time::{Duration, Instant}};
 
-const STEP_LIMIT: usize = 20;
 const EXEC_TIMEOUT_MAX: u64 = 3600;
 const MAX_LINE: u64 = 1024 * 1024;
 
@@ -237,7 +236,7 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
     if args.get("settle_ms").is_some_and(|v| !v.as_u64().is_some_and(|n| n <= 2000)) {
         return Err("invalid argument: settle_ms".into());
     }
-    let steps = args["steps"].as_array().filter(|v| !v.is_empty() && v.len() <= STEP_LIMIT)
+    let steps = args["steps"].as_array().filter(|v| !v.is_empty() && v.len() <= nova_proto::DESKTOP_STEPS_MAX)
         .ok_or("steps must contain between 1 and 20 steps")?;
     let mut result = Vec::new();
     let mut total_wait = 0;
@@ -261,10 +260,12 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
                 if fields.keys().any(|key| key != "action" && key != "ms") {
                     return Err("invalid wait step".into());
                 }
-                let ms = step["ms"].as_u64().filter(|n| *n <= 2000)
+                let ms = step["ms"].as_u64().filter(|n| *n <= nova_proto::DESKTOP_STEPS_WAIT_MAX_MS)
                     .ok_or("invalid argument: ms")?;
                 total_wait += ms;
-                if total_wait > 10000 { return Err("total wait exceeds 10000 ms".into()); }
+                if total_wait > nova_proto::DESKTOP_STEPS_WAIT_TOTAL_MAX_MS {
+                    return Err("total wait exceeds 10000 ms".into());
+                }
                 Some(Duration::from_millis(ms))
             } else {
                 check_desktop(name, &action)?;
@@ -278,6 +279,11 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
 }
 
 fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
+    desktop_steps_with_limit(dir, args, caller,
+        Duration::from_secs(nova_proto::DESKTOP_STEPS_START_LIMIT_SECS))
+}
+
+fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str, limit: Duration) -> Value {
     let steps = match parse_steps(args) {
         Ok(steps) => steps,
         Err(message) => return json!({"isError":true,"content":[{"type":"text","text":message}]}),
@@ -289,7 +295,7 @@ fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
     let mut time_stop = None;
     let mut notices = Vec::new();
     for (index, step) in steps.iter().enumerate() {
-        if start.elapsed() >= Duration::from_secs(35) {
+        if start.elapsed() >= limit {
             time_stop = Some(index);
             break;
         }
@@ -525,6 +531,19 @@ fn ipc_call(_dir: &Path, _caller: &str, _op: &str, _args: Value, _remaining: Opt
 mod tests {
     use super::*;
     use std::{os::unix::net::UnixStream, time::Duration};
+
+    #[test]
+    fn steps_stop_after_time_limit_without_starting_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"node":"n","token":"s","screenshot":false,"steps":[
+            {"action":"wait","ms":20},{"action":"type","text":"hi"}
+        ]});
+        let result = desktop_steps_with_limit(dir.path(), &args, "agent",
+            Duration::from_millis(1));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"],
+            "1 of 2 steps done. stopped after the time limit. Not run: 2.");
+    }
 
     #[test]
     fn wait_deadline_and_disconnect_are_retryable() {
