@@ -736,6 +736,8 @@ fn desktop_screenshot_formats_and_default_size() {
         assert_eq!(requests[0]["request"]["payload"]["max_dimension"], 1568);
         if let Some(mime) = mime {
             assert_eq!(result["content"][0]["mimeType"], mime);
+            assert_eq!(result["content"][1]["text"],
+                "816 × 341\nIn a script, return the image block or pass it to image().");
         } else {
             assert_eq!(result["isError"], true);
             assert_eq!(result["content"][0]["text"], "invalid screenshot result");

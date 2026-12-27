@@ -84,7 +84,7 @@ fn handle(request: Value, dir: &Path, caller: &str) -> Option<Value> {
                             else { None }
                         });
                         match mime {
-                            Some(mime) => json!({"content":[{"type":"image","data":png,"mimeType":mime},{"type":"text","text":format!("{width} × {height}")}]}),
+                            Some(mime) => json!({"content":[{"type":"image","data":png,"mimeType":mime},{"type":"text","text":format!("{width} × {height}\nIn a script, return the image block or pass it to image().")}]}),
                             None => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
                         }
                     }
