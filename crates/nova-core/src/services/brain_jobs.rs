@@ -258,6 +258,18 @@ impl BrainJobs {
     }
 
     pub fn start(&self, kind: Kind) -> Start {
+        self.start_with_completion(kind).0
+    }
+
+    pub fn start_with_completion(
+        &self, kind: Kind,
+    ) -> (Start, tokio::sync::watch::Receiver<Option<Status>>) {
+        let (completion, receiver) = tokio::sync::watch::channel(None);
+        (self.start_inner(kind, completion), receiver)
+    }
+
+    fn start_inner(&self, kind: Kind, completion: tokio::sync::watch::Sender<Option<Status>>)
+        -> Start {
         let mut state = self.state.lock().unwrap();
         if let Status::Running { kind, .. } = state.status { return Start::Busy(Some(kind)); }
         if state.restart { return Start::Busy(None); }
@@ -331,6 +343,7 @@ impl BrainJobs {
             drop(_replacement_guard);
             state.status = if code == 0 { Status::Ok { kind, started, ended } }
                 else { Status::Failed { kind, started, ended, code } };
+            completion.send_replace(Some(state.status.clone()));
             flag.send_replace(false);
         });
         Start::Started
@@ -720,6 +733,30 @@ mod tests {
         let output = wait(&jobs).output;
         assert!(!output.contains("/home/ava"), "{output}");
         assert!(!output.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"), "{output}");
+    }
+
+    #[test]
+    fn job_redaction_covers_markers_homes_and_ordinary_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = String::new();
+        for marker in ["bEaReR ", "BaSiC ", "ToKeN=", "KeY=", "PaSsWoRd=", "SeCrEt="] {
+            input.push_str(&format!("{marker}abc!@#\nprefix {marker}\"abc!@#\" suffix\n"));
+        }
+        input.push_str(concat!(
+            "/home/x /home/x\" /home/x: /home/x, /home/x\n",
+            "/Users/x /Users/x\" /Users/x: /Users/x, /Users/x\n",
+            "keyboard=us\n/homework\n"
+        ));
+        let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
+            for byte in input.bytes() { output(&[byte]); }
+            0
+        }, || false, dir.path().join("lock"), || 42);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        let output = wait(&jobs).output;
+        assert!(!output.contains("abc!@#"), "{output}");
+        assert_eq!(output.lines().filter(|line| line.contains("línea oculta")).count(), 12);
+        assert!(output.contains("~ ~\" ~: ~, ~\n~ ~\" ~: ~, ~\n"), "{output}");
+        assert!(output.ends_with("keyboard=us\n/homework\n"), "{output}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ import { balloonPath } from './balloon.js';
 import { createPoller } from './polling.js';
 import { closeMenuOnEscape } from './menu.js';
 import { createDevices, deviceKind, fingerprintGroups, lastSeen } from './devices.js';
-import { createActivity, actionName, activityDay } from './activity.js';
+import { createActivity, actionName, activityDay, resultName } from './activity.js';
 import { createRestart } from './restart.js';
 import { createProviders } from './providers.js';
 
@@ -368,8 +368,7 @@ const activityFlow = createActivity({ api, expire: () => controller.expire(),
     for (const item of view.items) {
       const date = activityDay(item.at);
       if (date !== day) { day = date; page.append(element('h2', day, 'activity-day')); }
-      const result = item.action === 'brain_update' && item.result === 'ok' ? 'Empezada' :
-        { ok: 'Hecho', failed: 'No salió bien', refused: 'Rechazado' }[item.result] || '';
+      const result = resultName(item.action, item.result);
       const time = new Date(item.at * 1000).toLocaleTimeString('es', {
         hour: '2-digit', minute: '2-digit' });
       page.append(card(actionName(item.action), `${time} · ${result} · ${item.address || ''}`));

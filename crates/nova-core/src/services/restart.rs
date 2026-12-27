@@ -138,6 +138,16 @@ mod tests {
     }
 
     #[test]
+    fn broken_operator_lock_does_not_prevent_restart() {
+        use crate::brain_jobs::BrainJobs;
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, dir.path().join("missing/lock"), || 1));
+        let service = RestartService::with_brain_jobs(Some("systemd"), |_| {}, jobs);
+        assert!(service.request_restart().is_ok());
+    }
+
+    #[test]
     fn brain_job_refuses_restart_and_reservation_blocks_new_jobs() {
         use crate::brain_jobs::{BrainJobs, Kind, Start};
         use std::sync::Condvar;

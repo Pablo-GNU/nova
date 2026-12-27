@@ -109,6 +109,45 @@ async fn request(address: std::net::SocketAddr, method: &str, path: &str, header
     (head, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn post_bodies_reject_unknown_fields_and_non_objects() {
+    use nova_core::brain_jobs::BrainJobs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    server.set_brain_jobs_for_test(Arc::new(BrainJobs::new(
+        move |_, _: &mut dyn FnMut(&[u8])| { observed.fetch_add(1, Ordering::SeqCst); 0 },
+        || false, dir.path().join("strict.lock"), || 42)));
+    let login = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    for (path, body, status, headers) in [
+        ("/api/login", r#"{"user":"admin","password":"test-password-123","extra":1}"#, 400,
+            login.as_str()),
+        ("/api/logout", r#"{"extra":1}"#, 400, auth.as_str()),
+        ("/api/brain/job", r#"{"kind":"upgrade","dry_run":true}"#, 400, auth.as_str()),
+        ("/api/devices/pair", r#"{"address":"localhost","extra":1}"#, 422, auth.as_str()),
+        ("/api/devices/pair/confirm", r#"{"request":"x","extra":1}"#, 422, auth.as_str()),
+        ("/api/devices/pair/cancel", r#"{"request":"x","extra":1}"#, 422, auth.as_str()),
+        ("/api/devices/remove", r#"{"id":"x","name":"x","extra":1}"#, 422, auth.as_str()),
+        ("/api/restart", r#"{"confirm":true,"extra":1}"#, 422, auth.as_str()),
+        ("/api/brain/job", "[]", 400, auth.as_str()),
+        ("/api/restart", "\"hello\"", 422, auth.as_str()),
+    ] {
+        let (head, result) = request(address, "POST", path, headers, body).await;
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{path}: {head} {result}");
+        assert_eq!(result["error"], "invalid");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!store.list_audit().unwrap().iter()
+        .any(|row| row.action == "web.brain.job" && row.outcome == "ok"));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn brain_requires_a_session() {
     let (tmp, store, server) = start_fixture("127.0.0.1:0".parse().unwrap(),
@@ -536,6 +575,82 @@ async fn brain_jobs_over_https() {
     assert_eq!(audits.iter().filter(|row| row.actor == "web:admin").count(), 7);
     assert!(!format!("{audits:?}").contains("private-value"));
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_jobs_audit_final_outcomes_after_response() {
+    use nova_core::brain_jobs::{BrainJobs, Kind};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let jobs = BrainJobs::new(|kind, output: &mut dyn FnMut(&[u8])| {
+        output(b"private job content");
+        if kind == Kind::Update { 0 } else { 7 }
+    }, || false, dir.path().join("audit-end.lock"), || 42);
+    server.set_brain_jobs_for_test(Arc::new(jobs));
+    for (kind, outcome, count) in [("update", "ok", 1), ("upgrade", "failed", 2)] {
+        let body = format!("{{\"kind\":\"{kind}\"}}");
+        let (head, _) = request(address, "POST", "/api/brain/job", &headers, &body).await;
+        assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = store.list_audit().unwrap();
+                let ends: Vec<_> = rows.iter().filter(|row| row.action == "web.brain.job.end")
+                    .collect();
+                if ends.len() == count {
+                    let end = ends.last().unwrap();
+                    assert_eq!(end.outcome, outcome);
+                    assert_eq!(end.actor, "web:admin");
+                    assert_eq!(end.params_json, r#"{"address":"127.0.0.1"}"#);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("missing job completion audit");
+    }
+    let (_, activity) = request(address, "GET", "/api/activity", &headers, "").await;
+    let ends: Vec<_> = activity["items"].as_array().unwrap().iter()
+        .filter(|item| item["action"] == "brain_update_end").collect();
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0]["result"], "failed");
+    assert_eq!(ends[1]["result"], "ok");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_job_does_not_audit_an_end() {
+    use nova_core::brain_jobs::BrainJobs;
+    use std::sync::{Condvar, Mutex};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker = release.clone();
+    let jobs = Arc::new(BrainJobs::new(move |_, _: &mut dyn FnMut(&[u8])| {
+        let (lock, cond) = &*worker;
+        let mut ready = lock.lock().unwrap();
+        while !*ready { ready = cond.wait(ready).unwrap(); }
+        0
+    }, || false, dir.path().join("shutdown-job.lock"), || 42));
+    server.set_brain_jobs_for_test(jobs.clone());
+    let (head, _) = request(address, "POST", "/api/brain/job", &headers,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    server.shutdown().await;
+    let (lock, cond) = &*release;
+    *lock.lock().unwrap() = true;
+    cond.notify_all();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while jobs.is_running() { tokio::time::sleep(Duration::from_millis(5)).await; }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|row| row.action == "web.brain.job.end"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

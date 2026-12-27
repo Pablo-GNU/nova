@@ -1,10 +1,16 @@
 export function actionName(action) {
   return { login: 'Entrada', logout: 'Salida', brain_update: 'Actualización del cerebro',
+    brain_update_end: 'Actualización del cerebro',
     extensions: 'Actualización de extensiones', upgrade: 'Cambio de versión',
     restart: 'Reinicio de Nova', device_paired: 'Equipo vinculado',
     device_removed: 'Equipo quitado', device_pair_start: 'Vincular un equipo',
     provider_connected: 'Proveedor conectado', provider_disconnected: 'Proveedor desconectado'
   }[action] || 'Otra acción';
+}
+export function resultName(action, result) {
+  if (action === 'brain_update_end') return { ok: 'Terminada', failed: 'Fallida' }[result] || '';
+  if (action === 'brain_update' && result === 'ok') return 'Empezada';
+  return { ok: 'Hecho', failed: 'No salió bien', refused: 'Rechazado' }[result] || '';
 }
 export function activityDay(at) {
   return new Date(at * 1000).toLocaleDateString('es', {

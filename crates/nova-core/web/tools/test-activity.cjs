@@ -25,4 +25,8 @@ test('activity pagination, empty, retry and expiry', async () => {
   assert.equal(actionName('login'), 'Entrada'); assert.equal(actionName('unknown'), 'Otra acción');
   assert.equal(actionName('restart'), 'Reinicio de Nova');
   assert.equal(actionName('brain_update'), 'Actualización del cerebro');
+  assert.equal(actionName('brain_update_end'), 'Actualización del cerebro');
+  const { resultName } = await load();
+  assert.equal(resultName('brain_update_end', 'ok'), 'Terminada');
+  assert.equal(resultName('brain_update_end', 'failed'), 'Fallida');
 });

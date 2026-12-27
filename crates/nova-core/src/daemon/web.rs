@@ -272,6 +272,23 @@ enum WebOperation {
 }
 
 impl WebOperation {
+    fn body_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Login => &["user", "password"],
+            #[cfg(unix)]
+            Self::Revoke => &["id", "name"],
+            #[cfg(unix)]
+            Self::PairStart => &["address"],
+            #[cfg(unix)]
+            Self::PairConfirm | Self::PairCancel => &["request"],
+            #[cfg(unix)]
+            Self::BrainJob => &["kind"],
+            #[cfg(unix)]
+            Self::Restart => &["confirm"],
+            _ => &[],
+        }
+    }
+
     #[cfg(unix)]
     fn audit_action(self) -> Option<&'static str> {
         match self {
@@ -306,6 +323,12 @@ impl WebOperation {
                 | Self::RestartState => &[],
         }
     }
+}
+
+fn parse_body(operation: WebOperation, body: &[u8]) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let fields = operation.body_fields();
+    value.as_object()?.keys().all(|key| fields.contains(&key.as_str())).then_some(value)
 }
 
 struct WebRoute {
@@ -366,6 +389,7 @@ struct WebState {
     hash_slots: Arc<Semaphore>,
     hash_observer_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     shared: super::serve::Shared,
+    shutdown: watch::Receiver<bool>,
     host: String,
     instance: &'static str,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -723,9 +747,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             audit_web(&state.shared, action, "refused", peer, Some(user), false);
             return error(StatusCode::FORBIDDEN, "forbidden");
         }
-        match serde_json::from_slice::<serde_json::Value>(&body) {
-            Ok(value) => Some(value),
-            Err(_) => {
+        match parse_body(operation.expect("validated route").operation, &body) {
+            Some(value) => Some(value),
+            None => {
                 audit_web(&state.shared, action, "refused", peer, Some(user), false);
                 let status = if action == "web.brain.job" { StatusCode::BAD_REQUEST }
                     else { StatusCode::UNPROCESSABLE_ENTITY };
@@ -1102,8 +1126,29 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 (_, None) => (error(StatusCode::BAD_REQUEST, "invalid"), "refused"),
                 (Some(jobs), Some(kind)) => {
                     *state.versions.lock().await = None;
-                    match jobs.start(kind) {
+                    let (start, mut completion) = jobs.start_with_completion(kind);
+                    match start {
                     Start::Started => {
+                        audit_web(&state.shared, "web.brain.job", "ok", peer, Some(&user), false);
+                        let shared = state.shared.clone();
+                        let mut shutdown = state.shutdown.clone();
+                        let actor = user.clone();
+                        tokio::spawn(async move {
+                            let result = tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|stopping| *stopping) => None,
+                                result = completion.wait_for(|status| status.is_some()) => {
+                                    result.ok().and_then(|status| status.clone())
+                                }
+                            };
+                            let outcome = match result {
+                                Some(crate::brain_jobs::Status::Ok { .. }) => "ok",
+                                Some(crate::brain_jobs::Status::Failed { .. }) => "failed",
+                                _ => return,
+                            };
+                            audit_web(&shared, "web.brain.job.end", outcome, peer,
+                                Some(&actor), false);
+                        });
                         let snapshot = jobs.state(0);
                         let id = match snapshot.status {
                             crate::brain_jobs::Status::Running { started, .. }
@@ -1112,7 +1157,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                             crate::brain_jobs::Status::Idle => 0,
                         };
                         let body = serde_json::json!({"id": id.to_string()});
-                        (json(StatusCode::ACCEPTED, body), "ok")
+                        return json(StatusCode::ACCEPTED, body);
                     }
                     Start::Busy(_) => (error(StatusCode::CONFLICT, "busy"), "refused"),
                     Start::TurnRunning => (error(StatusCode::CONFLICT, "turn"), "refused"),
@@ -1252,6 +1297,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                         "web.revoke" => "device_removed",
                         "web.restart" => "restart",
                         "web.brain.job" => "brain_update",
+                        "web.brain.job.end" => "brain_update_end",
                         _ => "other",
                     };
                     let result = match row.outcome.as_str() {
@@ -1315,9 +1361,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             let Some(credentials) = credentials else {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
             };
-            let parsed = match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(value) => value,
-                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid"),
+            let parsed = match parse_body(WebOperation::Login, &body) {
+                Some(value) => value,
+                None => return error(StatusCode::BAD_REQUEST, "invalid"),
             };
             let user = parsed.get("user").and_then(|value| value.as_str()).unwrap_or("");
             let password = parsed.get("password").and_then(|value| value.as_str())
@@ -1396,6 +1442,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
                     .check_change(credentials.generation, token, csrf)));
             let Some(session) = session else { return error(StatusCode::FORBIDDEN, "forbidden") };
+            if !body.is_empty() && parse_body(WebOperation::Logout, &body).is_none() {
+                return error(StatusCode::BAD_REQUEST, "invalid");
+            }
             if let Some(token) = token {
                 if let Ok(mut auth) = state.auth.lock() { auth.logout(&token); }
                 #[cfg(unix)]
@@ -1694,7 +1743,7 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         pairing: cfg.pairing.clone(),
         #[cfg(unix)]
         desktop: cfg.desktop.clone(),
-        shared, host: local.to_string(), instance });
+        shared, shutdown: shutdown.clone(), host: local.to_string(), instance });
     bound.send_replace(Some(local));
     let total = Arc::new(Semaphore::new(32));
     let addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>> = Mutex::new(HashMap::new());
