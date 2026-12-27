@@ -26,6 +26,21 @@ struct Inner {
 }
 pub(crate) struct WebProviders { inner: Arc<Inner> }
 
+struct PendingOperation { inner: Arc<Inner>, lock: Option<std::fs::File> }
+impl PendingOperation {
+    fn new(inner: Arc<Inner>, lock: std::fs::File) -> Self {
+        inner.pending.fetch_add(1, Ordering::SeqCst);
+        Self { inner, lock: Some(lock) }
+    }
+}
+impl Drop for PendingOperation {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        self.inner.pending.fetch_sub(1, Ordering::SeqCst);
+        self.inner.ended.notify_waiters();
+    }
+}
+
 fn refusal(code: &'static str) -> Refusal {
     match code {
         "invalid" => Refusal::Invalid,
@@ -114,7 +129,7 @@ impl WebProviders {
         *owner = Some(Owner { session, provider: provider.to_owned(), id, active: true,
             abandoned: false });
         let inner = self.inner.clone();
-        inner.pending.fetch_add(1, Ordering::SeqCst);
+        let pending = PendingOperation::new(inner.clone(), lock);
         tokio::spawn(async move {
             let result = done.await;
             {
@@ -126,9 +141,7 @@ impl WebProviders {
                 }
             }
             on_end(result.is_ok()).await;
-            drop(lock);
-            inner.pending.fetch_sub(1, Ordering::SeqCst);
-            inner.ended.notify_waiters();
+            drop(pending);
         });
         Ok(())
     }
@@ -178,7 +191,7 @@ impl WebProviders {
             *owner = Some(Owner { session, provider: provider.to_owned(), id, active: true,
                 abandoned: false });
             let inner = self.inner.clone();
-            inner.pending.fetch_add(1, Ordering::SeqCst);
+            let pending = PendingOperation::new(inner.clone(), lock);
             let (send, receive) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let result = done.await;
@@ -190,10 +203,8 @@ impl WebProviders {
                         *owner = None;
                     }
                 }
-                drop(lock);
-                inner.pending.fetch_sub(1, Ordering::SeqCst);
+                drop(pending);
                 let _ = send.send(result);
-                inner.ended.notify_waiters();
             });
             receive
         };
@@ -579,8 +590,10 @@ mod tests {
         web.answer([1; 32], &id, Secret::new("code".into())).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), entered_rx).await.unwrap().unwrap();
         // A slow end audit must not hold the owner mutex or block unrelated session cleanup.
-        tokio::time::timeout(Duration::from_secs(1), web.session_ended([1; 32]))
-            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), web.session_ended(|session| {
+            *session != [2; 32]
+        })).await.unwrap();
+        assert_eq!(web.view([1; 32]).await.unwrap()["login"]["state"], "done");
         assert_eq!(crate::brain::operator::lock(&path).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock);
         assert_eq!(web.login_for_test([2; 32], "maple", "oauth", None).await,
@@ -590,6 +603,22 @@ mod tests {
         assert!(finished.load(Ordering::SeqCst));
         web.login_for_test([2; 32], "maple", "oauth", None).await.unwrap();
         web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_after_end_audit_panics() {
+        let (_dir, path, _jobs, web) = setup("flow", Duration::from_secs(5));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        web.login([1; 32], "maple", "oauth", None, || true, move |_| async move {
+            let _ = entered_tx.send(());
+            panic!("end audit failed");
+        }).await.unwrap();
+        wait_until(|| web.inner.service.state_now().awaiting).await;
+        let id = web.inner.service.state_now().id.unwrap();
+        web.answer([1; 32], &id, Secret::new("code".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered_rx).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), web.shutdown()).await.unwrap();
+        assert!(crate::brain::operator::lock(&path).is_ok());
     }
 
     #[tokio::test]
