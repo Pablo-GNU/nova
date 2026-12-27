@@ -4,7 +4,7 @@ use crate::brain_jobs::BrainJobs;
 use crate::services::provider_login::{Launcher, Provider, ProviderLogin, Secret};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) type Service = ProviderLogin<Box<dyn Launcher + Send + Sync>>;
@@ -20,6 +20,7 @@ struct Inner {
     lock_path: PathBuf,
     owner: Mutex<Option<Owner>>,
     next_id: AtomicU64,
+    pending: AtomicUsize,
     ended: tokio::sync::Notify,
     list: tokio::sync::Mutex<Option<(Instant, Vec<Provider>)>>,
 }
@@ -44,7 +45,8 @@ fn safe_url(url: Option<&str>) -> Option<String> {
 impl WebProviders {
     pub(crate) fn new(service: Service, jobs: Arc<BrainJobs>, lock_path: PathBuf) -> Self {
         Self { inner: Arc::new(Inner { service, jobs, lock_path, owner: Mutex::new(None),
-            next_id: AtomicU64::new(0), ended: tokio::sync::Notify::new(),
+            next_id: AtomicU64::new(0), pending: AtomicUsize::new(0),
+            ended: tokio::sync::Notify::new(),
             list: tokio::sync::Mutex::new(None) }) }
     }
 
@@ -112,16 +114,20 @@ impl WebProviders {
         *owner = Some(Owner { session, provider: provider.to_owned(), id, active: true,
             abandoned: false });
         let inner = self.inner.clone();
+        inner.pending.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let result = done.await;
-            drop(lock);
-            on_end(result.is_ok()).await;
-            let mut list = inner.list.lock().await;
-            let mut owner = inner.owner.lock().unwrap();
-            if let Some(current) = owner.as_mut().filter(|owner| owner.id == id) {
-                *list = None;
-                if current.abandoned { *owner = None; } else { current.active = false; }
+            {
+                let mut list = inner.list.lock().await;
+                let mut owner = inner.owner.lock().unwrap();
+                if let Some(current) = owner.as_mut().filter(|owner| owner.id == id) {
+                    *list = None;
+                    if current.abandoned { *owner = None; } else { current.active = false; }
+                }
             }
+            on_end(result.is_ok()).await;
+            drop(lock);
+            inner.pending.fetch_sub(1, Ordering::SeqCst);
             inner.ended.notify_waiters();
         });
         Ok(())
@@ -172,16 +178,20 @@ impl WebProviders {
             *owner = Some(Owner { session, provider: provider.to_owned(), id, active: true,
                 abandoned: false });
             let inner = self.inner.clone();
+            inner.pending.fetch_add(1, Ordering::SeqCst);
             let (send, receive) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let result = done.await;
-                drop(lock);
-                let mut list = inner.list.lock().await;
-                let mut owner = inner.owner.lock().unwrap();
-                if owner.as_ref().is_some_and(|owner| owner.id == id) {
-                    *list = None;
-                    *owner = None;
+                {
+                    let mut list = inner.list.lock().await;
+                    let mut owner = inner.owner.lock().unwrap();
+                    if owner.as_ref().is_some_and(|owner| owner.id == id) {
+                        *list = None;
+                        *owner = None;
+                    }
                 }
+                drop(lock);
+                inner.pending.fetch_sub(1, Ordering::SeqCst);
                 let _ = send.send(result);
                 inner.ended.notify_waiters();
             });
@@ -213,9 +223,7 @@ impl WebProviders {
             let notified = self.inner.ended.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.inner.owner.lock().unwrap().as_ref().is_some_and(|owner| owner.active) {
-                return;
-            }
+            if self.inner.pending.load(Ordering::SeqCst) == 0 { return; }
             notified.await;
         }
     }
@@ -550,6 +558,37 @@ mod tests {
         let after = tokio::time::Instant::now();
         web.acknowledge_restart_after(after);
         assert!(!web.view([1; 32]).await.unwrap()["restart_required"].as_bool().unwrap());
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn completion_retains_operator_lock_until_end_audit_finishes() {
+        let (_dir, path, _jobs, web) = setup("flow", Duration::from_secs(5));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let audited = finished.clone();
+        web.login([1; 32], "maple", "oauth", None, || true, move |ok| async move {
+            assert!(ok);
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            audited.store(true, Ordering::SeqCst);
+        }).await.unwrap();
+        wait_until(|| web.inner.service.state_now().awaiting).await;
+        let id = web.inner.service.state_now().id.unwrap();
+        web.answer([1; 32], &id, Secret::new("code".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered_rx).await.unwrap().unwrap();
+        // A slow end audit must not hold the owner mutex or block unrelated session cleanup.
+        tokio::time::timeout(Duration::from_secs(1), web.session_ended([1; 32]))
+            .await.unwrap();
+        assert_eq!(crate::brain::operator::lock(&path).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock);
+        assert_eq!(web.login_for_test([2; 32], "maple", "oauth", None).await,
+            Err(Refusal::Busy));
+        release_tx.send(()).unwrap();
+        wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+        assert!(finished.load(Ordering::SeqCst));
+        web.login_for_test([2; 32], "maple", "oauth", None).await.unwrap();
         web.shutdown().await;
     }
 

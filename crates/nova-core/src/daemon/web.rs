@@ -904,8 +904,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                                 .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)))
                         }, move |ok| async move {
                             let _ = start_audited.await;
-                            audit_web(&audit_state, "web.provider.login.end",
-                                if ok { "ok" } else { "failed" }, peer, Some(&audit_user), false);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let outcome = if ok { "ok" } else { "failed" };
+                                audit_web(&audit_state, "web.provider.login.end", outcome,
+                                    peer, Some(&audit_user), false);
+                            }).await;
                         }).await
                     },
                     _ => Err(super::web_providers::Refusal::Invalid),

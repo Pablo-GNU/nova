@@ -42,7 +42,10 @@ impl Launcher for BrainLauncher {
         let node = match &self.node {
             Some(node) => node.clone(),
             None => match crate::brain::resolve_node(None) {
-                Ok(node) => node,
+                Ok(node) => {
+                    self.node_error_logged.store(false, std::sync::atomic::Ordering::Relaxed);
+                    node
+                }
                 Err(error) => {
                     if !self.node_error_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         eprintln!("provider login: Node unavailable: {error}");
@@ -693,4 +696,42 @@ async fn worker(command: Command, shared: Arc<Mutex<Shared>>, mut receiver: mpsc
     shared.login_active = false;
     shared.terminal_received = false;
     result
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn node_outage_is_logged_again_after_recovery() {
+        const CHILD: &str = "NOVA_NODE_OUTAGE_TEST_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let wrapper = dir.join("bwrap");
+            std::fs::write(&wrapper, "").unwrap();
+            let env = crate::brain::BrainEnv::new(&dir).with_bwrap(wrapper);
+            env.prepare_root().unwrap();
+            let launcher = BrainLauncher::new_dynamic(env, None);
+            assert!(launcher.command().is_err());
+            assert!(launcher.command().is_err());
+            let node = dir.join("node");
+            std::fs::write(&node, "").unwrap();
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(launcher.command().is_ok());
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(launcher.command().is_err());
+            assert!(launcher.command().is_err());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",
+                "services::provider_login::tests::node_outage_is_logged_again_after_recovery",
+                "--nocapture"])
+            .env("PATH", dir.path()).env(CHILD, dir.path()).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stderr)
+            .matches("provider login: Node unavailable:").count(), 2);
+    }
 }
