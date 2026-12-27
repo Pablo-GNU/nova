@@ -58,7 +58,11 @@ impl Voice {
         }
     }
     pub fn cancel(&mut self, stream_id: u32) -> bool {
-        if self.active.as_ref().is_some_and(|u| u.stream_id == stream_id) { self.active = None; true } else { false }
+        self.cancel_bytes(stream_id).is_some()
+    }
+    pub fn cancel_bytes(&mut self, stream_id: u32) -> Option<Vec<u8>> {
+        if !self.active.as_ref().is_some_and(|u| u.stream_id == stream_id) { return None; }
+        Some(self.active.take().unwrap().buf)
     }
     pub fn active_stream(&self) -> Option<u32> { self.active.as_ref().map(|u| u.stream_id) }
     pub fn deadline(&self) -> Option<Instant> { self.active.as_ref().map(|u| u.deadline) }

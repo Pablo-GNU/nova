@@ -77,14 +77,35 @@ enum CertCommand {
 }
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("{e}");
-        std::process::exit(1);
+    match run() {
+        Ok(0) => {},
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     }
+}
+
+async fn finish_serve(code: i32, shutdown: impl std::future::Future<Output = ()>) -> i32 {
+    shutdown.await;
+    code
 }
 #[cfg(test)]
 mod listen_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serve_exit_code_follows_orderly_shutdown() {
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let code = finish_serve(75, async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }).await;
+        assert!(shutdown.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(code, 75);
+        assert_eq!(finish_serve(0, async {}).await, 0);
+    }
 
     #[test]
     fn serve_validates_admin_listen() {
@@ -160,7 +181,7 @@ fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error:
     { Ok(status.code().unwrap_or(1)) }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let (state_dir, name) = match Cli::parse().command {
         Command::Init { state_dir, name } => (state_dir, name),
         Command::McpRun { state_dir, server } => {
@@ -181,7 +202,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Server names: {}", report.names.join(", "));
             println!("Previous certificate: {}", dir.join("server/server.crt.bak").display());
             println!("Restart nova-core to load the reissued certificate.");
-            return Ok(());
+            return Ok(0);
         }
         Command::Serve {
             state_dir,
@@ -215,7 +236,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(admin) => (admin, None),
                 Err(error) => (None, Some(error)),
             };
-            tokio::runtime::Runtime::new()?.block_on(async {
+            let code = tokio::runtime::Runtime::new()?.block_on(async {
                 let mut server = nova_core::daemon::serve::start_with_admin_error(
                     nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen,
                     admin, nova_core::daemon::serve::AnnouncementConfig {
@@ -228,10 +249,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 #[cfg(not(unix))]
                 tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, result = server.finished() => return Err(format!("server stopped unexpectedly: {result:?}")) }
-                server.shutdown().await;
-                Ok::<(), String>(())
+                // The web step must select on its restart receiver and set this code to 75.
+                let code = finish_serve(0, server.shutdown()).await;
+                Ok::<i32, String>(code)
             })?;
-            return Ok(());
+            return Ok(code);
         }
     };
     let dir = match state_dir {
@@ -243,5 +265,5 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let report = nova_core::daemon::init::init(&dir, &name, now)?;
     println!("CA fingerprint (SHA-384): {}", report.ca_fingerprint);
     println!("Server names: {}", report.names.join(", "));
-    Ok(())
+    Ok(0)
 }

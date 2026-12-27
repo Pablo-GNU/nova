@@ -3482,12 +3482,48 @@ async fn control_connection(
     let in_flight = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let slots = Arc::new(tokio::sync::Semaphore::new(4));
     let session_resolution_slots = Arc::new(tokio::sync::Semaphore::new(2));
+    macro_rules! log_wake {
+        ($node:expr, $stream:expr, $samples:expr, $outcome:expr, $text:expr) => {{
+            let node = $node.clone();
+            let stream = $stream;
+            let samples = $samples;
+            let outcome = $outcome;
+            let text: Option<String> = $text;
+            tokio::task::spawn_blocking(move || {
+                use crate::services::wake_phrase::{self, WakeDiagnostics, WakeOutcome};
+                let audio = samples.stats(crate::services::voice::RATE);
+                let (outcome, words, word_index, similarity) = if let Some(text) = text {
+                    let (rest, words, index, similarity) = wake_phrase::analyze(&text);
+                    let outcome = if text.trim().is_empty() {
+                        WakeOutcome::EmptyTranscript
+                    } else if rest.is_some() {
+                        WakeOutcome::Confirmed
+                    } else {
+                        WakeOutcome::NotConfirmed
+                    };
+                    let similarity = (outcome == WakeOutcome::NotConfirmed).then_some(similarity);
+                    (outcome, words, index, similarity)
+                } else {
+                    (outcome, 0, None, None)
+                };
+                let diagnostics = WakeDiagnostics { outcome, audio, words, word_index, similarity };
+                eprintln!("{}", diagnostics.line(&node, stream));
+            });
+        }};
+    }
     macro_rules! transcribe_voice {
         ($stream_id:expr, $request_id:expr, $samples:expr) => {{
             let stream_id = $stream_id;
             let request_id = $request_id;
             let samples = $samples;
             let wake = wake_stream.take() == Some(stream_id);
+            let pcm = Arc::new(crate::services::speech::Pcm {
+                rate: crate::services::voice::RATE,
+                samples,
+            });
+            let wake_samples = wake.then(|| {
+                crate::services::wake_phrase::WakeAudio::Pcm(pcm.clone())
+            });
             transcription = Some((stream_id, std::time::Instant::now()));
             let dropped = voice.dropped();
             let speech = speech.clone();
@@ -3495,9 +3531,8 @@ async fn control_connection(
             let transcripts_tx = transcripts_tx.clone();
             let id = id.clone();
             voice_task = Some(tokio::spawn(async move {
-                let result = if samples.is_empty() { Ok(String::new()) } else {
-                    let timeout = crate::services::speech::stt::timeout_for_samples(samples.len());
-                    let pcm = crate::services::speech::Pcm { rate: crate::services::voice::RATE, samples };
+                let result = if pcm.samples.is_empty() { Ok(String::new()) } else {
+                    let timeout = crate::services::speech::stt::timeout_for_samples(pcm.samples.len());
                     match tokio::time::timeout(timeout, speech.stt.transcribe(&pcm, if wake { Some("es") } else { None })).await {
                         Ok(result) => result.map(|t| t.text),
                         Err(_) => Err(crate::services::ServiceError { code: "timeout".into(), message: "STT timed out".into() }),
@@ -3511,9 +3546,18 @@ async fn control_connection(
                             text.truncate(end);
                             eprintln!("control {id}: transcript for stream {stream_id} truncated to {end} bytes");
                         }
+                        if let Some(samples) = wake_samples {
+                            log_wake!(id, stream_id, samples,
+                                crate::services::wake_phrase::WakeOutcome::Confirmed,
+                                Some(text.clone()));
+                        }
                         let _ = transcripts_tx.send((stream_id, request_id, text, wake)).await;
                     },
                     Err(error) => {
+                        if let Some(samples) = wake_samples {
+                            log_wake!(id, stream_id, samples,
+                                crate::services::wake_phrase::WakeOutcome::SttError, None);
+                        }
                         eprintln!("control {id}: stream {stream_id} end error, dropped {dropped}: {}", error.message);
                         let reply = Envelope::new(format!("listen-end-{stream_id}"), "core", Some(request_id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Error }));
                         if sender.send(reply).await.is_err() { eprintln!("control {id}: transcription error delivery failed"); }
@@ -3627,7 +3671,13 @@ async fn control_connection(
                     let message = if result {
                         Message::ControlListenAccept(nova_proto::ControlListenAccept { stream_id, codec: "pcm16".into(), sample_rate: crate::services::voice::RATE, frame_ms: crate::services::voice::FRAME_MS, max_secs })
                     } else {
-                        voice.cancel(stream_id);
+                        if let Some(samples) = voice.cancel_bytes(stream_id) {
+                            if wake_stream == Some(stream_id) {
+                                log_wake!(id, stream_id,
+                                    crate::services::wake_phrase::WakeAudio::Bytes(samples),
+                                    crate::services::wake_phrase::WakeOutcome::SttError, None);
+                            }
+                        }
                         wake_stream = None;
                         Message::ControlListenReject(nova_proto::ControlListenReject { reason: nova_proto::ControlListenRejectReason::SttUnavailable })
                     };
@@ -3635,7 +3685,14 @@ async fn control_connection(
                     if priority_sender.try_send(reply).is_err() { break "listen reply delivery failed"; }
                     if result {
                         if let Some(request_id) = cancel {
-                            voice.cancel(stream_id);
+                            if let Some(samples) = voice.cancel_bytes(stream_id) {
+                                if wake_stream == Some(stream_id) {
+                                    log_wake!(id, stream_id,
+                                        crate::services::wake_phrase::WakeAudio::Bytes(samples),
+                                        crate::services::wake_phrase::WakeOutcome::CancelledByDevice,
+                                        None);
+                                }
+                            }
                             wake_stream = None;
                             eprintln!("control {id}: stream {stream_id} end cancelled, dropped {}", voice.dropped());
                             let reply = Envelope::new(format!("listen-cancel-{request_id}"), "core", Some(request_id), Message::ControlListenEnd(nova_proto::ControlListenEnd { stream_id, reason: nova_proto::ControlListenEndReason::Cancelled }));
@@ -3713,9 +3770,6 @@ async fn control_connection(
                                 if let Some(task) = voice_task.take() { task.abort(); }
                                 transcription = None;
                             }
-                            eprintln!(
-                                "control {id}: wake phrase not confirmed for stream {stream_id}"
-                            );
                             let reply = Envelope::new(
                                 format!("listen-end-{stream_id}"), "core", Some(request_id),
                                 Message::ControlListenEnd(nova_proto::ControlListenEnd {
@@ -4030,9 +4084,17 @@ async fn control_connection(
                                 Some((code, "invalid cancel envelope"))
                             } else if cancel.stream_id == 0 {
                                 Some((nova_proto::ErrorCode::Invalid, "invalid stream id"))
-                            } else if !voice.cancel(cancel.stream_id) {
+                            } else if let Some(samples) = voice.cancel_bytes(cancel.stream_id) {
+                                if wake_stream == Some(cancel.stream_id) {
+                                    log_wake!(id, cancel.stream_id,
+                                        crate::services::wake_phrase::WakeAudio::Bytes(samples),
+                                        crate::services::wake_phrase::WakeOutcome::CancelledByDevice,
+                                        None);
+                                }
+                                None
+                            } else {
                                 Some((nova_proto::ErrorCode::NotFound, "stream not found"))
-                            } else { None };
+                            };
                             let request_id = envelope.id;
                             let message = if let Some((code, message)) = error {
                                 Message::Error(nova_proto::ErrorPayload { code, message: message.into(), r#ref: Some(request_id.clone()) })

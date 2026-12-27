@@ -128,18 +128,7 @@ use install::*;
 
 use nova_core::brain::{config::configure, retry_busy, sandbox::{self, Mode, Mounts}, BrainEnv};
 
-fn operator_command(env: &BrainEnv, nova: &Path, args: &[OsString]) -> Result<Command, sandbox::SandboxError> {
-    let mut mounts = Mounts::default();
-    if nova.is_file() { mounts.read_only.push(nova.to_path_buf()); }
-    let brain = env.root.parent().expect("brain root has parent");
-    let prompt = brain.join("system.md");
-    if prompt.is_file() { mounts.read_only.push(prompt); }
-    let ipc = brain.join("ipc");
-    if ipc.is_dir() { mounts.read_only.push(ipc); }
-    let work = env.root.join("work");
-    let cwd = if work.is_dir() { work.as_path() } else { env.root.as_path() };
-    sandbox::command(env, Mode::Operator, &env.launcher(), args, cwd, &mounts)
-}
+use nova_core::brain::operator::command as operator_command;
 
 fn driver_command(env: &BrainEnv, node: &Path, driver: &Path, scripts: &Path) -> SetupResult<Command> {
     let mounts = Mounts { read_only: vec![node.to_path_buf(), driver.to_path_buf(), scripts.parent().ok_or("scripts directory has no parent")?.to_path_buf()], read_write: vec![] };
@@ -473,6 +462,12 @@ fn run_with_env(env: BrainEnv, args: &[OsString]) -> Result<i32, Box<dyn std::er
     } else {
         args.to_vec()
     };
+    let _job_lock = if forwarded.first().is_some_and(|arg| arg == "update" || arg == "upgrade") {
+        let path = env.root.parent().ok_or("brain root has no parent")?.join("update.lock");
+        Some(nova_core::brain::operator::lock(&path)?)
+    } else {
+        None
+    };
     let nova = std::env::current_exe()?.with_file_name("nova");
     let mut command = match operator_command(&env, &nova, &forwarded) {
         Ok(command) => command,
@@ -650,6 +645,22 @@ mod tests {
         let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "brain::tests::status_missing_bwrap_returns_one_and_diagnostic", "--nocapture"]).env(CHILD, "1").output().unwrap();
         assert!(output.status.success());
         assert_eq!(output.stderr, b"bubblewrap is not installed at /usr/bin/bwrap\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_update_and_shell_update_refuse_the_shared_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        std::fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        write_script(&env.launcher(), "exit 0");
+        let lock_path = env.root.parent().unwrap().join("update.lock");
+        let _lock = nova_core::brain::operator::lock(&lock_path).unwrap();
+        for args in [vec!["update"], vec!["upgrade"], vec!["shell", "update", "--extensions"]] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            let error = run_with_env(env.clone(), &args).unwrap_err();
+            assert_eq!(error.to_string(), nova_core::brain::operator::BUSY_MESSAGE);
+        }
     }
 
     #[cfg(unix)]

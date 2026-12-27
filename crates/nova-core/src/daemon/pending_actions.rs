@@ -91,14 +91,14 @@ fn visible_limit(text: &str, secrets: &Result<Vec<String>, String>, incomplete: 
     }
 }
 
-fn credential_name(name: &str) -> bool {
+pub(crate) fn credential_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(name.as_str(), "authorization" | "proxy-authorization" | "cookie")
         || ["token", "secret", "password", "passwd", "apikey", "api-key", "api_key",
             "session", "signature"].iter().any(|part| name.contains(part))
 }
 
-fn credential_value(value: &str) -> bool {
+pub(crate) fn credential_value(value: &str) -> bool {
     value.len() >= 32
         && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/_=.-".contains(&c))
         && value.bytes().any(|c| c.is_ascii_digit())

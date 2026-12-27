@@ -6,6 +6,7 @@ pub(crate) mod brain_fs;
 pub mod brain {
     pub mod client;
     pub mod config;
+    pub mod operator;
     pub mod supervisor;
     pub mod sandbox;
 
@@ -98,4 +99,6 @@ pub mod runtime;
 mod services;
 pub use services::secret_store;
 pub use services::attention_voice;
+pub use services::brain_jobs;
+pub use services::restart;
 pub mod storage;

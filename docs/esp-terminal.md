@@ -37,6 +37,8 @@ Replace `PORT` with the board's serial port. This writes only the first app part
 | `Time synchronized` | Network time is ready. |
 | `wake: heard mean=` | Local detector triggered; this does not prove core accepted the transcription. |
 | `wake: preroll samples=` | Pre-roll copy and timing for a wake listen. |
+| Core `wake node=... outcome=...` | Outcome and stream; audio duration, PCM peak/RMS and first 1.5 s peak/RMS diagnose capture quality. |
+| Core `words=... word_index=... similarity=...` | Word count, zero-based match index, and rejected exact/near/far class: exact scans all words, near the first four; no speech text is logged. |
 | `renewal stored` / `certificate promoted` | New certificate saved / accepted on a later connection. |
 | `pending certificate refused; retrying previous certificate` | The board falls back to its previous credential. |
 | `Disconnected reason=` | Wi-Fi disconnected; inspect the reason and network. |

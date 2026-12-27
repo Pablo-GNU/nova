@@ -366,6 +366,11 @@ pub struct BrainClient {
 }
 
 impl BrainClient {
+    /// Share the active client's turn gate with an administrative brain job.
+    pub fn job_gate(&self) -> Arc<AsyncMutex<()>> {
+        self.ask_lock.clone()
+    }
+
     pub(crate) fn with_spawned_at(mut self, spawned_at: tokio::time::Instant) -> Self {
         self.spawned_at = spawned_at;
         self
