@@ -66,7 +66,15 @@ test('device flow: errors, retry and session expiry', async () => {
   response = { status: 202, data: { request: 'r', fingerprint: '1234' } };
   await flow.pair('x'); response = { status: 409, data: { error: 'expired' } };
   await flow.confirmPair(); assert.equal(view.message.detail, 'La solicitud ha caducado.');
-  await flow.start(); response = { status: 401 }; await flow.start(); assert.equal(expired, 1);
+  response = { status: 200, data: { devices: [] } }; await flow.retry(); flow.beginPair();
+  response = { status: 202, data: { request: 'r', fingerprint: '1234' } }; await flow.pair('x');
+  response = { status: 409, data: { error: 'busy' } }; await flow.confirmPair();
+  assert.equal(view.state, 'error');
+  assert.equal(view.message.title, 'Ahora no puedo vincularlo.');
+  assert.equal(view.message.detail,
+    'Hay otra vinculación en marcha con ese equipo. Prueba en un momento.');
+  response = { status: 200, data: { devices: [] } }; await flow.retry();
+  response = { status: 401 }; await flow.start(); assert.equal(expired, 1);
   api.devices = async () => { throw Error('offline'); };
   await flow.start(); assert.equal(view.state, 'error');
   assert.equal(view.message.title, 'No puedo hablar con Nova.');

@@ -1677,7 +1677,8 @@ impl Store {
         -> Result<Vec<AuditEntry>> {
         collect(
             &self.conn,
-            "SELECT * FROM audit_log WHERE actor GLOB 'web:*' AND action != 'node.revoke' \
+            "SELECT * FROM audit_log WHERE actor GLOB 'web:*' \
+             AND action NOT IN ('node.revoke', 'node.approve') \
              AND seq <= ?1 ORDER BY seq DESC LIMIT ?2",
             params![before.map_or(i64::MAX, |seq| seq.saturating_sub(1)), limit],
             audit_row,

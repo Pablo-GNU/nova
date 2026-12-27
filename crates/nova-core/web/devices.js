@@ -90,6 +90,9 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
             title: 'Ese no es el mismo equipo.',
             detail: 'La huella ha cambiado y no lo he registrado. ' +
               'Si ese equipo dice que está vinculado, reinicia su vinculación.'
+          } : result.data?.error === 'busy' ? {
+            title: 'Ahora no puedo vincularlo.',
+            detail: 'Hay otra vinculación en marcha con ese equipo. Prueba en un momento.'
           } : problem('La solicitud ha caducado.');
           show('error', message); retryAction = start;
         } else if (result.status === 422 && result.data?.error === 'unreachable') {

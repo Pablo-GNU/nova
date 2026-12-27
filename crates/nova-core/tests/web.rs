@@ -898,6 +898,35 @@ async fn home_and_activity_are_private_authenticated_and_paginated() {
 }
 
 #[tokio::test]
+async fn interrupted_pair_audit_has_one_activity_entry() {
+    use nova_core::storage::NewAuditEntry;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    for (action, outcome) in [("node.approve", "failed: exchange interrupted"),
+        ("web.pair.confirm", "refused")] {
+        store.append_audit(&NewAuditEntry {
+            ts: 1, actor: "web:admin".into(), action: action.into(), target_node: None,
+            params_json: r#"{"address":"127.0.0.1"}"#.into(), outcome: outcome.into(),
+        }).unwrap();
+    }
+    let (head, activity) = request(address, "GET", "/api/activity", &headers, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let items = activity["items"].as_array().unwrap();
+    assert_eq!(items.iter().map(|item| item["action"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["device_paired", "login"]);
+    assert_eq!(items[0]["result"], "refused");
+    assert_eq!(activity["more"], false);
+    let rows = store.list_audit().unwrap();
+    assert_eq!(rows.iter().filter(|row| row.action == "node.approve").count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.action == "web.pair.confirm").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn activity_reports_job_and_refused_pair_start() {
     use nova_core::storage::NewAuditEntry;
     let listen = "127.0.0.1:0".parse().unwrap();

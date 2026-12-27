@@ -140,6 +140,8 @@ impl State {
     }
 }
 
+// Credential names hide the whole line intentionally; false positives such as monkey=banana
+// are accepted because values cannot be delimited safely (spaces, quotes, JSON).
 fn job_credential(line: &str) -> bool {
     use crate::daemon::pending_actions::{credential_name, credential_value};
     let lower = line.to_ascii_lowercase();
