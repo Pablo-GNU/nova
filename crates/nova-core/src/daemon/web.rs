@@ -87,6 +87,7 @@ pub struct AdminLimits {
     pub credential_poll: Duration,
     pub bind_retry: Duration,
     pub pair_probe: Duration,
+    pub pair_confirm: Duration,
 }
 
 impl std::fmt::Debug for AdminLimits {
@@ -103,7 +104,8 @@ impl Default for AdminLimits {
         Self { clock: Arc::new(|| super::serve::now().max(0) as u64), hash_observer_for_test: None,
             handshake: Duration::from_secs(10), headers: Duration::from_secs(10),
             idle: Duration::from_secs(30), credential_poll: Duration::from_secs(2),
-            bind_retry: Duration::from_secs(5), pair_probe: Duration::from_secs(15) }
+            bind_retry: Duration::from_secs(5), pair_probe: Duration::from_secs(15),
+            pair_confirm: Duration::from_secs(30) }
     }
 }
 
@@ -372,6 +374,8 @@ struct WebState {
     commits: Arc<Semaphore>,
     #[cfg(unix)]
     pair_probe: Duration,
+    #[cfg(unix)]
+    pair_confirm: Duration,
 }
 
 #[cfg(unix)]
@@ -380,13 +384,15 @@ struct StartGuard {
     owner: [u8; 32],
     request: String,
     delivered: bool,
+    failed: bool,
 }
 
 #[cfg(unix)]
 impl Drop for StartGuard {
     fn drop(&mut self) {
         if !self.delivered {
-            cancel_web_pair(&self.state, self.owner, Some(&self.request), "cancelled");
+            cancel_web_pair(&self.state, self.owner, Some(&self.request),
+                if self.failed { "failed" } else { "cancelled" });
         }
     }
 }
@@ -537,9 +543,13 @@ fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, out
                 if let Some(task) = &pair.probe_task { task.abort(); }
                 if pair.created {
                     if let Some(pending) = &pair.pending {
-                        if let Ok(store) = state.pairing.store.lock() {
-                            let _ = store.delete_pending_if_fingerprint(
-                                &pending.id, &pending.fingerprint);
+                        let approving = state.pairing.approving.lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !approving.contains(&pending.id) {
+                            if let Ok(store) = state.pairing.store.lock() {
+                                let _ = store.delete_pending_if_fingerprint(
+                                    &pending.id, &pending.fingerprint);
+                            }
                         }
                     }
                 }
@@ -554,7 +564,9 @@ fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, out
         Some(Err(result)) => return result,
         None => return CancelPair::Missing,
     };
-    audit_web(&state.shared, "web.pair.cancel", outcome, pair.peer, Some(&pair.user), false);
+    if outcome != "failed" {
+        audit_web(&state.shared, "web.pair.cancel", outcome, pair.peer, Some(&pair.user), false);
+    }
     CancelPair::Cancelled
 }
 
@@ -833,7 +845,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 });
             }
             let guard = StartGuard { state: state.clone(), owner, request: request_id.clone(),
-                delivered: false };
+                delivered: false, failed: false };
             let address = address.to_owned();
             let (send, receive) = tokio::sync::oneshot::channel();
             let task_request = request_id.clone();
@@ -869,6 +881,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                                     drop(slot);
                                     audit_web(&state.shared, "web.pair.start", "refused", peer,
                                         Some(&user), false);
+                                    guard.failed = true;
                                     let _ = send.send(error(StatusCode::CONFLICT, "busy"));
                                     return;
                                 }
@@ -907,6 +920,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     }
                 };
                 let success = response.status() == StatusCode::ACCEPTED;
+                guard.failed = !success;
                 if send.send(response).is_ok() && success { guard.delivered = true; }
             });
             let registered = state.pairing.slot.lock().ok().is_some_and(|mut slot| {
@@ -994,17 +1008,49 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 let _approval = approval;
                 let state = &guard.state;
                 let pairing = state.pairing.pairing_with(issuer.as_ref());
-                let result = pairing.approve_web(&pending.id, &pending.fingerprint,
-                    (state.clock)() as i64).await;
+                let result = tokio::time::timeout(state.pair_confirm,
+                    pairing.approve_web(&pending.id, &pending.fingerprint,
+                        (state.clock)() as i64)).await;
                 match result {
-                    Ok(node) => {
+                    Ok(Ok(node)) => {
                         state.pairing.cert_expiry_wake.notify_one();
                         audit_web(&state.shared, action, "ok", peer, Some(&user), false);
                         json(StatusCode::OK, serde_json::json!({"id":node.id}))
                     }
-                    Err(_) => {
+                    Ok(Err(error_value)) => {
+                        use crate::pairing::PairingError;
+                        let (status, reason) = match &error_value {
+                            PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. }
+                            | PairingError::Pair(nova_pair::PairError::Unreachable { .. }) =>
+                                (StatusCode::UNPROCESSABLE_ENTITY, "unreachable"),
+                            PairingError::Expired(_) | PairingError::NotFound(_) =>
+                                (StatusCode::CONFLICT, "expired"),
+                            _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                        };
+                        let kind = match &error_value {
+                            PairingError::NotFound(_) => "not_found",
+                            PairingError::Expired(_) => "expired",
+                            PairingError::RoleMismatch { .. } => "role_mismatch",
+                            PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. } => "unreachable",
+                            PairingError::BoundUnrecorded => "bound_unrecorded",
+                            PairingError::FingerprintChanged(_) => "fingerprint_changed",
+                            PairingError::IssuedKeyMismatch(_) => "issued_key_mismatch",
+                            PairingError::CertificateChanged => "certificate_changed",
+                            PairingError::IssuerUnavailable => "issuer_unavailable",
+                            PairingError::Conflict(_) => "conflict",
+                            PairingError::InvalidFingerprint => "invalid_fingerprint",
+                            PairingError::Pair(_) => "pair",
+                            PairingError::Pki(_) => "pki",
+                            PairingError::Store(_) => "store",
+                        };
+                        eprintln!("admin web: pairing confirmation failed ({kind})");
                         audit_web(&state.shared, action, "refused", peer, Some(&user), false);
-                        error(StatusCode::CONFLICT, "expired")
+                        error(status, reason)
+                    }
+                    Err(_) => {
+                        eprintln!("admin web: pairing confirmation failed (timeout)");
+                        audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                        error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
                     }
                 }
             });
@@ -1637,6 +1683,8 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         commits: Arc::new(Semaphore::new(1)),
         #[cfg(unix)]
         pair_probe: cfg.admin.limits.pair_probe,
+        #[cfg(unix)]
+        pair_confirm: cfg.admin.limits.pair_confirm,
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
         brain_jobs: cfg.brain_jobs.clone(), brain_jobs_override: cfg.brain_jobs_override.clone(),
         restart: cfg.restart.clone(), restart_override: cfg.restart_override.clone(),
@@ -1758,7 +1806,14 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     #[cfg(unix)]
-    let _commit = state.commits.acquire().await;
+    let _commit = match tokio::time::timeout(state.pair_confirm.saturating_add(Duration::from_secs(5)),
+        state.commits.acquire()).await {
+        Ok(permit) => permit.ok(),
+        Err(_) => {
+            eprintln!("admin web: shutdown gave up waiting for pairing confirmation");
+            None
+        }
+    };
     flush_wait_audits(&state, true);
     drop(listener);
 }

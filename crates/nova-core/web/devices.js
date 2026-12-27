@@ -89,6 +89,8 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
           const detail = result.data?.error === 'changed' ? 'La huella ha cambiado.' :
             'La solicitud ha caducado.';
           show('error', problem(detail)); retryAction = start;
+        } else if (result.status === 422 && result.data?.error === 'unreachable') {
+          show('error', problem('No puedo conectar con ese equipo.')); retryAction = start;
         } else offline(start);
       });
     },

@@ -153,6 +153,26 @@ fn slug(name: &str, app: App) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+struct WebIssuedTrace<'a> {
+    store: &'a Mutex<Store>,
+    id: String,
+    serial: String,
+    fingerprint: String,
+    now: i64,
+    armed: bool,
+}
+
+impl Drop for WebIssuedTrace<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = Pairing::audit(&store, self.now, "operator", "node.approve", &self.id,
+                serde_json::json!({"serial":self.serial,"fingerprint":self.fingerprint,
+                    "recovered":false}), "failed: exchange interrupted");
+        }
+    }
+}
+
 pub struct Pairing<'a> {
     store: &'a Mutex<Store>,
     ca: &'a Ca,
@@ -414,7 +434,7 @@ impl<'a> Pairing<'a> {
             self.refuse(id, now, &format!("refused: {err}"), serde_json::json!({}));
             return Err(err);
         }
-        match self.exchange(&p, role, now).await {
+        match self.exchange(&p, role, now, web).await {
             Ok((issued, recovered, _guard, confirmation)) => {
                 self.record(&p, role, &issued, recovered, confirmation.as_deref(), now, web)
                     .inspect_err(|e| {
@@ -462,7 +482,7 @@ impl<'a> Pairing<'a> {
     }
 
     async fn exchange(
-        &self, p: &PendingNode, role: Role, now: i64,
+        &self, p: &PendingNode, role: Role, now: i64, web: bool,
     ) -> Result<(IssuedCert, bool, Option<std::fs::File>, Option<String>)> {
         let primary = nova_pair::dial(&p.pairing_endpoint, Some(&p.fingerprint)).await;
         let dial_result = if matches!(primary, Err(PairError::Unreachable { .. })) {
@@ -532,7 +552,10 @@ impl<'a> Pairing<'a> {
         };
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
         let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
+        let mut trace = web.then(|| WebIssuedTrace { store: self.store, id: p.id.clone(),
+            serial: issued.serial.clone(), fingerprint: issued.fingerprint.clone(), now, armed: true });
         send_bundle_bounded(c.send_bundle(&bundle)).await?;
+        if let Some(trace) = &mut trace { trace.armed = false; }
         Ok((issued, false, guard, confirmation))
     }
 

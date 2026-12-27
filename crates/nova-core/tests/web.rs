@@ -935,6 +935,42 @@ async fn revoke_confirms_name_audits_and_disconnects_the_live_device() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn web_parent_revocation_audits_each_child_once_but_one_activity() {
+    use nova_core::storage::{Node, NodeStatus, Role};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    for (id, parent) in [("parent", None), ("parent/a", Some("parent")),
+        ("parent/b", Some("parent"))] {
+        store.insert_node(&Node { id: id.into(), display_name: id.into(),
+            parent_id: parent.map(str::to_string), os: "linux".into(), user: "user".into(),
+            host: "host".into(), fingerprint: id.into(), role: Role::Node,
+            status: NodeStatus::Offline, bound_at: 1, last_seen: None,
+            client_version: None, inventory_json: None }).unwrap();
+    }
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    for _ in 0..2 {
+        let (head, result) = request(address, "POST", "/api/devices/remove", &auth,
+            r#"{"id":"parent","name":"parent"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 204"), "{head} {result}");
+    }
+    let audit = store.list_audit().unwrap();
+    for id in ["parent", "parent/a", "parent/b"] {
+        assert_eq!(store.get_node(id).unwrap().status, NodeStatus::Revoked);
+        assert_eq!(audit.iter().filter(|row| row.actor == "web:admin"
+            && (row.action == "web.revoke" || row.action == "node.revoke")
+            && row.target_node.as_deref() == Some(id) && row.outcome == "ok").count(), 1,
+            "missing or duplicate audit for {id}: {audit:?}");
+    }
+    let (_, activity) = request(address, "GET", "/api/activity", &auth, "").await;
+    assert_eq!(activity["items"].as_array().unwrap().iter()
+        .filter(|item| item["action"] == "device_removed").count(), 1);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn web_pair_confirms_device_and_does_not_grant_approval() {
     use nova_pair::{Announcement, Announcer, App, ClientInfo, PairingClient, State};
@@ -1475,6 +1511,42 @@ async fn pairing_web_pending_allows_operator_add() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pairing_cancel_preserves_pending_during_operator_approval() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&dir.path().join("maple"), nova_pair::App::Client,
+        nova_pair::ClientInfo { name: "Maple".into(), os: "linux".into(), user: "user".into() })
+        .unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let (proxy, started, release, relay) = paused_pair_device(listener.endpoint, false).await;
+    let body = serde_json::json!({"address":proxy.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    let pending = store.get_pending("maple").unwrap();
+    let core = dir.path().join("core");
+    let fingerprint = client.fingerprint();
+    let approval = tokio::spawn(async move {
+        operator_request_for_pair(&core, serde_json::json!({"id":1,"op":"node.approve",
+            "node_id":"maple","fingerprint":fingerprint})).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), started).await.unwrap().unwrap();
+    let cancel = serde_json::json!({"request":pair["request"]}).to_string();
+    let (head, result) = request(address, "POST", "/api/devices/pair/cancel", &auth, &cancel).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head} {result}");
+    assert_eq!(store.get_pending("maple").unwrap(), pending);
+    release.send(()).unwrap();
+    let result = approval.await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    relay.await.unwrap();
+    listener.wait().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pairing_cancel_preserves_a_reused_pending_entry() {
     use nova_core::storage::{App, PendingNode, PendingSource};
     let listen = "127.0.0.1:0".parse().unwrap();
@@ -1643,6 +1715,107 @@ async fn paused_pair_device(endpoint: std::net::SocketAddr, fail: bool) -> (
     (address, started_rx, release_tx, task)
 }
 
+#[tokio::test]
+async fn failed_pair_start_has_no_cancel_audit() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let (head, result) = request(address, "POST", "/api/devices/pair", &auth,
+        r#"{"address":"not-an-address"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 422"), "{head} {result}");
+    let rows = store.list_audit().unwrap();
+    assert_eq!(rows.iter().filter(|row| row.actor == "web:admin"
+        && row.action == "web.pair.start" && row.outcome == "refused").count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.actor == "web:admin"
+        && row.action == "web.pair.cancel").count(), 0);
+    server.shutdown().await;
+}
+
+async fn pairing_confirm_failure(kind: &str) {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&dir.path().join("failure"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Failure".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listener.endpoint.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    let pending = store.get_pending("failure").unwrap();
+    if kind == "unreachable" {
+        listener.stop().await;
+    } else {
+        let db = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_pair BEFORE INSERT ON nodes \
+            BEGIN SELECT RAISE(FAIL, 'injected'); END;").unwrap();
+    }
+    let confirm = serde_json::json!({"request":pair["request"]}).to_string();
+    let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm)
+        .await;
+    let (status, error) = if kind == "unreachable" { ("422", "unreachable") }
+        else { ("503", "unavailable") };
+    assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head} {result}");
+    assert_eq!(result["error"], error);
+    assert_eq!(store.get_pending("failure").unwrap(), pending);
+    assert!(store.get_node("failure").is_err());
+    if kind == "storage" {
+        assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "node.approve"
+            && entry.outcome.starts_with("failed: record") && entry.params_json.contains("serial")));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_confirmation_reports_unreachable() {
+    pairing_confirm_failure("unreachable").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_confirmation_reports_storage_failure() {
+    pairing_confirm_failure("storage").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_confirmation_timeout_releases_commit_and_shutdown() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let limits = AdminLimits { pair_confirm: Duration::from_millis(300), ..Default::default() };
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen), limits).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&dir.path().join("device"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Device".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listener = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let (proxy, started, release, relay) = paused_pair_device(listener.endpoint, true).await;
+    let body = serde_json::json!({"address":proxy.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    let confirm = serde_json::json!({"request":pair["request"]}).to_string();
+    let task = tokio::spawn(async move {
+        request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), started).await.unwrap().unwrap();
+    let (head, response) = tokio::time::timeout(Duration::from_secs(2), task)
+        .await.expect("confirmation exceeded its limit").unwrap();
+    assert!(head.starts_with("HTTP/1.1 503"), "{head} {response}");
+    assert_eq!(response["error"], "unavailable");
+    assert!(store.get_node("device").is_err());
+    release.send(()).unwrap();
+    relay.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server.shutdown()).await
+        .expect("shutdown waited for an expired confirmation");
+}
+
 async fn confirm_interruption(mode: &str) {
     let listen = "127.0.0.1:0".parse().unwrap();
     let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
@@ -1726,8 +1899,8 @@ async fn confirm_interruption(mode: &str) {
     if mode != "disconnect" && mode != "shutdown" {
         let (head, result) = task.await.unwrap();
         if mode == "fail" {
-            assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
-            assert_eq!(result["error"], "expired");
+            assert!(head.starts_with("HTTP/1.1 503"), "{head} {result}");
+            assert_eq!(result["error"], "unavailable");
         } else {
             assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
         }

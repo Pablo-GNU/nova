@@ -1812,9 +1812,11 @@ pub(super) mod server {
                     crate::runtime::Runtime::new(store).requeue_undelivered(id, &tasks, at)?;
                     failed.extend(tasks);
                 }
-                if web.is_none() {
+                if web.is_none() || id != node_id {
+                    let actor = web.map_or_else(|| "operator".to_owned(),
+                        |(user, _, _)| format!("web:{user}"));
                     store.append_audit(&storage::NewAuditEntry {
-                        ts: at, actor: "operator".into(), action: "node.revoke".into(),
+                        ts: at, actor, action: "node.revoke".into(),
                         target_node: Some(id.clone()), params_json: "{}".into(),
                         outcome: "ok".into(),
                     })?;
