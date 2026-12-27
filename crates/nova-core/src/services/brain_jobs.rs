@@ -147,7 +147,7 @@ pub struct BrainJobs {
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     lock_path: PathBuf,
     versions: Arc<dyn Fn() -> Result<serde_json::Value, String> + Send + Sync>,
-    turn_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    turn_gate: Arc<dyn Fn() -> Option<Arc<tokio::sync::Mutex<()>>> + Send + Sync>,
 }
 
 impl BrainJobs {
@@ -170,12 +170,19 @@ impl BrainJobs {
                 Some(env) => production_versions(env),
                 None => Err("Versiones no disponibles.".into()),
             }),
-            turn_gate: None,
+            turn_gate: Arc::new(|| None),
         }
     }
 
-    pub fn with_turn_gate(mut self, gate: Arc<tokio::sync::Mutex<()>>) -> Self {
-        self.turn_gate = Some(gate);
+    pub fn with_turn_gate(self, gate: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.with_turn_gate_source(move || Some(gate.clone()))
+    }
+
+    pub fn with_turn_gate_source(
+        mut self,
+        source: impl Fn() -> Option<Arc<tokio::sync::Mutex<()>>> + Send + Sync + 'static,
+    ) -> Self {
+        self.turn_gate = Arc::new(source);
         self
     }
 
@@ -195,7 +202,7 @@ impl BrainJobs {
         let mut state = self.state.lock().unwrap();
         if let Status::Running { kind, .. } = state.status { return Start::Busy(Some(kind)); }
         if state.restart { return Start::Busy(None); }
-        let turn_guard = match &self.turn_gate {
+        let turn_guard = match (self.turn_gate)() {
             Some(gate) => match gate.clone().try_lock_owned() {
                 Ok(guard) => Some(guard),
                 Err(_) => return Start::TurnRunning,
@@ -367,6 +374,26 @@ mod tests {
         cond.notify_all();
         wait(&jobs);
         assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn replacement_client_gate_is_checked_on_each_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Arc::new(tokio::sync::Mutex::new(()));
+        let second = Arc::new(tokio::sync::Mutex::new(()));
+        let current = Arc::new(Mutex::new(Some(first.clone())));
+        let source = current.clone();
+        let jobs = BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0, || false,
+            dir.path().join("lock"), || 42)
+            .with_turn_gate_source(move || source.lock().unwrap().clone());
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        wait(&jobs);
+        *current.lock().unwrap() = Some(second.clone());
+        let held = second.try_lock().unwrap();
+        assert_eq!(jobs.start(Kind::Update), Start::TurnRunning);
+        drop(held);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        wait(&jobs);
     }
 
     #[test]

@@ -119,6 +119,8 @@ pub(crate) struct WebConfig {
     pub started_at: i64,
     pub brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
     pub brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    pub brain_jobs: Option<Arc<crate::brain_jobs::BrainJobs>>,
+    pub brain_jobs_override: BrainJobsOverride,
     #[cfg(unix)]
     pub pairing: Arc<super::operator::PairingState>,
     #[cfg(unix)]
@@ -126,6 +128,7 @@ pub(crate) struct WebConfig {
 }
 
 pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+pub(crate) type BrainJobsOverride = Arc<Mutex<Option<Arc<crate::brain_jobs::BrainJobs>>>>;
 
 #[derive(Clone)]
 pub(crate) struct AdminStatus {
@@ -243,6 +246,9 @@ enum WebOperation {
     Devices,
     Home,
     Activity,
+    Brain,
+    #[cfg(unix)]
+    BrainJob,
     #[cfg(unix)]
     Revoke,
     #[cfg(unix)]
@@ -257,12 +263,13 @@ impl WebOperation {
     #[cfg(unix)]
     fn audit_action(self) -> Option<&'static str> {
         match self {
+            Self::BrainJob => Some("web.brain.job"),
             Self::Revoke => Some("web.revoke"),
             Self::PairStart => Some("web.pair.start"),
             Self::PairConfirm => Some("web.pair.confirm"),
             Self::PairCancel => Some("web.pair.cancel"),
             Self::Login | Self::Logout | Self::Session | Self::Devices | Self::Home
-                | Self::Activity => None,
+                | Self::Activity | Self::Brain => None,
         }
     }
 
@@ -280,7 +287,9 @@ impl WebOperation {
             Self::PairConfirm => &[Op::NodeApprove],
             #[cfg(unix)]
             Self::PairCancel => &[],
-            Self::Login | Self::Logout | Self::Session | Self::Activity => &[],
+            #[cfg(unix)]
+            Self::BrainJob => &[],
+            Self::Login | Self::Logout | Self::Session | Self::Activity | Self::Brain => &[],
         }
     }
 }
@@ -302,6 +311,11 @@ const WEB_ROUTES: &[WebRoute] = &[
     WebRoute { method: "GET", path: "/api/home", operation: WebOperation::Home, writes: false },
     WebRoute { method: "GET", path: "/api/activity", operation: WebOperation::Activity,
         writes: false },
+    WebRoute { method: "GET", path: "/api/brain", operation: WebOperation::Brain,
+        writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/brain/job", operation: WebOperation::BrainJob,
+        writes: true },
     #[cfg(unix)]
     WebRoute { method: "POST", path: "/api/devices/remove", operation: WebOperation::Revoke,
         writes: true },
@@ -321,6 +335,9 @@ struct WebState {
     started_at: i64,
     brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
     brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    brain_jobs: Option<Arc<crate::brain_jobs::BrainJobs>>,
+    brain_jobs_override: BrainJobsOverride,
+    versions: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
     #[cfg(unix)]
     pairing: Arc<super::operator::PairingState>,
     #[cfg(unix)]
@@ -516,6 +533,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
         || hosts.next().is_some()
         || request.uri().authority()
             .is_some_and(|authority| !authority_matches(authority.as_str(), &state.host)) {
+        if request.method() == Method::POST && request.uri().path() == "/api/brain/job" {
+            audit_web(&state.shared, "web.brain.job", "refused", peer, None, false);
+        }
         return error(StatusCode::MISDIRECTED_REQUEST, "host");
     }
     if let Some(file) = STATIC_FILES.iter().find(|file| file.path == request.uri().path()) {
@@ -547,8 +567,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             .is_some_and(|value| authority_matches(value, &state.host))
             || origins.next().is_some() {
             #[cfg(unix)]
-            if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
-                audit_web(&state.shared, action, "refused", peer, Some(user), false);
+            if let Some(action) = change_action {
+                if change_user.is_some() || action == "web.brain.job" {
+                    audit_web(&state.shared, action, "refused", peer,
+                        change_user.as_deref(), false);
+                }
             }
             return error(StatusCode::FORBIDDEN, "forbidden");
         }
@@ -564,8 +587,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             }) && types.next().is_none();
             if !valid {
                 #[cfg(unix)]
-                if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
-                    audit_web(&state.shared, action, "refused", peer, Some(user), false);
+                if let Some(action) = change_action {
+                    if change_user.is_some() || action == "web.brain.job" {
+                        audit_web(&state.shared, action, "refused", peer,
+                            change_user.as_deref(), false);
+                    }
                 }
                 return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type");
             }
@@ -588,15 +614,21 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             Ok(Ok(body)) => body.to_bytes(),
             Ok(Err(_)) => {
                 #[cfg(unix)]
-                if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
-                    audit_web(&state.shared, action, "refused", peer, Some(user), false);
+                if let Some(action) = change_action {
+                    if change_user.is_some() || action == "web.brain.job" {
+                        audit_web(&state.shared, action, "refused", peer,
+                            change_user.as_deref(), false);
+                    }
                 }
                 return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
             }
             Err(_) => {
                 #[cfg(unix)]
-                if let (Some(user), Some(action)) = (change_user.as_deref(), change_action) {
-                    audit_web(&state.shared, action, "refused", peer, Some(user), false);
+                if let Some(action) = change_action {
+                    if change_user.is_some() || action == "web.brain.job" {
+                        audit_web(&state.shared, action, "refused", peer,
+                            change_user.as_deref(), false);
+                    }
                 }
                 let mut response = error(StatusCode::REQUEST_TIMEOUT, "timeout");
                 response.headers_mut().insert(hyper::header::CONNECTION,
@@ -611,6 +643,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
     let change_input = if operation.is_some_and(|entry| entry.writes
         && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
         let Some(user) = change_user.as_deref() else {
+            if change_action == Some("web.brain.job") {
+                audit_web(&state.shared, "web.brain.job", "refused", peer, None, false);
+            }
             return error(StatusCode::UNAUTHORIZED, "session");
         };
         let Some(action) = change_action else {
@@ -627,7 +662,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             Ok(value) => Some(value),
             Err(_) => {
                 audit_web(&state.shared, action, "refused", peer, Some(user), false);
-                return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+                let status = if action == "web.brain.job" { StatusCode::BAD_REQUEST }
+                    else { StatusCode::UNPROCESSABLE_ENTITY };
+                return error(status, "invalid");
             }
         }
     } else {
@@ -824,6 +861,97 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     }
                 }
             }
+        }
+        #[cfg(unix)]
+        Some(WebOperation::BrainJob) => {
+            use crate::brain_jobs::{Kind, Start};
+            let user = change_user.expect("validated change session");
+            let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
+                .or_else(|| state.brain_jobs.clone());
+            let kind = match change_input.as_ref().and_then(|input| input["kind"].as_str()) {
+                Some("update") => Some(Kind::Update),
+                Some("upgrade") => Some(Kind::Upgrade),
+                Some("extensions") => Some(Kind::Extensions),
+                _ => None,
+            };
+            let (response, outcome) = match (jobs, kind) {
+                (None, _) => (error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "refused"),
+                (_, None) => (error(StatusCode::BAD_REQUEST, "invalid"), "refused"),
+                (Some(jobs), Some(kind)) => {
+                    *state.versions.lock().await = None;
+                    match jobs.start(kind) {
+                    Start::Started => {
+                        let snapshot = jobs.state(0);
+                        let id = match snapshot.status {
+                            crate::brain_jobs::Status::Running { started, .. }
+                            | crate::brain_jobs::Status::Ok { started, .. }
+                            | crate::brain_jobs::Status::Failed { started, .. } => started,
+                            crate::brain_jobs::Status::Idle => 0,
+                        };
+                        let body = serde_json::json!({"id": id.to_string()});
+                        (json(StatusCode::ACCEPTED, body), "ok")
+                    }
+                    Start::Busy(_) => (error(StatusCode::CONFLICT, "busy"), "refused"),
+                    Start::TurnRunning => (error(StatusCode::CONFLICT, "turn"), "refused"),
+                    }
+                }
+            };
+            audit_web(&state.shared, "web.brain.job", outcome, peer, Some(&user), false);
+            response
+        }
+        Some(WebOperation::Brain) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
+                .or_else(|| state.brain_jobs.clone());
+            let Some(jobs) = jobs else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            let versions = {
+                let mut cache = state.versions.lock().await;
+                if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5)) {
+                    let source = jobs.clone();
+                    let value = tokio::task::spawn_blocking(move || source.versions()).await
+                        .ok().and_then(Result::ok).unwrap_or_else(|| serde_json::json!({
+                            "nova": env!("CARGO_PKG_VERSION"), "brain": "no se sabe",
+                            "extensions": "no se sabe"
+                        }));
+                    *cache = Some((std::time::Instant::now(), value));
+                }
+                cache.as_ref().unwrap().1.clone()
+            };
+            let snapshot = jobs.state(0);
+            let job = match snapshot.status {
+                crate::brain_jobs::Status::Idle => serde_json::Value::Null,
+                status => {
+                    let (kind, started, job_state) = match status {
+                        crate::brain_jobs::Status::Running { kind, started } =>
+                            (kind, started, "running"),
+                        crate::brain_jobs::Status::Ok { kind, started, .. } =>
+                            (kind, started, "done"),
+                        crate::brain_jobs::Status::Failed { kind, started, .. } =>
+                            (kind, started, "failed"),
+                        crate::brain_jobs::Status::Idle => unreachable!(),
+                    };
+                    let lines: Vec<_> = snapshot.output.lines().collect();
+                    serde_json::json!({"id":started.to_string(), "kind":kind,
+                        "state":job_state, "lines":lines, "next_cursor":snapshot.next_cursor,
+                        "dropped":snapshot.dropped})
+                }
+            };
+            let brain_state = if state.brain.borrow().is_some() {
+                "ready"
+            } else if *state.brain_status.borrow()
+                == crate::brain::supervisor::BrainStatus::Starting {
+                "starting"
+            } else {
+                "down"
+            };
+            json(StatusCode::OK, serde_json::json!({"versions":versions, "state":brain_state,
+                "provider":null, "job":job}))
         }
         Some(WebOperation::Home) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
@@ -1327,6 +1455,8 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         #[cfg(unix)]
         commits: Arc::new(Semaphore::new(1)),
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
+        brain_jobs: cfg.brain_jobs.clone(), brain_jobs_override: cfg.brain_jobs_override.clone(),
+        versions: tokio::sync::Mutex::new(None),
         #[cfg(unix)]
         pairing: cfg.pairing.clone(),
         #[cfg(unix)]

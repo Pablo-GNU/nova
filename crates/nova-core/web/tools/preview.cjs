@@ -136,8 +136,16 @@ http.createServer((req, res) => {
     ] });
     if (req.method === 'POST') {
       if (req.headers['x-nova-csrf'] !== token) return json(403, {});
-      restartingUntil = Date.now() + 6000;
-      return json(202, {});
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        let input;
+        try { input = JSON.parse(body); } catch { return json(400, {}); }
+        if (input?.confirm !== true) return json(422, {});
+        restartingUntil = Date.now() + 6000;
+        return json(202, {});
+      });
+      return;
     }
   }
   if (url.pathname === '/api/devices' && req.method === 'GET') {

@@ -41,6 +41,22 @@ async function setup(instance = 'old') {
   return { flow, answers, advance, timers, view: () => view,
     posts: () => posts, expired };
 }
+test('restart API sends explicit confirmation with CSRF', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'api.js'), 'utf8');
+  const encoded = Buffer.from(source).toString('base64');
+  const { createApi } = await import(`data:text/javascript;base64,${encoded}`);
+  let request;
+  const api = createApi(async (url, options) => {
+    request = { url, options };
+    return { status: 202, json: async () => ({}) };
+  });
+  const result = await api.restart('csrf-token');
+  assert.equal(result.status, 202);
+  assert.equal(request.url, '/api/restart');
+  assert.equal(request.options.method, 'POST');
+  assert.equal(request.options.headers['X-Nova-CSRF'], 'csrf-token');
+  assert.deepEqual(JSON.parse(request.options.body), { confirm: true });
+});
 test('restart confirms a different instance, but not the same instance', async () => {
   const h = await setup();
   h.answers.push({ status: 200, data: { instance: 'old' } },

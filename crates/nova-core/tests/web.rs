@@ -109,6 +109,130 @@ async fn request(address: std::net::SocketAddr, method: &str, path: &str, header
     (head, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
 
+#[tokio::test]
+async fn brain_requires_a_session() {
+    let (tmp, store, server) = start_fixture("127.0.0.1:0".parse().unwrap(),
+        AdminNet("127.0.0.0".parse().unwrap(), 8), AdminLimits::default()).await;
+    enable(&store);
+    let address = bound(&server).await;
+    let (head, _) = request(address, "GET", "/api/brain", "", "").await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    drop(server);
+    drop(tmp);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brain_jobs_over_https() {
+    use nova_core::brain_jobs::{BrainJobs, Kind};
+    use std::sync::{Condvar, Mutex};
+
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_release = release.clone();
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let version_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_versions = version_calls.clone();
+    let jobs = Arc::new(BrainJobs::new(move |kind, output: &mut dyn FnMut(&[u8])| {
+        recorded.lock().unwrap().push(kind);
+        output(b"password=private-value\n");
+        for _ in 0..300 {
+            output(&vec![b'x'; 1023]);
+            output(b"\n");
+        }
+        output(b"password=private-value\n");
+        if kind == Kind::Update {
+            let (lock, cond) = &*worker_release;
+            let mut ready = lock.lock().unwrap();
+            while !*ready { ready = cond.wait(ready).unwrap(); }
+        }
+        if kind == Kind::Upgrade { 7 } else { 0 }
+    }, || false, dir.path().join("fake-update.lock"), || 42)
+        .with_turn_gate(gate.clone())
+        .with_versions(move || {
+            counted_versions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({"nova":"2","brain":"1","extensions":"3"}))
+        }));
+    server.set_brain_jobs_for_test(jobs.clone());
+    let (_, first) = request(address, "GET", "/api/brain", &headers, "").await;
+    let (_, second) = request(address, "GET", "/api/brain", &headers, "").await;
+    assert_eq!(first["versions"], second["versions"]);
+    assert_eq!(version_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let anonymous = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/brain/job", &anonymous,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(calls.lock().unwrap().is_empty());
+
+    let wrong = headers.replace("X-Nova-CSRF:", "X-Wrong-CSRF:");
+    let (head, _) = request(address, "POST", "/api/brain/job", &wrong,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(calls.lock().unwrap().is_empty());
+    let held = gate.try_lock().unwrap();
+    let (head, body) = request(address, "POST", "/api/brain/job", &headers,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    assert_eq!(body["error"], "turn");
+    assert!(calls.lock().unwrap().is_empty());
+    drop(held);
+    let (head, _) = request(address, "POST", "/api/brain/job", &headers,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let (head, body) = request(address, "POST", "/api/brain/job", &headers,
+        r#"{"kind":"upgrade"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    assert_eq!(body["error"], "busy");
+    let (head, body) = request(address, "GET", "/api/brain", &headers, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body["versions"]["brain"], "1");
+    assert_eq!(body["job"]["state"], "running");
+    let (lock, cond) = &*release;
+    *lock.lock().unwrap() = true;
+    cond.notify_all();
+    for (kind, expected) in [("update", "done"), ("upgrade", "failed"),
+        ("extensions", "done")] {
+        if kind != "update" {
+            let body = format!("{{\"kind\":\"{kind}\"}}");
+            let (head, _) = request(address, "POST", "/api/brain/job", &headers, &body).await;
+            assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, body) = request(address, "GET", "/api/brain", &headers, "").await;
+                if body["job"]["state"] != "running" { break body; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(result["job"]["kind"], kind);
+        assert_eq!(result["job"]["state"], expected);
+        let lines = result["job"]["lines"].as_array().unwrap();
+        let output = lines.iter().map(|line| line.as_str().unwrap()).collect::<String>();
+        assert!(!output.contains("private-value"));
+        assert!(output.contains("[línea oculta: podía contener una clave]"));
+        assert!(output.len() <= 256 * 1024);
+    }
+    let (head, _) = request(address, "POST", "/api/brain/job", &headers,
+        r#"{"kind":"unknown"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert_eq!(*calls.lock().unwrap(), vec![Kind::Update, Kind::Upgrade, Kind::Extensions]);
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.brain.job").collect();
+    assert_eq!(audits.len(), 8);
+    assert_eq!(audits.iter().filter(|row| row.outcome == "ok").count(), 3);
+    assert_eq!(audits.iter().filter(|row| row.outcome == "refused").count(), 5);
+    assert_eq!(audits.iter().filter(|row| row.actor == "web:admin").count(), 7);
+    assert_eq!(audits.iter().filter(|row| row.actor == "web").count(), 1);
+    assert!(!format!("{audits:?}").contains("private-value"));
+    server.shutdown().await;
+}
+
 fn asset_references(path: &str, source: &str) -> Vec<String> {
     let mut found = Vec::new();
     if path == "/" || path.ends_with(".html") {

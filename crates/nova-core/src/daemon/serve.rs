@@ -132,6 +132,7 @@ pub struct ServeHandle {
     pub local_addrs: Vec<SocketAddr>,
     admin_addr: watch::Receiver<Option<SocketAddr>>,
     password_hash_hook: super::web::PasswordHashHook,
+    brain_jobs_override: super::web::BrainJobsOverride,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     shared: Shared,
@@ -163,6 +164,11 @@ impl ServeHandle {
     #[doc(hidden)]
     pub fn set_password_hash_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.password_hash_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[doc(hidden)]
+    pub fn set_brain_jobs_for_test(&self, jobs: Arc<crate::brain_jobs::BrainJobs>) {
+        *self.brain_jobs_override.lock().unwrap() = Some(jobs);
     }
 
     #[doc(hidden)]
@@ -979,8 +985,22 @@ async fn start_with_cert_options(
     let resolver_baseline = crate::brain::sandbox::resolver_stamp(std::path::Path::new("/etc/resolv.conf"));
     // Keep Pi alive until started model transactions finish during shutdown.
     let (brain_stop, brain_shutdown) = watch::channel(false);
-    let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(brain_env, brain_shutdown, brain_token.clone(), proxy.clone());
+    let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(
+        brain_env.clone(), brain_shutdown, brain_token.clone(), proxy.clone());
     let brain_watch = brain.watch();
+    let gate_watch = brain_watch.clone();
+    let version_env = brain_env.clone();
+    let nova = std::env::current_exe().ok().map(|path| path.with_file_name("nova"))
+        .unwrap_or_default();
+    let jobs = Arc::new(crate::brain_jobs::BrainJobs::new(
+        crate::brain_jobs::production_runner(brain_env.clone(), nova),
+        || false,
+        brain_env.root.parent().expect("brain root has parent").join("update.lock"),
+        now,
+    ).with_turn_gate_source(move || gate_watch.borrow().as_ref().map(|client| client.job_gate()))
+        .with_versions(move || crate::brain_jobs::production_versions(&version_env)));
+    let brain_jobs_override: super::web::BrainJobsOverride = Arc::new(Mutex::new(None));
+    let handle_brain_jobs_override = brain_jobs_override.clone();
     let brain_exit = brain_watch.clone();
     let brain_status = brain.watch_status();
     let brain_restart = brain.restarter();
@@ -1028,6 +1048,8 @@ async fn start_with_cert_options(
                 started_at,
                 brain: brain_watch.clone(),
                 brain_status: brain_status.clone(),
+                brain_jobs: Some(jobs.clone()),
+                brain_jobs_override: brain_jobs_override.clone(),
                 #[cfg(unix)]
                 pairing: pairing.clone(),
                 #[cfg(unix)]
@@ -1462,6 +1484,7 @@ async fn start_with_cert_options(
         local_addrs,
         admin_addr,
         password_hash_hook,
+        brain_jobs_override: handle_brain_jobs_override,
         stop,
         task,
         shared: handle_shared,
