@@ -641,6 +641,159 @@ fn session_read_rejects_invalid_max() {
 }
 
 #[test]
+fn desktop_steps_order_and_capture() {
+    let args = json!({"node":"n","token":"s","settle_ms":0,"steps":[
+        {"action":"move","x":1,"y":2},
+        {"action":"click","x":3,"y":4,"button":"right","count":2},
+        {"action":"type","text":"hi"},
+        {"action":"key","key":"a","modifiers":["control"]},
+        {"action":"wait","ms":0}
+    ]});
+    let ok = json!({"id":1,"ok":true,"result":{"ok":true}});
+    let image = json!({"id":1,"ok":true,"result":{
+        "png":"iVBORw0KGgo=","width":1,"height":2}});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![
+        vec![ok.clone()], vec![ok.clone()], vec![ok.clone()], vec![ok.clone()],
+        vec![ok], vec![image],
+    ]);
+    let expected = [
+        ("desktop.pointer.move", json!({"x":1,"y":2})),
+        ("desktop.pointer.move", json!({"x":3,"y":4})),
+        ("desktop.pointer.click", json!({"button":"right","count":2})),
+        ("desktop.type", json!({"text":"hi"})),
+        ("desktop.key", json!({"key":"a","modifiers":["control"]})),
+        ("desktop.screenshot", json!({"display":0,"max_dimension":1568})),
+    ];
+    assert_eq!(requests.len(), expected.len());
+    for (request, (kind, payload)) in requests.iter().zip(expected) {
+        assert_eq!(request["node"], "n");
+        assert_eq!(request["token"], "s");
+        assert_eq!(request["request"], json!({"type":kind,"payload":payload}));
+    }
+    assert_eq!(result["content"][0]["text"], "5 steps done.");
+    assert_eq!(result["content"][1],
+        json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}));
+}
+
+#[test]
+fn desktop_steps_stop_at_failure_and_capture() {
+    let args = json!({"node":"n","token":"s","settle_ms":0,"steps":[
+        {"action":"move","x":1,"y":2},
+        {"action":"type","text":"hi"},
+        {"action":"key","key":"a"}
+    ]});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![
+        vec![json!({"id":1,"ok":true,"result":{"ok":true}})],
+        vec![json!({"id":1,"error":{"code":"invalid","message":"bad"}})],
+        vec![json!({"id":1,"ok":true,"result":{
+            "png":"iVBORw0KGgo=","width":1,"height":2}})],
+    ]);
+    assert_eq!(requests.iter().map(|r| r["request"]["type"].as_str().unwrap())
+        .collect::<Vec<_>>(), ["desktop.pointer.move", "desktop.type", "desktop.screenshot"]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"],
+        "1 of 3 steps done. Step 2 (type) failed: invalid: bad. Not run: 3.");
+    assert_eq!(result["content"][1]["mimeType"], "image/png");
+}
+
+#[test]
+fn desktop_steps_unverified_launch() {
+    let message = "application started but no window was verified in front";
+    let launch = json!({"id":1,"error":{"code":"internal","message":message}});
+    let args = json!({"node":"n","token":"s","screenshot":false,"steps":[
+        {"action":"launch","program":"app"}, {"action":"type","text":"hi"}
+    ]});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop",
+        vec![vec![launch.clone()]]);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"][0]["text"], format!(
+        "1 of 2 steps done. {message}; do not launch it again Not run: 2."));
+    let args = json!({"node":"n","token":"s","screenshot":false,"steps":[
+        {"action":"launch","program":"app"}, {"action":"wait","ms":0},
+        {"action":"type","text":"hi"}
+    ]});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![
+        vec![launch], vec![json!({"id":1,"ok":true,"result":{"ok":true}})],
+    ]);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["request"]["type"], "desktop.type");
+    assert_eq!(result["isError"], false);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains(message));
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("3 steps done."));
+}
+
+#[test]
+fn desktop_steps_session_closed_skips_capture() {
+    let args = json!({"node":"n","token":"s","settle_ms":0,"steps":[
+        {"action":"move","x":1,"y":2}, {"action":"type","text":"hi"},
+        {"action":"key","key":"a"}
+    ]});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![
+        vec![json!({"id":1,"ok":true,"result":{"ok":true}})],
+        vec![json!({"id":1,"error":{"code":"no_session","message":"closed"}})],
+    ]);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], concat!(
+        "1 of 3 steps done. Step 2 (type) failed: ",
+        "la sesión de escritorio ya no está activa. Not run: 3."));
+    assert_eq!(result["content"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn desktop_steps_validate_limits_and_fields() {
+    for (steps, expected) in [
+        (json!([]), "steps"),
+        (json!(vec![json!({"action":"wait","ms":0}); 21]), "steps"),
+        (json!([{"action":"wait","ms":2001}]), "step 1"),
+        (json!(vec![json!({"action":"wait","ms":2000}); 6]), "step 6"),
+        (json!([{"action":"unknown"}]), "step 1"),
+        (json!([{"action":"type","text":"hi","extra":1}]), "step 1"),
+        (json!([{"action":"type"}]), "step 1"),
+    ] {
+        let args = json!({"node":"n","token":"s","steps":steps});
+        let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![]);
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(expected), "{result}");
+        assert!(requests.is_empty());
+    }
+}
+
+#[test]
+fn desktop_steps_capture_optional_and_failure() {
+    let mut args = json!({"node":"n","token":"s","screenshot":false,"steps":[
+        {"action":"type","text":"hi"}
+    ]});
+    let ok = json!({"id":1,"ok":true,"result":{"ok":true}});
+    let (result, requests) = mutating("desktop_steps", args.clone(), "--allow-desktop",
+        vec![vec![ok.clone()]]);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result["content"], json!([{"type":"text","text":"1 steps done."}]));
+    args["screenshot"] = json!(true);
+    args["settle_ms"] = json!(0);
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![
+        vec![ok], vec![json!({"id":1,"error":{"code":"invalid","message":"bad"}})],
+    ]);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"][0]["text"], "1 steps done.\nscreenshot failed: invalid: bad");
+}
+
+#[test]
+fn desktop_steps_invalid_third_step_runs_nothing() {
+    let args = json!({"node":"n","token":"s","screenshot":false,"steps":[
+        {"action":"move","x":1,"y":2},
+        {"action":"type","text":"hello"},
+        {"action":"scroll","x":101,"y":0}
+    ]});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![]);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "step 3: argument x must be between -100 and 100");
+    assert!(requests.is_empty());
+}
+
+#[test]
 fn desktop_queue_and_wait_tools() {
     let (result, requests) = mutating("desktop_open", json!({"node":"n","purpose":"test"}), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"queued":true,"ticket":"abcdef","position":1})]]);
     assert_eq!(requests.len(), 1);
