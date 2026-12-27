@@ -218,16 +218,27 @@ impl Handler {
                                     std::time::Instant::now(),
                                 );
                                 let window = watch.poll(remaining.is_zero());
-                                wait.watch = Some(watch);
-                                if let Some(window) = window {
+                                if let Err((_, error)) = &window {
                                     handler.desktop.lock().expect("desktop mutex poisoned")
-                                        .launch_finish(&wait, window)?;
+                                        .launch_check(&wait)?;
+                                    return Err((ErrorCode::Internal, format!(
+                            "application started but its window could not be checked: {error}")));
+                                }
+                                if let Some(window) = window? {
+                                    handler.desktop.lock().expect("desktop mutex poisoned")
+                                        .launch_check(&wait)?;
+                                    let result = watch.raise(window);
+                                    handler.desktop.lock().expect("desktop mutex poisoned")
+                                        .launch_check(&wait)?;
+                                    result?;
                                     break;
                                 }
+                                wait.watch = Some(watch);
                                 if remaining.is_zero() {
                                     handler.desktop.lock().expect("desktop mutex poisoned")
                                         .launch_check(&wait)?;
-                                    break;
+                                    return Err((ErrorCode::Internal,
+                            "application started but no window was verified in front".into()));
                                 }
                                 std::thread::sleep(remaining.min(Duration::from_millis(100)));
                             }

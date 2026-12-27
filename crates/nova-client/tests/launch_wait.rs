@@ -5,11 +5,27 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 type Result<T> = std::result::Result<T, (ErrorCode, String)>;
-struct Watch(channel::Receiver<isize>, channel::Sender<()>);
+struct Watch {
+    receiver: channel::Receiver<isize>,
+    polled: channel::Sender<()>,
+    raised: Arc<Mutex<Vec<isize>>>,
+    slow: Option<(channel::Sender<()>, channel::Receiver<()>)>,
+}
 impl LaunchWatch for Watch {
-    fn poll(&mut self, _: bool) -> Option<isize> {
-        let _ = self.1.send(());
-        self.0.try_recv().ok()
+    fn poll(&mut self, _: bool) -> Result<Option<isize>> {
+        let _ = self.polled.send(());
+        match self.receiver.try_recv().ok() {
+            Some(-1) => Err((ErrorCode::Internal, "poll failed".into())),
+            value => Ok(value),
+        }
+    }
+    fn raise(&mut self, window: isize) -> Result<()> {
+        if let Some((started, release)) = self.slow.take() {
+            started.send(()).unwrap();
+            release.recv().unwrap();
+        }
+        self.raised.lock().unwrap().push(window);
+        Ok(())
     }
 }
 struct Backend {
@@ -17,6 +33,7 @@ struct Backend {
     receiver: Option<channel::Receiver<isize>>,
     polled: channel::Sender<()>,
     raised: Arc<Mutex<Vec<isize>>>,
+    slow: Option<(channel::Sender<()>, channel::Receiver<()>)>,
 }
 impl DesktopBackend for Backend {
     fn capture_backend(&self) -> Box<dyn DesktopBackend> { Box::new(self.fake.clone()) }
@@ -31,11 +48,8 @@ impl DesktopBackend for Backend {
     fn type_text(&mut self, t: &str) -> Result<()> { self.fake.type_text(t) }
     fn launch(&mut self, _: &str, _: &[String]) -> Result<()> { Ok(()) }
     fn launch_start(&mut self, _: &str, _: &[String]) -> Result<Option<Box<dyn LaunchWatch>>> {
-        Ok(Some(Box::new(Watch(self.receiver.take().unwrap(), self.polled.clone()))))
-    }
-    fn launch_raise(&mut self, window: isize) -> Result<()> {
-        self.raised.lock().unwrap().push(window);
-        Ok(())
+        Ok(Some(Box::new(Watch { receiver: self.receiver.take().unwrap(),
+            polled: self.polled.clone(), raised: self.raised.clone(), slow: self.slow.take() })))
     }
     fn border(&mut self, b: bool) -> Result<()> { self.fake.border(b) }
     fn release_all(&mut self) -> Result<()> { self.fake.release_all() }
@@ -61,7 +75,7 @@ async fn scenario(kind: u8) {
     let raised = Arc::new(Mutex::new(Vec::new()));
     let backend = Backend {
         fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
-        raised: raised.clone(),
+        raised: raised.clone(), slow: None,
     };
     let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
     assert!(matches!(send(&h, &mut rx, open("old")).await, Message::DesktopResult(_)));
@@ -108,6 +122,67 @@ async fn scenario(kind: u8) {
             Message::Error(e) if e.code == ErrorCode::Busy));
     }
 }
+async fn failed_poll(error: bool) {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (window_tx, window_rx) = channel::channel();
+    let (poll_tx, _poll_rx) = channel::channel();
+    let backend = Backend { fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
+        raised: Arc::new(Mutex::new(Vec::new())), slow: None };
+    let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
+    send(&h, &mut rx, open("old")).await;
+    if error { window_tx.send(-1).unwrap(); }
+    let response = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
+        session: "old".into(), program: "app".into(), args: vec![],
+    })).await;
+    let expected = if error {
+        "application started but its window could not be checked: poll failed"
+    } else { "application started but no window was verified in front" };
+    assert!(matches!(response, Message::Error(e) if e.code == ErrorCode::Internal
+        && e.message == expected));
+}
+#[tokio::test]
+async fn no_window_reports_started_but_unverified() { failed_poll(false).await; }
+#[tokio::test]
+async fn poll_error() { failed_poll(true).await; }
+async fn during_raise(close_session: bool) {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (window_tx, window_rx) = channel::channel();
+    let (poll_tx, _) = channel::channel();
+    let (started_tx, started_rx) = channel::channel();
+    let (release_tx, release_rx) = channel::channel();
+    let raised = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend { fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
+        raised: raised.clone(), slow: Some((started_tx, release_rx)) };
+    let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
+    send(&h, &mut rx, open("old")).await;
+    let worker = h.clone();
+    let launch = tokio::spawn(async move {
+        worker.handle(Envelope::new("launch", "node", None, Message::DesktopLaunch(
+            DesktopLaunch { session: "old".into(), program: "app".into(), args: vec![] }
+        ))).await;
+    });
+    window_tx.send(42).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = if close_session { close() } else {
+        Message::DesktopScreenshot(DesktopScreenshot {
+            session: "old".into(), display: 0, max_dimension: None,
+        })
+    };
+    let response = tokio::time::timeout(Duration::from_secs(1), send(&h, &mut rx, request)).await;
+    release_tx.send(()).unwrap();
+    let response = response.expect("request blocked during raise");
+    if close_session { assert!(matches!(response, Message::DesktopResult(r) if r.ok)); }
+    else { assert!(matches!(response, Message::DesktopScreenshotResult(_))); }
+    launch.await.unwrap();
+    let reply = rx.recv().await.unwrap().message;
+    if close_session { assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Denied)); }
+    else { assert!(matches!(reply, Message::DesktopResult(r) if r.ok)); }
+    assert_eq!(*raised.lock().unwrap(), vec![42]);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_during_raise() { during_raise(true).await; }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screenshot_during_raise() { during_raise(false).await; }
 #[tokio::test]
 async fn close_during_wait() { scenario(0).await; }
 #[tokio::test]

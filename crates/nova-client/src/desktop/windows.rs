@@ -182,12 +182,19 @@ struct WindowsLaunchWatch {
     pids: Vec<u32>,
 }
 impl LaunchWatch for WindowsLaunchWatch {
-    fn poll(&mut self, last: bool) -> Option<isize> {
+    fn poll(&mut self, last: bool) -> Result<Option<isize>> {
         for pid in descendant_pids(self.pid) {
             if !self.pids.contains(&pid) { self.pids.push(pid); }
         }
-        choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last)
-            .map(|window| window as isize)
+        Ok(choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last)
+            .map(|window| window as isize))
+    }
+    fn raise(&mut self, window: isize) -> Result<()> {
+        if foreground_window(window as HWND) {
+            Ok(())
+        } else {
+            Err(internal("application opened but could not be brought to the front"))
+        }
     }
 }
 
@@ -290,8 +297,8 @@ impl DesktopBackend for WindowsBackend {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Some(window) = watch.poll(remaining.is_zero()) {
-                return self.launch_raise(window);
+            if let Some(window) = watch.poll(remaining.is_zero())? {
+                return watch.raise(window);
             }
             if remaining.is_zero() { break; }
             thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
@@ -312,13 +319,6 @@ impl DesktopBackend for WindowsBackend {
         Ok(Some(Box::new(WindowsLaunchWatch {
             before, program: program.into(), pid, pids: vec![pid],
         })))
-    }
-    fn launch_raise(&mut self, window: isize) -> Result<()> {
-        if foreground_window(window as HWND) {
-            Ok(())
-        } else {
-            Err(internal("application opened but could not be brought to the front"))
-        }
     }
     fn border(&mut self, show: bool) -> Result<()> {
         if show && self.overlay.is_none() { self.overlay = Some(Overlay::start()?); }

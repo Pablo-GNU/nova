@@ -26,7 +26,8 @@ fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) 
 /// Looks for the window of a launched program without touching session state.
 pub trait LaunchWatch: Send {
     /// Returns the window to raise; `last` marks the final attempt.
-    fn poll(&mut self, last: bool) -> Option<isize>;
+    fn poll(&mut self, last: bool) -> Result<Option<isize>>;
+    fn raise(&mut self, window: isize) -> Result<()>;
 }
 
 pub trait DesktopBackend: Send {
@@ -55,7 +56,6 @@ pub trait DesktopBackend: Send {
         self.launch(program, args)?;
         Ok(None)
     }
-    fn launch_raise(&mut self, _window: isize) -> Result<()> { Ok(()) }
     fn border(&mut self, show: bool) -> Result<()>;
     fn release_all(&mut self) -> Result<()>;
 }
@@ -317,10 +317,6 @@ impl DesktopSessions {
         }
         self.check(&wait.session)
     }
-    pub fn launch_finish(&mut self, wait: &LaunchWait, window: isize) -> Result<()> {
-        self.launch_check(wait)?;
-        self.backend.launch_raise(window)
-    }
     pub fn dispatch(&mut self, message: Message) -> Result<Message> {
         if !(matches!(message, Message::DesktopClose(_)) && self.active.is_some()) && self.backend.screen().is_none() { return no_screen(); }
         let session = match &message {
@@ -463,7 +459,6 @@ mod selection_tests {
             ) -> Result<Option<Box<dyn LaunchWatch>>> {
                 self.0.launch_start(p, a)
             }
-            fn launch_raise(&mut self, w: isize) -> Result<()> { self.0.launch_raise(w) }
             fn border(&mut self, b: bool) -> Result<()> { self.0.border(b) }
             fn release_all(&mut self) -> Result<()> { self.0.release_all() }
         }

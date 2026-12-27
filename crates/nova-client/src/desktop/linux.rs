@@ -292,6 +292,15 @@ impl Drop for LinuxBackend {
         if !self.pending_held.get_mut().is_empty() { let _ = self.x11(); }
     }
 }
+struct WaylandLaunchWatch;
+impl super::LaunchWatch for WaylandLaunchWatch {
+    fn poll(&mut self, _: bool) -> super::Result<Option<isize>> {
+        Err((nova_proto::ErrorCode::Internal, "Wayland does not allow checking the window".into()))
+    }
+    fn raise(&mut self, _: isize) -> super::Result<()> {
+        unreachable!()
+    }
+}
 impl super::DesktopBackend for LinuxBackend {
     fn recovery_key(&self) -> Option<(String, u16)> { super::discovery::endpoint_key(&self.display_env()) }
     fn has_pending_inputs(&self) -> bool {
@@ -389,8 +398,8 @@ impl super::DesktopBackend for LinuxBackend {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Some(window) = watch.poll(left.is_zero()) {
-                return self.launch_raise(window);
+            if let Some(window) = watch.poll(left.is_zero())? {
+                return watch.raise(window);
             }
             if left.is_zero() { return Ok(()) }
             std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
@@ -414,16 +423,8 @@ impl super::DesktopBackend for LinuxBackend {
             Some(before) => self.with_x11(|x11| {
                 Ok(Some(x11.launch_watch(before, program.into(), child.id())))
             }),
-            None => Ok(None),
+            None => Ok(Some(Box::new(WaylandLaunchWatch))),
         }
-    }
-    fn launch_raise(&mut self, window: isize) -> super::Result<()> {
-        self.with_x11_timeout(std::time::Duration::from_millis(500), |x11| {
-            x11.launch_raise(window as u32)
-        }).map_err(|_| (
-            nova_proto::ErrorCode::Internal,
-            "application opened but could not be brought to the front".into(),
-        ))
     }
     fn border(&mut self, show: bool) -> super::Result<()> {
         let s = self.session();

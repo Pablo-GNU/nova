@@ -301,13 +301,6 @@ impl X11 {
             pids: vec![pid],
         })
     }
-    pub(super) fn launch_raise(&self, window: u32) -> Result<()> {
-        let mut calls = X11Raise {
-            conn: &self.conn, root: self.root().root, window,
-            deadline: std::time::Instant::now() + std::time::Duration::from_millis(450),
-        };
-        raise_checked(&mut calls)
-    }
     pub(super) fn server_pid(&self) -> Option<i32> { self.server_pid }
     pub(super) fn is_xwayland(&self) -> bool { self.xwayland }
     #[cfg(test)]
@@ -551,14 +544,15 @@ struct X11LaunchWatch {
     pids: Vec<u32>,
 }
 impl super::LaunchWatch for X11LaunchWatch {
-    fn poll(&mut self, last: bool) -> Option<isize> {
+    fn poll(&mut self, last: bool) -> super::Result<Option<isize>> {
         descendants(self.pid, &mut self.pids);
-        let windows = client_windows(&self.conn, self.root).ok()?;
-        let pid_atom = atom(&self.conn, b"_NET_WM_PID").ok()?;
+        let windows = client_windows(&self.conn, self.root).map_err(|e| e.error)?;
+        let pid_atom = atom(&self.conn, b"_NET_WM_PID").map_err(|e| e.error)?;
         let mut candidates = Vec::new();
         for window in windows {
             if self.before.contains(&window) { continue; }
-            let attrs = match self.conn.get_window_attributes(window).ok()?.reply() {
+            let attrs = match self.conn.get_window_attributes(window)
+                .map_err(connection).map_err(|e| e.error)?.reply() {
                 Ok(attrs) => attrs,
                 Err(_) => continue,
             };
@@ -571,8 +565,14 @@ impl super::LaunchWatch for X11LaunchWatch {
                 .unwrap_or_default();
             candidates.push(LaunchCandidate { window, pid, class });
         }
-        choose_launch_candidate(&self.before, &candidates, &self.pids, &self.program, last)
-            .map(|window| window as isize)
+        Ok(choose_launch_candidate(&self.before, &candidates, &self.pids, &self.program, last)
+            .map(|window| window as isize))
+    }
+    fn raise(&mut self, window: isize) -> super::Result<()> {
+        let mut calls = X11Raise { conn: &self.conn, root: self.root, window: window as u32,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(450) };
+        raise_checked(&mut calls).map_err(|_| (ErrorCode::Internal,
+            "application opened but could not be brought to the front".into()))
     }
 }
 
@@ -757,8 +757,8 @@ mod tests {
         let before = x11.launch_snapshot().unwrap();
         let mut watch = x11.launch_watch(before, "not-a-real-program".into(), u32::MAX);
         let second = xvfb_window(&x11);
-        assert_eq!(watch.poll(true), Some(second as isize));
-        x11.launch_raise(second).unwrap();
+        assert_eq!(watch.poll(true).unwrap(), Some(second as isize));
+        watch.raise(second as isize).unwrap();
         let children = x11.conn.query_tree(x11.root().root).unwrap().reply().unwrap().children;
         assert!(children.iter().position(|window| *window == second).unwrap()
             > children.iter().position(|window| *window == first).unwrap());
