@@ -1525,10 +1525,11 @@ async fn server_cert_worker(
     let switch_gate = Arc::new(Mutex::new(super::ca_switch::SwitchGate::default()));
     let mut skew_logged = false;
     let mut jumped = false;
+    let mut preparation_blocked = false;
     let mut reload_retry = None;
     let mut reload_retry_stage = 0usize;
     let mut reload_retry_logged = false;
-    let first_delay = period.min(Duration::from_secs(5 * 60));
+    let first_delay = first_server_cert_delay(period);
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + first_delay, period);
     loop {
         tokio::select! {
@@ -1694,8 +1695,17 @@ async fn server_cert_worker(
         }
         let credible = !clock_invalid && clock_consistent && nova_pki::cert_validity(&loaded.der)
             .is_ok_and(|(not_before, _)| at >= not_before);
-        let preparation_credible = credible && (!jumped || nova_pki::cert_validity(&ca)
-            .is_ok_and(|(_, expiry)| expiry.saturating_sub(at) <= 365 * 86_400));
+        let blocked = jumped && !nova_pki::cert_validity(&ca)
+            .is_ok_and(|(_, expiry)| expiry.saturating_sub(at) <= 365 * 86_400);
+        if blocked != preparation_blocked {
+            if blocked {
+                eprintln!("CA preparation blocked: unsynchronized clock jump");
+            } else {
+                eprintln!("CA preparation no longer blocked by clock jump");
+            }
+            preparation_blocked = blocked;
+        }
+        let preparation_credible = credible && !blocked;
         let due = nova_pki::cert_validity(&ca).is_ok_and(|(start, expiry)| {
             super::ca_preparation::decide(
                 expiry, at, preparation_credible && at >= start && at < expiry, false,
@@ -1752,8 +1762,23 @@ fn schedule_reload_retry(
     *next = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
 }
 
+fn first_server_cert_delay(period: Duration) -> Duration {
+    period.min(Duration::from_secs(5 * 60))
+}
+
 #[cfg(test)]
 mod reload_retry_tests {
+    #[test]
+    fn first_check_is_at_most_five_minutes() {
+        use std::time::Duration;
+        assert_eq!(super::first_server_cert_delay(Duration::from_secs(30)),
+            Duration::from_secs(30));
+        assert_eq!(super::first_server_cert_delay(Duration::from_secs(300)),
+            Duration::from_secs(300));
+        assert_eq!(super::first_server_cert_delay(Duration::from_secs(3600)),
+            Duration::from_secs(300));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn retry_delays_are_bounded_and_only_first_attempt_logs() {
         let mut next = None;
@@ -1993,7 +2018,11 @@ fn reconcile_switch_intents(
 }
 
 fn clear_switch_agreement(store: &storage::Store, gate: &mut super::ca_switch::SwitchGate) {
-    match store.set_setting("ca.switch.agreed", "") {
+    let result = store.get_setting("ca.switch.agreed").and_then(|saved| {
+        if saved.as_deref().is_none_or(str::is_empty) { Ok(()) }
+        else { store.set_setting("ca.switch.agreed", "") }
+    });
+    match result {
         Ok(()) => {
             gate.clear_pending = false;
             gate.error_logged = false;
@@ -2005,23 +2034,13 @@ fn clear_switch_agreement(store: &storage::Store, gate: &mut super::ca_switch::S
     }
 }
 
-fn execute_ca_switch(
+fn switch_candidate(
     dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64,
-    monotonic: Duration, credible: bool, synchronized: bool, gate: &mut super::ca_switch::SwitchGate,
-) -> Result<bool, super::init::Error> {
+    credible: bool, synchronized: bool,
+) -> Result<Option<(String, super::ca_switch::Reason)>, super::init::Error> {
     use super::ca_switch::{self, Decision, Facts, Issuer, Reason};
-    if gate.clear_pending {
-        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-        clear_switch_agreement(&guard.0, gate);
-        if gate.clear_pending { return Ok(false); }
-    }
     let ca_dir = dir.join("ca");
-    if !credible || !ca_dir.join("next").exists() {
-        gate.reset();
-        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-        clear_switch_agreement(&guard.0, gate);
-        return Ok(false);
-    }
+    if !credible || !ca_dir.join("next").exists() { return Ok(None); }
     let current = nova_pki::Ca::load(&ca_dir)?;
     let next = nova_pki::Ca::load_next(&ca_dir)?;
     let leaf = super::server_cert::load(dir)?;
@@ -2035,33 +2054,65 @@ fn execute_ca_switch(
         .and_then(|offer| nova_pki::verify_offer(current.cert_der(), &offer, at)).is_ok();
     let fingerprint = nova_pki::sha384_hex(next.cert_der());
     let (_, current_not_after) = nova_pki::cert_validity(current_der)?;
-    let reason = {
+    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+    let devices = switch_devices(&guard, &fingerprint)?;
+    let facts = Facts {
+        next_ready, issuer, devices: &devices,
+        current_not_after, now: at, clock_credible: credible,
+    };
+    let reason = match ca_switch::decide(&facts) {
+        Decision::Switch(Reason::LastYear) if !synchronized
+            && current_not_after.saturating_sub(at) > 90 * 86_400 => None,
+        Decision::Switch(reason) => Some(reason),
+        Decision::Stay => None,
+    };
+    Ok(reason.map(|reason| (fingerprint, reason)))
+}
+
+fn execute_ca_switch(
+    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64,
+    monotonic: Duration, credible: bool, synchronized: bool, gate: &mut super::ca_switch::SwitchGate,
+) -> Result<bool, super::init::Error> {
+    use super::ca_switch::{self, Decision, Facts, Issuer, Reason};
+    if gate.clear_pending {
         let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-        let devices = switch_devices(&guard, &fingerprint)?;
-        let facts = Facts {
-            next_ready, issuer, devices: &devices,
-            current_not_after, now: at, clock_credible: credible,
-        };
-        match ca_switch::decide(&facts) {
-            Decision::Switch(Reason::LastYear) if !synchronized
-                && current_not_after.saturating_sub(at) > 90 * 86_400 => None,
-            Decision::Switch(reason) => Some(reason),
-            Decision::Stay => None,
+        clear_switch_agreement(&guard.0, gate);
+        if gate.clear_pending { return Ok(false); }
+    }
+    let candidate = switch_candidate(dir, shared, current_der, at, credible, synchronized);
+    let (fingerprint, reason) = match candidate {
+        Ok(Some(candidate)) => candidate,
+        other => {
+            gate.reset();
+            if let Ok(guard) = shared.lock() {
+                clear_switch_agreement(&guard.0, gate);
+            }
+            return match other {
+                Err(error) => Err(error),
+                _ => Ok(false),
+            };
         }
     };
-    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-    let Some(reason) = reason else {
-        gate.reset();
-        clear_switch_agreement(&guard.0, gate);
-        return Ok(false);
+    let before_gate = || -> Result<_, super::init::Error> {
+        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+        let saved = if gate.needs_record() { guard.0.get_setting("ca.switch.agreed")? }
+            else { None };
+        let audit = if saved.is_some() { guard.0.list_ca_switch_audit()? } else { Vec::new() };
+        Ok((guard, saved, audit))
     };
-    let mut saved = if gate.needs_record() { guard.0.get_setting("ca.switch.agreed")? }
-        else { None };
+    let (guard, mut saved, audit) = match before_gate() {
+        Ok(result) => result,
+        Err(error) => {
+            gate.reset();
+            if let Ok(guard) = shared.lock() { clear_switch_agreement(&guard.0, gate); }
+            return Err(error);
+        }
+    };
     if let Some(record) = saved.as_ref().and_then(|value| {
         serde_json::from_str::<serde_json::Value>(value).ok()
     }) {
         let seen = record.get("seen").and_then(|value| value.as_i64());
-        let stale = guard.0.list_ca_switch_audit()?.iter().any(|entry| {
+        let stale = audit.iter().any(|entry| {
             entry.action == "ca.server.switch"
                 && seen.is_none_or(|seen| entry.ts >= seen)
                 && serde_json::from_str::<serde_json::Value>(&entry.params_json)
@@ -2088,6 +2139,7 @@ fn execute_ca_switch(
     if !passed { return Ok(false); }
     let reason_before_lock = Some(reason);
     let fingerprint_before_lock = fingerprint;
+    let ca_dir = dir.join("ca");
     let lock = super::server_cert::lock(dir, false)?;
     let current = nova_pki::Ca::load(&ca_dir)?;
     let next = nova_pki::Ca::load_next(&ca_dir)?;

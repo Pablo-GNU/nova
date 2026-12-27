@@ -1488,6 +1488,94 @@ async fn unsynchronized_stay_resets_agreement() {
     server.shutdown().await;
 }
 
+async fn unreadable_material_breaks_agreement(problem: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "peer", now, false);
+    store.confirm_trust("peer", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let clock = TestTime::new(now);
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap();
+    let key = if problem == "next" { dir.join("ca/next/ca.key") }
+        else { dir.join("server/server.key") };
+    let held = dir.join("held.key");
+    std::fs::rename(&key, &held).unwrap();
+    clock.advance(3600);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.shutdown().await;
+    if problem == "next" {
+        next.save_next(&dir.join("ca")).unwrap();
+    } else {
+        std::fs::rename(&held, &key).unwrap();
+    }
+    let restarted_clock = TestTime::new(now + 86_400);
+    let restarted = serve::start_with_server_cert_clocks_and_sync(
+        config(), restarted_clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    restarted_clock.advance(86_400);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch did not resume after a new 24 hours");
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreadable_next_breaks_agreement() {
+    unreadable_material_breaks_agreement("next").await;
+}
+
+#[tokio::test]
+async fn unreadable_server_key_breaks_agreement() {
+    unreadable_material_breaks_agreement("server").await;
+}
+
+#[tokio::test]
+async fn no_successor_does_not_write_agreement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch("CREATE TABLE test_agreement_writes (n INTEGER);
+        CREATE TRIGGER test_agreement_insert AFTER INSERT ON settings
+        WHEN NEW.key = 'ca.switch.agreed' BEGIN INSERT INTO test_agreement_writes VALUES (1); END;
+        CREATE TRIGGER test_agreement_update AFTER UPDATE ON settings
+        WHEN NEW.key = 'ca.switch.agreed' BEGIN INSERT INTO test_agreement_writes VALUES (1); END;")
+        .unwrap();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        TestTime::new(now).source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    server.shutdown().await;
+    let count: i64 = db.query_row("SELECT count(*) FROM test_agreement_writes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 #[tokio::test]
 async fn persisted_switch_wait_rejects_invalid_or_untrusted_evidence() {
     for case in ["early", "future", "damaged", "unsynchronized", "fingerprint", "reason",

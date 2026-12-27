@@ -7,7 +7,11 @@ last synchronized wall time. While core runs, matching checks add only monotonic
 wall-clock jumps and suspension therefore do not count. A stay or invalid clock ends the agreement.
 A failed clear is retried and prevents a new agreement from passing until it succeeds. Writes are
 retried without discarding the running process's proven time. A successful switch clears the record;
-its audit entry prevents reuse of an old record if clearing failed.
+its audit entry prevents reuse of an old record if clearing failed. Every check that cannot reach
+an explicit switch decision, including unreadable CA or server material and storage errors, ends
+the agreement and retries clearing if necessary. If the database refuses writes, the process stops,
+and the database later recovers, a stale record can remain; switching still requires a current
+positive decision.
 
 On restart, time off counts only if the saved record has a synchronized timestamp and the clock is
 synchronized at the new check. This lets a server used a few hours a day complete rotation. Between
