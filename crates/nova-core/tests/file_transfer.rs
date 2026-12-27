@@ -276,6 +276,11 @@ async fn session_offer_resolves_node_cwd_and_rejects_missing() {
 }
 
 async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle) -> nova_link::Session {
+    connect_control_b_with_dial(tmp, store, server).await.0
+}
+async fn connect_control_b_with_dial(
+    tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle,
+) -> (nova_link::Session, Dialer, Hello) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
     let key = PkiKey::generate().unwrap();
@@ -285,7 +290,274 @@ async fn connect_control_b(tmp: &tempfile::TempDir, store: &Store, server: &serv
     let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
     let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls), nova_link::Config::new("control-b"));
     let hello = Hello { node_id:"control-b".into(), client_version:"1".into(), protocol_version:1, os:"linux".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR, app:Some("control".into()), capabilities:Some(Capabilities { audio_out: Some(Default::default()), ..Default::default() }) };
-    dial.connect(&hello, Some(1)).await.unwrap().0
+    let session = dial.connect(&hello, Some(1)).await.unwrap().0;
+    (session, dial, hello)
+}
+
+async fn connect_board(
+    tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle,
+) -> nova_link::Session {
+    connect_board_with_dial(tmp, store, server).await.0
+}
+async fn connect_board_with_dial(
+    tmp: &tempfile::TempDir, store: &Store, server: &serve::ServeHandle,
+) -> (nova_link::Session, Dialer, Hello) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let ca = Ca::load(&tmp.path().join("state/ca")).unwrap();
+    let key = PkiKey::generate().unwrap();
+    let cert = ca.issue_client(&key.csr_der().unwrap(), "board", nova_pki::Role::Control, now)
+        .unwrap();
+    store.insert_node(&Node { id:"board".into(), display_name:"board".into(), parent_id:None,
+        os:"ESP32".into(), user:"u".into(), host:"h".into(), fingerprint:key.spki_fingerprint(),
+        role:Role::Control, status:NodeStatus::Offline, bound_at:now, last_seen:None,
+        client_version:None, inventory_json:None }).unwrap();
+    store.insert_certificate(&Certificate { serial:cert.serial.clone(), node_id:"board".into(),
+        role:Role::Control, fingerprint:key.spki_fingerprint(), bundle_sent_at:Some(now),
+        not_before:cert.not_before, not_after:cert.not_after, revoked_at:None,
+        revoke_reason:None }).unwrap();
+    let tls = nova_pki::client_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+    let dial = Dialer::new(server.local_addr.to_string(), "127.0.0.1", Arc::new(tls),
+        nova_link::Config::new("board"));
+    let hello = Hello { node_id:"board".into(), client_version:"1".into(), protocol_version:1,
+        os:"ESP32".into(), child_nodes:vec![], protocol_minor:PROTOCOL_MINOR,
+        app:Some("control".into()), capabilities:Some(Capabilities {
+            audio_out:Some(Default::default()), ..Default::default()
+        }) };
+    let (mut client, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    call_as(&mut client, "board", "board-ready",
+        Message::ControlAttentionList(ControlAttentionList { all:None })).await;
+    (client, dial, hello)
+}
+
+#[tokio::test]
+async fn board_is_not_a_file_destination() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let _board = connect_board(&tmp, &store, &server).await;
+    let mut request = offer("board-destination", b"x");
+    request.to = FileParty { kind:FilePartyKind::Control, id:Some("board".into()) };
+    let result = call(&mut control, "board-offer", Message::FileOffer(request)).await;
+    assert!(matches!(result, Message::FileReject(_)), "{result:?}");
+    let db = rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM file_transfers WHERE id=?1",
+        ["board-destination"], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
+    assert!(!tmp.path().join("state/files/board-destination.part").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_preserves_existing_board_delivery_across_two_starts() {
+    let (tmp, store, server, mut control) = fixture().await;
+    let address = server.local_addr;
+    let (board, dial, hello) = connect_board_with_dial(&tmp, &store, &server).await;
+    let id = "old-board-transfer";
+    assert!(matches!(call(&mut control, "old-offer", Message::FileOffer(offer(id, b"x"))).await,
+        Message::FileAccept(_)));
+    assert!(matches!(call(&mut control, "old-chunk", Message::FileChunk(FileChunk {
+        transfer_id:id.into(), offset:0, data:STANDARD.encode(b"x"),
+    })).await, Message::FileAck(_)));
+    assert!(matches!(call(&mut control, "old-done", Message::FileDone(FileDone {
+        transfer_id:id.into(),
+    })).await, Message::FileResult(FileResult { ok:true, .. })));
+    drop(board);
+    drop(control);
+    server.shutdown().await;
+    let dir = tmp.path().join("state");
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute("UPDATE file_transfers SET from_kind='core',from_id=NULL,\
+        to_kind='control',to_id='board' WHERE id=?1", [id]).unwrap();
+    for _ in 0..2 {
+        let server = serve::start_with_announcement_config(
+            Config { state_dir:dir.clone(), listen:address },
+            serve::AnnouncementConfig { idle:Duration::from_secs(3600) },
+        ).await.unwrap();
+        let (mut board, _) = dial.connect(&hello, Some(1)).await.unwrap();
+        call_as(&mut board, "board", "board-ready-again",
+            Message::ControlAttentionList(ControlAttentionList { all:None })).await;
+        assert!(tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if let Event::Message(e) = board.next().await.unwrap() {
+                    if matches!(e.message, Message::FileOffer(_)) { break; }
+                }
+            }
+        }).await.is_err(), "board received a file offer after restart");
+        let (state, error): (String, Option<String>) = db.query_row(
+            "SELECT state,error FROM file_transfers WHERE id=?1", [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "received");
+        assert_eq!(error, None);
+        assert_eq!(std::fs::read(dir.join("files").join(format!("{id}.part"))).unwrap(), b"x");
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn retry_skips_board_delivery_without_sending_or_deleting() {
+    let (tmp, store, server, mut sender) = fixture().await;
+    let mut board = connect_board(&tmp, &store, &server).await;
+    let id = "retry-board-transfer";
+    assert!(matches!(call(&mut sender, "retry-board-offer",
+        Message::FileOffer(offer(id, b"x"))).await, Message::FileAccept(_)));
+    assert!(matches!(call(&mut sender, "retry-board-chunk", Message::FileChunk(FileChunk {
+        transfer_id:id.into(), offset:0, data:STANDARD.encode(b"x"),
+    })).await, Message::FileAck(_)));
+    assert!(matches!(call(&mut sender, "retry-board-done", Message::FileDone(FileDone {
+        transfer_id:id.into(),
+    })).await, Message::FileResult(FileResult { ok:true, .. })));
+    let dir = tmp.path().join("state");
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute("UPDATE file_transfers SET to_kind='control',to_id='board' WHERE id=?1", [id])
+        .unwrap();
+    tokio::time::pause();
+    advance_with_heartbeats(&mut sender, &mut board, 65).await;
+    let (state, error): (String, Option<String>) = db.query_row(
+        "SELECT state,error FROM file_transfers WHERE id=?1", [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(state, "received");
+    assert_eq!(error, None);
+    assert_eq!(std::fs::read(dir.join("files").join(format!("{id}.part"))).unwrap(), b"x");
+    assert!(tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Event::Message(e) = board.next().await.unwrap() {
+                if matches!(e.message, Message::FileOffer(_)) { break; }
+            }
+        }
+    }).await.is_err(), "board received a file offer");
+    let old = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 - 86401;
+    db.execute("UPDATE file_transfers SET created_at=?2 WHERE id=?1", (id, old)).unwrap();
+    advance_with_heartbeats(&mut sender, &mut board, 65).await;
+    let state: String = db.query_row("SELECT state FROM file_transfers WHERE id=?1", [id],
+        |row| row.get(0)).unwrap();
+    assert_eq!(state, "expired");
+    assert!(!dir.join("files").join(format!("{id}.part")).exists());
+    server.shutdown().await;
+}
+
+async fn advance_with_heartbeats(
+    sender: &mut nova_link::Session, receiver: &mut nova_link::Session, seconds: u64,
+) {
+    for _ in 0..seconds / 5 {
+        sender.send_heartbeat(0).await.unwrap();
+        receiver.send_heartbeat(0).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn silent_connected_control_stops_after_five_timeouts() {
+    const CHILD: &str = "NOVA_SILENT_CONTROL_RETRY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for mode in ["reconnect", "restart"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "silent_connected_control_stops_after_five_timeouts",
+                    "--nocapture"])
+                .env(CHILD, mode).output().unwrap();
+            assert!(output.status.success(), "{mode}: stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = "files: entrega silent-control detenida tras 5 tiempos de espera";
+            assert_eq!(stderr.matches(message).count(), 1);
+        }
+        return;
+    }
+    let (_tmp, store, server, mut sender) = fixture().await;
+    let (mut receiver, dial, hello) = connect_control_b_with_dial(&_tmp, &store, &server).await;
+    call_as(&mut receiver, "control-b", "silent-ready",
+        Message::ControlAttentionList(ControlAttentionList { all:None })).await;
+    tokio::time::pause();
+    let mut request = offer("silent-control", b"x");
+    request.to = FileParty { kind:FilePartyKind::Control, id:Some("control-b".into()) };
+    assert!(matches!(call(&mut sender, "silent-offer", Message::FileOffer(request)).await,
+        Message::FileAccept(_)));
+    assert!(matches!(call(&mut sender, "silent-chunk", Message::FileChunk(FileChunk {
+        transfer_id:"silent-control".into(), offset:0, data:STANDARD.encode(b"x"),
+    })).await, Message::FileAck(_)));
+    assert!(matches!(call(&mut sender, "silent-done", Message::FileDone(FileDone {
+        transfer_id:"silent-control".into(),
+    })).await, Message::FileResult(FileResult { ok:true, .. })));
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(e) = receiver.next().await.unwrap() {
+                if let Message::FileOffer(offer) = e.message { break offer; }
+            }
+        }
+    }).await.expect("missing initial delivery attempt");
+    assert_eq!(first.transfer_id, "silent-control");
+    for delay in [60, 300, 900, 3600] {
+        advance_with_heartbeats(&mut sender, &mut receiver, 30 + delay - 5).await;
+        let early = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Event::Message(e) = receiver.next().await.unwrap() {
+                    if matches!(e.message, Message::FileOffer(_)) { break; }
+                }
+            }
+        }).await;
+        assert!(early.is_err(), "offer sent before the retry pause elapsed");
+        let mut next = None;
+        for _ in 0..14 {
+            advance_with_heartbeats(&mut sender, &mut receiver, 5).await;
+            if let Ok(offer) = tokio::time::timeout(Duration::from_millis(1), async {
+                loop {
+                    if let Event::Message(e) = receiver.next().await.unwrap() {
+                        if let Message::FileOffer(offer) = e.message { break offer; }
+                    }
+                }
+            }).await { next = Some(offer); break; }
+        }
+        assert_eq!(next.expect("missing delivery attempt").transfer_id, "silent-control");
+    }
+    advance_with_heartbeats(&mut sender, &mut receiver, 90).await;
+    advance_with_heartbeats(&mut sender, &mut receiver, 180).await;
+    let sixth = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Event::Message(e) = receiver.next().await.unwrap() {
+                if matches!(e.message, Message::FileOffer(_)) { break; }
+            }
+        }
+    }).await;
+    assert!(sixth.is_err(), "sixth automatic offer was sent");
+    let db = rusqlite::Connection::open(_tmp.path().join("state/core.db")).unwrap();
+    let state: String = db.query_row("SELECT state FROM file_transfers WHERE id=?1",
+        ["silent-control"], |row| row.get(0)).unwrap();
+    assert_eq!(state, "received");
+    assert_eq!(std::fs::read(_tmp.path().join("state/files/silent-control.part")).unwrap(), b"x");
+    if std::env::var(CHILD).unwrap() == "restart" {
+        let address = server.local_addr;
+        drop(receiver);
+        drop(sender);
+        tokio::time::resume();
+        server.shutdown().await;
+        let server = serve::start_with_announcement_config(
+            Config { state_dir:_tmp.path().join("state"), listen:address },
+            serve::AnnouncementConfig { idle:Duration::from_secs(3600) },
+        ).await.unwrap();
+        let (mut receiver, _) = dial.connect(&hello, Some(1)).await.unwrap();
+        let offer = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::Message(e) = receiver.next().await.unwrap() {
+                    if let Message::FileOffer(offer) = e.message { break offer; }
+                }
+            }
+        }).await.expect("restarting core did not reset the retry limit");
+        assert_eq!(offer.transfer_id, "silent-control");
+        server.shutdown().await;
+        return;
+    }
+    drop(receiver);
+    let (mut receiver, _) = dial.connect(&hello, Some(1)).await.unwrap();
+    advance_with_heartbeats(&mut sender, &mut receiver, 65).await;
+    let retried = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(e) = receiver.next().await.unwrap() {
+                if let Message::FileOffer(offer) = e.message { break offer; }
+            }
+        }
+    }).await.expect("reconnection did not restart delivery");
+    assert_eq!(retried.transfer_id, "silent-control");
+    server.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -429,6 +701,7 @@ async fn operator_sends_workspace_file_to_control() {
         assert!(out.status.success(),"stdout: {}\nstderr: {}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr)); return;
     }
     let (tmp,_store,server,mut control)=fixture().await;
+    let mut board = connect_board(&tmp, &_store, &server).await;
     let work=tmp.path().join("state/brain/root/work"); std::fs::create_dir_all(&work).unwrap(); std::fs::write(work.join("doc.pdf"),b"hello").unwrap();
     let config=tmp.path().join("state/brain/root/.gentle-shell/agent/mcp.json");
     let token=tokio::time::timeout(Duration::from_secs(10),async { loop {
@@ -443,6 +716,10 @@ async fn operator_sends_workspace_file_to_control() {
         (serde_json::json!({"action":"send","to":"node:node","path":"doc.pdf","session":"agent","note":"x".repeat(4097)}), "Nota inválida"),
         (serde_json::json!({"action":"fetch","node":"node","to":"nova","path":"/doc.pdf","session":"agent"}), "Metadatos de sesión inválidos"),
         (serde_json::json!({"action":"fetch","node":"node","to":"nova","path":"/doc.pdf","note":"hola"}), "Metadatos de sesión inválidos"),
+        (serde_json::json!({"action":"send","to":"control:board","path":"doc.pdf"}),
+            "Destino inválido"),
+        (serde_json::json!({"action":"fetch","node":"node","to":"control:board",
+            "path":"/doc.pdf"}), "Destino inválido"),
     ];
     for (fields, message) in invalid_cases {
         let mut request=serde_json::json!({"id":99,"op":"file","actor":"mcp","brain_token":token});
@@ -471,7 +748,15 @@ async fn operator_sends_workspace_file_to_control() {
     socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
     let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],true,"{response}");
     let transfers=response["transfers"].as_array().unwrap(); assert_eq!(transfers.len(),1); assert_eq!(transfers[0]["to"],"control:control");
-    let id=transfers[0]["transfer_id"].as_str().unwrap(); let (received,mut control)=receiver.await.unwrap(); assert_eq!(received,b"hello");
+    assert!(tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            if let Event::Message(e) = board.next().await.unwrap() {
+                if matches!(e.message, Message::FileOffer(_)) { break; }
+            }
+        }
+    }).await.is_err(), "board received a file offer");
+    let id=transfers[0]["transfer_id"].as_str().unwrap();
+    let (received,control)=receiver.await.unwrap(); assert_eq!(received,b"hello");
     let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
     tokio::time::timeout(Duration::from_secs(5),async { loop { let state:String=db.query_row("SELECT state FROM file_transfers WHERE id=?1",[id],|r|r.get(0)).unwrap(); if state=="delivered" { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     let mut node=connect_node(&tmp,&_store,&server).await;
@@ -558,7 +843,25 @@ async fn operator_sends_workspace_file_to_control() {
     socket.write_all(format!("{request}\n").as_bytes()).await.unwrap(); let mut line=String::new(); BufReader::new(socket).read_line(&mut line).await.unwrap();
     let response:serde_json::Value=serde_json::from_str(&line).unwrap(); assert_eq!(response["ok"],false); assert_eq!(response["transfers"],serde_json::json!([])); assert_eq!(response["errors"].as_array().unwrap().len(),1);
     let count_after:i64=db.query_row("SELECT count(*) FROM file_fetches",[],|r|r.get(0)).unwrap(); assert_eq!(count_after,count_before);
-    let _=&mut control;
+    drop(control);
+    drop(control_b);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if ["control", "control-b"].iter().all(|id| {
+                _store.get_node(id).unwrap().status == NodeStatus::Offline
+            }) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let mut socket=tokio::net::UnixStream::connect(tmp.path().join("state/operator.sock"))
+        .await.unwrap();
+    let request=serde_json::json!({"id":13,"op":"file","actor":"mcp","action":"send",
+        "to":"control","path":"doc.pdf","brain_token":token});
+    socket.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    let mut line=String::new();
+    BufReader::new(socket).read_line(&mut line).await.unwrap();
+    let response:serde_json::Value=serde_json::from_str(&line).unwrap();
+    assert_eq!(response["error"]["message"], "No hay controles disponibles para recibir archivos");
     server.shutdown().await;
 }
 

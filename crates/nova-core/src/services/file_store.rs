@@ -91,6 +91,11 @@ impl<'a> FileStore<'a> {
             else { normalized.path = None; }
         }
         let o = &normalized;
+        if o.to.kind == FilePartyKind::Control && o.to.id.as_deref().is_some_and(|id| {
+            self.store.get_node(id).is_ok_and(|node| node.os.eq_ignore_ascii_case("esp32"))
+        }) {
+            return Err(FORBIDDEN_OFFER.into());
+        }
         if o.path.as_deref().is_some_and(|p| !valid_file_path(p)) { return Err("Metadatos de archivo inválidos".into()); }
         if let Some(t) = self.find(&o.transfer_id)? {
             if t.offer != *o { return Err("El identificador ya tiene otros metadatos".into()); }
@@ -210,8 +215,10 @@ impl<'a> FileStore<'a> {
     }
     pub fn pending_deliveries(&self, _now: i64) -> Result<Vec<Transfer>, String> {
         let mut stmt = self.store.conn.prepare(concat!(
-            "SELECT id FROM file_transfers WHERE state='received' AND to_kind != 'core' ",
-            "AND (error IS NULL OR error != ?1) ORDER BY created_at,id"))
+            "SELECT t.id FROM file_transfers t LEFT JOIN nodes n ON n.id=t.to_id ",
+            "WHERE t.state='received' AND t.to_kind != 'core' ",
+            "AND (t.to_kind != 'control' OR n.os IS NULL OR n.os != 'esp32' COLLATE NOCASE) ",
+            "AND (t.error IS NULL OR t.error != ?1) ORDER BY t.created_at,t.id"))
             .map_err(|e| e.to_string())?;
         let ids = stmt.query_map([APPROVED_DELIVERY], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>()
