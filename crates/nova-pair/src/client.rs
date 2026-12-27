@@ -375,7 +375,7 @@ fn credentials(
 }
 
 // Invalid pending data is deliberately ignored; the pin remains authoritative.
-fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle, held: &[Vec<u8>])
+fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle, held: &[Vec<u8>], t: i64)
     -> Option<(Vec<u8>, Bundle)> {
     let path = dir.join(PENDING_FILE);
     if !std::fs::symlink_metadata(&path).ok()?.is_file() {
@@ -387,7 +387,6 @@ fn pending(dir: &Path, key: &PkiKey, app: App, bound: &Bundle, held: &[Vec<u8>])
         .signed
         .verify(None, &key.spki_fingerprint(), app, file.bound_at)
         .ok()?;
-    let t = now();
     let (start, end) = nova_pki::cert_validity(&unhex(&b.client_cert).ok()?).ok()?;
     let issuer = unhex(&b.ca_cert).ok()?;
     if !held.contains(&issuer)
@@ -530,7 +529,7 @@ impl PairingClient {
         Self::open_with_trust_clock(dir, app, info, Arc::new(now))
     }
 
-    /// Open with an injectable clock for trust-selection tests. TLS uses its own clock.
+    /// Open with an injectable clock for trust and renewal tests. TLS uses its own clock.
     #[doc(hidden)]
     pub fn open_with_trust_clock(
         dir: &Path, app: App, info: ClientInfo, trust_clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -646,7 +645,7 @@ impl PairingClient {
         let Phase::Bound(bound) = &g.phase else {
             return Err(PairError::State("not bound".into()));
         };
-        let t = now();
+        let t = (self.0.trust_clock)();
         let b = signed.verify(Some(nonce), &g.key.spki_fingerprint(), self.0.app, t)?;
         let issuer = unhex(&b.ca_cert)?;
         let bound_ca = unhex(&bound.ca_cert)?;
@@ -688,7 +687,7 @@ impl PairingClient {
         let time = (self.0.trust_clock)();
         let all = resolve_trust(&self.0.dir, &g.key, &bound_ca, held, anchor);
         let ca_certs = crate::trust::filter_cas(&self.0.dir, &bound_ca, &all, time);
-        if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound, &ca_certs) {
+        if let Some((raw, b)) = pending(&self.0.dir, &g.key, self.0.app, bound, &ca_certs, time) {
             return Ok(Some(DialCredentials {
                 bound_ca,
                 credentials: credentials(&b, &g.key, ca_certs, all)?,
@@ -724,7 +723,7 @@ impl PairingClient {
         let all = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor);
         let cas = crate::trust::filter_cas(&self.0.dir, &bound_ca, &all, time);
         held.replace(all);
-        let Some((raw, bundle)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas) else {
+        let Some((raw, bundle)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas, time) else {
             return Ok(false);
         };
         if nova_pki::sha384_hex(&raw) != token.0 {
@@ -752,7 +751,7 @@ impl PairingClient {
         let all = resolve_trust(&self.0.dir, &g.key, &bound_ca, &held.borrow(), anchor);
         let cas = crate::trust::filter_cas(&self.0.dir, &bound_ca, &all, time);
         held.replace(all.clone());
-        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas) else {
+        let Some((raw, _)) = pending(&self.0.dir, &g.key, self.0.app, bound, &cas, time) else {
             return Ok(None);
         };
         if nova_pki::sha384_hex(&raw) != token.0 { return Ok(None) }

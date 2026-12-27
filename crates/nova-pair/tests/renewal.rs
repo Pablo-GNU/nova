@@ -149,6 +149,29 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn injected_clock_controls_renewal_verification_and_pending_selection() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let at = now();
+    let f = Fixture::new(at - 3600).await;
+    let future = at + 10 * 86_400;
+    let clock = Arc::new(AtomicI64::new(future));
+    let value = clock.clone();
+    let client = PairingClient::open_with_trust_clock(f.dir.path(), App::Client, ClientInfo {
+        name: "node".into(), os: "test".into(), user: "test".into(),
+    }, Arc::new(move || value.load(Ordering::SeqCst))).unwrap();
+    let req = client.renewal_request().unwrap();
+    let bundle = f.bundle(&req, &f.ca, &req.csr, "node", "node", future);
+    let signed = bundle.sign(&f.ca).unwrap();
+    assert!(f.client.store_renewal(&signed, &req.nonce).is_err());
+    assert!(!f.dir.path().join("renewal.json").exists());
+    client.store_renewal(&signed, &req.nonce).unwrap();
+    assert!(client.dial_credentials().unwrap().unwrap().pending.is_some());
+    assert!(f.client.dial_credentials().unwrap().unwrap().pending.is_none());
+    clock.store(future + 31 * 86_400, Ordering::SeqCst);
+    assert!(client.dial_credentials().unwrap().unwrap().pending.is_none());
+}
+
+#[tokio::test]
 async fn startup_unavailable_trust_logs_bound_fallback_once() {
     const CHILD: &str = "NOVA_TEST_STARTUP_TRUST_LOG";
     if std::env::var_os(CHILD).is_none() {
