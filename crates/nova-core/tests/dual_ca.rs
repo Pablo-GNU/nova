@@ -881,11 +881,22 @@ async fn audit_failure_restores_old_leaf_and_retries() {
     ).await.unwrap();
     tokio::time::sleep(Duration::from_millis(160)).await;
     clock.advance(86_400);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch.intent") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch intent was not recorded");
+    let guard = std::fs::OpenOptions::new().read(true).write(true)
+        .open(dir.join("server/renew.lock")).unwrap();
+    guard.lock().unwrap();
     assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, original);
     assert!(dial(server.local_addr, &current, &maple).await.is_ok());
     assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
     store.set_setting("test.block_switch", "0").unwrap();
+    drop(guard);
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if dial(server.local_addr, &next, &maple).await.is_ok() { break; }
@@ -964,16 +975,26 @@ async fn switch_wait_survives_restart() {
     let first = serve::start_with_server_cert_clocks_and_sync(
         config(), TestTime::new(now).source(), Arc::new(|| true), Duration::from_millis(50),
     ).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("initial agreement was not saved");
     first.shutdown().await;
     let second = serve::start_with_server_cert_clocks_and_sync(
         config(), TestTime::new(now + 25 * 3600).source(), Arc::new(|| true),
         Duration::from_millis(50),
     ).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let switched = nova_core::daemon::server_cert::load(&dir).unwrap().der != original;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if nova_core::daemon::server_cert::load(&dir).unwrap().der != original { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch did not survive restart");
     second.shutdown().await;
-    assert!(switched, "switch did not survive restart");
 }
 
 #[tokio::test]
@@ -1110,7 +1131,8 @@ async fn suspended_time_remains_excluded_after_restart() {
     let saved: serde_json::Value = serde_json::from_str(
         &store.get_setting("ca.switch.agreed").unwrap().unwrap(),
     ).unwrap();
-    assert_eq!(saved["since"], now + 8 * 3600);
+    assert_eq!(saved["elapsed"], 0);
+    assert_eq!(saved["seen"], now + 8 * 3600);
     let restarted = serve::start_with_server_cert_clocks_and_sync(
         config(), TestTime::new(now + 86_400).source(), Arc::new(|| true),
         Duration::from_millis(50),
@@ -1121,7 +1143,7 @@ async fn suspended_time_remains_excluded_after_restart() {
 }
 
 #[tokio::test]
-async fn suspension_is_saved_when_successor_is_unavailable() {
+async fn unavailable_successor_clears_and_restarts_agreement() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
     let now = chrono::Utc::now().timestamp();
@@ -1150,17 +1172,32 @@ async fn suspension_is_saved_when_successor_is_unavailable() {
     clock.wall.fetch_add(8 * 3600, std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(300)).await;
     server.shutdown().await;
-    let saved: serde_json::Value = serde_json::from_str(
-        &store.get_setting("ca.switch.agreed").unwrap().unwrap(),
-    ).unwrap();
-    assert_eq!(saved["since"], now + 8 * 3600);
+    assert_eq!(store.get_setting("ca.switch.agreed").unwrap().as_deref(), Some(""));
     std::fs::rename(dir.join("ca/next-held"), dir.join("ca/next")).unwrap();
+    let restart_clock = TestTime::new(now + 86_400);
     let restarted = serve::start_with_server_cert_clocks_and_sync(
-        config(), TestTime::new(now + 86_400).source(), Arc::new(|| true),
-        Duration::from_millis(50),
+        config(), restart_clock.source(), Arc::new(|| true), Duration::from_millis(50),
     ).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap();
+    restart_clock.advance(86_399);
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, original);
+    restart_clock.advance(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("new agreement did not switch after 24 hours");
     restarted.shutdown().await;
 }
 
@@ -1205,23 +1242,257 @@ async fn failed_suspension_write_retries_before_switch() {
     let saved: serde_json::Value = serde_json::from_str(
         &store.get_setting("ca.switch.agreed").unwrap().unwrap(),
     ).unwrap();
-    assert_eq!(saved["since"], now);
+    assert_eq!(saved["elapsed"], 0);
     store.set_setting("test.block.adjustment", "no").unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let saved = store.get_setting("ca.switch.agreed").unwrap().unwrap();
             let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
-            if saved["since"] == now + 8 * 3600 { break; }
+            if saved["elapsed"] == 16 * 3600 { break; }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-    }).await.expect("suspension adjustment was not retried");
+    }).await.expect("agreement write was not retried");
     assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, original);
+    clock.advance(8 * 3600);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("proven time was lost after failed writes");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_clear_blocks_new_agreement_until_cleared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "peer", now, false);
+    let fp = nova_pki::sha384_hex(next.cert_der());
+    store.confirm_trust("peer", &fp, now).unwrap();
+    let clock = TestTime::new(now);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap();
+    store.set_setting("test.block.clear", "yes").unwrap();
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_clear_failure BEFORE UPDATE ON settings
+        WHEN NEW.key = 'ca.switch.agreed' AND NEW.value = '' AND EXISTS (
+            SELECT 1 FROM settings WHERE key = 'test.block.clear' AND value = 'yes'
+        ) BEGIN SELECT RAISE(ABORT, 'test clear failure'); END;").unwrap();
+    drop(db);
+    let _missing = register(&store, &current, "missing", now, false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.confirm_trust("missing", &fp, now).unwrap();
+    clock.advance(86_400);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    store.set_setting("test.block.clear", "no").unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    clock.advance(86_399);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    clock.advance(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch did not resume after clearing and a new 24 hours");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_clear_after_switch_does_not_reuse_agreement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let peer = register(&store, &current, "peer", now, false);
+    let fp = nova_pki::sha384_hex(next.cert_der());
+    store.confirm_trust("peer", &fp, now).unwrap();
+    let original = std::fs::read(dir.join("server/server.crt")).unwrap();
+    store.set_setting("ca.switch.agreed", &serde_json::json!({
+        "fingerprint": fp, "reason": "all_confirmed", "elapsed": 86_399, "seen": now,
+    }).to_string()).unwrap();
+    store.set_setting("test.block.clear", "yes").unwrap();
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER test_clear_failure BEFORE UPDATE ON settings
+        WHEN NEW.key = 'ca.switch.agreed' AND NEW.value = '' AND EXISTS (
+            SELECT 1 FROM settings WHERE key = 'test.block.clear' AND value = 'yes'
+        ) BEGIN SELECT RAISE(ABORT, 'test clear failure'); END;").unwrap();
+    drop(db);
+    let clock = TestTime::new(now);
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    clock.advance(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if dial(server.local_addr, &next, &peer).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("successful switch was not loaded after clear failed");
+    assert!(store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()));
+    server.shutdown().await;
+    std::fs::write(dir.join("server/server.crt"), original).unwrap();
+    let restart_clock = TestTime::new(now + 25 * 3600);
+    let restarted = serve::start_with_server_cert_clocks_and_sync(
+        config(), restart_clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|e| e.action == "ca.server.switch").count(), 1);
+    store.set_setting("test.block.clear", "no").unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|e| e.action == "ca.server.switch").count(), 1);
+    restart_clock.advance(86_400);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter()
+                .filter(|e| e.action == "ca.server.switch").count() == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("new agreement did not switch after 24 hours");
+    restarted.shutdown().await;
+}
+
+async fn assert_suspension_does_not_count(seconds: i64, lose_sync: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "peer", now, false);
+    store.confirm_trust("peer", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let clock = TestTime::new(now);
+    let sync = Arc::new(AtomicBool::new(true));
+    let sync_source = sync.clone();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(move || sync_source.load(Ordering::SeqCst)),
+        Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap();
+    if lose_sync {
+        sync.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    clock.wall.fetch_add(seconds, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sync.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    clock.advance(86_400 - seconds);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_suspension_is_not_agreement() {
+    assert_suspension_does_not_count(1800, false).await;
+}
+
+#[tokio::test]
+async fn unsynchronized_suspension_is_not_agreement() {
+    assert_suspension_does_not_count(8 * 3600, true).await;
+}
+
+#[tokio::test]
+async fn synchronized_suspension_is_not_agreement() {
+    assert_suspension_does_not_count(8 * 3600, false).await;
+}
+
+#[tokio::test]
+async fn unsynchronized_stay_resets_agreement() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "peer", now, false);
+    let fp = nova_pki::sha384_hex(next.cert_der());
+    store.confirm_trust("peer", &fp, now).unwrap();
+    let clock = TestTime::new(now);
+    let sync = Arc::new(AtomicBool::new(true));
+    let sync_source = sync.clone();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(move || sync_source.load(Ordering::SeqCst)),
+        Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().is_some_and(|s| !s.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap();
+    sync.store(false, Ordering::SeqCst);
+    let _missing = register(&store, &current, "missing", now, false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.switch.agreed").unwrap().as_deref() == Some("") { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("unsynchronized stay did not clear the agreement");
+    clock.advance(86_400);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    store.confirm_trust("missing", &fp, now + 86_400).unwrap();
+    sync.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|e| e.action == "ca.server.switch"));
     server.shutdown().await;
 }
 
 #[tokio::test]
 async fn persisted_switch_wait_rejects_invalid_or_untrusted_evidence() {
-    for case in ["early", "future", "damaged", "unsynchronized", "fingerprint", "reason"] {
+    for case in ["early", "future", "damaged", "unsynchronized", "fingerprint", "reason",
+        "negative", "negative_seen"]
+    {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("core");
         let now = chrono::Utc::now().timestamp();
@@ -1234,12 +1505,14 @@ async fn persisted_switch_wait_rejects_invalid_or_untrusted_evidence() {
         let fp = nova_pki::sha384_hex(next.cert_der());
         store.confirm_trust("peer", &fp, now).unwrap();
         let at = now + if case == "early" { 2 * 3600 } else { 25 * 3600 };
-        let since = if case == "future" { at + 1 } else { now };
+        let seen = if case == "future" { at + 1 }
+            else if case == "negative_seen" { -1 } else { now };
         let fingerprint = if case == "fingerprint" { "other" } else { &fp };
         let reason = if case == "reason" { "last_year" } else { "all_confirmed" };
         let value = if case == "damaged" { "damaged".to_owned() } else {
-            serde_json::json!({"fingerprint": fingerprint, "reason": reason, "since": since})
-                .to_string()
+            let elapsed = if case == "negative" { -1 } else { 0 };
+            serde_json::json!({"fingerprint": fingerprint, "reason": reason,
+                "elapsed": elapsed, "seen": seen}).to_string()
         };
         store.set_setting("ca.switch.agreed", &value).unwrap();
         let original = nova_core::daemon::server_cert::load(&dir).unwrap().der;
@@ -1252,13 +1525,15 @@ async fn persisted_switch_wait_rejects_invalid_or_untrusted_evidence() {
         server.shutdown().await;
         assert_eq!(nova_core::daemon::server_cert::load(&dir).unwrap().der, original, "{case}");
         let saved = store.get_setting("ca.switch.agreed").unwrap().unwrap();
-        if case == "early" || case == "unsynchronized" {
-            assert_eq!(saved, value, "{case}");
+        let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let expected = if case == "early" { 2 * 3600 } else { 0 };
+        assert_eq!(saved["elapsed"], expected, "{case}");
+        assert_eq!(saved["fingerprint"], fp, "{case}");
+        assert_eq!(saved["reason"], "all_confirmed", "{case}");
+        if synced {
+            assert_eq!(saved["seen"], at, "{case}");
         } else {
-            let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
-            assert_eq!(saved["since"], at, "{case}");
-            assert_eq!(saved["fingerprint"], fp, "{case}");
-            assert_eq!(saved["reason"], "all_confirmed", "{case}");
+            assert!(saved["seen"].is_null(), "{case}");
         }
     }
 }

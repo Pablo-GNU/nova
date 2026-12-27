@@ -1522,11 +1522,9 @@ async fn server_cert_worker(
     clock_synchronized: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     let mut previous_clock = clock();
-    let mut gate_wall = previous_clock.0;
     let switch_gate = Arc::new(Mutex::new(super::ca_switch::SwitchGate::default()));
     let mut skew_logged = false;
     let mut jumped = false;
-    let mut pending_suspend = 0i64;
     let mut reload_retry = None;
     let mut reload_retry_stage = 0usize;
     let mut reload_retry_logged = false;
@@ -1557,46 +1555,31 @@ async fn server_cert_worker(
         let clock_consistent = suspend || monotonic_delta.is_some_and(|elapsed| {
             (wall_delta - i128::from(elapsed.as_secs())).abs() <= 3600
         });
-        if suspend {
-            let elapsed = monotonic_delta.expect("suspend requires monotonic time").as_secs();
-            let suspended = wall_delta - i128::from(elapsed);
-            pending_suspend = pending_suspend.saturating_add(
-                i64::try_from(suspended).unwrap_or(i64::MAX),
-            );
-        }
         if synchronized {
             jumped = false;
         } else if !clock_consistent {
             jumped = true;
         }
-        if clock_consistent {
-            let increment = if suspend {
-                monotonic_delta.expect("suspend requires monotonic time").as_secs()
-            } else {
-                u64::try_from(wall_delta.max(0)).unwrap_or(u64::MAX)
-            };
-            gate_wall = gate_wall.saturating_add(i64::try_from(increment).unwrap_or(i64::MAX));
-        } else {
-            gate_wall = at;
-        }
         if !clock_consistent && !skew_logged {
             eprintln!("CA switch refused (clock): implausible clock change");
         }
         skew_logged = !clock_consistent;
-        if pending_suspend > 0 && synchronized {
-            let switch_shared = shared.clone();
-            let suspended = pending_suspend;
-            let result = tokio::task::spawn_blocking(move || {
-                let guard = switch_shared.lock()
-                    .map_err(|_| std::io::Error::other("store lock poisoned"))?;
-                adjust_switch_agreement(&guard.0, suspended, at)?;
-                Ok::<(), super::init::Error>(())
-            }).await;
-            match result {
-                Ok(Ok(())) => pending_suspend = 0,
-                Ok(Err(error)) => eprintln!("CA switch wait adjustment failed: {error}"),
-                Err(error) => eprintln!("CA switch wait adjustment failed (join): {error}"),
-            }
+        let switch_dir = state_dir.clone();
+        let switch_shared = shared.clone();
+        let current_ca = ca.clone();
+        let gate = switch_gate.clone();
+        let credible = clock_consistent && nova_pki::cert_validity(&loaded.der)
+            .is_ok_and(|(not_before, _)| at >= not_before);
+        match tokio::task::spawn_blocking(move || {
+            let mut gate = gate.lock()
+                .map_err(|_| std::io::Error::other("switch gate poisoned"))?;
+            execute_ca_switch(&switch_dir, &switch_shared, &current_ca, at, monotonic,
+                credible, synchronized, &mut gate)
+        }).await {
+            Ok(Ok(true)) => tick.reset_at(tokio::time::Instant::now()),
+            Ok(Ok(false)) => (),
+            Ok(Err(error)) => eprintln!("CA switch failed ({}): {error}", error_kind(&error)),
+            Err(error) => eprintln!("CA switch task failed (join): {error}"),
         }
         let result = tokio::task::spawn_blocking(move || -> Result<_, super::init::Error> {
             let mut renewed_tls = None;
@@ -1722,23 +1705,6 @@ async fn server_cert_worker(
         prepare_ca(&state_dir, at, preparation_credible, may_create, &trust, &shared).await;
         if let Err(error) = reconcile_switch_intents(&state_dir, &shared, at, false) {
             eprintln!("CA switch audit reconciliation: {error}");
-        }
-        if pending_suspend == 0 {
-            let dir = state_dir.clone();
-            let switch_shared = shared.clone();
-            let current_ca = ca.clone();
-            let gate = switch_gate.clone();
-            match tokio::task::spawn_blocking(move || {
-                let mut gate = gate.lock()
-                    .map_err(|_| std::io::Error::other("switch gate poisoned"))?;
-                execute_ca_switch(&dir, &switch_shared, &current_ca, at, gate_wall, monotonic,
-                    credible && clock_consistent, synchronized, &mut gate)
-            }).await {
-                Ok(Ok(true)) => tick.reset_at(tokio::time::Instant::now()),
-                Ok(Ok(false)) => (),
-                Ok(Err(error)) => eprintln!("CA switch failed ({}): {error}", error_kind(&error)),
-                Err(error) => eprintln!("CA switch task failed (join): {error}"),
-            }
         }
         if let Err(error) = reconcile_ca_attention(&state_dir, &shared, clock().0) {
             eprintln!("CA rotation attention: {error}");
@@ -2026,39 +1992,34 @@ fn reconcile_switch_intents(
     Ok(())
 }
 
-fn adjust_switch_agreement(
-    store: &storage::Store, suspended: i64, at: i64,
-) -> Result<(), storage::Error> {
-    let Some(value) = store.get_setting("ca.switch.agreed")? else { return Ok(()) };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&value) else { return Ok(()) };
-    let fingerprint = value.get("fingerprint").and_then(|value| value.as_str());
-    let reason = value.get("reason").and_then(|value| value.as_str());
-    if fingerprint.is_none_or(str::is_empty)
-        || !matches!(reason, Some("all_confirmed" | "last_year"))
-    {
-        return Ok(());
+fn clear_switch_agreement(store: &storage::Store, gate: &mut super::ca_switch::SwitchGate) {
+    match store.set_setting("ca.switch.agreed", "") {
+        Ok(()) => {
+            gate.clear_pending = false;
+            gate.error_logged = false;
+        }
+        Err(error) => {
+            if !gate.error_logged { eprintln!("CA switch agreement write failed: {error}"); }
+            gate.error_logged = true;
+        }
     }
-    let Some(since) = value.get("since").and_then(|value| value.as_i64()) else {
-        return Ok(());
-    };
-    if since > at { return Ok(()); }
-    value["since"] = serde_json::json!(since.saturating_add(suspended).min(at));
-    store.set_setting("ca.switch.agreed", &value.to_string())?;
-    Ok(())
 }
 
 fn execute_ca_switch(
-    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64, gate_wall: i64,
+    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64,
     monotonic: Duration, credible: bool, synchronized: bool, gate: &mut super::ca_switch::SwitchGate,
 ) -> Result<bool, super::init::Error> {
     use super::ca_switch::{self, Decision, Facts, Issuer, Reason};
-    if !credible {
-        gate.check(None, gate_wall, monotonic);
-        return Ok(false);
+    if gate.clear_pending {
+        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+        clear_switch_agreement(&guard.0, gate);
+        if gate.clear_pending { return Ok(false); }
     }
     let ca_dir = dir.join("ca");
-    if !ca_dir.join("next").exists() {
-        gate.check(None, gate_wall, monotonic);
+    if !credible || !ca_dir.join("next").exists() {
+        gate.reset();
+        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+        clear_switch_agreement(&guard.0, gate);
         return Ok(false);
     }
     let current = nova_pki::Ca::load(&ca_dir)?;
@@ -2088,45 +2049,44 @@ fn execute_ca_switch(
             Decision::Stay => None,
         }
     };
-    let memory_passed = gate.check(
-        reason.map(|reason| (fingerprint.as_str(), reason)), gate_wall, monotonic,
-    );
-    let persisted_passed = if synchronized {
-        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-        if let Some(reason) = reason {
-            let reason = match reason {
-                Reason::AllConfirmed => "all_confirmed",
-                Reason::LastYear => "last_year",
-            };
-            let saved = guard.0.get_setting("ca.switch.agreed")?
-                .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok());
-            let since = saved.as_ref().and_then(|value| {
-                if value["fingerprint"] == fingerprint && value["reason"] == reason {
-                    value["since"].as_i64().filter(|since| *since <= at)
-                } else {
-                    None
-                }
-            });
-            if let Some(since) = since {
-                at.saturating_sub(since) >= 86_400
-            } else {
-                let value = serde_json::json!({
-                    "fingerprint": fingerprint, "reason": reason, "since": at,
-                });
-                guard.0.set_setting("ca.switch.agreed", &value.to_string())?;
-                false
-            }
-        } else {
-            guard.0.set_setting("ca.switch.agreed", "")?;
-            false
-        }
-    } else {
-        false
-    };
-    if !memory_passed && !persisted_passed {
+    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+    let Some(reason) = reason else {
+        gate.reset();
+        clear_switch_agreement(&guard.0, gate);
         return Ok(false);
+    };
+    let mut saved = if gate.needs_record() { guard.0.get_setting("ca.switch.agreed")? }
+        else { None };
+    if let Some(record) = saved.as_ref().and_then(|value| {
+        serde_json::from_str::<serde_json::Value>(value).ok()
+    }) {
+        let seen = record.get("seen").and_then(|value| value.as_i64());
+        let stale = guard.0.list_ca_switch_audit()?.iter().any(|entry| {
+            entry.action == "ca.server.switch"
+                && seen.is_none_or(|seen| entry.ts >= seen)
+                && serde_json::from_str::<serde_json::Value>(&entry.params_json)
+                    .is_ok_and(|params| params["fingerprint"] == fingerprint)
+        });
+        if stale {
+            gate.reset();
+            clear_switch_agreement(&guard.0, gate);
+            if gate.clear_pending { return Ok(false); }
+            saved = None;
+        }
     }
-    let reason_before_lock = reason;
+    let (value, passed) = gate.check(
+        &fingerprint, reason, at, monotonic, synchronized, saved.as_deref(),
+    );
+    match guard.0.set_setting("ca.switch.agreed", &value) {
+        Ok(()) => gate.error_logged = false,
+        Err(error) => {
+            if !gate.error_logged { eprintln!("CA switch agreement write failed: {error}"); }
+            gate.error_logged = true;
+        }
+    }
+    drop(guard);
+    if !passed { return Ok(false); }
+    let reason_before_lock = Some(reason);
     let fingerprint_before_lock = fingerprint;
     let lock = super::server_cert::lock(dir, false)?;
     let current = nova_pki::Ca::load(&ca_dir)?;
@@ -2159,14 +2119,14 @@ fn execute_ca_switch(
             clock_credible: credible,
         };
         let Decision::Switch(reason) = ca_switch::decide(&facts) else {
-            gate.check(None, gate_wall, monotonic);
+            gate.reset();
             return Ok(None);
         };
         if Some(reason) != reason_before_lock || fingerprint != fingerprint_before_lock
             || (reason == Reason::LastYear && !synchronized
                 && current_not_after.saturating_sub(at) > 90 * 86_400)
         {
-            gate.check(None, gate_wall, monotonic);
+            gate.reset();
             return Ok(None);
         }
         let ready = devices.iter().filter(|device| ca_switch::ready(device, at)).count();
@@ -2201,7 +2161,10 @@ fn execute_ca_switch(
         })?;
         Ok(Some((intent.seq, params)))
     })?;
-    let Some((intent_seq, mut params)) = plan else { return Ok(false) };
+    let Some((intent_seq, mut params)) = plan else {
+        clear_switch_agreement(&guard.0, gate);
+        return Ok(false);
+    };
     let switched = super::server_cert::switch_server_cert_locked(dir, at, &lock)?;
     if !matches!(switched, super::server_cert::Outcome::Renewed(_)) { return Ok(false); }
     params["intent_seq"] = serde_json::json!(intent_seq);
@@ -2213,10 +2176,8 @@ fn execute_ca_switch(
         nova_pki::write_certificate(&dir.join("server/server.crt"), old.as_bytes())?;
         return Err(error.into());
     }
-    gate.check(None, gate_wall, monotonic);
-    if synchronized {
-        guard.0.set_setting("ca.switch.agreed", "")?;
-    }
+    gate.reset();
+    clear_switch_agreement(&guard.0, gate);
     Ok(true)
 }
 
