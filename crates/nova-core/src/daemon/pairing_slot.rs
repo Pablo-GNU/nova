@@ -1,5 +1,5 @@
 //! In-memory coordination for one core's pairing exchange.
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use crate::storage::PendingNode;
 
 pub(super) type SessionKey = [u8; 32];
@@ -75,13 +75,13 @@ enum GuardPhase {
 
 /// Releases an abandoned probe or commit. Old guards cannot affect a later phase.
 #[derive(Debug)]
-pub(super) struct Guard<'a> {
-    slot: &'a PairingSlot,
+pub(super) struct Guard {
+    slot: Arc<PairingSlot>,
     ticket: Ticket,
     phase: GuardPhase,
 }
 
-impl Drop for Guard<'_> {
+impl Drop for Guard {
     fn drop(&mut self) {
         let mut inner = self.slot.inner.lock().unwrap_or_else(|error| error.into_inner());
         let matches = match (&inner.state, &self.phase) {
@@ -98,11 +98,11 @@ impl Drop for Guard<'_> {
 impl PairingSlot {
     /// `now` and `limit` use the same units; expiration is inclusive at the deadline.
     pub(super) fn begin_probe(
-        &self,
+        self: &Arc<Self>,
         owner: Owner,
         now: i64,
         limit: i64,
-    ) -> Result<(Ticket, Guard<'_>), Busy> {
+    ) -> Result<(Ticket, Guard), Busy> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if !matches!(inner.state, State::Free) {
             return Err(Busy);
@@ -111,7 +111,7 @@ impl PairingSlot {
         inner.next_ticket = next;
         let ticket = Ticket(next);
         inner.state = State::Probing { owner, ticket, deadline: now.saturating_add(limit.max(0)) };
-        Ok((ticket, Guard { slot: self, ticket, phase: GuardPhase::Probe }))
+        Ok((ticket, Guard { slot: Arc::clone(self), ticket, phase: GuardPhase::Probe }))
     }
 
     /// A rejected completion leaves cleanup of a newly created row to its caller.
@@ -129,11 +129,11 @@ impl PairingSlot {
     }
 
     pub(super) fn begin_commit(
-        &self,
+        self: &Arc<Self>,
         owner: &Owner,
         request_id: &str,
         now: i64,
-    ) -> Result<(Ticket, PendingNode, Guard<'_>), NotFound> {
+    ) -> Result<(Ticket, PendingNode, Guard), NotFound> {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if !matches!(&inner.state, State::Waiting {
             owner: current, data, deadline, ..
@@ -147,7 +147,7 @@ impl PairingSlot {
         let pending = data.pending.clone();
         let ticket = Ticket(next);
         inner.state = State::Committing { owner, ticket, waiting_ticket, data, deadline };
-        Ok((ticket, pending, Guard { slot: self, ticket, phase: GuardPhase::Commit }))
+        Ok((ticket, pending, Guard { slot: Arc::clone(self), ticket, phase: GuardPhase::Commit }))
     }
 
     pub(super) fn commit_done(&self, ticket: Ticket, result: CommitResult) -> bool {
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn probe_completion_cancel_and_stale_tickets() {
-        let slot = PairingSlot::default();
+        let slot = Arc::new(PairingSlot::default());
         let (ticket, guard) = slot.begin_probe(web(1), 10, 5).unwrap();
         assert_eq!(slot.begin_probe(web(2), 10, 5).unwrap_err(), Busy);
         assert_eq!(slot.cancel(&web(2), None), None);
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn waiting_commit_retry_and_finish() {
-        let slot = PairingSlot::default();
+        let slot = Arc::new(PairingSlot::default());
         let (ticket, probe_guard) = slot.begin_probe(web(1), 10, 5).unwrap();
         assert!(slot.probe_done(ticket, Some(waiting(true))));
         drop(probe_guard);
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn cancellation_expiry_and_shutdown_return_cleanup() {
-        let slot = PairingSlot::default();
+        let slot = Arc::new(PairingSlot::default());
         assert_eq!(slot.shutdown(), None);
         let (ticket, guard) = slot.begin_probe(web(1), 10, 5).unwrap();
         assert_eq!(slot.expire(14), None);
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn guards_release_only_their_own_phase_even_on_panic() {
-        let slot = PairingSlot::default();
+        let slot = Arc::new(PairingSlot::default());
         let result = std::panic::catch_unwind(|| {
             let _guard = slot.begin_probe(web(1), 0, 10).unwrap();
             panic!("probe panic");
@@ -336,6 +336,16 @@ mod tests {
             panic!("commit panic");
         });
         assert!(result.is_err());
+        assert!(slot.begin_probe(web(2), 0, 10).is_ok());
+    }
+
+    #[test]
+    fn guard_is_owned_and_send() {
+        fn assert_send_static<T: Send + 'static>() {}
+        assert_send_static::<Guard>();
+        let slot = Arc::new(PairingSlot::default());
+        let (_, guard) = slot.begin_probe(web(1), 0, 10).unwrap();
+        std::thread::spawn(move || drop(guard)).join().unwrap();
         assert!(slot.begin_probe(web(2), 0, 10).is_ok());
     }
 
