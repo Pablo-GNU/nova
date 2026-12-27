@@ -74,8 +74,10 @@ async fn live_renewal_changes_new_handshakes_without_interrupting_a_session() {
     let old = server_cert::load(&dir).unwrap();
     let ca = nova_pki::Ca::load(&dir.join("ca")).unwrap();
     let key = nova_pki::PkiKey::generate().unwrap();
-    let cert = ca.issue_client(&key.csr_der().unwrap(), "control", nova_pki::Role::Control, now)
-        .unwrap();
+    let cert = ca.issue_client(
+        &key.csr_der().unwrap(), "control", nova_pki::Role::Control, now - 20 * 86_400,
+    ).unwrap();
+    assert!(cert.not_before <= now - 20 * 86_400 && cert.not_after > now);
     let store = nova_core::storage::Store::open(dir.join("core.db")).unwrap();
     use nova_core::storage::{Certificate, Node, NodeStatus, Role};
     store.insert_node(&Node { id: "control".into(), display_name: "control".into(),

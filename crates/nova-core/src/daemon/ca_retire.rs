@@ -128,8 +128,22 @@ fn remove_marker_temp(dir: &Path) -> Result<(), Error> {
 pub(crate) fn retire_at_start(
     state_dir: &Path, store: &crate::storage::Store, now: i64, synchronized: bool,
 ) -> Result<Outcome, Error> {
-    let _guard = super::server_cert::lock(state_dir, true)?;
     let dir = state_dir.join("ca");
+    let started = std::time::Instant::now();
+    let _guard = loop {
+        match super::server_cert::lock(state_dir, false) {
+            Ok(guard) => break guard,
+            Err(Error::RenewalBusy) => {
+                let remaining = std::time::Duration::from_secs(1).saturating_sub(started.elapsed());
+                if remaining.is_zero() || !exists(&dir.join("retire.json"), false)? {
+                    eprintln!("CA retirement waits: certificate lock is busy");
+                    return Ok(Outcome::NothingToDo);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let record = |old: &str| -> Result<(), Error> {
         let current = pair(&dir)?;
         let current_id = fingerprint(&current);
@@ -985,6 +999,57 @@ mod tests {
         let before = snapshot(dir);
         assert!(super::recover(dir, &|_| panic!("unexpected record")).is_err());
         assert!(snapshot(dir) == before, "foreign recovery changed files");
+    }
+
+    #[test]
+    fn startup_busy_lock_is_bounded_and_recovers() {
+        use std::time::{Duration, Instant};
+        for (marked, release_during_wait) in [(false, false), (true, false), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("core");
+            let now = chrono::Utc::now().timestamp();
+            super::super::init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+            let old = pair(&dir.join("ca")).unwrap();
+            let next = Ca::generate_next(now, &old).unwrap();
+            next.save_next(&dir.join("ca")).unwrap();
+            if marked {
+                STOP.with(|s| s.set(3));
+                assert!(retire(&dir.join("ca")).is_err());
+                STOP.with(|s| s.set(0));
+            }
+            let store = crate::storage::Store::open(dir.join("core.db")).unwrap();
+            let lock = super::super::server_cert::lock(&dir, false).unwrap();
+            let before_ca = snapshot(&dir.join("ca"));
+            let before_server = snapshot(&dir.join("server"));
+            let audits = store.list_audit().unwrap().len();
+            let mut held = Some(lock);
+            let releaser = if release_during_wait {
+                let lock = held.take().unwrap();
+                Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    drop(lock);
+                }))
+            } else { None };
+            let started = Instant::now();
+            let result = super::retire_at_start(&dir, &store, now, true).unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+            if release_during_wait {
+                assert!(matches!(result, Outcome::Retired { .. }));
+                releaser.unwrap().join().unwrap();
+            } else {
+                assert_eq!(result, Outcome::NothingToDo);
+                if !marked { assert!(elapsed < Duration::from_millis(500), "waited {elapsed:?}"); }
+                assert_eq!(snapshot(&dir.join("ca")), before_ca);
+                assert_eq!(snapshot(&dir.join("server")), before_server);
+                assert_eq!(store.list_audit().unwrap().len(), audits);
+                drop(held);
+                if marked {
+                    assert!(matches!(super::retire_at_start(&dir, &store, now, true).unwrap(),
+                        Outcome::Retired { .. }));
+                }
+            }
+        }
     }
 
     #[test]
