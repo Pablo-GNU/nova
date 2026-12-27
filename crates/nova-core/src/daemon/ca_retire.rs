@@ -137,8 +137,14 @@ pub(crate) fn retire_at_start(
     if !exists(&dir.join("next"), true)? { return Ok(Outcome::NothingToDo); }
     let current = pair(&dir)?;
     let (_, expiry) = nova_pki::cert_validity(current.cert_der())?;
-    let ready = store.get_setting("ca.retire.ready")?.as_deref()
-        == Some(fingerprint(&current).as_str());
+    let mark = store.get_setting("ca.retire.ready")?;
+    if synchronized && now < expiry {
+        if mark.as_deref().is_some_and(|value| !value.is_empty()) {
+            store.set_setting("ca.retire.ready", "")?;
+        }
+        return Ok(Outcome::NothingToDo);
+    }
+    let ready = !synchronized && mark.as_deref() == Some(fingerprint(&current).as_str());
     if now < expiry && !ready { return Ok(Outcome::NothingToDo); }
     if !ready {
         let reason = if !synchronized {
@@ -273,6 +279,9 @@ fn stage_promoted(dir: &Path, next: &Ca, expected: &str, old: &str) -> Result<()
         if fingerprint(&pair(&promoted)?) != expected {
             return Err(invalid("promoted CA mismatch"));
         }
+        if !exists(&archive, false)? && cert_fingerprint(&promoted.join("old.crt"))? != old {
+            return Err(invalid("invalid staged old certificate"));
+        }
         Ok(())
     })();
     if result.is_err() { remove_promoted(dir)?; }
@@ -353,8 +362,10 @@ pub(crate) fn recover(
     let next = if already_new { None } else {
         let staged = if exists(&promoted, true)? { pair(&promoted).ok() } else { None };
         let staged = staged.filter(|ca| fingerprint(ca) == m.new);
-        let ready = staged.is_some() && (exists(&archive, false)?
-            || exists(&promoted.join("old.crt"), false)?);
+        let staged_old = promoted.join("old.crt");
+        let old_ready = exists(&archive, false)? || (exists(&staged_old, false)?
+            && cert_fingerprint(&staged_old).is_ok_and(|id| id == m.old));
+        let ready = staged.is_some() && old_ready;
         let next = match staged {
             Some(next) => next,
             None => {
@@ -673,6 +684,44 @@ mod tests {
             .unwrap();
         assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
         assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+    }
+
+    #[test]
+    fn incomplete_staging_is_rebuilt_from_complete_authorities() {
+        let mut failures = Vec::new();
+        for state in 0..7 {
+            let (temp, old, next) = setup();
+            let dir = temp.path();
+            STOP.with(|s| s.set(3));
+            assert!(retire(dir).is_err());
+            STOP.with(|s| s.set(0));
+            let staged = dir.join("promoted");
+            fs::create_dir(&staged).unwrap();
+            if state == 1 || state >= 3 {
+                fs::copy(dir.join("next/ca.key"), staged.join("ca.key")).unwrap();
+            } else if state == 2 {
+                fs::write(staged.join("ca.key"), b"partial key").unwrap();
+            }
+            if state >= 3 {
+                fs::copy(dir.join("next/ca.crt"), staged.join("ca.crt")).unwrap();
+            }
+            match state {
+                4 => fs::write(staged.join("old.crt"), b"").unwrap(),
+                5 => fs::write(staged.join("old.crt"), b"partial certificate").unwrap(),
+                6 => fs::copy(dir.join("next/ca.crt"), staged.join("old.crt"))
+                    .map(|_| ()).unwrap(),
+                _ => (),
+            }
+            match recover(dir) {
+                Ok(Outcome::Retired { fingerprint: id }) => {
+                    assert_eq!(id, fingerprint(&old), "state {state}");
+                    assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der(), "state {state}");
+                    assert!(!dir.join("retire.json").exists(), "state {state}");
+                }
+                result => failures.push(format!("state {state}: {result:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join(", "));
     }
 
     #[test]
