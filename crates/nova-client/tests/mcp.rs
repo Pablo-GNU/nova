@@ -52,7 +52,16 @@ async fn desktop_tools_forward_to_fake_daemon() {
         assert_eq!(init["protocolVersion"], "2025-06-18");
         let list = request(&mut input, &mut output, 2, "tools/list", json!({})).await;
         let names: Vec<_> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close"]);
+        assert_eq!(names, ["desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close", "desktop_steps"]);
+        let steps = list["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "desktop_steps").unwrap();
+        let schema = &steps["inputSchema"];
+        assert_eq!(schema["required"], json!(["node", "token", "steps"]));
+        let steps = &schema["properties"]["steps"];
+        assert_eq!(steps["minItems"], 1);
+        assert_eq!(steps["maxItems"], 20);
+        assert_eq!(steps["items"]["properties"]["action"]["enum"],
+            json!(["move", "click", "scroll", "key", "type", "launch", "wait"]));
         for name in ["desktop_click", "desktop_move", "desktop_scroll", "desktop_key",
             "desktop_type", "desktop_launch"] {
             let tool = list["tools"].as_array().unwrap().iter()
@@ -89,6 +98,10 @@ async fn desktop_tools_forward_to_fake_daemon() {
             (31, "desktop_click", json!({"node":"win","token":"s","x":1,"y":2,"count":11}), "argument count must be between 1 and 10"),
             (32, "desktop_exec", json!({"node":"win","token":"s","argv":["echo"],"timeout_secs":3601}), "invalid argument: timeout_secs"),
             (33, "desktop_open", json!({"node":"win","purpose":"  "}), "invalid argument: purpose"),
+            (34, "desktop_steps", json!({"node":"win","token":"s","screenshot":false,
+                "steps":[{"action":"move","x":0,"y":0},
+                    {"action":"scroll","x":101,"y":0}]}),
+                "step 2: argument x must be between -100 and 100"),
         ] {
             let invalid = request(&mut input, &mut output, id, "tools/call", json!({"name":name,"arguments":arguments})).await;
             assert_eq!(invalid["isError"], true);

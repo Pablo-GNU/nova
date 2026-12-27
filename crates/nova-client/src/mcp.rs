@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{io::{self, BufRead, Write}, path::Path, time::{Duration, Instant}};
 
+const STEP_LIMIT: usize = 20;
 const EXEC_TIMEOUT_MAX: u64 = 3600;
 const MAX_LINE: u64 = 1024 * 1024;
 
@@ -57,7 +58,7 @@ fn tools() -> Value {
             properties["screenshot"] = json!({"type":"boolean"});
             properties["max_dimension"] = json!({"type":"integer","minimum":1});
             properties["settle_ms"] = json!({"type":"integer","minimum":0,"maximum":2000});
-            description.push_str(" Add screenshot: true to see the result in the same answer.");
+            description.push_str(" Add screenshot: true to see the result in the same answer. Use desktop_steps for multiple actions.");
         }
         if name == "desktop_exec" {
             description.push_str(concat!(" For commands and files; do not use it to open ",
@@ -65,6 +66,28 @@ fn tools() -> Value {
         }
         list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
     }
+    list.push(json!({"name":"desktop_steps","description":concat!(
+        "Run several desktop steps in one call, much faster than single calls. ",
+        "Example: [{\"action\":\"type\",\"text\":\"hello\"}]."),
+        "inputSchema":{"type":"object","properties":{"node":node,"token":token,
+            "steps":{"type":"array","minItems":1,"maxItems":20,
+                "description":"Waits total at most 10000 ms.","items":{"type":"object",
+                "required":["action"],"additionalProperties":false,"properties":{
+                "action":{"type":"string","enum":["move","click","scroll","key","type",
+                    "launch","wait"]},
+                "x":{"type":"integer","description":"Move, click or scroll x."},
+                "y":{"type":"integer","description":"Move, click or scroll y."},
+                "button":{"type":"string","enum":["left","middle","right"]},
+                "count":{"type":"integer","minimum":1,"maximum":10},
+                "key":{"type":"string"},"modifiers":{"type":"array","items":{
+                    "type":"string","enum":["shift","control","alt","meta"]}},
+                "text":{"type":"string"},"program":{"type":"string"},
+                "args":{"type":"array","items":{"type":"string"}},
+                "ms":{"type":"integer","minimum":0,"maximum":2000}}}},
+            "screenshot":{"type":"boolean","default":true},
+            "max_dimension":{"type":"integer","minimum":1},
+            "settle_ms":{"type":"integer","minimum":0,"maximum":2000}},
+            "required":["node","token","steps"],"additionalProperties":false}}));
     json!(list)
 }
 
@@ -87,7 +110,8 @@ fn handle(request: Value, dir: &Path, caller: &str) -> Option<Value> {
             }
             let empty = json!({});
             let args = request["params"].get("arguments").unwrap_or(&empty);
-            desktop_answer(dir, name, args, caller)
+            if name == "desktop_steps" { desktop_steps(dir, args, caller) }
+            else { desktop_answer(dir, name, args, caller) }
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
@@ -188,7 +212,149 @@ fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
     })
 }
 
-fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
+struct Step {
+    name: &'static str,
+    args: Value,
+    wait: Option<Duration>,
+}
+
+fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
+    let object = args.as_object().ok_or("arguments must be an object")?;
+    for key in object.keys() {
+        if !["node", "token", "steps", "screenshot", "max_dimension", "settle_ms"]
+            .contains(&key.as_str()) {
+            return Err(format!("unknown argument: {key}"));
+        }
+    }
+    let target = json!({"node":args["node"],"token":args["token"]});
+    check_desktop("desktop_close", &target)?;
+    if args.get("screenshot").is_some_and(|v| !v.is_boolean()) {
+        return Err("invalid argument: screenshot".into());
+    }
+    if args.get("max_dimension").is_some_and(|v| {
+        !v.as_u64().is_some_and(|n| n > 0 && u32::try_from(n).is_ok())
+    }) { return Err("invalid argument: max_dimension".into()); }
+    if args.get("settle_ms").is_some_and(|v| !v.as_u64().is_some_and(|n| n <= 2000)) {
+        return Err("invalid argument: settle_ms".into());
+    }
+    let steps = args["steps"].as_array().filter(|v| !v.is_empty() && v.len() <= STEP_LIMIT)
+        .ok_or("steps must contain between 1 and 20 steps")?;
+    let mut result = Vec::new();
+    let mut total_wait = 0;
+    for (index, step) in steps.iter().enumerate() {
+        let parsed = (|| -> Result<Step, String> {
+            let fields = step.as_object().ok_or("invalid step")?;
+            let name = match step["action"].as_str() {
+                Some("move") => "desktop_move", Some("click") => "desktop_click",
+                Some("scroll") => "desktop_scroll", Some("key") => "desktop_key",
+                Some("type") => "desktop_type", Some("launch") => "desktop_launch",
+                Some("wait") => "desktop_wait", _ => return Err("invalid step action".into()),
+            };
+            let mut action = target.clone();
+            for (key, value) in fields {
+                if key == "node" || key == "token" {
+                    return Err(format!("unknown argument: {key}"));
+                }
+                if key != "action" { action[key] = value.clone(); }
+            }
+            let wait = if name == "desktop_wait" {
+                if fields.keys().any(|key| key != "action" && key != "ms") {
+                    return Err("invalid wait step".into());
+                }
+                let ms = step["ms"].as_u64().filter(|n| *n <= 2000)
+                    .ok_or("invalid argument: ms")?;
+                total_wait += ms;
+                if total_wait > 10000 { return Err("total wait exceeds 10000 ms".into()); }
+                Some(Duration::from_millis(ms))
+            } else {
+                check_desktop(name, &action)?;
+                None
+            };
+            Ok(Step { name, args: action, wait })
+        })().map_err(|error| format!("step {}: {error}", index + 1))?;
+        result.push(parsed);
+    }
+    Ok(result)
+}
+
+fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
+    let steps = match parse_steps(args) {
+        Ok(steps) => steps,
+        Err(message) => return json!({"isError":true,"content":[{"type":"text","text":message}]}),
+    };
+    let start = Instant::now();
+    let mut done = 0;
+    let mut failure = None;
+    let mut notice_stop = None;
+    let mut time_stop = None;
+    let mut notices = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        if start.elapsed() >= Duration::from_secs(35) {
+            time_stop = Some(index);
+            break;
+        }
+        let result = if let Some(wait) = step.wait {
+            std::thread::sleep(wait);
+            Ok(Value::Null)
+        } else {
+            desktop_call_until(dir, step.name, &step.args, caller,
+                Some(start + Duration::from_secs(45)))
+        };
+        match result {
+            Ok(_) => done += 1,
+            Err(error) if step.name == "desktop_launch" && nova_proto::launch_unverified(
+                error.strip_prefix("internal: ").unwrap_or(&error)) => {
+                done += 1;
+                notices.push(format!("{}; do not launch it again",
+                    error.strip_prefix("internal: ").unwrap_or(&error)));
+                if steps.get(index + 1).is_some_and(|next| next.wait.is_none()) {
+                    notice_stop = Some(index + 1);
+                    break;
+                }
+            }
+            Err(error) => { failure = Some((index, error)); break; }
+        }
+    }
+    let mut text = if let Some(index) = time_stop {
+        let remaining = ((index + 1)..=steps.len()).map(|n| n.to_string())
+            .collect::<Vec<_>>().join(", ");
+        format!("{done} of {} steps done. stopped after the time limit. Not run: {remaining}.",
+            steps.len())
+    } else if let Some(index) = notice_stop {
+        let remaining = ((index + 1)..=steps.len()).map(|n| n.to_string())
+            .collect::<Vec<_>>().join(", ");
+        format!("{done} of {} steps done. {} Not run: {remaining}.",
+            steps.len(), notices.join(" "))
+    } else if let Some((index, error)) = &failure {
+        let action = steps[*index].name.strip_prefix("desktop_").unwrap();
+        let remaining = ((*index + 2)..=steps.len()).map(|n| n.to_string())
+            .collect::<Vec<_>>().join(", ");
+        format!("{done} of {} steps done. Step {} ({action}) failed: {error}. Not run: {}.",
+            steps.len(), index + 1, if remaining.is_empty() { "none" } else { &remaining })
+    } else { format!("{done} steps done.") };
+    if notice_stop.is_none() {
+        for notice in notices { text.push_str(&format!("\n{notice}")); }
+    }
+    let session_closed = failure.as_ref().is_some_and(|(_, error)| {
+        error == "la sesión de escritorio ya no está activa"
+    });
+    if !session_closed && args.get("screenshot").and_then(Value::as_bool).unwrap_or(true) {
+        std::thread::sleep(Duration::from_millis(
+            args.get("settle_ms").and_then(Value::as_u64).unwrap_or(150)));
+        let mut capture = json!({"node":args["node"],"token":args["token"]});
+        if let Some(max) = args.get("max_dimension") { capture["max_dim"] = max.clone(); }
+        match desktop_call_until(dir, "desktop_screenshot", &capture, caller,
+            Some(start + Duration::from_secs(45))).and_then(|data| screenshot_content(&data)) {
+            Ok((image, _)) => return json!({"isError":failure.is_some() || time_stop.is_some(),
+                "content":[{"type":"text","text":text},image]}),
+            Err(error) => text.push_str(&format!("\nscreenshot failed: {error}")),
+        }
+    }
+    json!({"isError":failure.is_some() || time_stop.is_some(),
+        "content":[{"type":"text","text":text}]})
+}
+
+fn check_desktop(name: &str, args: &Value) -> Result<(), String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let (required, optional): (&[&str], &[&str]) = match name {
         "desktop_open" => (&["node", "purpose"], &[]),
@@ -232,6 +398,17 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
         };
         if !valid { return Err(format!("invalid argument: {key}")); }
     }
+    Ok(())
+}
+
+fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
+    desktop_call_until(dir, name, args, caller, None)
+}
+
+fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
+    deadline: Option<Instant>) -> Result<Value, String> {
+    check_desktop(name, args)?;
+    let args = args.as_object().unwrap();
     let node = args.get("node").unwrap_or(&Value::Null);
     let (op, payload) = match name {
         "desktop_open" => {
@@ -261,10 +438,14 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
     let result = if name == "desktop_wait" {
         wait_with_deadline(Duration::from_secs(600), |remaining| ipc_call(dir, caller, op, payload.clone(), Some(remaining)))?
     } else {
-        ipc_call(dir, caller, op, payload.clone(), None)?
+        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if remaining.is_some_and(|d| d.is_zero()) { return Err("time limit reached".into()); }
+        ipc_call(dir, caller, op, payload.clone(), remaining)?
     };
     if name == "desktop_click" {
-        return ipc_call(dir, caller, "act", json!({"node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}}), None);
+        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if remaining.is_some_and(|d| d.is_zero()) { return Err("time limit reached".into()); }
+        return ipc_call(dir, caller, "act", json!({"node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}}), remaining);
     }
     Ok(result)
 }

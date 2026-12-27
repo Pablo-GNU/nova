@@ -159,7 +159,26 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         let integer = json!({"type":"integer"});
         let strings = json!({"type":"array","items":{"type":"string"}});
         for (name, description, properties, required) in [
-            ("desktop_steps", "Run several desktop steps in one call, much faster than separate calls. Example: [{\"action\":\"type\",\"text\":\"hello\"}].", json!({"node":node,"token":token,"steps":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object"}},"screenshot":{"type":"boolean","default":true},"max_dimension":{"type":"integer","minimum":1},"settle_ms":{"type":"integer","minimum":0,"maximum":2000}}), json!(["node","token","steps"])),
+            ("desktop_steps", concat!("Run several desktop steps in one call, much faster than ",
+                "single calls. Example: [{\"action\":\"type\",\"text\":\"hello\"}]."),
+                json!({"node":node,"token":token,"steps":{"type":"array","minItems":1,
+                    "maxItems":20,"description":"Waits total at most 10000 ms.","items":{
+                    "type":"object","required":["action"],"additionalProperties":false,
+                    "properties":{"action":{"type":"string","enum":["move","click",
+                        "scroll","key","type","launch","wait"]},
+                    "x":{"type":"integer","description":"Move, click or scroll x."},
+                    "y":{"type":"integer","description":"Move, click or scroll y."},
+                    "button":{"type":"string","enum":["left","middle","right"]},
+                    "count":{"type":"integer","minimum":1,"maximum":10},
+                    "key":{"type":"string"},"modifiers":{"type":"array","items":{
+                        "type":"string","enum":["shift","control","alt","meta"]}},
+                    "text":{"type":"string"},"program":{"type":"string"},
+                    "args":{"type":"array","items":{"type":"string"}},
+                    "ms":{"type":"integer","minimum":0,"maximum":2000}}}},
+                    "screenshot":{"type":"boolean","default":true},
+                    "max_dimension":{"type":"integer","minimum":1},
+                    "settle_ms":{"type":"integer","minimum":0,"maximum":2000}}),
+                json!(["node","token","steps"])),
             ("desktop_open", "The user confirms the first request on their control app; approval lasts 30 minutes for that device and computer. This call waits up to 2 minutes. Returns a session token needed by every other desktop tool. A purple border shows on the screen while active.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
             ("desktop_wait", "Wait for a queued desktop ticket and return its session token.", json!({"ticket":{"type":"string"}}), json!(["ticket"])),
             ("desktop_screenshot", "Capture the screen. Click and move coordinates are pixels of the last capture.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
@@ -282,6 +301,19 @@ mod http_timeout_tests {
             assert_eq!(super::secret_call(dir.path(), name, &args).unwrap_err(), expected);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn desktop_steps_deadline_stops_before_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"node":"n","token":"s","screenshot":false,"steps":[
+            {"action":"wait","ms":20}, {"action":"type","text":"unsafe"}
+        ]});
+        let result = super::desktop_steps_with_limit(dir.path(), &args, "test",
+            std::time::Duration::from_millis(1));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"],
+            "1 of 2 steps done. stopped after the time limit. Not run: 2.");
     }
 
     #[test]
@@ -714,6 +746,16 @@ fn screenshot_content(data: &Value) -> Result<(Value, String), String> {
     Ok((json!({"type":"image","data":png,"mimeType":mime}), text))
 }
 
+fn capture_desktop(dir: &Path, args: &Value, caller: &str, settle: u64,
+    max_dimension: Option<&Value>, deadline: Option<std::time::Instant>)
+    -> Result<(Value, String), String> {
+    std::thread::sleep(std::time::Duration::from_millis(settle));
+    let mut capture_args = json!({"node":args["node"],"token":args["token"]});
+    if let Some(value) = max_dimension { capture_args["max_dim"] = value.clone(); }
+    desktop_call_until(dir, "desktop_screenshot", &capture_args, caller, deadline)
+        .and_then(|data| screenshot_content(&data))
+}
+
 fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
     let result = (|| -> Result<Value, String> {
         let mut action_args = args.clone();
@@ -764,11 +806,7 @@ fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
             return Ok(json!({"content":[{"type":"text","text":data.to_string()}],
                 "structuredContent":data}));
         }
-        std::thread::sleep(std::time::Duration::from_millis(settle));
-        let mut capture_args = json!({"node":args["node"],"token":args["token"]});
-        if let Some(value) = max_dimension { capture_args["max_dim"] = value; }
-        let image = desktop_call(dir, "desktop_screenshot", &capture_args, caller)
-            .and_then(|data| screenshot_content(&data));
+        let image = capture_desktop(dir, args, caller, settle, max_dimension.as_ref(), None);
         match image {
             Ok((image, text)) => {
                 let unverified = notice.is_some();
@@ -853,6 +891,11 @@ fn parse_steps(args: &Value) -> Result<Vec<Step>, String> {
 }
 
 fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
+    desktop_steps_with_limit(dir, args, caller, std::time::Duration::from_secs(35))
+}
+
+fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
+    limit: std::time::Duration) -> Value {
     let steps = match parse_steps(args) {
         Ok(steps) => steps,
         Err(message) => return json!({"isError":true,"content":[{"type":"text","text":message}]}),
@@ -861,10 +904,11 @@ fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
     let mut done = 0;
     let mut failure = None;
     let mut notice_stop = None;
+    let mut time_stop = None;
     let mut notices = Vec::new();
     for (index, step) in steps.iter().enumerate() {
-        if start.elapsed() >= std::time::Duration::from_secs(35) {
-            failure = Some((index, "time limit reached".to_owned()));
+        if start.elapsed() >= limit {
+            time_stop = Some(index);
             break;
         }
         let result = if let Some(wait) = step.wait {
@@ -887,7 +931,12 @@ fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
             Err(error) => { failure = Some((index, error)); break; }
         }
     }
-    let mut text = if let Some(index) = notice_stop {
+    let mut text = if let Some(index) = time_stop {
+        let remaining = ((index + 1)..=steps.len()).map(|n| n.to_string())
+            .collect::<Vec<_>>().join(", ");
+        format!("{done} of {} steps done. stopped after the time limit. Not run: {remaining}.",
+            steps.len())
+    } else if let Some(index) = notice_stop {
         let remaining = ((index + 1)..=steps.len()).map(|n| n.to_string())
             .collect::<Vec<_>>().join(", ");
         format!("{done} of {} steps done. {} Not run: {remaining}.",
@@ -907,22 +956,19 @@ fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
         error == "la sesión de escritorio ya no está activa"
     });
     if !session_closed && args.get("screenshot").and_then(Value::as_bool).unwrap_or(true) {
-        std::thread::sleep(std::time::Duration::from_millis(
-            args.get("settle_ms").and_then(Value::as_u64).unwrap_or(150)));
-        let mut capture = json!({"node":args["node"],"token":args["token"]});
-        if let Some(max) = args.get("max_dimension") { capture["max_dim"] = max.clone(); }
-        match desktop_call_until(dir, "desktop_screenshot", &capture, caller,
-            Some(start + std::time::Duration::from_secs(45)))
-            .and_then(|data| screenshot_content(&data)) {
+        let settle = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(150);
+        match capture_desktop(dir, args, caller, settle, args.get("max_dimension"),
+            Some(start + std::time::Duration::from_secs(45))) {
             Ok((image, _detail)) => {
                 content.push(json!({"type":"text","text":text}));
                 content.push(image);
-                return json!({"isError":failure.is_some(),"content":content});
+                return json!({"isError":failure.is_some() || time_stop.is_some(),"content":content});
             }
             Err(error) => text.push_str(&format!("\nscreenshot failed: {error}")),
         }
     }
-    json!({"isError":failure.is_some(),"content":[{"type":"text","text":text}]})
+    json!({"isError":failure.is_some() || time_stop.is_some(),
+        "content":[{"type":"text","text":text}]})
 }
 
 fn check_desktop(name: &str, args: &Value) -> Result<(), String> {

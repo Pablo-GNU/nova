@@ -1107,10 +1107,27 @@ fn desktop_tools_listing() {
         assert!(out.stderr.is_empty());
         let response: Value = serde_json::from_slice(&out.stdout).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        for name in ["desktop_open", "desktop_close", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec"] {
+        for name in ["desktop_open", "desktop_close", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_steps"] {
             assert_eq!(tools.iter().any(|t| t["name"] == name), enabled, "{name}");
         }
         if enabled {
+            let steps = tools.iter().find(|t| t["name"] == "desktop_steps").unwrap();
+            let schema = &steps["inputSchema"];
+            assert_eq!(schema["required"], json!(["node", "token", "steps"]));
+            let list = &schema["properties"]["steps"];
+            assert_eq!(list["minItems"], 1);
+            assert_eq!(list["maxItems"], 20);
+            let item = &list["items"];
+            assert_eq!(item["properties"]["action"]["enum"],
+                json!(["move", "click", "scroll", "key", "type", "launch", "wait"]));
+            for field in ["x", "y", "button", "count", "key", "modifiers", "text",
+                "program", "args", "ms"] {
+                assert!(item["properties"][field].is_object(), "{field}");
+            }
+            assert_eq!(item["properties"]["ms"]["maximum"], 2000);
+            let description = steps["description"].as_str().unwrap();
+            assert!(description.contains("faster"));
+            assert!(description.contains("Example"));
             for name in ["desktop_click", "desktop_move", "desktop_scroll", "desktop_key",
                 "desktop_type", "desktop_launch"] {
                 let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
