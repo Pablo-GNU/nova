@@ -138,6 +138,39 @@ pub(crate) fn retire(dir: &Path) -> Result<Outcome, Error> {
     recover(dir)
 }
 
+fn preserve_next_entries(next: &Path, retired: &Path, old: &str) -> Result<(), Error> {
+    let mut entries = fs::read_dir(next)?.collect::<Result<Vec<_>, _>>()?;
+    if entries.is_empty() { return Ok(()); }
+    entries.sort_by_key(|entry| entry.file_name());
+    let dest = retired.join(format!("next-{}", &old[..16]));
+    if !exists(&dest, true)? {
+        fs::DirBuilder::new().mode(0o700).create(&dest)?;
+        sync(retired)?;
+    }
+    for entry in entries {
+        let name = entry.file_name();
+        let mut suffix = 0u64;
+        loop {
+            let mut candidate = name.clone();
+            if suffix != 0 { candidate.push(format!("-{suffix}")); }
+            let target = dest.join(candidate);
+            match fs::symlink_metadata(&target) {
+                Ok(_) => suffix = suffix.checked_add(1)
+                    .ok_or_else(|| invalid("retired entry names exhausted"))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(entry.path(), target)?;
+                    sync(&dest)?;
+                    sync(next)?;
+                    stop(9)?;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn overwrite(path: &Path) -> Result<(), Error> {
     let mut file = fs::OpenOptions::new().write(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(path)?;
@@ -165,6 +198,7 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
     let archive = retired.join(format!("{}.crt", m.old));
     let archive_tmp = retired.join(format!("{}.crt.tmp", m.old));
     let next_dir = dir.join("next");
+    exists(&retired.join(format!("next-{}", &m.old[..16])), true)?;
     for path in [&key, &cert, &dying, &archive, &archive_tmp] { exists(path, false)?; }
     if exists(&next_dir, true)? {
         exists(&next_dir.join("ca.key"), false)?;
@@ -269,6 +303,7 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
             let path = next_dir.join(name);
             if exists(&path, false)? { fs::remove_file(path)?; sync(&next_dir)?; }
         }
+        preserve_next_entries(&next_dir, &retired, &m.old)?;
         fs::remove_dir(&next_dir)?;
         sync(dir)?;
     }
@@ -281,7 +316,27 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::{ffi::OsStrExt, fs::{symlink, PermissionsExt}};
+
+    fn snapshot(dir: &Path) -> Vec<(Vec<u8>, u32, Vec<u8>)> {
+        fn visit(base: &Path, path: &Path, out: &mut Vec<(Vec<u8>, u32, Vec<u8>)>) {
+            for entry in fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let name = path.strip_prefix(base).unwrap().as_os_str().as_bytes().to_vec();
+                let bytes = if meta.file_type().is_symlink() {
+                    fs::read_link(&path).unwrap().as_os_str().as_bytes().to_vec()
+                } else if meta.is_file() { fs::read(&path).unwrap() } else { Vec::new() };
+                use std::os::unix::fs::MetadataExt;
+                out.push((name, meta.mode(), bytes));
+                if meta.is_dir() { visit(base, &path, out); }
+            }
+        }
+        let mut out = Vec::new();
+        visit(dir, dir, &mut out);
+        out.sort();
+        out
+    }
 
     fn setup() -> (tempfile::TempDir, Ca, Ca) {
         let temp = tempfile::tempdir().unwrap();
@@ -379,6 +434,34 @@ mod tests {
     }
 
     #[test]
+    fn unknown_next_entries_are_preserved_across_interruption_and_collisions() {
+        let (temp, old, next) = setup();
+        let dir = temp.path();
+        STOP.with(|s| s.set(7));
+        assert!(retire(dir).is_err());
+        STOP.with(|s| s.set(0));
+        let dest = dir.join("retired").join(format!("next-{}", &fingerprint(&old)[..16]));
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("damaged"), b"already there").unwrap();
+        fs::write(dir.join("next/damaged"), b"quarantined").unwrap();
+        fs::create_dir(dir.join("next/folder")).unwrap();
+        fs::write(dir.join("next/folder/child"), b"inside").unwrap();
+        symlink("missing", dir.join("next/link")).unwrap();
+        for _ in 0..3 {
+            STOP.with(|s| s.set(9));
+            assert!(recover(dir).is_err());
+            STOP.with(|s| s.set(0));
+        }
+        assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
+        assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+        assert_eq!(fs::read(dest.join("damaged")).unwrap(), b"already there");
+        assert_eq!(fs::read(dest.join("damaged-1")).unwrap(), b"quarantined");
+        assert_eq!(fs::read(dest.join("folder/child")).unwrap(), b"inside");
+        assert_eq!(fs::read_link(dest.join("link")).unwrap(), Path::new("missing"));
+        assert!(!dir.join("next").exists());
+    }
+
+    #[test]
     fn absent_successor_does_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let old = Ca::generate(1_800_000_000).unwrap();
@@ -411,20 +494,6 @@ mod tests {
                 )).unwrap(),
                 _ => unreachable!(),
             }
-            fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
-                fn visit(base: &Path, path: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-                    for entry in fs::read_dir(path).unwrap() {
-                        let path = entry.unwrap().path();
-                        let name = path.strip_prefix(base).unwrap().to_string_lossy().into_owned();
-                        if path.is_dir() { out.push((name, Vec::new())); visit(base, &path, out); }
-                        else { out.push((name, fs::read(path).unwrap())); }
-                    }
-                }
-                let mut out = Vec::new();
-                visit(dir, dir, &mut out);
-                out.sort();
-                out
-            }
             let before = snapshot(dir);
             assert!(retire(dir).is_err(), "case {case}");
             assert_eq!(snapshot(dir), before, "case {case}");
@@ -440,9 +509,25 @@ mod tests {
             let moved = path.with_extension("original");
             fs::rename(&path, &moved).unwrap();
             symlink(&moved, &path).unwrap();
+            let before = snapshot(dir);
             assert!(retire(dir).is_err(), "{name}");
-            assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+            assert_eq!(snapshot(dir), before, "{name}");
         }
+    }
+
+    #[test]
+    fn symlinked_ca_directory_is_refused_without_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("actual");
+        fs::create_dir(&real).unwrap();
+        let old = Ca::generate(1_800_000_000).unwrap();
+        old.save(&real).unwrap();
+        Ca::generate_next(1_800_000_001, &old).unwrap().save_next(&real).unwrap();
+        let link = temp.path().join("ca");
+        symlink(&real, &link).unwrap();
+        let before = snapshot(temp.path());
+        assert!(retire(&link).is_err());
+        assert!(snapshot(temp.path()) == before);
     }
 
     #[test]
@@ -451,9 +536,25 @@ mod tests {
             let (temp, _, _) = setup();
             let dir = temp.path();
             symlink(dir.join("next"), dir.join(name)).unwrap();
+            let before = snapshot(dir);
             assert!(retire(dir).is_err(), "{name}");
-            assert!(fs::symlink_metadata(dir.join(name)).unwrap().file_type().is_symlink());
+            assert_eq!(snapshot(dir), before, "{name}");
         }
+    }
+
+    #[test]
+    fn recovery_refuses_symlinked_quarantine_destination_without_changes() {
+        let (temp, old, _) = setup();
+        let dir = temp.path();
+        STOP.with(|s| s.set(7));
+        assert!(retire(dir).is_err());
+        STOP.with(|s| s.set(0));
+        fs::write(dir.join("next/unknown"), b"content").unwrap();
+        let name = format!("next-{}", &fingerprint(&old)[..16]);
+        symlink(dir.join("next"), dir.join("retired").join(name)).unwrap();
+        let before = snapshot(dir);
+        assert!(recover(dir).is_err());
+        assert!(snapshot(dir) == before);
     }
 
     #[test]
@@ -467,8 +568,9 @@ mod tests {
             let parent = if suffix == "key.dying" { dir.to_path_buf() } else { dir.join("retired") };
             let path = parent.join(format!("{}.{suffix}", fingerprint(&old)));
             symlink(dir.join("next/ca.crt"), &path).unwrap();
+            let before = snapshot(dir);
             assert!(recover(dir).is_err(), "{suffix}");
-            assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+            assert_eq!(snapshot(dir), before, "{suffix}");
         }
     }
 
