@@ -159,7 +159,8 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         let strings = json!({"type":"array","items":{"type":"string"}});
         for (name, description, properties, required) in [
             ("desktop_steps", concat!("Run several desktop steps in one call, much faster than ",
-                "single calls. Example: [{\"action\":\"type\",\"text\":\"hello\"}]."),
+                "single calls. An unverified window stops further actions. ",
+                "Example: [{\"action\":\"type\",\"text\":\"hello\"}]."),
                 json!({"node":node,"token":token,"steps":{"type":"array","minItems":1,
                     "maxItems":20,"description":"Waits total at most 10000 ms.","items":{
                     "type":"object","required":["action"],"additionalProperties":false,
@@ -306,13 +307,59 @@ mod http_timeout_tests {
     fn desktop_steps_deadline_stops_before_next_step() {
         let dir = tempfile::tempdir().unwrap();
         let args = serde_json::json!({"node":"n","token":"s","screenshot":false,"steps":[
-            {"action":"wait","ms":20}, {"action":"type","text":"unsafe"}
+            {"action":"wait","ms":500}, {"action":"type","text":"unsafe"}
         ]});
         let result = super::desktop_steps_with_limit(dir.path(), &args, "test",
-            std::time::Duration::from_millis(1));
+            std::time::Duration::from_millis(100));
         assert_eq!(result["isError"], true);
         assert_eq!(result["content"][0]["text"],
             "1 of 2 steps done. stopped after the time limit. Not run: 2.");
+    }
+
+    #[test]
+    fn desktop_steps_timeout_reports_unknown_and_captures() {
+        use std::{io::{BufRead, Write}, os::unix::net::UnixListener, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (first, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&first).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["request"]["type"], "desktop.type");
+            let (mut second, _) = listener.accept().unwrap();
+            line.clear();
+            std::io::BufReader::new(&second).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["request"]["type"], "desktop.screenshot");
+            writeln!(second, "{}", serde_json::json!({"id":1,"ok":true,"result":{
+                "png":"iVBORw0KGgo=","width":1,"height":2}})).unwrap();
+            drop(first);
+        });
+        let args = serde_json::json!({"node":"n","token":"s","settle_ms":0,"steps":[
+            {"action":"type","text":"hi"},{"action":"key","key":"a"}
+        ]});
+        let result = super::desktop_steps_with_deadlines(dir.path(), &args, "test",
+            Duration::from_secs(2), Duration::from_millis(300), Duration::from_secs(2));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], concat!("0 of 2 steps done. ",
+            "Step 1 (type) may have been done but its result is unknown; look at the screen ",
+            "before repeating it. Not run: 2.\n1 × 2\nIn a script, return the image block ",
+            "or pass it to image()."));
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn expired_desktop_deadline_sends_no_request() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let args = serde_json::json!({"node":"n","token":"s","text":"hi"});
+        assert!(super::desktop_call_until(dir.path(), "desktop_type", &args, "test",
+            Some(std::time::Instant::now())).is_err());
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]
@@ -488,11 +535,22 @@ fn call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
 }
 
 fn read_operator(operator: &mut super::Operator) -> Result<Value, String> {
+    read_operator_bounded(operator, false)
+}
+
+const DESKTOP_RESULT_UNKNOWN: &str = "desktop action outcome unknown";
+
+fn read_operator_bounded(operator: &mut super::Operator, bounded: bool)
+    -> Result<Value, String> {
     let mut line = String::new();
     if operator
         .reader
         .read_line(&mut line)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| {
+            if bounded && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                DESKTOP_RESULT_UNKNOWN.to_owned()
+            } else { e.to_string() }
+        })?
         == 0
     {
         return Err("core closed the connection".into());
@@ -898,6 +956,13 @@ fn desktop_steps(dir: &Path, args: &Value, caller: &str) -> Value {
 
 fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
     limit: std::time::Duration) -> Value {
+    desktop_steps_with_deadlines(dir, args, caller, limit,
+        std::time::Duration::from_secs(45), std::time::Duration::from_secs(8))
+}
+
+fn desktop_steps_with_deadlines(dir: &Path, args: &Value, caller: &str,
+    limit: std::time::Duration, action_limit: std::time::Duration,
+    capture_limit: std::time::Duration) -> Value {
     let steps = match parse_steps(args) {
         Ok(steps) => steps,
         Err(message) => return json!({"isError":true,"content":[{"type":"text","text":message}]}),
@@ -905,10 +970,15 @@ fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
     let start = std::time::Instant::now();
     let mut done = 0;
     let mut failure = None;
+    let mut unknown = None;
     let mut notice_stop = None;
     let mut time_stop = None;
     let mut notices = Vec::new();
     for (index, step) in steps.iter().enumerate() {
+        if !notices.is_empty() && step.wait.is_none() {
+            notice_stop = Some(index);
+            break;
+        }
         if start.elapsed() >= limit {
             time_stop = Some(index);
             break;
@@ -917,7 +987,7 @@ fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
             std::thread::sleep(wait);
             Ok(Value::Null)
         } else { desktop_call_until(dir, step.name, &step.args, caller,
-            Some(start + std::time::Duration::from_secs(45))) };
+            Some(start + action_limit)) };
         match result {
             Ok(_) => done += 1,
             Err(error) if step.name == "desktop_launch" && nova_proto::launch_unverified(
@@ -925,11 +995,9 @@ fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
                 done += 1;
                 notices.push(format!("{}; do not launch it again",
                     error.strip_prefix("internal: ").unwrap_or(&error)));
-                if steps.get(index + 1).is_some_and(|next| next.wait.is_none()) {
-                    notice_stop = Some(index + 1);
-                    break;
-                }
             }
+            Err(error) if error == DESKTOP_RESULT_UNKNOWN => { unknown = Some(index); break; }
+            Err(error) if error == "time limit reached" => { time_stop = Some(index); break; }
             Err(error) => { failure = Some((index, error)); break; }
         }
     }
@@ -943,6 +1011,13 @@ fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
             .collect::<Vec<_>>().join(", ");
         format!("{done} of {} steps done. {} Not run: {remaining}.",
             steps.len(), notices.join(" "))
+    } else if let Some(index) = unknown {
+        let action = steps[index].name.strip_prefix("desktop_").unwrap();
+        let remaining = ((index + 2)..=steps.len()).map(|n| n.to_string())
+            .collect::<Vec<_>>().join(", ");
+        format!("{done} of {} steps done. Step {} ({action}) may have been done but its result \
+            is unknown; look at the screen before repeating it. Not run: {}.",
+            steps.len(), index + 1, if remaining.is_empty() { "none" } else { &remaining })
     } else if let Some((index, error)) = &failure {
         let action = steps[*index].name.strip_prefix("desktop_").unwrap();
         let remaining = ((*index + 2)..=steps.len()).map(|n| n.to_string())
@@ -960,16 +1035,19 @@ fn desktop_steps_with_limit(dir: &Path, args: &Value, caller: &str,
     if !session_closed && args.get("screenshot").and_then(Value::as_bool).unwrap_or(true) {
         let settle = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(150);
         match capture_desktop(dir, args, caller, settle, args.get("max_dimension"),
-            Some(start + std::time::Duration::from_secs(45))) {
-            Ok((image, _detail)) => {
+            Some(std::time::Instant::now() + capture_limit)) {
+            Ok((image, detail)) => {
+                text.push_str(&format!("\n{detail}"));
                 content.push(json!({"type":"text","text":text}));
                 content.push(image);
-                return json!({"isError":failure.is_some() || time_stop.is_some(),"content":content});
+                return json!({"isError":failure.is_some() || time_stop.is_some()
+                    || notice_stop.is_some() || unknown.is_some(),"content":content});
             }
             Err(error) => text.push_str(&format!("\nscreenshot failed: {error}")),
         }
     }
-    json!({"isError":failure.is_some() || time_stop.is_some(),
+    json!({"isError":failure.is_some() || time_stop.is_some() || notice_stop.is_some()
+        || unknown.is_some(),
         "content":[{"type":"text","text":text}]})
 }
 
@@ -1074,14 +1152,26 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
     };
     let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(DESKTOP_OPEN_READ_TIMEOUT_SECS);
     let response = loop {
-        let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+        if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+            return Err("time limit reached".into());
+        }
+        let mut operator = super::Operator::connect(dir, &request).map_err(|e| {
+            if deadline.is_some() && e.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            }) { DESKTOP_RESULT_UNKNOWN.to_owned() } else { e.to_string() }
+        })?;
         if matches!(name, "desktop_open" | "desktop_wait") {
             let remaining = wait_deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() { return Err("desktop wait timed out".into()); }
             operator.reader.get_ref().set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
         }
-        limit_desktop_read(&operator, deadline)?;
-        let response = read_operator(&mut operator).map_err(desktop_error)?;
+        limit_desktop_read(&operator, deadline).map_err(|error| {
+            if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                DESKTOP_RESULT_UNKNOWN.to_owned()
+            } else { error }
+        })?;
+        let response = read_operator_bounded(&mut operator, deadline.is_some())
+            .map_err(|error| bounded_desktop_error(error, deadline))?;
         if name != "desktop_wait" || response["queued"] != true { break response; }
         if std::time::Instant::now() >= wait_deadline { return Err("desktop wait timed out".into()); }
         std::thread::sleep(std::time::Duration::from_millis(100).min(wait_deadline.saturating_duration_since(std::time::Instant::now())));
@@ -1089,9 +1179,21 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
     if response["ok"] != true { return Err(if matches!(name, "desktop_open" | "desktop_close") { "desktop request failed" } else { "desktop action failed" }.into()); }
     if name == "desktop_click" {
         let click = json!({"id":1,"actor":"mcp","op":"desktop","action":"act","node":node,"token":args["token"],"request":{"type":"desktop.pointer.click","payload":{"button":args.get("button").cloned().unwrap_or(json!("left")),"count":args.get("count").cloned().unwrap_or(json!(1))}}});
-        let mut operator = super::Operator::connect(dir, &click).map_err(|e| e.to_string())?;
-        limit_desktop_read(&operator, deadline)?;
-        let result = read_operator(&mut operator).map_err(desktop_error)?;
+        if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+            return Err("time limit reached".into());
+        }
+        let mut operator = super::Operator::connect(dir, &click).map_err(|e| {
+            if deadline.is_some() && e.downcast_ref::<io::Error>().is_some_and(|e| {
+                matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            }) { DESKTOP_RESULT_UNKNOWN.to_owned() } else { e.to_string() }
+        })?;
+        limit_desktop_read(&operator, deadline).map_err(|error| {
+            if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                DESKTOP_RESULT_UNKNOWN.to_owned()
+            } else { error }
+        })?;
+        let result = read_operator_bounded(&mut operator, deadline.is_some())
+            .map_err(|error| bounded_desktop_error(error, deadline))?;
         if result["ok"] != true { return Err("desktop click failed".into()); }
         return Ok(result.get("result").cloned().unwrap_or(json!({"ok":true})));
     }
@@ -1102,6 +1204,12 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
         "desktop_exec" => Ok(json!({"result":response.get("result").ok_or("missing exec result")?,"streams":response.get("streams").ok_or("missing exec streams")?})),
         _ => Ok(response.get("result").cloned().ok_or("missing desktop result")?),
     }
+}
+
+fn bounded_desktop_error(error: String, deadline: Option<std::time::Instant>) -> String {
+    if deadline.is_some() && error == "timeout: desktop action timed out" {
+        DESKTOP_RESULT_UNKNOWN.into()
+    } else { desktop_error(error) }
 }
 
 fn desktop_error(error: String) -> String {

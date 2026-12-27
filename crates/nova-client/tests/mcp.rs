@@ -55,6 +55,7 @@ async fn desktop_tools_forward_to_fake_daemon() {
         assert_eq!(names, ["desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close", "desktop_steps"]);
         let steps = list["tools"].as_array().unwrap().iter()
             .find(|tool| tool["name"] == "desktop_steps").unwrap();
+        assert!(steps["description"].as_str().unwrap().contains("unverified window"));
         let schema = &steps["inputSchema"];
         assert_eq!(schema["required"], json!(["node", "token", "steps"]));
         let steps = &schema["properties"]["steps"];
@@ -155,13 +156,19 @@ async fn desktop_steps_execute_and_stop() {
                 ("desktop.type", json!({"text":"hi"}), bad.clone()),
                 ("desktop.screenshot", json!({"display":0,"max_dimension":null}), image),
                 ("desktop.launch", json!({"program":"app","args":[]}), launch.clone()),
+                ("desktop.launch", json!({"program":"app","args":[]}), launch.clone()),
+                ("desktop.launch", json!({"program":"app","args":[]}), launch.clone()),
                 ("desktop.launch", json!({"program":"app","args":[]}), launch),
-                ("desktop.type", json!({"text":"hi"}), ok.clone()),
                 ("desktop.pointer.move", json!({"x":1,"y":2}), ok.clone()),
                 ("desktop.type", json!({"text":"hi"}), closed),
                 ("desktop.type", json!({"text":"hi"}), ok.clone()),
                 ("desktop.type", json!({"text":"hi"}), ok),
                 ("desktop.screenshot", json!({"display":0,"max_dimension":null}), bad),
+                ("desktop.pointer.move", json!({"x":1,"y":2}),
+                    json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.pointer.click", json!({"button":"left","count":1}),
+                    json!({"ok":false,"error":{"code":"timeout",
+                        "message":"desktop call timed out"}})),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
@@ -188,19 +195,30 @@ async fn desktop_steps_execute_and_stop() {
                 {"action":"type","text":"hi"},
                 {"action":"key","key":"a","modifiers":["control"]},
                 {"action":"wait","ms":0}]}),
-                false, "5 steps done.", true),
+                false, concat!("5 steps done.\n1 × 2\n",
+                    "In a script, return the image block or pass it to image()."), true),
             (json!({"node":"n","token":"s","settle_ms":0,"steps":[
                 {"action":"move","x":1,"y":2},{"action":"type","text":"hi"},
                 {"action":"key","key":"a"}]}),
-                true, "1 of 3 steps done. Step 2 (type) failed: invalid: bad. Not run: 3.", true),
+                true, concat!("1 of 3 steps done. Step 2 (type) failed: invalid: bad. ",
+                    "Not run: 3.\n1 × 2\nIn a script, return the image block or pass it to ",
+                    "image()."), true),
             (json!({"node":"n","token":"s","screenshot":false,"steps":[
                 {"action":"launch","program":"app"},{"action":"type","text":"hi"}]}),
-                false, concat!("1 of 2 steps done. application started but no window was ",
+                true, concat!("1 of 2 steps done. application started but no window was ",
                     "verified in front; do not launch it again Not run: 2."), false),
             (json!({"node":"n","token":"s","screenshot":false,"steps":[
                 {"action":"launch","program":"app"},{"action":"wait","ms":0},
                 {"action":"type","text":"hi"}]}),
-                false, concat!("3 steps done.\napplication started but no window was verified ",
+                true, concat!("2 of 3 steps done. application started but no window was ",
+                    "verified in front; do not launch it again Not run: 3."), false),
+            (json!({"node":"n","token":"s","screenshot":false,"steps":[
+                {"action":"launch","program":"app"},{"action":"wait","ms":0}]}),
+                false, concat!("2 steps done.\napplication started but no window was verified ",
+                    "in front; do not launch it again"), false),
+            (json!({"node":"n","token":"s","screenshot":false,"steps":[
+                {"action":"launch","program":"app"}]}),
+                false, concat!("1 steps done.\napplication started but no window was verified ",
                     "in front; do not launch it again"), false),
             (json!({"node":"n","token":"s","steps":[{"action":"move","x":1,"y":2},
                 {"action":"type","text":"hi"},{"action":"key","key":"a"}]}),
@@ -211,6 +229,11 @@ async fn desktop_steps_execute_and_stop() {
             (json!({"node":"n","token":"s","settle_ms":0,"steps":[
                 {"action":"type","text":"hi"}]}),
                 false, "1 steps done.\nscreenshot failed: invalid: bad", false),
+            (json!({"node":"n","token":"s","screenshot":false,"steps":[
+                {"action":"click","x":1,"y":2},{"action":"key","key":"a"}]}),
+                true, concat!("0 of 2 steps done. Step 1 (click) may have been done but its ",
+                    "result is unknown; look at the screen before repeating it. Not run: 2."),
+                false),
         ];
         for (index, (args, is_error, text, image)) in cases.into_iter().enumerate() {
             let request = json!({"jsonrpc":"2.0","id":index + 1,"method":"tools/call",

@@ -79,7 +79,8 @@ default unless `screenshot` is false. Waits are at most 2,000 ms each and
 
 It stops on an action failure or session closure and reports completed and
 unrun steps. A launch whose focus could not be verified is a notice; subsequent
-steps run only if the next step is a wait. No new step starts after 35 seconds.
+only wait steps may follow it; the first other step is not run. No new step
+starts after 35 seconds.
 
 ## 4. Safety and audit
 

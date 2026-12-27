@@ -670,7 +670,8 @@ fn desktop_steps_order_and_capture() {
         assert_eq!(request["token"], "s");
         assert_eq!(request["request"], json!({"type":kind,"payload":payload}));
     }
-    assert_eq!(result["content"][0]["text"], "5 steps done.");
+    assert_eq!(result["content"][0]["text"], concat!("5 steps done.\n1 × 2\n",
+        "In a script, return the image block or pass it to image()."));
     assert_eq!(result["content"][1],
         json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}));
 }
@@ -691,8 +692,9 @@ fn desktop_steps_stop_at_failure_and_capture() {
     assert_eq!(requests.iter().map(|r| r["request"]["type"].as_str().unwrap())
         .collect::<Vec<_>>(), ["desktop.pointer.move", "desktop.type", "desktop.screenshot"]);
     assert_eq!(result["isError"], true);
-    assert_eq!(result["content"][0]["text"],
-        "1 of 3 steps done. Step 2 (type) failed: invalid: bad. Not run: 3.");
+    assert_eq!(result["content"][0]["text"], concat!(
+        "1 of 3 steps done. Step 2 (type) failed: invalid: bad. Not run: 3.\n",
+        "1 × 2\nIn a script, return the image block or pass it to image()."));
     assert_eq!(result["content"][1]["mimeType"], "image/png");
 }
 
@@ -706,21 +708,47 @@ fn desktop_steps_unverified_launch() {
     let (result, requests) = mutating("desktop_steps", args, "--allow-desktop",
         vec![vec![launch.clone()]]);
     assert_eq!(requests.len(), 1);
-    assert_eq!(result["isError"], false);
+    assert_eq!(result["isError"], true);
     assert_eq!(result["content"][0]["text"], format!(
         "1 of 2 steps done. {message}; do not launch it again Not run: 2."));
     let args = json!({"node":"n","token":"s","screenshot":false,"steps":[
         {"action":"launch","program":"app"}, {"action":"wait","ms":0},
         {"action":"type","text":"hi"}
     ]});
+    let (result, requests) = mutating("desktop_steps", args, "--allow-desktop",
+        vec![vec![launch.clone()]]);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], format!(
+        "2 of 3 steps done. {message}; do not launch it again Not run: 3."));
+    for steps in [json!([{"action":"launch","program":"app"}]), json!([
+        {"action":"launch","program":"app"}, {"action":"wait","ms":0},
+        {"action":"wait","ms":0}])] {
+        let count = steps.as_array().unwrap().len();
+        let args = json!({"node":"n","token":"s","screenshot":false,"steps":steps});
+        let (result, requests) = mutating("desktop_steps", args, "--allow-desktop",
+            vec![vec![launch.clone()]]);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"][0]["text"],
+            format!("{count} steps done.\n{message}; do not launch it again"));
+    }
+}
+
+#[test]
+fn desktop_steps_remote_timeout_is_unknown() {
+    let args = json!({"node":"n","token":"s","screenshot":false,"steps":[
+        {"action":"type","text":"hi"},{"action":"key","key":"a"}
+    ]});
     let (result, requests) = mutating("desktop_steps", args, "--allow-desktop", vec![
-        vec![launch], vec![json!({"id":1,"ok":true,"result":{"ok":true}})],
+        vec![json!({"id":1,"error":{"code":"timeout",
+            "message":"desktop action timed out"}})],
     ]);
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["request"]["type"], "desktop.type");
-    assert_eq!(result["isError"], false);
-    assert!(result["content"][0]["text"].as_str().unwrap().contains(message));
-    assert!(result["content"][0]["text"].as_str().unwrap().contains("3 steps done."));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], concat!("0 of 2 steps done. ",
+        "Step 1 (type) may have been done but its result is unknown; look at the screen ",
+        "before repeating it. Not run: 2."));
 }
 
 #[test]
@@ -1143,6 +1171,7 @@ fn desktop_tools_listing() {
             assert_eq!(item["properties"]["ms"]["maximum"], 2000);
             let description = steps["description"].as_str().unwrap();
             assert!(description.contains("faster"));
+            assert!(description.contains("unverified window"));
             assert!(description.contains("Example"));
             for name in ["desktop_click", "desktop_move", "desktop_scroll", "desktop_key",
                 "desktop_type", "desktop_launch"] {
