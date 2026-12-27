@@ -12,8 +12,10 @@ agreement and memory use; it does not record audio. A normal build omits it.
 
 ## CPU and radio power policy
 
-With `CONFIG_NOVA_POWER_SAVE=y`, a connected idle board whose screen is off can enter
-IDLE after five seconds. IDLE permits the CPU to run at 80 MHz and selects Wi-Fi
+With `CONFIG_NOVA_POWER_SAVE=y`, a connected idle board whose screen is off or showing
+a still dim clock can enter IDLE after five seconds. A dim screen with continuous
+animation or redraw remains active; the clock's once-per-minute redraw does not.
+IDLE permits the CPU to run at 80 MHz and selects Wi-Fi
 minimum modem sleep. FULL holds the 160 MHz CPU lock and disables Wi-Fi modem sleep.
 Wake, touch, button, connection setup and active voice restore FULL; automatic light
 sleep is disabled. Wake detection and the TLS session remain enabled. On the installed

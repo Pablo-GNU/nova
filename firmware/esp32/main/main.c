@@ -850,7 +850,9 @@ static void ui_task(void *arg)
             apply_light = 0;
             dirty = 1;
         }
-        power_board_ui(level != SCREEN_OFF, app.setup_visible || !app.bound);
+        /* The dim clock redraws only when its minute changes; it has no animation. */
+        power_board_ui(power_policy_screen_active(level == SCREEN_ON, level == SCREEN_DIM, false),
+                       app.setup_visible || !app.bound);
         if (error == ESP_OK && event && app.consume_touch) {
             if (phase == WIFI_UP) {
                 app.consume_touch = 0;
