@@ -5,6 +5,7 @@
 //! marker present: locate a complete successor in next, promoted, current, or split across the
 //! current and promoted directories; refuse recovery if none is available.
 //! archive incomplete: copy an available old certificate, or report its absence.
+//! foreign current certificates and unidentifiable keys: refuse without changing files.
 //! successor not current: stage and verify it before destroying current key material.
 //! successor current: verify it, destroy the moved-aside key, record and finish cleanup.
 //! next partially removed or absent: retain foreign entries and finish cleanup.
@@ -47,6 +48,9 @@ fn exists(path: &Path, directory: bool) -> Result<bool, Error> {
 }
 
 #[cfg(test)]
+thread_local! { static FAIL_CERT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
 thread_local! { static SKIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 fn sync_file(file: &fs::File) -> Result<(), Error> {
@@ -63,6 +67,13 @@ fn sync(dir: &Path) -> Result<(), Error> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    #[cfg(test)]
+    if path.file_name().is_some_and(|name| name == "ca.crt")
+        && path.parent().and_then(Path::file_name).is_some_and(|name| name != "next"
+            && name != "promoted") && FAIL_CERT_READ.with(|fail| fail.replace(false))
+    {
+        return Err(std::io::Error::other("injected certificate read error").into());
+    }
     if !exists(path, false)? { return Err(invalid("missing retirement file")); }
     let mut file = fs::OpenOptions::new().read(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(path)?;
@@ -81,11 +92,6 @@ fn pair(dir: &Path) -> Result<Ca, Error> {
 }
 
 fn fingerprint(ca: &Ca) -> String { nova_pki::sha384_hex(ca.cert_der()) }
-
-fn cert_fingerprint(path: &Path) -> Result<String, Error> {
-    let cert = pem::parse(read(path)?).map_err(|_| invalid("invalid CA certificate"))?;
-    Ok(nova_pki::sha384_hex(cert.contents()))
-}
 
 fn marker(dir: &Path) -> Result<Option<Marker>, Error> {
     let path = dir.join("retire.json");
@@ -316,6 +322,69 @@ pub(crate) fn recover(
     finish(dir, &m, record)
 }
 
+fn optional_pair(dir: &Path) -> Result<Option<Ca>, Error> {
+    if !exists(dir, true)? || !exists(&dir.join("ca.key"), false)?
+        || !exists(&dir.join("ca.crt"), false)? { return Ok(None); }
+    for name in ["ca.key", "ca.crt"] {
+        let Some(bytes) = optional_bytes(&dir.join(name))? else { return Ok(None); };
+        if std::str::from_utf8(&bytes).is_err() { return Ok(None); }
+    }
+    match Ca::load(dir) {
+        Ok(ca) => Ok(Some(ca)),
+        Err(nova_pki::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(nova_pki::Error::Io(error)) => Err(error.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+fn optional_fingerprint(path: &Path) -> Result<Option<String>, Error> {
+    Ok(optional_bytes(path)?.and_then(|bytes| pem::parse(bytes).ok())
+        .map(|cert| nova_pki::sha384_hex(cert.contents())))
+}
+
+fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    if exists(path, false)? { Ok(Some(read(path)?)) } else { Ok(None) }
+}
+
+fn certificate(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
+    let pem = pem::parse(bytes).ok()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(pem.contents()).ok()?;
+    Some((nova_pki::sha384_hex(pem.contents()), cert.public_key().raw.to_vec()))
+}
+
+fn private_key(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(PkiKey::from_pem(text).ok()?.spki_der())
+}
+
+fn pem_fragment(bytes: &[u8], begin: &[u8], end: &[u8]) -> bool {
+    if begin.starts_with(bytes) { return true; }
+    if !bytes.starts_with(begin) || !bytes.iter().all(pem_character) { return false; }
+    !bytes.split(|byte| *byte == b'\n').any(|line| {
+        line.strip_suffix(b"\r").unwrap_or(line) == end
+    })
+}
+
+fn pem_character(byte: &u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b' ' | b'\n' | b'\r')
+}
+
+fn ours(bytes: &[u8], old: Option<&[u8]>, successor: &[u8], max_len: usize) -> bool {
+    if bytes.is_empty() { return true; }
+    if let Some(key) = private_key(bytes) {
+        return key == successor || old == Some(key.as_slice());
+    }
+    if pem_fragment(bytes, b"-----BEGIN PRIVATE KEY-----", b"-----END PRIVATE KEY-----") {
+        return true;
+    }
+    let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
+    if zeros == 0 { return false; }
+    if zeros == bytes.len() { return true; }
+    if bytes.len() > max_len { return false; }
+    // overwrite() may stop at any byte, leaving a suffix of the PEM file after the zeroes.
+    bytes[zeros..].iter().all(pem_character)
+}
+
 /// Completes a decided retirement from any state of the files. Needs only the successor.
 fn finish(
     dir: &Path, m: &Marker, record: &dyn Fn(&str) -> Result<(), Error>,
@@ -347,26 +416,39 @@ fn finish(
             exists(&entry.path(), false)?;
         }
     }
-    if pair(&promoted).is_ok_and(|ca| {
+    if optional_pair(&promoted)?.is_some_and(|ca| {
         let id = fingerprint(&ca);
         id != m.old && id != m.new
     }) {
         return Err(invalid("foreign promoted CA pair"));
     }
-    if cert_fingerprint(&archive).is_ok_and(|id| id != m.old) {
+    if optional_fingerprint(&archive)?.is_some_and(|id| id != m.old) {
         return Err(invalid("foreign archived certificate"));
     }
-    let current = pair(dir).ok();
-    if current.as_ref().is_some_and(|ca| {
-        let id = fingerprint(ca);
-        id != m.old && id != m.new
-    }) {
-        return Err(invalid("foreign current CA pair"));
+    let current_cert = optional_bytes(&dir.join("ca.crt"))?;
+    let parsed_current = current_cert.as_deref().and_then(certificate);
+    if let Some(bytes) = current_cert.as_deref() {
+        let known = parsed_current.as_ref().is_some_and(|(id, _)| id == &m.old || id == &m.new);
+        if !known && !pem_fragment(
+            bytes, b"-----BEGIN CERTIFICATE-----", b"-----END CERTIFICATE-----",
+        ) {
+            return Err(invalid("foreign current CA certificate"));
+        }
     }
+    let mut old_cert = None;
+    for path in [&dir.join("ca.crt"), &promoted.join("old.crt"), &archive] {
+        if let Some(bytes) = optional_bytes(path)? {
+            if certificate(&bytes).is_some_and(|(id, _)| id == m.old) {
+                old_cert = Some(bytes);
+                break;
+            }
+        }
+    }
+    let current = optional_pair(dir)?;
     let already_new = current.as_ref().is_some_and(|ca| fingerprint(ca) == m.new);
     let mut source = None;
     for folder in [&next, &promoted, &dir.to_path_buf()] {
-        if pair(folder).is_ok_and(|ca| fingerprint(&ca) == m.new) {
+        if optional_pair(folder)?.is_some_and(|ca| fingerprint(&ca) == m.new) {
             source = Some((read(&folder.join("ca.key"))?, read(&folder.join("ca.crt"))?));
             break;
         }
@@ -376,14 +458,12 @@ fn finish(
             let key = key_dir.join("ca.key");
             let cert = cert_dir.join("ca.crt");
             if exists(&key, false)? && exists(&cert, false)?
-                && cert_fingerprint(&cert).is_ok_and(|id| id == m.new)
+                && optional_fingerprint(&cert)?.is_some_and(|id| id == m.new)
             {
-                let matches = (|| {
-                    let key = PkiKey::load(&key).ok()?;
-                    let cert = pem::parse(read(&cert).ok()?).ok()?;
-                    let (_, cert) = x509_parser::parse_x509_certificate(cert.contents()).ok()?;
-                    Some(cert.public_key().raw == key.spki_der())
-                })().unwrap_or(false);
+                let key_data = read(&key)?;
+                let cert_data = read(&cert)?;
+                let matches = private_key(&key_data).zip(certificate(&cert_data))
+                    .is_some_and(|(key, (_, public))| key == public);
                 if matches {
                     source = Some((read(&key)?, read(&cert)?));
                     break;
@@ -393,12 +473,17 @@ fn finish(
     }
     let (key_bytes, cert_bytes) = source.ok_or_else(|| invalid("successor CA pair not available"))?;
 
-    let old_cert = [&dir.join("ca.crt"), &promoted.join("old.crt")]
-        .iter().find_map(|path| {
-            (exists(path, false).ok()? && cert_fingerprint(path).ok()? == m.old)
-                .then(|| read(path).ok()).flatten()
-        });
-    if !cert_fingerprint(&archive).is_ok_and(|id| id == m.old) {
+    let successor_public = certificate(&cert_bytes)
+        .ok_or_else(|| invalid("invalid successor certificate"))?.1;
+    let old_public = old_cert.as_deref().and_then(certificate).map(|(_, key)| key);
+    for path in [&dir.join("ca.key"), &dying] {
+        if let Some(bytes) = optional_bytes(path)? {
+            if !ours(&bytes, old_public.as_deref(), &successor_public, key_bytes.len()) {
+                return Err(invalid("foreign or unidentifiable current CA key"));
+            }
+        }
+    }
+    if !optional_fingerprint(&archive)?.is_some_and(|id| id == m.old) {
         if exists(&archive_tmp, false)? { fs::remove_file(&archive_tmp)?; }
         if let Some(bytes) = old_cert {
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
@@ -414,7 +499,7 @@ fn finish(
     }
 
     if !already_new {
-        let staged = pair(&promoted).is_ok_and(|ca| fingerprint(&ca) == m.new);
+        let staged = optional_pair(&promoted)?.is_some_and(|ca| fingerprint(&ca) == m.new);
         if !staged {
             if !exists(&promoted, true)? {
                 fs::DirBuilder::new().mode(0o700).create(&promoted)?;
@@ -536,6 +621,139 @@ mod tests {
     }
 
     #[test]
+    fn certificate_read_error_is_retried() {
+        let (temp, old, next) = setup();
+        let dir = temp.path();
+        STOP.with(|s| s.set(3));
+        assert!(retire(dir).is_err());
+        STOP.with(|s| s.set(0));
+        let before = snapshot(dir);
+        let old_cert = fs::read(dir.join("ca.crt")).unwrap();
+        FAIL_CERT_READ.with(|fail| fail.set(true));
+        assert!(recover(dir).is_err());
+        assert_eq!(snapshot(dir), before);
+        assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
+        assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+        assert_eq!(fs::read(dir.join("retired").join(format!("{}.crt", fingerprint(&old))))
+            .unwrap(), old_cert);
+        assert!(!dir.join("retire.json").exists());
+    }
+
+    #[test]
+    fn unknown_material_is_never_replaced() {
+        let inputs: &[&[u8]] = &[
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+            b"-----BEGIN OTHER-----\nAAAA\n-----END OTHER-----\n",
+            b"\x30\x82\xff\x01", b"not a PEM file", b"\0\xff\x80",
+            b"-----BEGIN PRIVATE KEY-----\n\xff", b"-----BEGIN CERTIFICATE-----\n\xff",
+        ];
+        let mut failures = Vec::new();
+        for (case, input) in inputs.iter().enumerate() {
+            for name in ["ca.key", "ca.crt", "dying"] {
+                let (temp, old, _) = setup();
+                let dir = temp.path();
+                STOP.with(|s| s.set(3));
+                assert!(retire(dir).is_err());
+                STOP.with(|s| s.set(0));
+                let path = if name == "dying" {
+                    dir.join(format!("{}.key.dying", fingerprint(&old)))
+                } else { dir.join(name) };
+                fs::write(path, input).unwrap();
+                let before = snapshot(dir);
+                let result = recover(dir);
+                if result.is_ok() || snapshot(dir) != before {
+                    failures.push(format!("{name} case {case}: {result:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn oversized_zero_prefixed_tail_is_untouched() {
+        for name in ["ca.key", "dying"] {
+            let (temp, old, _) = setup();
+            let dir = temp.path();
+            STOP.with(|s| s.set(3));
+            assert!(retire(dir).is_err());
+            STOP.with(|s| s.set(0));
+            let path = if name == "dying" {
+                dir.join(format!("{}.key.dying", fingerprint(&old)))
+            } else { dir.join(name) };
+            let mut bytes = vec![b'A'; fs::metadata(dir.join("next/ca.key")).unwrap().len()
+                as usize + 1];
+            bytes[0] = 0;
+            fs::write(path, bytes).unwrap();
+            let before = snapshot(dir);
+            assert!(recover(dir).is_err(), "{name}");
+            assert_eq!(snapshot(dir), before, "{name}");
+        }
+    }
+
+    #[test]
+    fn interrupted_key_overwrites_complete() {
+        for name in ["ca.key", "dying"] {
+            for cut in 0..4 {
+                let (temp, old, next) = setup();
+                let dir = temp.path();
+                STOP.with(|s| s.set(if name == "dying" { 4 } else { 3 }));
+                assert!(retire(dir).is_err());
+                STOP.with(|s| s.set(0));
+                let path = if name == "dying" {
+                    dir.join(format!("{}.key.dying", fingerprint(&old)))
+                } else {
+                    fs::copy(dir.join("ca.key"),
+                        dir.join(format!("{}.key.dying", fingerprint(&old)))).unwrap();
+                    dir.join("ca.key")
+                };
+                let mut bytes = fs::read(&path).unwrap();
+                let n = match cut { 0 => 0, 1 => 1, 2 => bytes.len() / 2, _ => bytes.len() };
+                bytes[..n].fill(0);
+                fs::write(&path, bytes).unwrap();
+                assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }), "{name} {cut}");
+                assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+                assert!(!dir.join("retire.json").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_current_material_is_untouched() {
+        for case in 0..7 {
+            let (temp, old, _) = setup();
+            let dir = temp.path();
+            STOP.with(|s| s.set(3));
+            assert!(retire(dir).is_err());
+            STOP.with(|s| s.set(0));
+            let foreign_dir = tempfile::tempdir().unwrap();
+            Ca::generate(1_800_000_100).unwrap().save(foreign_dir.path()).unwrap();
+            let foreign_key = fs::read(foreign_dir.path().join("ca.key")).unwrap();
+            let foreign_cert = fs::read(foreign_dir.path().join("ca.crt")).unwrap();
+            match case {
+                0..=3 => {
+                    fs::write(dir.join("ca.key"), &foreign_key).unwrap();
+                    match case {
+                        0 => fs::remove_file(dir.join("ca.crt")).unwrap(),
+                        2 => { fs::copy(dir.join("next/ca.crt"), dir.join("ca.crt")).unwrap(); }
+                        3 => fs::write(dir.join("ca.crt"), &foreign_cert[..64]).unwrap(),
+                        _ => (),
+                    }
+                }
+                4 | 5 => {
+                    fs::write(dir.join("ca.crt"), &foreign_cert).unwrap();
+                    if case == 4 { fs::remove_file(dir.join("ca.key")).unwrap(); }
+                }
+                6 => fs::write(dir.join(format!("{}.key.dying", fingerprint(&old))),
+                    &foreign_key).unwrap(),
+                _ => unreachable!(),
+            }
+            let before = snapshot(dir);
+            assert!(recover(dir).is_err(), "case {case}");
+            assert_eq!(snapshot(dir), before, "case {case}");
+        }
+    }
+
+    #[test]
     fn every_file_state_with_a_marker_is_completed() {
         // This enumerates logical file states, not crash durability; other tests retain fsyncs.
         let (source, old, next) = setup();
@@ -558,7 +776,7 @@ mod tests {
             };
             fs::write(path, bytes).unwrap();
         };
-        let (count, failures) = std::thread::scope(|scope| {
+        let (count, refused_count, failures) = std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for key in [0, 1, 2, 3, 4] {
                 let (old_id, old_key, old_cert, new_key, new_cert, marker, next_der) =
@@ -567,6 +785,7 @@ mod tests {
                     SKIP_SYNC.with(|skip| skip.set(true));
                     let mut failures = Vec::new();
                     let mut count = 0;
+                    let mut refused_count = 0;
             for cert in [0, 1, 2, 3, 4] {
                 for dying in [0, 2, 3] {
                     for staged in 0..65 {
@@ -616,7 +835,19 @@ mod tests {
                                 calls.set(calls.get() + 1);
                                 Ok(())
                             };
+                            // The old certificate is archived before removal, so a power cut
+                            // alone cannot create these unidentifiable old-key states.
+                            let refused = cert != 3 && so != 3 && archive != 3
+                                && (key == 3 || dying == 3);
+                            let before = refused.then(|| snapshot(dir));
                             let result = super::recover(dir, &record);
+                            if refused {
+                                refused_count += 1;
+                                if result.is_ok() || Some(snapshot(dir)) != before || calls.get() != 0 {
+                                    failures.push(format!("{state}: refusal changed files: {result:?}"));
+                                }
+                                continue;
+                            }
                             let error = if !matches!(result, Ok(Outcome::Retired { .. })) {
                                 Some(format!("recovery: {result:?}"))
                             } else if pair(dir).is_err_and(|_| true)
@@ -647,19 +878,22 @@ mod tests {
                     }
                 }
             }
-                    (count, failures)
+                    (count, refused_count, failures)
                 }));
             }
             let mut count = 0;
+            let mut refused_count = 0;
             let mut failures = Vec::new();
             for worker in workers {
-                let (worker_count, worker_failures) = worker.join().unwrap();
+                let (worker_count, worker_refused, worker_failures) = worker.join().unwrap();
                 count += worker_count;
+                refused_count += worker_refused;
                 failures.extend(worker_failures);
             }
-            (count, failures)
+            (count, refused_count, failures)
         });
-        println!("retirement file states: {count}; failures: {}", failures.len());
+        println!("retirement file states: {count}; refused: {refused_count}; failures: {}",
+            failures.len());
         assert!(count >= 3000 && failures.is_empty(),
             "{count} states, {} failures; first ten:\n{}", failures.len(),
             failures.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));

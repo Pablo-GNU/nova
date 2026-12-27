@@ -19,7 +19,9 @@ stages, syncs and verifies that pair before destroying current key material. Its
 certificate are renamed into `ca/ca.key` and `ca/ca.crt`. The old certificate is retained under
 `ca/retired/` when available; its absence is logged. A foreign successor found during cleanup is
 preserved there instead of deleted. `ca/promoted/` belongs to core alone; its files may be
-replaced or removed during recovery.
+replaced or removed during recovery. Recovery refuses foreign current certificates and keys whose
+ownership cannot be established, without changing files; read errors leave the marker for retry.
+Recognizable interrupted PEM writes and key overwrites remain recoverable.
 Core overwrites, syncs and unlinks the old private key. If that key has other hard links,
 overwriting changes the data visible through all of them. This is best-effort erasure: SSD wear
 leveling, copy-on-write filesystems, snapshots, backups and storage caches can retain copies.
