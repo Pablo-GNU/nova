@@ -746,6 +746,71 @@ fn desktop_screenshot_formats_and_default_size() {
 }
 
 #[test]
+fn desktop_click_with_capture() {
+    let args = json!({"node":"n","token":"s","x":1,"y":2,
+        "screenshot":true,"max_dimension":400,"settle_ms":0});
+    let ok = json!({"id":1,"ok":true,"result":{"ok":true}});
+    let image = json!({"id":1,"ok":true,"result":{
+        "png":"iVBORw0KGgo=","width":1,"height":2}});
+    let (result, requests) = mutating("desktop_click", args.clone(), "--allow-desktop",
+        vec![vec![ok.clone()], vec![ok.clone()], vec![image]]);
+    assert_eq!(requests.iter().map(|r| r["request"]["type"].as_str().unwrap())
+        .collect::<Vec<_>>(), ["desktop.pointer.move", "desktop.pointer.click", "desktop.screenshot"]);
+    assert_eq!(requests[2]["request"]["payload"]["max_dimension"], 400);
+    assert_eq!(result["content"].as_array().unwrap().len(), 2);
+    assert_eq!(result["content"][0]["type"], "text");
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("1 × 2"));
+    assert_eq!(result["content"][1]["mimeType"], "image/png");
+    let failure = json!({"id":1,"error":{"code":"invalid","message":"Maple"}});
+    let (result, requests) = mutating("desktop_click", args.clone(), "--allow-desktop",
+        vec![vec![failure.clone()]]);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result["isError"], true);
+    let (result, requests) = mutating("desktop_click", args, "--allow-desktop",
+        vec![vec![ok.clone()], vec![ok], vec![failure]]);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"], json!([{"type":"text",
+        "text":"Action done. The capture failed: invalid: Maple."}]));
+}
+
+#[test]
+fn desktop_capture_other_actions_and_validation() {
+    for (name, args, kind) in [
+        ("desktop_move", json!({"x":1,"y":2}), "desktop.pointer.move"),
+        ("desktop_scroll", json!({"x":1,"y":2}), "desktop.pointer.scroll"),
+        ("desktop_key", json!({"key":"a"}), "desktop.key"),
+        ("desktop_type", json!({"text":"Maple"}), "desktop.type"),
+        ("desktop_launch", json!({"program":"Magnet"}), "desktop.launch"),
+    ] {
+        let mut args = args;
+        args["node"] = json!("n");
+        args["token"] = json!("s");
+        args["screenshot"] = json!(true);
+        args["settle_ms"] = json!(0);
+        let (result, requests) = mutating(name, args, "--allow-desktop", vec![
+            vec![json!({"id":1,"ok":true,"result":{"ok":true}})],
+            vec![json!({"id":1,"ok":true,"result":{
+                "png":"iVBORw0KGgo=","width":1,"height":2}})],
+        ]);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["request"]["type"], kind);
+        assert_eq!(requests[1]["request"]["type"], "desktop.screenshot");
+        assert_eq!(requests[1]["request"]["payload"]["max_dimension"], 1568);
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+    }
+    for (key, value) in [("screenshot", json!(1)), ("settle_ms", json!(2001)),
+        ("max_dimension", json!(0))] {
+        let mut args = json!({"node":"n","token":"s","x":1,"y":2});
+        args[key] = value;
+        let (result, requests) = mutating("desktop_move", args, "--allow-desktop", vec![]);
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], format!("invalid argument: {key}"));
+        assert!(requests.is_empty());
+    }
+}
+
+#[test]
 fn desktop_actions_forward() {
     for (name, args, kind, payload) in [
         ("desktop_move", json!({"x":12,"y":-3}), "desktop.pointer.move", json!({"x":12,"y":-3})),
@@ -763,7 +828,8 @@ fn desktop_actions_forward() {
     }
     let args = json!({"node":"n","token":"s","x":10,"y":20,"button":"right","count":2});
     let (result, requests) = mutating("desktop_click", args.clone(), "--allow-desktop", vec![vec![json!({"id":1,"ok":true,"result":{"ok":true}})];2]);
-    assert_ne!(result["isError"], true);
+    assert_eq!(result, json!({"content":[{"type":"text","text":"{\"ok\":true}"}],
+        "structuredContent":{"ok":true}}));
     assert_eq!(requests[0]["request"], json!({"type":"desktop.pointer.move","payload":{"x":10,"y":20}}));
     assert_eq!(requests[1]["request"], json!({"type":"desktop.pointer.click","payload":{"button":"right","count":2}}));
     let (result, requests) = mutating("desktop_click", args, "--allow-desktop", vec![vec![json!({"id":1,"ok":false,"error":{"code":"stopped","message":"stopped"}})]]);
@@ -841,6 +907,13 @@ fn desktop_tools_listing() {
             assert_eq!(tools.iter().any(|t| t["name"] == name), enabled, "{name}");
         }
         if enabled {
+            for name in ["desktop_click", "desktop_move", "desktop_scroll", "desktop_key",
+                "desktop_type", "desktop_launch"] {
+                let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+                assert_eq!(tool["inputSchema"]["properties"]["settle_ms"]["maximum"], 2000);
+                assert_eq!(tool["inputSchema"]["properties"]["screenshot"]["type"], "boolean");
+                assert!(tool["description"].as_str().unwrap().contains("Add screenshot: true"));
+            }
             let click = tools.iter().find(|t| t["name"] == "desktop_click").unwrap();
             assert_eq!(click["inputSchema"]["properties"]["count"]["maximum"], 10);
             let scroll_limits = tools.iter().find(|t| t["name"] == "desktop_scroll").unwrap();

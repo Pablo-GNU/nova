@@ -53,6 +53,14 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let list = request(&mut input, &mut output, 2, "tools/list", json!({})).await;
         let names: Vec<_> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close"]);
+        for name in ["desktop_click", "desktop_move", "desktop_scroll", "desktop_key",
+            "desktop_type", "desktop_launch"] {
+            let tool = list["tools"].as_array().unwrap().iter()
+                .find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["properties"]["settle_ms"]["maximum"], 2000);
+            assert_eq!(tool["inputSchema"]["properties"]["screenshot"]["type"], "boolean");
+            assert!(tool["description"].as_str().unwrap().contains("Add screenshot: true"));
+        }
         let open = request(&mut input, &mut output, 3, "tools/call", json!({"name":"desktop_open","arguments":{"node":"win","purpose":"test"}})).await;
         assert_eq!(open["structuredContent"], json!({"queued":true,"ticket":"t","position":2}));
         let wait = request(&mut input, &mut output, 4, "tools/call", json!({"name":"desktop_wait","arguments":{"ticket":"t"}})).await;
@@ -62,7 +70,8 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let jpeg = request(&mut input, &mut output, 50, "tools/call", json!({"name":"desktop_screenshot","arguments":{"node":"win","token":"s"}})).await;
         assert_eq!(jpeg["content"], json!([{"type":"image","data":"/9j/","mimeType":"image/jpeg"},{"type":"text","text":"1 × 2\nIn a script, return the image block or pass it to image()."}]));
         let click = request(&mut input, &mut output, 6, "tools/call", json!({"name":"desktop_click","arguments":{"node":"win","token":"s","x":1,"y":2}})).await;
-        assert_eq!(click["structuredContent"], json!({"ok":true}));
+        assert_eq!(click, json!({"content":[{"type":"text","text":"{\"ok\":true}"}],
+            "structuredContent":{"ok":true}}));
         for (index, (name, arguments)) in [
             ("desktop_move", json!({"node":"win","token":"s","x":3,"y":4})),
             ("desktop_scroll", json!({"node":"win","token":"s","x":-100,"y":100})),
@@ -90,6 +99,117 @@ async fn desktop_tools_forward_to_fake_daemon() {
         let result = child.wait_with_output().await.unwrap();
         assert!(result.status.success());
         assert!(result.stderr.is_empty());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_click_with_capture() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            for (kind, reply) in [
+                ("desktop.pointer.move", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.pointer.click", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}})),
+                ("desktop.pointer.move", json!({"ok":false,"error":{
+                    "code":"invalid","message":"Maple"}})),
+                ("desktop.pointer.move", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.pointer.click", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":false,"error":{
+                    "code":"invalid","message":"Magnet"}})),
+                ("desktop.pointer.move", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}})),
+                ("desktop.pointer.scroll", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}})),
+                ("desktop.key", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}})),
+                ("desktop.type", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}})),
+                ("desktop.launch", json!({"ok":true,"result":{"ok":true}})),
+                ("desktop.screenshot", json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}})),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["args"]["request"]["type"], kind);
+                if kind == "desktop.screenshot" {
+                    assert_eq!(request["args"]["request"]["payload"]["max_dimension"], 400);
+                }
+                write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["--state-dir", dir.path().to_str().unwrap(), "mcp", "--caller", "agent"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        for id in 1..=3 {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"desktop_click","arguments":{"node":"n","token":"s",
+                "x":1,"y":2,"screenshot":true,"max_dimension":400,"settle_ms":0}}});
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap())
+                .unwrap();
+            let result = &response["result"];
+            match id {
+                1 => {
+                    assert_eq!(result["content"].as_array().unwrap().len(), 2);
+                    assert_eq!(result["content"][0]["type"], "text");
+                    assert!(result["content"][0]["text"].as_str().unwrap().contains("1 × 2"));
+                    assert_eq!(result["content"][1]["mimeType"], "image/png");
+                }
+                2 => assert_eq!(result["isError"], true),
+                _ => {
+                    assert_eq!(result["isError"], false);
+                    assert_eq!(result["content"], json!([{"type":"text",
+                        "text":"Action done. The capture failed: invalid: Magnet."}]));
+                }
+            }
+        }
+        for (index, (name, mut args)) in [
+            ("desktop_move", json!({"x":1,"y":2})),
+            ("desktop_scroll", json!({"x":1,"y":2})),
+            ("desktop_key", json!({"key":"a"})),
+            ("desktop_type", json!({"text":"Maple"})),
+            ("desktop_launch", json!({"program":"Magnet"})),
+        ].into_iter().enumerate() {
+            args["node"] = json!("n");
+            args["token"] = json!("s");
+            args["screenshot"] = json!(true);
+            args["settle_ms"] = json!(0);
+            args["max_dimension"] = json!(400);
+            let request = json!({"jsonrpc":"2.0","id":index + 4,"method":"tools/call",
+                "params":{"name":name,"arguments":args}});
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap())
+                .unwrap();
+            assert_eq!(response["result"]["content"][1]["mimeType"], "image/png");
+        }
+        for (key, value) in [("screenshot", json!(1)), ("settle_ms", json!(2001)),
+            ("max_dimension", json!(0))] {
+            let mut args = json!({"node":"n","token":"s","x":1,"y":2});
+            args[key] = value;
+            let request = json!({"jsonrpc":"2.0","id":20,"method":"tools/call",
+                "params":{"name":"desktop_move","arguments":args}});
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap())
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(response["result"]["content"][0]["text"],
+                format!("invalid argument: {key}"));
+        }
+        fake.await.unwrap();
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
     }).await.unwrap();
 }
 
