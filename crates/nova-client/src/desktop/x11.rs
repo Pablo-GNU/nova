@@ -57,7 +57,7 @@ fn capture_rects(root: Rect, monitors: &[Rect]) -> Vec<Rect> {
 }
 
 pub(super) struct X11 {
-    conn: RustConnection<TimedStream>,
+    conn: std::sync::Arc<RustConnection<TimedStream>>,
     screen: usize,
     windows: Vec<u32>,
     held: Vec<(u8, u8)>,
@@ -243,7 +243,10 @@ impl X11 {
                     let xwayland = conn.query_extension(b"XWAYLAND").map_err(connection)?
                         .reply().map_err(reply)?.present;
                     *deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return Ok(Self { conn, screen, windows: Vec::new(), held: Vec::new(), xwayland, server_pid: server_pid.get() });
+                    return Ok(Self {
+                        conn: std::sync::Arc::new(conn), screen, windows: Vec::new(),
+                        held: Vec::new(), xwayland, server_pid: server_pid.get(),
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(internal(error));
@@ -286,6 +289,24 @@ impl X11 {
         }
         stream.dead.store(true, std::sync::atomic::Ordering::Relaxed);
         Err(XError { error: (ErrorCode::Internal, "input timed out".into()), connection: true })
+    }
+    pub(super) fn launch_snapshot(&self) -> Result<Vec<u32>> {
+        client_windows(&self.conn, self.root().root)
+    }
+    pub(super) fn launch_watch(
+        &self, before: Vec<u32>, program: String, pid: u32,
+    ) -> Box<dyn super::LaunchWatch> {
+        Box::new(X11LaunchWatch {
+            conn: self.conn.clone(), root: self.root().root, before, program, pid,
+            pids: vec![pid],
+        })
+    }
+    pub(super) fn launch_raise(&self, window: u32) -> Result<()> {
+        let mut calls = X11Raise {
+            conn: &self.conn, root: self.root().root, window,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(450),
+        };
+        raise_checked(&mut calls)
     }
     pub(super) fn server_pid(&self) -> Option<i32> { self.server_pid }
     pub(super) fn is_xwayland(&self) -> bool { self.xwayland }
@@ -478,9 +499,299 @@ fn parse_xauthority(mut data: &[u8], display: u16,
     selected
 }
 
+type SharedConnection = std::sync::Arc<RustConnection<TimedStream>>;
+
+fn atom(conn: &SharedConnection, name: &[u8]) -> Result<u32> {
+    Ok(conn.intern_atom(false, name).map_err(connection)?.reply().map_err(reply)?.atom)
+}
+
+fn property(
+    conn: &SharedConnection, window: u32, property: u32, kind: u32,
+) -> Result<GetPropertyReply> {
+    conn.get_property(false, window, property, kind, 0, u32::MAX)
+        .map_err(connection)?.reply().map_err(reply)
+}
+
+fn client_windows(conn: &SharedConnection, root: u32) -> Result<Vec<u32>> {
+    let list = atom(conn, b"_NET_CLIENT_LIST")?;
+    let result = property(conn, root, list, AtomEnum::WINDOW.into())?;
+    if result.type_ != u32::from(AtomEnum::NONE) {
+        return Ok(result.value32().map(|values| values.collect()).unwrap_or_default());
+    }
+    Ok(conn.query_tree(root).map_err(connection)?.reply().map_err(reply)?.children)
+}
+
+fn descendants(root: u32, known: &mut Vec<u32>) {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return };
+    let mut processes = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        let Some(tail) = stat.rsplit_once(')').map(|(_, tail)| tail) else { continue };
+        let Some(parent) = tail.split_whitespace().nth(1).and_then(|value| value.parse().ok())
+            else { continue };
+        processes.push((pid, parent));
+    }
+    if !known.contains(&root) { known.push(root); }
+    loop {
+        let count = known.len();
+        for &(pid, parent) in &processes {
+            if known.contains(&parent) && !known.contains(&pid) { known.push(pid); }
+        }
+        if count == known.len() { break; }
+    }
+}
+
+struct X11LaunchWatch {
+    conn: SharedConnection,
+    root: u32,
+    before: Vec<u32>,
+    program: String,
+    pid: u32,
+    pids: Vec<u32>,
+}
+impl super::LaunchWatch for X11LaunchWatch {
+    fn poll(&mut self, last: bool) -> Option<isize> {
+        descendants(self.pid, &mut self.pids);
+        let windows = client_windows(&self.conn, self.root).ok()?;
+        let pid_atom = atom(&self.conn, b"_NET_WM_PID").ok()?;
+        let mut candidates = Vec::new();
+        for window in windows {
+            if self.before.contains(&window) { continue; }
+            let attrs = match self.conn.get_window_attributes(window).ok()?.reply() {
+                Ok(attrs) => attrs,
+                Err(_) => continue,
+            };
+            if attrs.map_state != MapState::VIEWABLE { continue; }
+            let pid = property(&self.conn, window, pid_atom, AtomEnum::CARDINAL.into())
+                .ok().and_then(|value| value.value32().and_then(|mut values| values.next()));
+            let class = property(
+                &self.conn, window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into(),
+            ).ok().map(|value| String::from_utf8_lossy(&value.value).into_owned())
+                .unwrap_or_default();
+            candidates.push(LaunchCandidate { window, pid, class });
+        }
+        choose_launch_candidate(&self.before, &candidates, &self.pids, &self.program, last)
+            .map(|window| window as isize)
+    }
+}
+
+struct X11Raise<'a> {
+    conn: &'a SharedConnection,
+    root: u32,
+    window: u32,
+    deadline: std::time::Instant,
+}
+impl RaiseCalls for X11Raise<'_> {
+    fn supported(&mut self) -> Result<bool> {
+        let supported = atom(self.conn, b"_NET_SUPPORTED")?;
+        let active = atom(self.conn, b"_NET_ACTIVE_WINDOW")?;
+        let value = property(self.conn, self.root, supported, AtomEnum::ATOM.into())?;
+        Ok(value.value32().is_some_and(|mut values| values.any(|value| value == active)))
+    }
+    fn activate(&mut self) -> Result<()> {
+        let active = atom(self.conn, b"_NET_ACTIVE_WINDOW")?;
+        let event = ClientMessageEvent::new(32, self.window, active, [2, 0, 0, 0, 0]);
+        self.conn.send_event(false, self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)
+            .map_err(connection)?.check().map_err(reply)
+    }
+    fn fallback(&mut self) -> Result<()> {
+        self.conn.map_window(self.window).map_err(connection)?.check().map_err(reply)?;
+        self.conn.configure_window(
+            self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        ).map_err(connection)?.check().map_err(reply)?;
+        self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.window, x11rb::CURRENT_TIME)
+            .map_err(connection)?.check().map_err(reply)
+    }
+    fn front(&mut self, managed: bool) -> Result<bool> {
+        self.conn.get_window_attributes(self.window).map_err(connection)?.reply().map_err(reply)?;
+        if managed {
+            let active = atom(self.conn, b"_NET_ACTIVE_WINDOW")?;
+            let value = property(self.conn, self.root, active, AtomEnum::WINDOW.into())?;
+            Ok(value.value32().and_then(|mut values| values.next()) == Some(self.window))
+        } else {
+            Ok(self.conn.get_input_focus().map_err(connection)?.reply().map_err(reply)?.focus
+                == self.window)
+        }
+    }
+    fn wait(&mut self) {
+        let left = self.deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LaunchCandidate {
+    window: u32,
+    pid: Option<u32>,
+    class: String,
+}
+
+fn choose_launch_candidate(
+    before: &[u32], candidates: &[LaunchCandidate], pids: &[u32], program: &str,
+    last: bool,
+) -> Option<u32> {
+    let new: Vec<_> = candidates.iter().filter(|item| !before.contains(&item.window)).collect();
+    if let Some(item) = new.iter().find(|item| item.pid.is_some_and(|pid| pids.contains(&pid))) {
+        return Some(item.window);
+    }
+    let name = program.rsplit('/').next().unwrap_or(program);
+    if let Some(item) = new.iter().find(|item| {
+        item.class.split('\0').any(|class| class.eq_ignore_ascii_case(name))
+    }) {
+        return Some(item.window);
+    }
+    if last && new.len() == 1 { Some(new[0].window) } else { None }
+}
+
+trait RaiseCalls {
+    fn supported(&mut self) -> Result<bool>;
+    fn activate(&mut self) -> Result<()>;
+    fn fallback(&mut self) -> Result<()>;
+    fn front(&mut self, managed: bool) -> Result<bool>;
+    fn wait(&mut self);
+}
+
+fn raise_checked(calls: &mut impl RaiseCalls) -> Result<()> {
+    let attempt = (|| {
+        let managed = calls.supported()?;
+        if managed {
+            calls.activate()?;
+        } else {
+            calls.fallback()?;
+        }
+        if calls.front(managed)? {
+            return Ok(());
+        }
+        for _ in 0..10 {
+            calls.wait();
+            if calls.front(managed)? {
+                return Ok(());
+            }
+        }
+        Err(internal("not foreground"))
+    })();
+    attempt.map_err(|error: XError| {
+        if error.connection { error } else {
+            internal("application opened but could not be brought to the front")
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_candidate_prefers_pid_then_class_then_unique_last() {
+        let candidates = vec![
+            LaunchCandidate { window: 1, pid: Some(5), class: "other".into() },
+            LaunchCandidate { window: 2, pid: None, class: "Editor".into() },
+            LaunchCandidate { window: 3, pid: Some(7), class: "other".into() },
+        ];
+        assert_eq!(choose_launch_candidate(&[1], &candidates, &[7], "editor", false), Some(3));
+        assert_eq!(choose_launch_candidate(&[1], &candidates, &[8], "editor", false), Some(2));
+        assert_eq!(choose_launch_candidate(&[1, 2], &candidates, &[8], "missing", false), None);
+        assert_eq!(choose_launch_candidate(&[1, 2], &candidates, &[8], "missing", true), Some(3));
+        assert_eq!(choose_launch_candidate(&[1], &candidates, &[8], "missing", true), None);
+    }
+
+    #[test]
+    fn launch_raise_selects_route_and_verifies() {
+        struct Fake { managed: bool, success: bool, calls: Vec<&'static str> }
+        impl RaiseCalls for Fake {
+            fn supported(&mut self) -> Result<bool> {
+                self.calls.push("supported");
+                Ok(self.managed)
+            }
+            fn activate(&mut self) -> Result<()> {
+                self.calls.push("activate");
+                Ok(())
+            }
+            fn fallback(&mut self) -> Result<()> {
+                self.calls.push("fallback");
+                Ok(())
+            }
+            fn front(&mut self, _: bool) -> Result<bool> {
+                self.calls.push("front");
+                Ok(self.success)
+            }
+            fn wait(&mut self) { self.calls.push("wait"); }
+        }
+        for managed in [false, true] {
+            let mut fake = Fake { managed, success: true, calls: vec![] };
+            assert!(raise_checked(&mut fake).is_ok());
+            assert_eq!(fake.calls, [
+                "supported", if managed { "activate" } else { "fallback" }, "front",
+            ]);
+        }
+        let mut fake = Fake { managed: false, success: false, calls: vec![] };
+        assert_eq!(raise_checked(&mut fake).unwrap_err().error.1,
+            "application opened but could not be brought to the front");
+        assert_eq!(fake.calls.iter().filter(|call| **call == "wait").count(), 10);
+    }
+    fn xvfb_connection() -> X11 {
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(std::env::var("DISPLAY").expect("private Xvfb DISPLAY required")),
+            ..Default::default()
+        };
+        X11::connect(&env).unwrap()
+    }
+
+    fn xvfb_window(x11: &X11) -> u32 {
+        let window = x11.conn.generate_id().unwrap();
+        x11.conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT, window, x11.root().root, 10, 10, 100, 100, 0,
+            WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new(),
+        ).unwrap().check().unwrap();
+        x11.conn.map_window(window).unwrap().check().unwrap();
+        window
+    }
+
+    #[test]
+    #[ignore = "requires private Xvfb without a window manager"]
+    fn xvfb_launch_later_window_is_front_and_focused() {
+        let x11 = xvfb_connection();
+        let first = xvfb_window(&x11);
+        let before = x11.launch_snapshot().unwrap();
+        let mut watch = x11.launch_watch(before, "not-a-real-program".into(), u32::MAX);
+        let second = xvfb_window(&x11);
+        assert_eq!(watch.poll(true), Some(second as isize));
+        x11.launch_raise(second).unwrap();
+        let children = x11.conn.query_tree(x11.root().root).unwrap().reply().unwrap().children;
+        assert!(children.iter().position(|window| *window == second).unwrap()
+            > children.iter().position(|window| *window == first).unwrap());
+        assert_eq!(x11.conn.get_input_focus().unwrap().reply().unwrap().focus, second);
+        x11.conn.destroy_window(second).unwrap().check().unwrap();
+        x11.conn.destroy_window(first).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires private Xvfb without a window manager"]
+    fn xvfb_window_disappears_during_raise() {
+        struct Disappear<'a>(X11Raise<'a>);
+        impl RaiseCalls for Disappear<'_> {
+            fn supported(&mut self) -> Result<bool> { self.0.supported() }
+            fn activate(&mut self) -> Result<()> { self.0.activate() }
+            fn fallback(&mut self) -> Result<()> {
+                self.0.conn.destroy_window(self.0.window).map_err(connection)?
+                    .check().map_err(reply)?;
+                self.0.fallback()
+            }
+            fn front(&mut self, managed: bool) -> Result<bool> { self.0.front(managed) }
+            fn wait(&mut self) { self.0.wait(); }
+        }
+        let x11 = xvfb_connection();
+        let window = xvfb_window(&x11);
+        let mut calls = Disappear(X11Raise {
+            conn: &x11.conn, root: x11.root().root, window,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(500),
+        });
+        assert_eq!(raise_checked(&mut calls).unwrap_err().error.1,
+            "application opened but could not be brought to the front");
+    }
+
     #[test]
     fn xauthority_selects_display_and_rejects_bad_entries() {
         fn parse_xauthority(data: &[u8], display: u16, host: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -682,7 +993,10 @@ mod tests {
             dead: Default::default(), disconnected: Default::default(), deadline: Default::default(),
         };
         let conn = RustConnection::connect_to_stream_with_auth_info(stream, 0, vec![], vec![]).unwrap();
-        let mut x11 = X11 { conn, screen: 0, windows: vec![], held: vec![], xwayland: false, server_pid: None };
+        let mut x11 = X11 {
+            conn: std::sync::Arc::new(conn), screen: 0, windows: vec![], held: vec![],
+            xwayland: false, server_pid: None,
+        };
         x11.held.push((KEY_RELEASE_EVENT, 42));
         let start = Instant::now();
         assert!(x11.screen().is_none());

@@ -385,10 +385,45 @@ impl super::DesktopBackend for LinuxBackend {
             || self.with_x11(|x11| x11.type_text(text)))
     }
     fn launch(&mut self, program: &str, args: &[String]) -> super::Result<()> {
+        let Some(mut watch) = self.launch_start(program, args)? else { return Ok(()) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(window) = watch.poll(left.is_zero()) {
+                return self.launch_raise(window);
+            }
+            if left.is_zero() { return Ok(()) }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+        }
+    }
+    fn launch_start(
+        &mut self, program: &str, args: &[String],
+    ) -> super::Result<Option<Box<dyn super::LaunchWatch>>> {
         use std::{os::unix::process::CommandExt, process::Stdio};
-        let mut command = super::discovery::launch_command(&self.display_env(), program);
-        command.args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
-        Ok(())
+        let env = self.display_env();
+        let before = if env.display.is_some() {
+            Some(self.with_x11(|x11| x11.launch_snapshot())?)
+        } else {
+            None
+        };
+        let mut command = super::discovery::launch_command(&env, program);
+        let child = command.args(args).process_group(0).stdin(Stdio::null())
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            .map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
+        match before {
+            Some(before) => self.with_x11(|x11| {
+                Ok(Some(x11.launch_watch(before, program.into(), child.id())))
+            }),
+            None => Ok(None),
+        }
+    }
+    fn launch_raise(&mut self, window: isize) -> super::Result<()> {
+        self.with_x11_timeout(std::time::Duration::from_millis(500), |x11| {
+            x11.launch_raise(window as u32)
+        }).map_err(|_| (
+            nova_proto::ErrorCode::Internal,
+            "application opened but could not be brought to the front".into(),
+        ))
     }
     fn border(&mut self, show: bool) -> super::Result<()> {
         let s = self.session();
