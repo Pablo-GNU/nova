@@ -1,9 +1,9 @@
 //! Windows desktop implementation. All overlay windows belong to the overlay thread.
 use super::{
-    encode_screenshot,
-    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input, choose_window,
+    encode_screenshot, choose_window,
+    helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input,
         NamedKey, TypeAction, WindowInfo},
-    DesktopBackend, Result,
+    DesktopBackend, LaunchWatch, Result,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use nova_proto::{DesktopButton, DesktopModifier, ErrorCode, Screen};
@@ -16,8 +16,8 @@ use windows_sys::Win32::{
             PROCESSENTRY32W, TH32CS_SNAPPROCESS},
         Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
             PROCESS_QUERY_LIMITED_INFORMATION}},
-    UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE},
+    UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+        KEYBDINPUT, MOUSEINPUT, MOUSEEVENTF_MOVE, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE},
     UI::WindowsAndMessaging::*,
 };
 
@@ -99,26 +99,115 @@ fn descendant_pids(root: u32) -> Vec<u32> {
     pids
 }
 
-fn foreground_window(hwnd: HWND) {
-    // SAFETY: Window handles are used only with Win32 APIs; thread input is always detached.
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
+struct ForegroundWindow {
+    hwnd: HWND,
+    attached: Option<(u32, u32)>,
+}
+impl super::foreground::Foreground for ForegroundWindow {
+    fn iconic(&mut self) -> bool {
+        // SAFETY: Win32 accepts a window handle and reports whether it is minimized.
+        unsafe { IsIconic(self.hwnd) != 0 }
+    }
+    fn restore(&mut self) {
+        // SAFETY: Win32 validates the window handle.
+        unsafe { ShowWindowAsync(self.hwnd, SW_RESTORE); }
+    }
+    fn set(&mut self) {
+        // SAFETY: Win32 validates the window handle.
+        unsafe { SetForegroundWindow(self.hwnd); }
+    }
+    fn front(&mut self) -> bool {
+        // SAFETY: GetForegroundWindow has no preconditions.
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+    fn neutral_input(&mut self) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT {
+                dx: 0, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE,
+                time: 0, dwExtraInfo: 0,
+            } },
+        };
+        // SAFETY: The input points to one initialized mouse event for this call.
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32); }
+    }
+    fn hung(&mut self) -> bool {
+        // SAFETY: Win32 accepts window handles, including a null foreground handle.
+        unsafe { IsHungAppWindow(self.hwnd) != 0 || IsHungAppWindow(GetForegroundWindow()) != 0 }
+    }
+    fn attach(&mut self) -> bool {
+        // SAFETY: The thread IDs are obtained from Win32; only successful attachments are saved.
+        unsafe {
+            let foreground = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            let current = GetCurrentThreadId();
+            if foreground == 0 || foreground == current {
+                return false;
+            }
+            if AttachThreadInput(current, foreground, 1) == 0 {
+                return false;
+            }
+            self.attached = Some((current, foreground));
+            true
         }
-        SetForegroundWindow(hwnd);
-        if GetForegroundWindow() == hwnd {
-            return;
+    }
+    fn bring_to_top(&mut self) -> bool {
+        // SAFETY: Win32 validates the window handle.
+        unsafe { BringWindowToTop(self.hwnd) != 0 }
+    }
+    fn detach(&mut self) {
+        if let Some((current, foreground)) = self.attached.take() {
+            // SAFETY: These thread IDs identify the attachment made above.
+            unsafe { AttachThreadInput(current, foreground, 0); }
         }
-        let foreground = GetForegroundWindow();
-        let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
-        let current_thread = GetCurrentThreadId();
-        if foreground_thread != 0 && foreground_thread != current_thread
-            && AttachThreadInput(current_thread, foreground_thread, 1) != 0
-        {
-            SetForegroundWindow(hwnd);
-            AttachThreadInput(current_thread, foreground_thread, 0);
+    }
+}
+#[cfg(test)]
+fn foreground_window(hwnd: HWND) -> bool {
+    let mut system = ForegroundWindow { hwnd, attached: None };
+    super::foreground::raise(&mut system);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        if super::foreground::Foreground::front(&mut system) { return true; }
+        thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+struct WindowsLaunchWatch {
+    before: Vec<WindowInfo>,
+    program: String,
+    pid: u32,
+    pids: Vec<u32>,
+    child: std::process::Child,
+    started: std::time::Instant,
+}
+impl LaunchWatch for WindowsLaunchWatch {
+    fn poll(&mut self, last: bool) -> Result<Option<isize>> {
+        for pid in descendant_pids(self.pid) {
+            if !self.pids.contains(&pid) { self.pids.push(pid); }
         }
-        let _raised = GetForegroundWindow() == hwnd;
+        let status = self.child.try_wait().map_err(internal)?;
+        let reuse = super::reuse_allowed(last, status.is_some_and(|s| s.success()),
+            self.started.elapsed());
+        let after = visible_windows();
+        let found = choose_window(&self.before, &after, &self.program, &self.pids, last, reuse);
+        let found = found.filter(|w| status.is_none_or(|s| s.success())
+            || !self.before.iter().any(|old| old.handle == *w));
+        if found.is_none() {
+            if let Some(error) = status.and_then(|s| super::launch_failure(last, s)) {
+                return Err(error);
+            }
+        }
+        Ok(found.map(|window| window as isize))
+    }
+    fn focus(&mut self, window: isize) -> Result<()> {
+        super::foreground::raise(&mut ForegroundWindow { hwnd: window as HWND, attached: None });
+        Ok(())
+    }
+    fn front(&mut self, window: isize) -> Result<bool> {
+        Ok(super::foreground::Foreground::front(&mut ForegroundWindow {
+            hwnd: window as HWND, attached: None,
+        }))
     }
 }
 
@@ -217,37 +306,42 @@ impl DesktopBackend for WindowsBackend {
         Ok(())
     }
     fn launch(&mut self, program: &str, args: &[String]) -> Result<()> {
+        let Some(mut watch) = self.launch_start(program, args)? else { return Ok(()); };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(window) = watch.poll(remaining.is_zero())? {
+                watch.focus(window)?;
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                let mut seen = 0;
+                while std::time::Instant::now() < end {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    if watch.front(window).unwrap_or(false) { seen += 1; } else { seen = 0; }
+                    if seen == 2 { return Ok(()); }
+                }
+                return Err(internal("application opened but could not be brought to the front"));
+            }
+            if remaining.is_zero() {
+                return Err(internal("application started but no window was verified in front"));
+            }
+            thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+        }
+    }
+    fn launch_start(
+        &mut self, program: &str, args: &[String],
+    ) -> Result<Option<Box<dyn LaunchWatch>>> {
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         let before = visible_windows();
         let child = Command::new(program).args(args)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn().map_err(internal)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        let mut pids = vec![child.id()];
-        loop {
-            for pid in descendant_pids(child.id()) {
-                if !pids.contains(&pid) { pids.push(pid); }
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let selected = choose_window(&before, &visible_windows(), program, &pids, remaining.is_zero());
-            if let Some(hwnd) = selected {
-                let hwnd = hwnd as HWND;
-                foreground_window(hwnd);
-                let check_until = std::time::Instant::now() + std::time::Duration::from_millis(500);
-                while std::time::Instant::now() < check_until {
-                    thread::sleep(std::time::Duration::from_millis(50));
-                    // SAFETY: GetForegroundWindow has no preconditions.
-                    if unsafe { GetForegroundWindow() } != hwnd {
-                        foreground_window(hwnd);
-                        break;
-                    }
-                }
-                break;
-            }
-            if remaining.is_zero() { break; }
-            thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
-        }
-        Ok(())
+        let pid = child.id();
+        // SAFETY: The process ID comes from the child that was just spawned.
+        unsafe { AllowSetForegroundWindow(pid); }
+        Ok(Some(Box::new(WindowsLaunchWatch {
+            before, program: program.into(), pid, pids: vec![pid], child,
+            started: std::time::Instant::now(),
+        })))
     }
     fn border(&mut self, show: bool) -> Result<()> {
         if show && self.overlay.is_none() { self.overlay = Some(Overlay::start()?); }

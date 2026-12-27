@@ -206,6 +206,89 @@ impl Handler {
                 if generation.is_some_and(|generation| generation != handler.desktop_generation()) { return None; }
                 let result = match envelope.message {
                     Message::DesktopExec(r) => desktop.check(&r.session).and_then(|()| handler.start_exec(&task_reference, r.request, Some(r.session))).map(|()| None),
+                    Message::DesktopLaunch(r) => {
+                        let wait = desktop.launch_begin(&r);
+                        drop(desktop);
+                        let result = wait.and_then(|mut wait| {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+                            while let Some(mut watch) = wait.watch.take() {
+                                handler.desktop.lock().expect("desktop mutex poisoned")
+                                    .launch_check(&wait)?;
+                                let remaining = deadline.saturating_duration_since(
+                                    std::time::Instant::now(),
+                                );
+                                let window = watch.poll(remaining.is_zero());
+                                if let Err((code, error)) = &window {
+                                    handler.desktop.lock().expect("desktop mutex poisoned")
+                                        .launch_check(&wait)?;
+                                    if nova_proto::launch_unverified(error) {
+                                        return Err((*code, error.clone()));
+                                    }
+                                    return Err((ErrorCode::Internal, format!(
+                                        "{}its window could not be checked: {error}",
+                                        nova_proto::LAUNCH_STARTED_UNVERIFIED)));
+
+                                }
+                                if let Some(window) = window? {
+                                    let check = || handler.desktop.lock()
+                                        .expect("desktop mutex poisoned").launch_check(&wait);
+                                    let submit = |watch: &mut Box<dyn desktop::LaunchWatch>| {
+                                        let desktop = handler.desktop.lock()
+                                            .expect("desktop mutex poisoned");
+                                        desktop.launch_check(&wait)?;
+                                        watch.focus(window).map_err(|(code, error)| {
+                                            if code == ErrorCode::Denied { return (code, error); }
+                                            (ErrorCode::Internal, format!(
+                                                "{}could not be brought to the front: {error}",
+                                                nova_proto::LAUNCH_OPENED_UNVERIFIED))
+                                        })
+                                    };
+                                    submit(&mut watch)?;
+                                    let start = std::time::Instant::now();
+                                    let end = start + Duration::from_millis(600);
+                                    let (mut seen, mut retried) = (0, false);
+                                    while seen < 2 {
+                                        std::thread::sleep(Duration::from_millis(50));
+                                        check()?;
+                                        match watch.front(window) {
+                                            Ok(true) => seen += 1,
+                                            _ if !retried && (seen > 0
+                                                || start.elapsed() >= Duration::from_millis(150))
+                                                => {
+                                                seen = 0;
+                                                retried = true;
+                                                submit(&mut watch)?;
+                                            }
+                                            _ => seen = 0,
+                                        }
+                                        if seen < 2 && std::time::Instant::now() >= end {
+                                            check()?;
+                                            return Err((ErrorCode::Internal, format!(
+                                                "{}could not be brought to the front",
+                                                nova_proto::LAUNCH_OPENED_UNVERIFIED)));
+
+                                        }
+                                    }
+                                    check()?;
+                                    break;
+                                }
+                                wait.watch = Some(watch);
+                                if remaining.is_zero() {
+                                    handler.desktop.lock().expect("desktop mutex poisoned")
+                                        .launch_check(&wait)?;
+                                    return Err((ErrorCode::Internal, format!(
+                                        "{}no window was verified in front",
+                                        nova_proto::LAUNCH_STARTED_UNVERIFIED)));
+
+                                }
+                                std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                            }
+                            Ok(Message::DesktopResult(nova_proto::DesktopResult {
+                                session: r.session, ok: true,
+                            }))
+                        });
+                        return Some(result.map(Some));
+                    }
                     Message::DesktopScreenshot(r) => {
                         let backend = desktop.prepare_capture(&r.session);
                         let session = r.session.clone();

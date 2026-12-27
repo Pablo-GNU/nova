@@ -169,7 +169,21 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
             ("desktop_launch", "Launch a program and bring its window to the front.", json!({"node":node,"token":token,"program":string,"args":strings}), json!(["node","token","program"])),
             ("desktop_exec", "Execute a command inside the confirmed desktop session.", json!({"node":node,"token":token,"argv":{"type":"array","items":{"type":"string"},"minItems":1},"cwd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":EXEC_TIMEOUT_MAX}}), json!(["node","token","argv"])),
             ("desktop_close", "Close the desktop session.", json!({"node":node,"token":token}), json!(["node","token"])),
-        ] { list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})); }
+        ] {
+            let mut properties = properties;
+            let mut description = description.to_owned();
+            if capture_action(name) {
+                properties["screenshot"] = json!({"type":"boolean"});
+                properties["max_dimension"] = json!({"type":"integer","minimum":1});
+                properties["settle_ms"] = json!({"type":"integer","minimum":0,"maximum":2000});
+                description.push_str(" Add screenshot: true to see the result in the same answer.");
+            }
+            if name == "desktop_exec" {
+                description.push_str(concat!(" For commands and files; do not use it to open ",
+                    "windows: use desktop_launch."));
+            }
+            list.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
+        }
     }
     if std::env::var("NOVA_BRAIN_TOKEN").is_ok_and(|s| !s.is_empty()) {
         let string = json!({"type":"string"});
@@ -670,6 +684,97 @@ fn session_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
         .ok_or_else(|| "missing result".into())
 }
 
+fn capture_action(name: &str) -> bool {
+    matches!(name, "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_key"
+        | "desktop_type" | "desktop_launch")
+}
+
+fn screenshot_content(data: &Value) -> Result<(Value, String), String> {
+    let png = data["png"].as_str().ok_or("invalid screenshot result")?;
+    let width = data["width"].as_u64().ok_or("invalid screenshot result")?;
+    let height = data["height"].as_u64().ok_or("invalid screenshot result")?;
+    let bytes = STANDARD.decode(png).map_err(|_| "invalid screenshot result")?;
+    let mime = if bytes.starts_with(b"\x89PNG") { "image/png" }
+        else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
+        else { return Err("invalid screenshot result".into()); };
+    let text = format!("{width} × {height}\nIn a script, return the image block or pass it to \
+        image().");
+    Ok((json!({"type":"image","data":png,"mimeType":mime}), text))
+}
+
+fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
+    let result = (|| -> Result<Value, String> {
+        let mut action_args = args.clone();
+        let mut capture = false;
+        let mut settle = 150;
+        let mut max_dimension = None;
+        if capture_action(name) {
+            let object = action_args.as_object_mut().ok_or("arguments must be an object")?;
+            if let Some(value) = object.remove("screenshot") {
+                capture = value.as_bool().ok_or("invalid argument: screenshot")?;
+            }
+            if let Some(value) = object.remove("settle_ms") {
+                settle = value.as_u64().filter(|v| *v <= 2000)
+                    .ok_or("invalid argument: settle_ms")?;
+            }
+            if let Some(value) = object.remove("max_dimension") {
+                if !value.as_u64().is_some_and(|v| v > 0 && u32::try_from(v).is_ok()) {
+                    return Err("invalid argument: max_dimension".into());
+                }
+                max_dimension = Some(value);
+            }
+        }
+        if capture_action(name) && !capture {
+            for key in ["settle_ms", "max_dimension"] {
+                if args.get(key).is_some() {
+                    return Err(format!("{key} requires screenshot: true"));
+                }
+            }
+        }
+        let (data, notice) = match desktop_call(dir, name, &action_args, caller) {
+            Ok(data) => (data, None),
+            Err(error) if name == "desktop_launch"
+                && nova_proto::launch_unverified(
+                    error.strip_prefix("internal: ").unwrap_or(&error)) => {
+                (Value::Null, Some(format!("{}; do not launch it again",
+                    error.strip_prefix("internal: ").unwrap_or(&error))))
+            }
+            Err(error) => return Err(error),
+        };
+        if name == "desktop_screenshot" {
+            let (image, text) = screenshot_content(&data)?;
+            return Ok(json!({"content":[image,{"type":"text","text":text}]}));
+        }
+        if !capture {
+            if let Some(notice) = notice {
+                return Ok(json!({"isError":false,"content":[{"type":"text","text":notice}]}));
+            }
+            return Ok(json!({"content":[{"type":"text","text":data.to_string()}],
+                "structuredContent":data}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(settle));
+        let mut capture_args = json!({"node":args["node"],"token":args["token"]});
+        if let Some(value) = max_dimension { capture_args["max_dim"] = value; }
+        let image = desktop_call(dir, "desktop_screenshot", &capture_args, caller)
+            .and_then(|data| screenshot_content(&data));
+        match image {
+            Ok((image, text)) => {
+                let unverified = notice.is_some();
+                let mut result = json!({"content":[{"type":"text","text":format!("{}\n{text}",
+                    notice.unwrap_or_else(|| data.to_string()))}, image]});
+                if unverified { result["isError"] = json!(false); }
+                Ok(result)
+            },
+            Err(reason) => Ok(json!({"isError":false,"content":[{"type":"text",
+                "text":format!("{} The capture failed: {reason}.",
+                    notice.unwrap_or_else(|| "Action done.".into()))}]})),
+        }
+    })();
+    result.unwrap_or_else(|message| {
+        json!({"content":[{"type":"text","text":message}],"isError":true})
+    })
+}
+
 fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let (required, optional): (&[&str], &[&str]) = match name {
@@ -997,7 +1102,8 @@ fn handle(
             } else if name.starts_with("schedule_") {
                 schedule_call(dir, name, args)
             } else if name.starts_with("desktop_") {
-                desktop_call(dir, name, args, caller)
+                return Some(json!({"jsonrpc":"2.0","id":id,
+                    "result":desktop_answer(dir, name, args, caller)}));
             } else if name.starts_with("attention_") {
                 attention_call(dir, name, args)
             } else if name.starts_with("session_") {
@@ -1008,22 +1114,6 @@ fn handle(
                 call(dir, name, args)
             };
             match result {
-                Ok(data) if name == "desktop_screenshot" => {
-                    match (data["png"].as_str(), data["width"].as_u64(), data["height"].as_u64()) {
-                        (Some(png), Some(width), Some(height)) => {
-                            let mime = STANDARD.decode(png).ok().and_then(|bytes| {
-                                if bytes.starts_with(b"\x89PNG") { Some("image/png") }
-                                else if bytes.starts_with(b"\xff\xd8\xff") { Some("image/jpeg") }
-                                else { None }
-                            });
-                            match mime {
-                                Some(mime) => json!({"content":[{"type":"image","data":png,"mimeType":mime},{"type":"text","text":format!("{width} × {height}")}]}),
-                                None => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
-                            }
-                        },
-                        _ => json!({"content":[{"type":"text","text":"invalid screenshot result"}],"isError":true}),
-                    }
-                }
                 Ok(data) => {
                     json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data})
                 }

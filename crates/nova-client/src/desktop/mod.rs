@@ -1,5 +1,7 @@
 //! Platform-neutral desktop session and backend support.
 mod helpers;
+#[cfg(any(windows, test))]
+mod foreground;
 #[cfg(target_os = "linux")]
 mod discovery;
 #[cfg(target_os = "linux")]
@@ -21,6 +23,117 @@ pub type DesktopError = (ErrorCode, String);
 type Result<T> = std::result::Result<T, DesktopError>;
 fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) }
 
+fn reuse_allowed(_last: bool, success: bool, elapsed: std::time::Duration) -> bool {
+    success && elapsed >= std::time::Duration::from_millis(700)
+}
+
+fn launch_failure(last: bool, status: std::process::ExitStatus) -> Option<DesktopError> {
+    if !last || status.success() { return None; }
+    let detail = match status.code() {
+        Some(code) => format!("code {code}"),
+        None => {
+            #[cfg(unix)]
+            { use std::os::unix::process::ExitStatusExt;
+                format!("signal {}", status.signal().unwrap_or_default()) }
+            #[cfg(not(unix))]
+            { "unknown status".into() }
+        }
+    };
+    Some((ErrorCode::Internal, format!(
+        "{}no window was verified in front (the program ended with {detail})",
+        nova_proto::LAUNCH_STARTED_UNVERIFIED)))
+}
+
+#[cfg(any(windows, test))]
+fn choose_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo], program: &str,
+    pids: &[u32], last: bool, reuse: bool) -> Option<usize> {
+    if let Some(window) = helpers::choose_window(before, after, program, pids, false) {
+        return Some(window);
+    }
+    let mut new = after.iter().filter(|w| !before.iter().any(|old| old.handle == w.handle)
+        && !w.image.eq_ignore_ascii_case("nova-client.exe")
+        && !w.image.eq_ignore_ascii_case("nova-control.exe"));
+    if let Some(first) = new.next() {
+        return if last && new.next().is_none() { Some(first.handle) } else { None };
+    }
+    if reuse { helpers::choose_window(before, after, program, pids, true) }
+    else { after.iter().find(|window| pids.contains(&window.pid)).map(|window| window.handle) }
+}
+
+#[cfg(test)]
+mod launch_reuse_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn reuse_waits_for_grace_and_exit_or_last_attempt() {
+        assert!(!reuse_allowed(false, true, Duration::from_millis(699)));
+        assert!(reuse_allowed(false, true, Duration::from_millis(700)));
+        assert!(!reuse_allowed(false, false, Duration::from_secs(5)));
+        assert!(!reuse_allowed(true, false, Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_exit_reports_code_or_signal() {
+        let code = std::process::Command::new("/bin/sh").args(["-c", "exit 1"]).status().unwrap();
+        let signal = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -TERM $$"]).status().unwrap();
+        assert!(launch_failure(false, code).is_none() && launch_failure(false, signal).is_none());
+        assert_eq!(launch_failure(true, code).unwrap().1,
+            "application started but no window was verified in front \
+             (the program ended with code 1)");
+        assert_eq!(launch_failure(true, signal).unwrap().1,
+            "application started but no window was verified in front \
+             (the program ended with signal 15)");
+        let success = std::process::Command::new("/bin/true").status().unwrap();
+        let old = vec![helpers::WindowInfo { handle: 1, pid: 3, image: "app.exe".into() }];
+        for (status, expected) in [(success, Some(1)), (code, None), (signal, None)] {
+            let reuse = reuse_allowed(true, status.success(), Duration::from_secs(1));
+            assert_eq!(choose_window(&old, &old, "app", &[], true, reuse), expected);
+        }
+        assert_eq!(choose_window(&old, &old, "app", &[], true,
+            reuse_allowed(true, false, Duration::from_secs(10))), None);
+    }
+
+    #[test]
+    fn new_window_prefers_child_and_ignores_existing_windows() {
+        let window = |handle, pid, image: &str| helpers::WindowInfo {
+            handle, pid, image: image.into(),
+        };
+        let before = vec![window(1, 10, "notepad.exe")];
+        let unrelated = vec![window(2, 20, "other.exe"), before[0].clone()];
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], false, false), None);
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], true, true), Some(2));
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], true, true), Some(1));
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], false, false), None);
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], false, true), Some(1));
+        let stacked = vec![window(5, 50, "NOTEPAD.EXE"), before[0].clone()];
+        assert_eq!(choose_window(&stacked, &stacked, "notepad", &[], false, true), Some(5));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[10], true, true), Some(1));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[10], false, false), Some(1));
+        assert_eq!(choose_window(&stacked, &stacked, "notepad", &[], true, false), None);
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[], true, true), None);
+        let mut after = unrelated.clone();
+        after.insert(0, window(3, 30, "NOTEPAD.EXE"));
+        assert_eq!(choose_window(&before, &after, "notepad.exe", &[40], false, false), Some(3));
+        after.insert(0, window(4, 41, "child.exe"));
+        assert_eq!(choose_window(&before, &after, "otherapp", &[40, 41], false, false), Some(4));
+        assert_eq!(choose_window(&[], &after, "missing", &[], true, true), None);
+    }
+}
+
+/// Looks for the window of a launched program without touching session state.
+pub trait LaunchWatch: Send {
+    /// Returns the window to raise; `last` marks the final attempt.
+    fn poll(&mut self, last: bool) -> Result<Option<isize>>;
+    /// Submits the focus change without waiting. Called with the desktop mutex held, right after
+    /// the session check, so a close either prevents it or finds it already authorized.
+    fn focus(&mut self, window: isize) -> Result<()>;
+    /// Tells whether the window is in front. May wait; never called with the mutex held.
+    fn front(&mut self, window: isize) -> Result<bool>;
+}
+
 pub trait DesktopBackend: Send {
     /// A separate capture instance must not share the input/overlay lock.
     fn capture_backend(&self) -> Box<dyn DesktopBackend>;
@@ -41,6 +154,12 @@ pub trait DesktopBackend: Send {
     fn key(&mut self, key: &str, modifiers: &[DesktopModifier]) -> Result<()>;
     fn type_text(&mut self, text: &str) -> Result<()>;
     fn launch(&mut self, program: &str, args: &[String]) -> Result<()>;
+    fn launch_start(
+        &mut self, program: &str, args: &[String],
+    ) -> Result<Option<Box<dyn LaunchWatch>>> {
+        self.launch(program, args)?;
+        Ok(None)
+    }
     fn border(&mut self, show: bool) -> Result<()>;
     fn release_all(&mut self) -> Result<()>;
 }
@@ -138,6 +257,12 @@ impl OwedBackend {
         log();
         self.backend.forget_pending_inputs();
     }
+}
+
+pub struct LaunchWait {
+    pub watch: Option<Box<dyn LaunchWatch>>,
+    session: String,
+    generation: u64,
 }
 
 pub struct DesktopSessions {
@@ -285,6 +410,17 @@ impl DesktopSessions {
         if self.active.as_deref() != Some(session) { return Err((ErrorCode::Denied, "desktop session not active".into())); }
         Ok(())
     }
+    pub fn launch_begin(&mut self, r: &DesktopLaunch) -> Result<LaunchWait> {
+        self.check(&r.session)?;
+        let watch = self.backend.launch_start(&r.program, &r.args)?;
+        Ok(LaunchWait { watch, session: r.session.clone(), generation: self.generation })
+    }
+    pub fn launch_check(&self, wait: &LaunchWait) -> Result<()> {
+        if self.active.as_deref() != Some(&wait.session) || self.generation != wait.generation {
+            return Err((ErrorCode::Denied, "desktop session not active".into()));
+        }
+        self.check(&wait.session)
+    }
     pub fn dispatch(&mut self, message: Message) -> Result<Message> {
         if !(matches!(message, Message::DesktopClose(_)) && self.active.is_some()) && self.backend.screen().is_none() { return no_screen(); }
         let session = match &message {
@@ -422,6 +558,11 @@ mod selection_tests {
             fn key(&mut self, k: &str, m: &[DesktopModifier]) -> Result<()> { self.0.key(k, m) }
             fn type_text(&mut self, t: &str) -> Result<()> { self.0.type_text(t) }
             fn launch(&mut self, p: &str, a: &[String]) -> Result<()> { self.0.launch(p, a) }
+            fn launch_start(
+                &mut self, p: &str, a: &[String],
+            ) -> Result<Option<Box<dyn LaunchWatch>>> {
+                self.0.launch_start(p, a)
+            }
             fn border(&mut self, b: bool) -> Result<()> { self.0.border(b) }
             fn release_all(&mut self) -> Result<()> { self.0.release_all() }
         }

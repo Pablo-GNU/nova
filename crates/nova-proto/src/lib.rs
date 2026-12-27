@@ -59,6 +59,14 @@ fn valid_quiet_snapshot(snapshot: &QuietSnapshot) -> bool {
         && snapshot.state.source != QuietSource::Unknown
 }
 
+/// Prefixes for launch outcomes where the program started but could not be verified.
+pub const LAUNCH_STARTED_UNVERIFIED: &str = "application started but ";
+pub const LAUNCH_OPENED_UNVERIFIED: &str = "application opened but ";
+/// Whether a launch result describes an unverified, already-started application.
+pub fn launch_unverified(message: &str) -> bool {
+    message.starts_with(LAUNCH_STARTED_UNVERIFIED) || message.starts_with(LAUNCH_OPENED_UNVERIFIED)
+}
+
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
