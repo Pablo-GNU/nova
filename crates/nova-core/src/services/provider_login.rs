@@ -138,12 +138,13 @@ impl<L: Launcher> ProviderLogin<L> {
         self.timeout = timeout;
         self
     }
-    pub async fn state(&self) -> State {
+    pub fn state_now(&self) -> State {
         let shared = self.shared.lock().unwrap();
         let mut state = shared.state.clone();
         state.restart_required = shared.restart_pending;
         state
     }
+    pub async fn state(&self) -> State { self.state_now() }
     pub fn acknowledge_restart(&self) {
         self.shared.lock().unwrap().restart_pending = false;
     }
@@ -250,13 +251,28 @@ impl<L: Launcher> ProviderLogin<L> {
         }
         self.begin(Operation::List)?.await.map_err(|_| "crash")??.providers.ok_or("invalid")
     }
+    /// Starts a sign-in and tells when it has ended completely.
+    pub fn start_tracked(&self, provider: &str, method: &str, key: Option<Secret>)
+        -> Result<impl std::future::Future<Output = ()> + Send + 'static, &'static str>
+    {
+        let done = self.begin(Operation::Login(provider.into(), method.into(), key))?;
+        Ok(async move { let _ = done.await; })
+    }
+    /// Starts a sign-out and returns its result after it has ended completely.
+    pub fn logout_tracked(&self, provider: &str)
+        -> Result<impl std::future::Future<Output = Result<(), &'static str>> + Send + 'static,
+            &'static str>
+    {
+        let done = self.begin(Operation::Logout(provider.into()))?;
+        Ok(async move { done.await.map_err(|_| "crash")??; Ok(()) })
+    }
     pub async fn start(&self, provider: &str, method: &str, key: Option<Secret>)
         -> Result<(), &'static str>
     {
         let _completion = self.begin(Operation::Login(provider.into(), method.into(), key))?;
         Ok(())
     }
-    pub async fn answer(&self, id: &str, value: Secret) -> Result<(), &'static str> {
+    pub fn answer_now(&self, id: &str, value: Secret) -> Result<(), &'static str> {
         if value.0.starts_with('!') || value.0.len() > 8192 { return Err("invalid"); }
         let mut shared = self.shared.lock().unwrap();
         if shared.state.id.as_deref() != Some(id) { return Err("stale"); }
@@ -269,10 +285,16 @@ impl<L: Launcher> ProviderLogin<L> {
         shared.state.state = "working".into();
         Ok(())
     }
-    pub async fn cancel(&self) -> Result<(), &'static str> {
+    pub async fn answer(&self, id: &str, value: Secret) -> Result<(), &'static str> {
+        self.answer_now(id, value)
+    }
+    pub fn cancel_now(&self) -> Result<(), &'static str> {
         let shared = self.shared.lock().unwrap();
         if shared.terminal_received { return Err("stale"); }
         shared.cancel.as_ref().ok_or("stale")?.send(true).map_err(|_| "stale")
+    }
+    pub async fn cancel(&self) -> Result<(), &'static str> {
+        self.cancel_now()
     }
     pub async fn logout(&self, provider: &str) -> Result<(), &'static str> {
         self.begin(Operation::Logout(provider.into()))?.await.map_err(|_| "crash")??;

@@ -1,10 +1,10 @@
 //! Provider sign-in for the admin web: one web session owns a sign-in from start to end.
 
 use crate::brain_jobs::BrainJobs;
-use crate::services::provider_login::{Launcher, Provider, ProviderLogin, Secret, State};
-use std::fs::File;
+use crate::services::provider_login::{Launcher, Provider, ProviderLogin, Secret};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) type Service = ProviderLogin<Box<dyn Launcher + Send + Sync>>;
@@ -13,15 +13,16 @@ pub(crate) type Session = [u8; 32];
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal { Invalid, Busy, NotFound, Unavailable }
 
-struct Owner { session: Session, provider: String, lock: Option<File> }
-
-pub(crate) struct WebProviders {
+struct Owner { session: Session, provider: String, id: u64, active: bool, abandoned: bool }
+struct Inner {
     service: Service,
     jobs: Arc<BrainJobs>,
     lock_path: PathBuf,
     owner: Mutex<Option<Owner>>,
+    next_id: AtomicU64,
     list: tokio::sync::Mutex<Option<(Instant, Vec<Provider>)>>,
 }
+pub(crate) struct WebProviders { inner: Arc<Inner> }
 
 fn refusal(code: &'static str) -> Refusal {
     match code {
@@ -29,10 +30,6 @@ fn refusal(code: &'static str) -> Refusal {
         "busy" | "stale" => Refusal::Busy,
         _ => Refusal::Unavailable,
     }
-}
-
-fn active(state: &State) -> bool {
-    matches!(state.state.as_str(), "working" | "open" | "code" | "device" | "choose")
 }
 
 fn safe_url(url: Option<&str>) -> Option<String> {
@@ -45,51 +42,33 @@ fn safe_url(url: Option<&str>) -> Option<String> {
 
 impl WebProviders {
     pub(crate) fn new(service: Service, jobs: Arc<BrainJobs>, lock_path: PathBuf) -> Self {
-        Self { service, jobs, lock_path, owner: Mutex::new(None),
-            list: tokio::sync::Mutex::new(None) }
-    }
-
-    /// Frees the operator lock once the sign-in has ended; its result stays for the owner.
-    async fn settle(&self) -> State {
-        let state = self.service.state().await;
-        if !active(&state) {
-            let ended = self.owner.lock().unwrap().as_mut().and_then(|owner| owner.lock.take());
-            if ended.is_some() { *self.list.lock().await = None; }
-        }
-        state
-    }
-
-    fn owns(&self, session: &Session) -> bool {
-        self.owner.lock().unwrap().as_ref().is_some_and(|owner| owner.session == *session)
-    }
-
-    fn reserve(&self, session: Session, provider: &str) -> Result<(), Refusal> {
-        let mut owner = self.owner.lock().unwrap();
-        if owner.as_ref().is_some_and(|owner| owner.lock.is_some()) || self.jobs.is_running() {
-            return Err(Refusal::Busy);
-        }
-        let lock = crate::brain::operator::lock(&self.lock_path).map_err(|_| Refusal::Busy)?;
-        *owner = Some(Owner { session, provider: provider.to_owned(), lock: Some(lock) });
-        Ok(())
+        Self { inner: Arc::new(Inner { service, jobs, lock_path, owner: Mutex::new(None),
+            next_id: AtomicU64::new(0), list: tokio::sync::Mutex::new(None) }) }
     }
 
     async fn providers(&self) -> Result<Vec<Provider>, Refusal> {
-        let mut list = self.list.lock().await;
+        let mut list = self.inner.list.lock().await;
         if let Some((at, providers)) = list.as_ref() {
             if at.elapsed() < Duration::from_secs(5) { return Ok(providers.clone()); }
         }
-        let providers = self.service.list().await.map_err(refusal)?;
-        *list = Some((Instant::now(), providers.clone()));
-        Ok(providers)
+        match self.inner.service.list().await {
+            Ok(providers) => {
+                *list = Some((Instant::now(), providers.clone()));
+                Ok(providers)
+            }
+            Err("busy") => Ok(list.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()),
+            Err(code) => Err(refusal(code)),
+        }
     }
 
     pub(crate) async fn view(&self, session: Session) -> Result<serde_json::Value, Refusal> {
         let providers = self.providers().await?;
-        let state = self.settle().await;
-        let provider = self.owner.lock().unwrap().as_ref()
-            .filter(|owner| owner.session == session).map(|owner| owner.provider.clone());
+        let owner = self.inner.owner.lock().unwrap();
+        let state = self.inner.service.state_now();
+        let provider = owner.as_ref().filter(|owner| owner.session == session && !owner.abandoned)
+            .map(|owner| owner.provider.clone());
         let login = match provider {
-            Some(provider) if state.state != "list" => serde_json::json!({
+            Some(provider) if state.state != "list" && state.id.is_some() => serde_json::json!({
                 "id": state.id, "provider": provider, "state": state.state,
                 "url": safe_url(state.url.as_deref()), "user_code": state.user_code,
                 "options": state.options, "message": state.message,
@@ -103,58 +82,103 @@ impl WebProviders {
     pub(crate) async fn login(
         &self, session: Session, provider: &str, method: &str, key: Option<Secret>,
     ) -> Result<(), Refusal> {
-        self.settle().await;
-        self.reserve(session, provider)?;
-        if let Err(code) = self.service.start(provider, method, key).await {
-            *self.owner.lock().unwrap() = None;
-            return Err(refusal(code));
+        self.providers().await?;
+        let mut owner = self.inner.owner.lock().unwrap();
+        if owner.as_ref().is_some_and(|owner| owner.active) || self.inner.jobs.is_running() {
+            return Err(Refusal::Busy);
         }
+        let lock = crate::brain::operator::lock(&self.inner.lock_path).map_err(|_| Refusal::Busy)?;
+        let done = match self.inner.service.start_tracked(provider, method, key) {
+            Ok(done) => done,
+            Err(code) => { *owner = None; return Err(refusal(code)); }
+        };
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        *owner = Some(Owner { session, provider: provider.to_owned(), id, active: true,
+            abandoned: false });
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            done.await;
+            drop(lock);
+            let mut list = inner.list.lock().await;
+            let mut owner = inner.owner.lock().unwrap();
+            if let Some(current) = owner.as_mut().filter(|owner| owner.id == id) {
+                *list = None;
+                if current.abandoned { *owner = None; } else { current.active = false; }
+            }
+        });
         Ok(())
     }
 
     pub(crate) async fn answer(&self, session: Session, id: &str, value: Secret)
         -> Result<(), Refusal>
     {
-        if !self.owns(&session) { return Err(Refusal::NotFound); }
-        self.service.answer(id, value).await.map_err(refusal)
+        let owner = self.inner.owner.lock().unwrap();
+        if !owner.as_ref().is_some_and(|owner| owner.session == session && !owner.abandoned) {
+            return Err(Refusal::NotFound);
+        }
+        self.inner.service.answer_now(id, value).map_err(refusal)
     }
 
     pub(crate) async fn cancel(&self, session: Session, id: &str) -> Result<(), Refusal> {
-        if !self.owns(&session) || self.service.state().await.id.as_deref() != Some(id) {
+        let owner = self.inner.owner.lock().unwrap();
+        if !owner.as_ref().is_some_and(|owner| owner.session == session && !owner.abandoned)
+            || self.inner.service.state_now().id.as_deref() != Some(id) {
             return Err(Refusal::NotFound);
         }
-        self.service.cancel().await.map_err(refusal)?;
-        self.settle().await;
-        Ok(())
+        self.inner.service.cancel_now().map_err(refusal)
     }
 
     pub(crate) async fn logout(&self, session: Session, provider: &str) -> Result<(), Refusal> {
-        self.settle().await;
         if !self.providers().await?.iter().any(|item| item.id == provider) {
             return Err(Refusal::NotFound);
         }
-        self.reserve(session, provider)?;
-        let result = self.service.logout(provider).await;
-        *self.owner.lock().unwrap() = None;
-        *self.list.lock().await = None;
-        result.map_err(refusal)
+        let receiver = {
+            let mut owner = self.inner.owner.lock().unwrap();
+            if owner.as_ref().is_some_and(|owner| owner.active) || self.inner.jobs.is_running() {
+                return Err(Refusal::Busy);
+            }
+            let lock = crate::brain::operator::lock(&self.inner.lock_path)
+                .map_err(|_| Refusal::Busy)?;
+            let done = match self.inner.service.logout_tracked(provider) {
+                Ok(done) => done,
+                Err(code) => { *owner = None; return Err(refusal(code)); }
+            };
+            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+            *owner = Some(Owner { session, provider: provider.to_owned(), id, active: true,
+                abandoned: false });
+            let inner = self.inner.clone();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let result = done.await;
+                drop(lock);
+                let mut list = inner.list.lock().await;
+                let mut owner = inner.owner.lock().unwrap();
+                if owner.as_ref().is_some_and(|owner| owner.id == id) {
+                    *list = None;
+                    *owner = None;
+                }
+                let _ = send.send(result);
+            });
+            receive
+        };
+        receiver.await.map_err(|_| Refusal::Unavailable)?.map_err(refusal)
     }
 
     /// Cancels a sign-in whose web session has ended.
     pub(crate) async fn session_ended(&self, valid: impl Fn(&Session) -> bool) {
-        let gone = self.owner.lock().unwrap().as_ref().is_some_and(|owner| !valid(&owner.session));
-        if gone {
-            let _ = self.service.cancel().await;
-            self.settle().await;
-            let mut owner = self.owner.lock().unwrap();
-            if owner.as_ref().is_some_and(|owner| !valid(&owner.session) && owner.lock.is_none()) {
+        let mut owner = self.inner.owner.lock().unwrap();
+        if let Some(current) = owner.as_mut().filter(|owner| !valid(&owner.session)) {
+            if current.active {
+                current.abandoned = true;
+                let _ = self.inner.service.cancel_now();
+            } else {
                 *owner = None;
             }
         }
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.service.shutdown().await;
+        self.inner.service.shutdown().await;
     }
 }
 
@@ -193,13 +217,220 @@ mod tests {
         web.login(session, "maple", "oauth", None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if web.service.state().await.state == "done" { break; }
+                if web.inner.service.state().await.state == "done" { break; }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap();
         web.session_ended(|_| false).await;
         assert!(web.view(session).await.unwrap()["login"].is_null());
         assert!(crate::brain::operator::lock(&path).is_ok());
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn login_loads_providers_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 0));
+        let service = ProviderLogin::new(Box::new(Fake) as Box<dyn Launcher + Send + Sync>);
+        let web = WebProviders::new(service, jobs, path);
+        assert_eq!(web.login([1; 32], "maple", "oauth", None).await, Ok(()));
+        web.shutdown().await;
+    }
+
+    struct Script { mode: &'static str, count: Option<PathBuf> }
+    impl Launcher for Script {
+        fn command(&self) -> Result<Command, &'static str> {
+            let mut command = Command::new("node");
+            command.args(["-e", r#"
+                const mode = process.env.MODE;
+                require('readline').createInterface({input:process.stdin}).on('line', line => {
+                  const r = JSON.parse(line);
+                  const emit = e => console.log(JSON.stringify(e));
+                  if (r.command === 'list') {
+                    if (process.env.COUNT) require('fs').appendFileSync(process.env.COUNT, 'x');
+                    emit({event:'list', providers:[{id:'maple',
+                      name:'Maple',oauth:true,api_key:true,connected:false}]});
+                  }
+                  if (r.command === 'login') {
+                    if (mode === 'fail') emit({event:'failed',kind:'login'});
+                    if (mode === 'key') emit({event:'prompt',type:'secret',id:'p'});
+                    if (mode === 'flow') {
+                      emit({event:'page',url:'https://example.test/'});
+                      emit({event:'prompt',type:'manual_code',id:'p'});
+                    }
+                    if (mode === 'hang') emit({event:'progress'});
+                  }
+                  if (r.command === 'answer') emit({event:'done'});
+                  if (r.command === 'logout') setTimeout(() => emit({event:'done'}), 150);
+                });
+            "#]);
+            command.env("MODE", self.mode);
+            if let Some(path) = &self.count { command.env("COUNT", path); }
+            Ok(command)
+        }
+    }
+
+    fn setup(mode: &'static str, timeout: Duration)
+        -> (tempfile::TempDir, PathBuf, Arc<BrainJobs>, WebProviders)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 0));
+        let service = ProviderLogin::new(Box::new(Script { mode, count: None })
+            as Box<dyn Launcher + Send + Sync>).with_timeout(timeout);
+        let web = WebProviders::new(service, jobs.clone(), path.clone());
+        (dir, path, jobs, web)
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn address_code_other_session_and_lock() {
+        let (_dir, path, jobs, web) = setup("flow", Duration::from_secs(5));
+        let owner = [1; 32];
+        let other = [2; 32];
+        web.login(owner, "maple", "oauth", None).await.unwrap();
+        assert!(crate::brain::operator::lock(&path).is_err());
+        assert_eq!(jobs.start(crate::brain_jobs::Kind::Update),
+            crate::brain_jobs::Start::Busy(None));
+        assert!(jobs.reserve_restart().is_none());
+        wait_until(|| web.inner.service.state_now().awaiting).await;
+        let view = web.view(owner).await.unwrap();
+        assert_eq!(view["login"]["url"], "https://example.test/");
+        let id = view["login"]["id"].as_str().unwrap();
+        assert!(web.view(other).await.unwrap()["login"].is_null());
+        assert_eq!(web.login(other, "maple", "oauth", None).await, Err(Refusal::Busy));
+        assert_eq!(web.answer(other, id, Secret::new("code".into())).await,
+            Err(Refusal::NotFound));
+        assert_eq!(web.cancel(other, id).await, Err(Refusal::NotFound));
+        web.answer(owner, id, Secret::new("code".into())).await.unwrap();
+        wait_until(|| web.inner.service.state_now().state == "done").await;
+        wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn keys_are_validated_and_hidden() {
+        let (_dir, path, _jobs, web) = setup("key", Duration::from_secs(5));
+        for key in ["!bad".to_owned(), "x".repeat(8193)] {
+            assert_eq!(web.login([1; 32], "maple", "api_key", Some(Secret::new(key)))
+                .await, Err(Refusal::Invalid));
+            assert!(crate::brain::operator::lock(&path).is_ok());
+            assert!(web.view([1; 32]).await.unwrap()["login"].is_null());
+        }
+        let key = "DistinctivePrivateKey";
+        web.login([1; 32], "maple", "api_key", Some(Secret::new(key.into())))
+            .await.unwrap();
+        wait_until(|| web.inner.service.state_now().state == "done").await;
+        assert!(!web.view([1; 32]).await.unwrap().to_string().contains(key));
+        wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lock_released_after_failure_cancel_timeout_and_session_end() {
+        for mode in ["fail", "cancel", "timeout", "session"] {
+            let timeout = if mode == "timeout" { Duration::from_millis(250) }
+                else { Duration::from_secs(5) };
+            let (_dir, path, _jobs, web) = setup(if mode == "fail" { "fail" } else { "hang" },
+                timeout);
+            let session = [1; 32];
+            web.login(session, "maple", "oauth", None).await.unwrap();
+            assert!(crate::brain::operator::lock(&path).is_err());
+            let id = web.inner.service.state_now().id.unwrap();
+            if mode == "cancel" { web.cancel(session, &id).await.unwrap(); }
+            if mode == "session" { web.session_ended(|_| false).await; }
+            wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+            if mode == "session" {
+                assert!(web.view(session).await.unwrap()["login"].is_null());
+                wait_until(|| web.inner.owner.lock().unwrap().is_none()).await;
+                web.login([2; 32], "maple", "oauth", None).await.unwrap();
+            }
+            web.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_request_futures_do_not_retain_lock() {
+        use std::{future::Future, task::{Context, Poll, Waker}};
+        let (_dir, path, _jobs, web) = setup("flow", Duration::from_secs(5));
+        web.view([1; 32]).await.unwrap();
+        let mut login = Box::pin(web.login([1; 32], "maple", "oauth", None));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(login.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        drop(login);
+        assert!(crate::brain::operator::lock(&path).is_err());
+        let id = web.inner.service.state_now().id.unwrap();
+        web.cancel([1; 32], &id).await.unwrap();
+        wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+        wait_until(|| !web.inner.owner.lock().unwrap().as_ref().unwrap().active).await;
+        web.view([1; 32]).await.unwrap();
+        let mut logout = Box::pin(web.logout([1; 32], "maple"));
+        assert!(matches!(logout.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(crate::brain::operator::lock(&path).is_err());
+        drop(logout);
+        wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn job_and_restart_reservation_block_login() {
+        use std::sync::Condvar;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = gate.clone();
+        let jobs = Arc::new(BrainJobs::new(move |_, _: &mut dyn FnMut(&[u8])| {
+            let (lock, wake) = &*worker;
+            let mut released = lock.lock().unwrap();
+            while !*released { released = wake.wait(released).unwrap(); }
+            0
+        }, || false, path.clone(), || 0));
+        let service = ProviderLogin::new(Box::new(Script { mode: "hang", count: None })
+            as Box<dyn Launcher + Send + Sync>);
+        let web = WebProviders::new(service, jobs.clone(), path);
+        assert_eq!(jobs.start(crate::brain_jobs::Kind::Update), crate::brain_jobs::Start::Started);
+        assert_eq!(web.login([1; 32], "maple", "oauth", None).await, Err(Refusal::Busy));
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+        wait_until(|| !jobs.is_running()).await;
+        let reservation = jobs.reserve_restart().unwrap();
+        assert_eq!(web.login([1; 32], "maple", "oauth", None).await, Err(Refusal::Busy));
+        drop(reservation);
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_cache_expires_and_is_invalidated_by_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let path = dir.path().join("lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path, || 0));
+        let launcher = Script { mode: "fail", count: Some(count.clone()) };
+        let service = ProviderLogin::new(Box::new(launcher) as Box<dyn Launcher + Send + Sync>);
+        let web = WebProviders::new(service, jobs, dir.path().join("lock"));
+        web.view([1; 32]).await.unwrap();
+        web.view([1; 32]).await.unwrap();
+        assert_eq!(std::fs::read(&count).unwrap().len(), 1);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        web.view([1; 32]).await.unwrap();
+        assert_eq!(std::fs::read(&count).unwrap().len(), 2);
+        web.login([1; 32], "maple", "oauth", None).await.unwrap();
+        wait_until(|| web.inner.owner.lock().unwrap().as_ref().is_some_and(|o| !o.active)).await;
+        web.view([1; 32]).await.unwrap();
+        assert_eq!(std::fs::read(&count).unwrap().len(), 3);
+        web.logout([1; 32], "maple").await.unwrap();
+        web.view([1; 32]).await.unwrap();
+        assert_eq!(std::fs::read(&count).unwrap().len(), 4);
         web.shutdown().await;
     }
 
