@@ -1650,6 +1650,18 @@ impl Store {
         )?)
     }
 
+    /// Switch audit entries in seq order, without loading unrelated audit history.
+    pub(crate) fn list_ca_switch_audit(&self) -> Result<Vec<AuditEntry>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM audit_log WHERE action IN \
+             ('ca.server.switch.intent', 'ca.server.switch', 'ca.server.switch.cancelled') \
+             ORDER BY seq",
+            [],
+            audit_row,
+        )
+    }
+
     /// All audit entries in seq order.
     pub fn list_audit(&self) -> Result<Vec<AuditEntry>> {
         collect(
@@ -1839,4 +1851,27 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditEntry> {
         prev_hash: r.get("prev_hash")?,
         hash: r.get("hash")?,
     })
+}
+
+#[cfg(test)]
+mod ca_switch_audit_tests {
+    use super::*;
+
+    #[test]
+    fn switch_query_returns_only_exact_actions_in_sequence() {
+        let store = Store::open(":memory:").unwrap();
+        for action in ["task.done", "ca.server.switch.intent", "ca.server.switch.other",
+            "ca.server.switch", "ca.server.switch.cancelled"]
+        {
+            store.append_audit(&NewAuditEntry {
+                ts: 1, actor: "core".into(), action: action.into(), target_node: None,
+                params_json: "{}".into(), outcome: "ok".into(),
+            }).unwrap();
+        }
+        let entries = store.list_ca_switch_audit().unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.action.as_str()).collect::<Vec<_>>(),
+            ["ca.server.switch.intent", "ca.server.switch", "ca.server.switch.cancelled"]);
+        assert!(entries.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert_eq!(store.list_audit().unwrap().len(), 5);
+    }
 }

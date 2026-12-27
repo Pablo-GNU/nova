@@ -8,3 +8,11 @@ A readable trust file with an invalid seal permits only the bound CA and forward
 from it, both at startup and while running. An unreadable or otherwise unusable file retains the
 running identity's last authorised set; startup falls back to the bound CA.
 Background trust updates wait briefly for inherited directory locks without blocking the connection.
+
+## Core startup with an unavailable successor
+
+If the successor CA cannot be read, the core starts with only the current CA as a client trust
+root and logs the error kind. Periodic checks add the successor once it is readable and valid.
+If the server certificate was already switched, clients must trust the successor to authenticate
+that server; clients whose own certificates were issued by the successor cannot connect until its
+CA material is restored. The core does not infer a trusted client root from the server leaf.

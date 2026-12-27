@@ -93,6 +93,120 @@ async fn dial_minor(
 }
 
 #[tokio::test]
+async fn reload_retries_after_brief_lock_contention_without_waiting_for_period() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_secs(2),
+    ).await.unwrap();
+    assert!(matches!(nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap(),
+        nova_core::daemon::server_cert::Outcome::Renewed(_)));
+    let guard = std::fs::OpenOptions::new().read(true).write(true)
+        .open(dir.join("server/renew.lock")).unwrap();
+    guard.lock().unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    drop(guard);
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            if dial(server.local_addr, &next, &maple).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("reload waited for the next regular check");
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_serves_current_clients_when_successor_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    for problem in ["file", "permission", "half"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+        let current = Ca::load(&dir.join("ca")).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        let maple = register(&store, &current, "maple", now, false);
+        let path = dir.join("ca/next");
+        match problem {
+            "file" => std::fs::write(&path, b"not a directory").unwrap(),
+            "permission" => {
+                let next = Ca::generate_next(now + 60, &current).unwrap();
+                next.save_next(&dir.join("ca")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+            }
+            "half" => {
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("ca.crt"), b"-----BEGIN CERTIFICATE-----\nMI").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let started = serve::start_with_server_cert_clock(
+            Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+            Arc::new(move || now), Duration::from_millis(50),
+        ).await;
+        if problem == "permission" && started.is_err() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let server = started.unwrap_or_else(|error| panic!("{problem}: {error}"));
+        let result = dial(server.local_addr, &current, &maple).await;
+        if problem == "permission" {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(result.is_ok(), "{problem}");
+        server.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switched_start_accepts_current_clients_and_recovers_successor_trust() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    let magnet = register(&store, &next, "magnet", now, true);
+    assert!(matches!(nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap(),
+        nova_core::daemon::server_cert::Outcome::Renewed(_)));
+    let path = dir.join("ca/next");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    let started = serve::start_with_server_cert_clock(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_millis(50),
+    ).await;
+    if started.is_err() {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let server = started.expect("switched core failed to start");
+    let old_ca_client = dial(server.local_addr, &next, &maple).await;
+    let next_ca_client = dial(server.local_addr, &next, &magnet).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(old_ca_client.is_ok(), "current-CA client was refused");
+    assert!(next_ca_client.is_err(), "unreadable CA must not be trusted implicitly");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if dial(server.local_addr, &next, &magnet).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("successor root was not restored");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn registered_serial_with_different_key_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
@@ -920,6 +1034,47 @@ async fn late_ntp_correction_reanchors_without_restart() {
 }
 
 #[tokio::test]
+async fn synchronized_overnight_suspends_do_not_restart_switch_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp() - 4 * 86_400;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _maple = register(&store, &current, "maple", now, false);
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let clock = TestTime::new(now);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    for day in 0..2 {
+        clock.advance(8 * 3600);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        clock.wall.fetch_add(8 * 3600, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        clock.advance(8 * 3600);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if day == 0 {
+            assert!(!store.list_audit().unwrap().iter()
+                .any(|entry| entry.action == "ca.server.switch"), "sleep counted toward wait");
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("overnight suspension repeatedly restarted the switch wait");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn two_hour_suspend_reanchors_without_restart() {
     assert_clock_reanchors(0, 7200).await;
 }
@@ -1271,6 +1426,42 @@ async fn rotation_attention_is_created_and_cleared_on_confirmation() {
 }
 
 #[tokio::test]
+async fn trust_confirmation_reconciles_using_current_clock_between_checks() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - 8 * 365 * 86_400 - 200).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let maple = register(&store, &current, "maple", now, false);
+    let wall = Arc::new(AtomicI64::new(now - 100));
+    let source = wall.clone();
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || source.load(Ordering::SeqCst)), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter()
+        .any(|item| item.session.starts_with("nova.ca.rotation.device:")));
+    let mut node = dial(server.local_addr, &current, &maple).await.unwrap();
+    wall.store(now + 5, Ordering::SeqCst);
+    node.send(&nova_proto::Envelope::new("trust-result", "maple", None,
+        nova_proto::Message::TrustUpdateResult(nova_proto::TrustUpdateResult {
+            fingerprint: nova_pki::sha384_hex(next.cert_der()), ok: true, reason: None,
+        }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !store.list_attention(true).unwrap().iter()
+                .any(|item| item.session.starts_with("nova.ca.rotation.device:")) { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("attention used the previous check's time");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn trust_confirmation_wakes_rotation_attention_without_waiting_for_periodic_check() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
@@ -1299,6 +1490,32 @@ async fn trust_confirmation_wakes_rotation_attention_without_waiting_for_periodi
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }).await.expect("confirmation did not wake attention reconciliation");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_confirmation_has_specific_attention_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - 8 * 365 * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _maple = register(&store, &current, "maple", now, false);
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now - 91 * 86_400)
+        .unwrap();
+    let (_, expiry) = nova_pki::cert_validity(current.cert_der()).unwrap();
+    let date = chrono::DateTime::from_timestamp(expiry, 0).unwrap()
+        .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y");
+    let expected = format!("maple lleva mucho sin conectarse. Conéctalo a Nova antes del {date}.");
+    let server = serve::start_with_server_cert_clock(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        Arc::new(move || now), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(store.list_attention(true).unwrap().iter()
+        .any(|item| item.detail.as_deref() == Some(expected.as_str())), "stale notice missing");
     server.shutdown().await;
 }
 

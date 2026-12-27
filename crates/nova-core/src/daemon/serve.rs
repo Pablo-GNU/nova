@@ -760,15 +760,8 @@ async fn start_with_cert_options(
     let (selected, _tls) = match renewed_tls {
         Some(tls) => (loaded.clone(), tls),
         None => select_startup_server_tls(&previous, &loaded, |candidate| {
-            match super::server_cert::tls_config(&config.state_dir, candidate) {
-                Ok(tls) => Ok(tls),
-                Err(error) => {
-                    eprintln!("client trust startup failed; using current CA: {error}");
-                    super::server_cert::tls_config_with_roots(
-                        &config.state_dir, candidate, std::slice::from_ref(&ca),
-                    )
-                }
-            }
+            let roots = startup_client_roots(&config.state_dir, candidate, cert_now, &ca);
+            super::server_cert::tls_config_with_roots(&config.state_dir, candidate, &roots)
         })?,
     };
     loaded = selected;
@@ -838,7 +831,6 @@ async fn start_with_cert_options(
         &config.state_dir, &trust_ca, cert_now,
     )));
     let cert_start = Arc::new(AtomicI64::new(nova_pki::cert_validity(&loaded.der)?.0));
-    let cert_notice_time = Arc::new(AtomicI64::new(cert_now));
     {
         let clock = cert_clock.clone();
         let start = cert_start.clone();
@@ -888,7 +880,7 @@ async fn start_with_cert_options(
     if let Err(error) = reconcile_switch_intents(&config.state_dir, &shared, cert_now, true) {
         eprintln!("CA switch audit reconciliation: {error}");
     }
-    if let Err(error) = reconcile_ca_attention(&config.state_dir, &shared, cert_now) {
+    if let Err(error) = reconcile_ca_attention(&config.state_dir, &shared, cert_clock().0) {
         eprintln!("CA rotation attention: {error}");
     }
     if let Some(failed) = notice_state(
@@ -941,7 +933,7 @@ async fn start_with_cert_options(
     if cert_period.is_zero() {
         return Err("server certificate check period must be positive".into());
     }
-    let roots = super::server_cert::client_roots(&config.state_dir, &loaded, cert_now)?;
+    let roots = startup_client_roots(&config.state_dir, &loaded, cert_now, &ca);
     let tls = super::server_cert::tls_config_with_roots(&config.state_dir, &loaded, &roots)?;
     let acceptor = Arc::new(Acceptor::with_trust(
         (*tls).clone(), roots.clone(), link_config.clone(), revocation.clone(), Arc::new(now),
@@ -1033,12 +1025,11 @@ async fn start_with_cert_options(
                 state_dir: config.state_dir.clone(),
             }, shared.clone(), shutdown.clone(), admin_tx, fingerprint_tx, reason_tx));
         }
-        let notice_time = cert_notice_time.clone();
+        let notice_clock = cert_clock.clone();
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
             trust.clone(), ca_gate, cert_start, roots, presented, clock_synchronized,
-            cert_notice_time,
         ));
         #[cfg(unix)]
         {
@@ -1163,8 +1154,9 @@ async fn start_with_cert_options(
                     },
                     Err(error) => eprintln!("certificate expiry check: {error}"),
                 }
-                let at = notice_time.load(Ordering::Acquire);
-                if let Err(error) = reconcile_ca_attention(&cert_dir, &cert_shared, at) {
+                if let Err(error) =
+                    reconcile_ca_attention(&cert_dir, &cert_shared, notice_clock().0)
+                {
                     eprintln!("CA rotation attention: {error}");
                 }
             }
@@ -1478,6 +1470,18 @@ async fn start_with_cert_options(
     })
 }
 
+fn startup_client_roots(
+    dir: &std::path::Path, loaded: &super::server_cert::Loaded, at: i64, current: &[u8],
+) -> Vec<Vec<u8>> {
+    match super::server_cert::client_roots(dir, loaded, at) {
+        Ok(roots) => roots,
+        Err(error) => {
+            eprintln!("client trust startup failed ({}): {error}", error_kind(&error));
+            vec![current.to_vec()]
+        }
+    }
+}
+
 /// Select the renewed startup TLS config, falling back to the previously loaded leaf.
 #[doc(hidden)]
 pub fn select_startup_server_tls<F>(
@@ -1516,27 +1520,50 @@ async fn server_cert_worker(
     mut roots: Vec<Vec<u8>>,
     presented: Arc<Mutex<Vec<u8>>>,
     clock_synchronized: Arc<dyn Fn() -> bool + Send + Sync>,
-    notice_time: Arc<AtomicI64>,
 ) {
     let mut previous_clock = clock();
+    let mut gate_wall = previous_clock.0;
     let switch_gate = Arc::new(Mutex::new(super::ca_switch::SwitchGate::default()));
     let mut skew_logged = false;
+    let mut reload_retry = None;
+    let mut reload_retry_stage = 0usize;
+    let mut reload_retry_logged = false;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = tick.tick() => (),
+            _ = tick.tick(), if reload_retry.is_none() => (),
+            _ = async {
+                match reload_retry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => (),
         }
+        reload_retry = None;
         let dir = state_dir.clone();
         let previous = loaded.clone();
         let (at, monotonic) = clock();
-        notice_time.store(at, Ordering::Release);
         let wall_delta = i128::from(at) - i128::from(previous_clock.0);
         let monotonic_delta = monotonic.checked_sub(previous_clock.1);
         previous_clock = (at, monotonic);
-        let clock_consistent = monotonic_delta.is_some_and(|elapsed| {
+        let synchronized = clock_synchronized();
+        let suspend = synchronized && monotonic_delta.is_some_and(|elapsed| {
+            wall_delta - i128::from(elapsed.as_secs()) > 3600
+        });
+        let clock_consistent = suspend || monotonic_delta.is_some_and(|elapsed| {
             (wall_delta - i128::from(elapsed.as_secs())).abs() <= 3600
         });
+        if clock_consistent {
+            let increment = if suspend {
+                monotonic_delta.expect("suspend requires monotonic time").as_secs()
+            } else {
+                u64::try_from(wall_delta.max(0)).unwrap_or(u64::MAX)
+            };
+            gate_wall = gate_wall.saturating_add(i64::try_from(increment).unwrap_or(i64::MAX));
+        } else {
+            gate_wall = at;
+        }
         if !clock_consistent && !skew_logged {
             eprintln!("CA switch refused (clock): implausible clock change");
         }
@@ -1567,8 +1594,23 @@ async fn server_cert_worker(
         let mut clock_invalid = false;
         match result {
             Ok(Ok((Some((next, tls, changed, next_roots)), _))) => {
-                let Ok(_lock) = super::server_cert::lock(&state_dir, false) else { continue };
+                let _lock = match super::server_cert::lock(&state_dir, false) {
+                    Ok(lock) => lock,
+                    Err(super::init::Error::RenewalBusy) => {
+                        schedule_reload_retry(&mut reload_retry, &mut reload_retry_stage,
+                            &mut reload_retry_logged);
+                        continue;
+                    }
+                    Err(error) => {
+                        eprintln!("server certificate reload failed ({}): {error}",
+                            error_kind(&error));
+                        reload_retry_stage = 0;
+                        reload_retry_logged = false;
+                        continue;
+                    }
+                };
                 if !super::server_cert::load(&state_dir).is_ok_and(|leaf| leaf.der == next.der) {
+                    reload_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                     continue;
                 }
                 let Ok(mut active_leaf) = presented.lock() else { continue };
@@ -1581,6 +1623,8 @@ async fn server_cert_worker(
                 drop(active_leaf);
                 roots = next_roots;
                 loaded = next;
+                reload_retry_stage = 0;
+                reload_retry_logged = false;
                 let start = nova_pki::cert_validity(&loaded.der).map_or(i64::MAX, |v| v.0);
                 cert_start.store(start, Ordering::Release);
                 clock_logged = false;
@@ -1604,19 +1648,34 @@ async fn server_cert_worker(
                 }
             }
             Ok(Ok((None, true))) => {
+                reload_retry_stage = 0;
+                reload_retry_logged = false;
                 clock_invalid = true;
                 if !clock_logged {
                     eprintln!("server certificate renewal: clock is earlier than certificate validity");
                     clock_logged = true;
                 }
             }
-            Ok(Ok((None, false))) => clock_logged = false,
+            Ok(Ok((None, false))) => {
+                clock_logged = false;
+                reload_retry_stage = 0;
+                reload_retry_logged = false;
+            }
+            Ok(Err(super::init::Error::RenewalBusy)) => {
+                schedule_reload_retry(&mut reload_retry, &mut reload_retry_stage,
+                    &mut reload_retry_logged);
+                continue;
+            }
             Ok(Err(error)) => {
                 eprintln!("server certificate renewal failed: {error}");
-                failed = !matches!(error, super::init::Error::RenewalBusy);
+                reload_retry_stage = 0;
+                reload_retry_logged = false;
+                failed = true;
             }
             Err(error) => {
                 eprintln!("server certificate renewal task failed: {error}");
+                reload_retry_stage = 0;
+                reload_retry_logged = false;
                 failed = true;
             }
         }
@@ -1636,10 +1695,9 @@ async fn server_cert_worker(
         let switch_shared = shared.clone();
         let current_ca = ca.clone();
         let gate = switch_gate.clone();
-        let synchronized = clock_synchronized();
         match tokio::task::spawn_blocking(move || {
             let mut gate = gate.lock().map_err(|_| std::io::Error::other("switch gate poisoned"))?;
-            execute_ca_switch(&dir, &switch_shared, &current_ca, at, monotonic,
+            execute_ca_switch(&dir, &switch_shared, &current_ca, at, gate_wall, monotonic,
                 credible && clock_consistent, synchronized, &mut gate)
         }).await {
             Ok(Ok(true)) => tick.reset_at(tokio::time::Instant::now()),
@@ -1647,7 +1705,7 @@ async fn server_cert_worker(
             Ok(Err(error)) => eprintln!("CA switch failed ({}): {error}", error_kind(&error)),
             Err(error) => eprintln!("CA switch task failed (join): {error}"),
         }
-        if let Err(error) = reconcile_ca_attention(&state_dir, &shared, at) {
+        if let Err(error) = reconcile_ca_attention(&state_dir, &shared, clock().0) {
             eprintln!("CA rotation attention: {error}");
         }
         let dir = state_dir.clone();
@@ -1676,6 +1734,35 @@ async fn server_cert_worker(
         }
         if let Some(failed) = notice_state(loaded.not_after, credible, at, failed) {
             server_cert_notice(&shared, loaded.not_after, at, failed);
+        }
+    }
+}
+
+fn schedule_reload_retry(
+    next: &mut Option<tokio::time::Instant>, stage: &mut usize, logged: &mut bool,
+) {
+    const SECONDS: [u64; 4] = [1, 5, 30, 60];
+    if !*logged {
+        eprintln!("server certificate reload busy; retrying");
+        *logged = true;
+    }
+    let delay = SECONDS[(*stage).min(SECONDS.len() - 1)];
+    *stage = (*stage + 1).min(SECONDS.len() - 1);
+    *next = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+}
+
+#[cfg(test)]
+mod reload_retry_tests {
+    #[tokio::test(start_paused = true)]
+    async fn retry_delays_are_bounded_and_only_first_attempt_logs() {
+        let mut next = None;
+        let mut stage = 0;
+        let mut logged = false;
+        for seconds in [1, 5, 30, 60, 60] {
+            super::schedule_reload_retry(&mut next, &mut stage, &mut logged);
+            assert_eq!(next.unwrap() - tokio::time::Instant::now(),
+                std::time::Duration::from_secs(seconds));
+            assert!(logged);
         }
     }
 }
@@ -1776,7 +1863,7 @@ fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Re
     let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
     let rotation = rotation_status(dir, &guard, at)?;
     let switched = rotation.as_ref().is_some_and(|value| value["phase"] == "switched");
-    let last_year = switched && guard.0.list_audit()?.iter().rev().find_map(|entry| {
+    let last_year = switched && guard.0.list_ca_switch_audit()?.iter().rev().find_map(|entry| {
         if entry.action != "ca.server.switch" { return None; }
         let params: serde_json::Value = serde_json::from_str(&entry.params_json).ok()?;
         if params["fingerprint"].as_str().is_some_and(|value| value != fingerprint) {
@@ -1807,6 +1894,12 @@ fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Re
                 && device_minor(&guard, &node)?.is_some_and(|minor| minor < 17)
             {
                 format!("{name} necesita actualizar Nova antes del {date}.")
+            } else if fact.confirmed && fact.protocol_supported
+                && fact.confirmed_at
+                    .is_some_and(|confirmed| confirmed < at.saturating_sub(90 * 86_400))
+                && fact.last_seen.is_none_or(|seen| seen < at.saturating_sub(90 * 86_400))
+            {
+                format!("{name} lleva mucho sin conectarse. Conéctalo a Nova antes del {date}.")
             } else {
                 format!("{name} aún no ha recibido el certificado principal nuevo. \
                     Conéctalo a Nova antes del {date}.")
@@ -1848,7 +1941,7 @@ fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Re
 }
 
 fn unresolved_switch_intents(store: &Store) -> storage::Result<Vec<storage::AuditEntry>> {
-    let entries = store.list_audit()?;
+    let entries = store.list_ca_switch_audit()?;
     let closed: HashSet<i64> = entries.iter().filter(|entry| {
         matches!(entry.action.as_str(), "ca.server.switch" | "ca.server.switch.cancelled")
     }).filter_map(|entry| serde_json::from_str::<serde_json::Value>(&entry.params_json).ok()?
@@ -1877,7 +1970,7 @@ fn reconcile_switch_intents(
     if !old && !next_issuer { return Err("unrecognized server certificate issuer".into()); }
     let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
     guard.0.transaction(|store| {
-        let mut completed: HashSet<String> = store.list_audit()?.iter().filter(|entry| {
+        let mut completed: HashSet<String> = store.list_ca_switch_audit()?.iter().filter(|entry| {
             entry.action == "ca.server.switch"
         }).filter_map(|entry| serde_json::from_str::<serde_json::Value>(&entry.params_json).ok()?
             .get("fingerprint")?.as_str().map(str::to_owned)).collect();
@@ -1907,17 +2000,17 @@ fn reconcile_switch_intents(
 }
 
 fn execute_ca_switch(
-    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64,
+    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64, gate_wall: i64,
     monotonic: Duration, credible: bool, synchronized: bool, gate: &mut super::ca_switch::SwitchGate,
 ) -> Result<bool, super::init::Error> {
     use super::ca_switch::{self, Decision, Facts, Issuer, Reason};
     if !credible {
-        gate.check(None, at, monotonic);
+        gate.check(None, gate_wall, monotonic);
         return Ok(false);
     }
     let ca_dir = dir.join("ca");
     if !ca_dir.join("next").exists() {
-        gate.check(None, at, monotonic);
+        gate.check(None, gate_wall, monotonic);
         return Ok(false);
     }
     let current = nova_pki::Ca::load(&ca_dir)?;
@@ -1947,7 +2040,7 @@ fn execute_ca_switch(
             Decision::Stay => None,
         }
     };
-    if !gate.check(reason.map(|reason| (fingerprint.as_str(), reason)), at, monotonic) {
+    if !gate.check(reason.map(|reason| (fingerprint.as_str(), reason)), gate_wall, monotonic) {
         return Ok(false);
     }
     let reason_before_lock = reason;
@@ -1983,14 +2076,14 @@ fn execute_ca_switch(
             clock_credible: credible,
         };
         let Decision::Switch(reason) = ca_switch::decide(&facts) else {
-            gate.check(None, at, monotonic);
+            gate.check(None, gate_wall, monotonic);
             return Ok(None);
         };
         if Some(reason) != reason_before_lock || fingerprint != fingerprint_before_lock
             || (reason == Reason::LastYear && !synchronized
                 && current_not_after.saturating_sub(at) > 90 * 86_400)
         {
-            gate.check(None, at, monotonic);
+            gate.check(None, gate_wall, monotonic);
             return Ok(None);
         }
         let ready = devices.iter().filter(|device| ca_switch::ready(device, at)).count();
@@ -2037,7 +2130,7 @@ fn execute_ca_switch(
         nova_pki::write_certificate(&dir.join("server/server.crt"), old.as_bytes())?;
         return Err(error.into());
     }
-    gate.check(None, at, monotonic);
+    gate.check(None, gate_wall, monotonic);
     Ok(true)
 }
 

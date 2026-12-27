@@ -74,6 +74,35 @@ pub enum PairingError {
 
 type Result<T> = std::result::Result<T, PairingError>;
 
+async fn send_bundle_bounded<F>(send: F) -> std::result::Result<(), PairError>
+where
+    F: std::future::Future<Output = std::result::Result<(), PairError>>,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(10), send)
+        .await.map_err(|_| PairError::Timeout("bundle"))?
+}
+
+#[cfg(test)]
+mod bundle_timeout_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bundle_exchange_is_limited_to_ten_seconds() {
+        let start = tokio::time::Instant::now();
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+            Ok(())
+        };
+        assert!(matches!(send_bundle_bounded(slow).await, Err(PairError::Timeout("bundle"))));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn successful_bundle_exchange_is_preserved() {
+        assert!(send_bundle_bounded(async { Ok(()) }).await.is_ok());
+    }
+}
+
 pub(crate) fn pki_role(r: Role) -> nova_pki::Role {
     match r {
         Role::Node => nova_pki::Role::Node,
@@ -478,7 +507,7 @@ impl<'a> Pairing<'a> {
         };
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
         let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
-        c.send_bundle(&bundle).await?;
+        send_bundle_bounded(c.send_bundle(&bundle)).await?;
         Ok((issued, false, guard, confirmation))
     }
 
