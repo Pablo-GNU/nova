@@ -437,6 +437,15 @@ fn desktop_call(dir: &Path, name: &str, args: &Value, caller: &str) -> Result<Va
 
 fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
     deadline: Option<Instant>) -> Result<Value, String> {
+    desktop_call_bounded(dir, name, args, caller, deadline).map_err(|error| {
+        if name == "desktop_screenshot" && error == DESKTOP_RESULT_UNKNOWN {
+            "timeout: desktop screenshot timed out".into()
+        } else { error }
+    })
+}
+
+fn desktop_call_bounded(dir: &Path, name: &str, args: &Value, caller: &str,
+    deadline: Option<Instant>) -> Result<Value, String> {
     check_desktop(name, args)?;
     let args = args.as_object().unwrap();
     let node = args.get("node").unwrap_or(&Value::Null);
@@ -471,7 +480,8 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|d| d.is_zero()) { return Err("time limit reached".into()); }
         ipc_call(dir, caller, op, payload.clone(), remaining)
-            .map_err(|error| bounded_ipc_error(error, deadline.is_some()))?
+            .map_err(|error| bounded_ipc_error(error,
+                deadline.is_some() && name != "desktop_screenshot"))?
     };
     if name == "desktop_click" {
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -488,7 +498,7 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
 
 fn bounded_ipc_error(error: String, bounded: bool) -> String {
     if bounded && matches!(error.as_str(), "timeout: desktop call timed out"
-        | "timeout: desktop action timed out") {
+        | "timeout: desktop action timed out" | "IPC local no disponible: daemon disconnected") {
         DESKTOP_RESULT_UNKNOWN.to_owned()
     } else { error }
 }
@@ -629,6 +639,52 @@ mod tests {
             "before repeating it. Not run: 2.\n1 × 2\nIn a script, return the image block ",
             "or pass it to image()."));
         assert_eq!(result["content"][1]["mimeType"], "image/png");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn steps_capture_timeout_keeps_reason() {
+        use std::{io::{BufRead, Write}, os::unix::net::UnixListener};
+        for silent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&socket).read_line(&mut line).unwrap();
+                if silent { std::thread::sleep(Duration::from_millis(500)); }
+                else { writeln!(socket, "{}", json!({"ok":false,"error":{
+                    "code":"timeout","message":"desktop call timed out"}})).unwrap(); }
+            });
+            let args = json!({"node":"n","token":"s","settle_ms":0,
+                "steps":[{"action":"wait","ms":0}]});
+            let result = desktop_steps_with_deadlines(dir.path(), &args, "agent",
+                Duration::from_secs(2), Duration::from_secs(2), Duration::from_millis(150));
+            let reason = if silent { "desktop screenshot timed out" }
+                else { "desktop call timed out" };
+            assert_eq!(result["isError"], false);
+            assert_eq!(result["content"][0]["text"],
+                format!("1 steps done.\nscreenshot failed: timeout: {reason}"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn steps_disconnect_after_dispatch_is_unknown() {
+        use std::{io::BufRead, os::unix::net::UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = socket.accept().unwrap();
+            std::io::BufReader::new(stream).read_line(&mut String::new()).unwrap();
+        });
+        let args = json!({"node":"n","token":"s","screenshot":false,
+            "steps":[{"action":"type","text":"hi"}]});
+        let result = desktop_steps_with_limit(dir.path(), &args, "agent", Duration::from_secs(2));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], concat!("0 of 1 steps done. ",
+            "Step 1 (type) may have been done but its result is unknown; look at the screen ",
+            "before repeating it. Not run: none."));
         server.join().unwrap();
     }
 

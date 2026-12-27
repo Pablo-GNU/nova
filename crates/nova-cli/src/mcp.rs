@@ -351,6 +351,51 @@ mod http_timeout_tests {
     }
 
     #[test]
+    fn desktop_steps_capture_timeout_keeps_reason() {
+        use std::{io::{BufRead, Write}, os::unix::net::UnixListener, time::Duration};
+        for silent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&socket).read_line(&mut line).unwrap();
+                if silent { std::thread::sleep(Duration::from_millis(500)); }
+                else { writeln!(socket, "{}", serde_json::json!({"id":1,"error":{
+                    "code":"timeout","message":"desktop action timed out"}})).unwrap(); }
+            });
+            let args = serde_json::json!({"node":"n","token":"s","settle_ms":0,
+                "steps":[{"action":"wait","ms":0}]});
+            let result = super::desktop_steps_with_deadlines(dir.path(), &args, "test",
+                Duration::from_secs(2), Duration::from_secs(2), Duration::from_millis(150));
+            let reason = if silent { "desktop screenshot timed out" }
+                else { "desktop action timed out" };
+            assert_eq!(result["isError"], false);
+            assert_eq!(result["content"][0]["text"],
+                format!("1 steps done.\nscreenshot failed: timeout: {reason}"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn steps_disconnect_after_dispatch_is_unknown() {
+        use std::{io::BufRead, os::unix::net::UnixListener, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = socket.accept().unwrap();
+            std::io::BufReader::new(stream).read_line(&mut String::new()).unwrap();
+        });
+        let args = serde_json::json!({"node":"n","token":"s","screenshot":false,
+            "steps":[{"action":"type","text":"hi"}]});
+        let result = super::desktop_steps_with_limit(dir.path(), &args, "test", Duration::new(2, 0));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], concat!("0 of 1 steps done. ",
+            "Step 1 (type) may have been done but its result is unknown; look at the screen ",
+            "before repeating it. Not run: none."));
+        server.join().unwrap();
+    }
+    #[test]
     fn expired_desktop_deadline_sends_no_request() {
         use std::os::unix::net::UnixListener;
         let dir = tempfile::tempdir().unwrap();
@@ -1120,6 +1165,15 @@ fn limit_desktop_read(operator: &super::Operator, deadline: Option<std::time::In
 
 fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
     deadline: Option<std::time::Instant>) -> Result<Value, String> {
+    desktop_call_bounded(dir, name, args, caller, deadline).map_err(|error| {
+        if name == "desktop_screenshot" && error == DESKTOP_RESULT_UNKNOWN {
+            "timeout: desktop screenshot timed out".into()
+        } else { error }
+    })
+}
+
+fn desktop_call_bounded(dir: &Path, name: &str, args: &Value, caller: &str,
+    deadline: Option<std::time::Instant>) -> Result<Value, String> {
     check_desktop(name, args)?;
     let args = args.as_object().unwrap();
     let null = Value::Null;
@@ -1171,7 +1225,8 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
             } else { error }
         })?;
         let response = read_operator_bounded(&mut operator, deadline.is_some())
-            .map_err(|error| bounded_desktop_error(error, deadline))?;
+            .map_err(|error| bounded_desktop_error(error,
+                if name == "desktop_screenshot" { None } else { deadline }))?;
         if name != "desktop_wait" || response["queued"] != true { break response; }
         if std::time::Instant::now() >= wait_deadline { return Err("desktop wait timed out".into()); }
         std::thread::sleep(std::time::Duration::from_millis(100).min(wait_deadline.saturating_duration_since(std::time::Instant::now())));
@@ -1207,7 +1262,8 @@ fn desktop_call_until(dir: &Path, name: &str, args: &Value, caller: &str,
 }
 
 fn bounded_desktop_error(error: String, deadline: Option<std::time::Instant>) -> String {
-    if deadline.is_some() && error == "timeout: desktop action timed out" {
+    if deadline.is_some() && matches!(error.as_str(), "timeout: desktop action timed out"
+        | "core closed the connection") {
         DESKTOP_RESULT_UNKNOWN.into()
     } else { desktop_error(error) }
 }
