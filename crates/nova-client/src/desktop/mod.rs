@@ -1,5 +1,7 @@
 //! Platform-neutral desktop session and backend support.
 mod helpers;
+#[cfg(any(windows, test))]
+mod foreground;
 #[cfg(target_os = "linux")]
 mod discovery;
 #[cfg(target_os = "linux")]
