@@ -11,9 +11,10 @@ struct Watch {
     raised: Arc<Mutex<Vec<isize>>>,
     slow: Option<(channel::Sender<()>, channel::Receiver<()>)>,
     fronts: usize,
+    failed: bool,
 }
 impl LaunchWatch for Watch {
-    fn poll(&mut self, _: bool) -> Result<Option<isize>> {
+    fn poll(&mut self, last: bool) -> Result<Option<isize>> {
         let _ = self.polled.send(());
         let window = self.receiver.try_recv().ok();
         if window == Some(43) {
@@ -22,14 +23,20 @@ impl LaunchWatch for Watch {
                 release.recv().unwrap();
             }
         }
+        if window == Some(-2) { self.failed = true; }
+        if self.failed && last && (window.is_none() || window == Some(-2)) {
+            return Err((ErrorCode::Internal, format!("{}no window was verified in front \
+                (the program ended with code 1)", LAUNCH_STARTED_UNVERIFIED)));
+        }
         match window {
             Some(-1) => Err((ErrorCode::Internal, "poll failed".into())),
-            Some(-2) => Err((ErrorCode::Internal,
-                "application ended with an error (code 1) and opened no window".into())),
+            Some(-2) => Ok(None),
             value => Ok(value),
         }
     }
     fn focus(&mut self, window: isize) -> Result<()> {
+        if window == 47 { return Err((ErrorCode::Internal, "focus failed".into())); }
+        if window == 48 { return Err((ErrorCode::Denied, "focus denied".into())); }
         self.raised.lock().unwrap().push(window);
         Ok(())
     }
@@ -69,7 +76,7 @@ impl DesktopBackend for Backend {
     fn launch_start(&mut self, _: &str, _: &[String]) -> Result<Option<Box<dyn LaunchWatch>>> {
         Ok(Some(Box::new(Watch { receiver: self.receiver.take().unwrap(),
             polled: self.polled.clone(), raised: self.raised.clone(), slow: self.slow.take(),
-            fronts: 0 })))
+            fronts: 0, failed: false })))
     }
     fn border(&mut self, b: bool) -> Result<()> { self.fake.border(b) }
     fn release_all(&mut self) -> Result<()> { self.fake.release_all() }
@@ -174,11 +181,14 @@ async fn failed_launch_keeps_exact_error() {
     let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
     send(&h, &mut rx, open("old")).await;
     window_tx.send(-2).unwrap();
+    let started = std::time::Instant::now();
     let reply = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
         session: "old".into(), program: "app".into(), args: vec![],
     })).await;
+    assert!(started.elapsed() >= Duration::from_millis(5900));
     assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
-        && e.message == "application ended with an error (code 1) and opened no window"));
+        && e.message == "application started but no window was verified in front \
+            (the program ended with code 1)"));
 }
 async fn during_raise(close_session: bool, before_focus: bool) {
     let (tx, mut rx) = mpsc::channel(16);
@@ -231,17 +241,30 @@ async fn stolen(window: isize) {
         raised: raised.clone(), slow: None };
     let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
     send(&h, &mut rx, open("old")).await;
-    window_tx.send(window).unwrap();
+    if window == 49 {
+        window_tx.send(-2).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            window_tx.send(42).unwrap();
+        });
+    } else { window_tx.send(window).unwrap(); }
     let reply = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
         session: "old".into(), program: "app".into(), args: vec![],
     })).await;
-    if window == 44 || window == 46 {
+    if window == 44 || window == 46 || window == 49 {
         assert!(matches!(reply, Message::DesktopResult(r) if r.ok));
+    } else if window == 47 {
+        assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
+        && e.message == "application opened but could not be brought to the front: focus failed"));
+    } else if window == 48 {
+        assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Denied
+            && e.message == "focus denied"));
     } else {
         assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
             && e.message == "application opened but could not be brought to the front"));
     }
-    assert_eq!(*raised.lock().unwrap(), vec![window, window]);
+    let expected = match window { 47 | 48 => vec![], 49 => vec![42], _ => vec![window, window] };
+    assert_eq!(*raised.lock().unwrap(), expected);
 }
 #[tokio::test]
 async fn focus_stolen_and_recovered() { stolen(44).await; }
@@ -249,6 +272,10 @@ async fn focus_stolen_and_recovered() { stolen(44).await; }
 async fn focus_stolen_for_good() { stolen(45).await; }
 #[tokio::test]
 async fn focus_retry_when_never_seen() { stolen(46).await; }
+#[tokio::test]
+async fn nonzero_handoff_can_open_window_late() { stolen(49).await; }
+#[tokio::test]
+async fn focus_failure_is_unverified_unless_denied() { stolen(47).await; stolen(48).await; }
 #[tokio::test]
 async fn close_during_wait() { scenario(0).await; }
 #[tokio::test]

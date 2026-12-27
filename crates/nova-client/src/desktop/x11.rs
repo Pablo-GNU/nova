@@ -615,10 +615,11 @@ impl super::LaunchWatch for X11LaunchWatch {
                 self.started.elapsed());
             let found = choose_launch_candidate_with_reuse(
                 &self.before, &candidates, &self.pids, &self.program, last, reuse);
-            if found.is_none() && candidates.iter().all(|item| self.before.contains(&item.window))
-                && self.started.elapsed() >= std::time::Duration::from_millis(700) {
-                if let Some(status) = status.filter(|status| !status.success()) {
-                    return Err(super::launch_failure(status));
+            let found = found.filter(|w| status.is_none_or(|s| s.success())
+                || !self.before.contains(w));
+            if found.is_none() {
+                if let Some(error) = status.and_then(|s| super::launch_failure(last, s)) {
+                    return Err(error);
                 }
             }
             Ok(found.map(|window| window as isize))
@@ -950,22 +951,27 @@ mod tests {
         x11.conn.set_input_focus(InputFocus::POINTER_ROOT, cover, x11rb::CURRENT_TIME)
             .unwrap().check().unwrap();
         let before = x11.launch_snapshot().unwrap();
-        let child = std::process::Command::new("/bin/false").spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/false").spawn().unwrap();
+        while child.try_wait().unwrap().is_none() { std::thread::yield_now(); }
+        let pid_atom = atom(&x11.conn, b"_NET_WM_PID").unwrap();
+        x11.conn.change_property32(PropMode::REPLACE, window, pid_atom, AtomEnum::CARDINAL,
+            &[child.id()]).unwrap().check().unwrap();
         let env = super::super::discovery::DisplayEnv {
             display: Some(std::env::var("DISPLAY").unwrap()), ..Default::default()
         };
         let start = std::time::Instant::now();
         let mut watch = X11::launch_watch(env, before, "/bin/false".into(), child);
         let error = loop {
-            match watch.poll(false) {
+            match watch.poll(start.elapsed() >= std::time::Duration::from_secs(6)) {
                 Ok(None) => {},
                 Err(error) => break error,
                 Ok(Some(_)) => panic!("reused a window after failure"),
             }
-            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
-        assert_eq!(error.1, "application ended with an error (code 1) and opened no window");
+        assert_eq!(error.1, "application started but no window was verified in front \
+            (the program ended with code 1)");
         assert_eq!(x11.conn.get_input_focus().unwrap().reply().unwrap().focus, cover);
         x11.conn.destroy_window(cover).unwrap().check().unwrap();
         x11.conn.destroy_window(window).unwrap().check().unwrap();

@@ -221,7 +221,7 @@ impl Handler {
                                 if let Err((code, error)) = &window {
                                     handler.desktop.lock().expect("desktop mutex poisoned")
                                         .launch_check(&wait)?;
-                                    if error.starts_with("application ended with an error (") {
+                                    if nova_proto::launch_unverified(error) {
                                         return Err((*code, error.clone()));
                                     }
                                     return Err((ErrorCode::Internal, format!(
@@ -236,7 +236,12 @@ impl Handler {
                                         let desktop = handler.desktop.lock()
                                             .expect("desktop mutex poisoned");
                                         desktop.launch_check(&wait)?;
-                                        watch.focus(window)
+                                        watch.focus(window).map_err(|(code, error)| {
+                                            if code == ErrorCode::Denied { return (code, error); }
+                                            (ErrorCode::Internal, format!(
+                                                "{}could not be brought to the front: {error}",
+                                                nova_proto::LAUNCH_OPENED_UNVERIFIED))
+                                        })
                                     };
                                     submit(&mut watch)?;
                                     let start = std::time::Instant::now();

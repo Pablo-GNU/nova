@@ -191,11 +191,11 @@ impl LaunchWatch for WindowsLaunchWatch {
             self.started.elapsed());
         let after = visible_windows();
         let found = choose_window(&self.before, &after, &self.program, &self.pids, last, reuse);
-        if found.is_none()
-            && after.iter().all(|w| self.before.iter().any(|old| old.handle == w.handle))
-            && self.started.elapsed() >= std::time::Duration::from_millis(700) {
-            if let Some(status) = status.filter(|status| !status.success()) {
-                return Err(super::launch_failure(status));
+        let found = found.filter(|w| status.is_none_or(|s| s.success())
+            || !self.before.iter().any(|old| old.handle == *w));
+        if found.is_none() {
+            if let Some(error) = status.and_then(|s| super::launch_failure(last, s)) {
+                return Err(error);
             }
         }
         Ok(found.map(|window| window as isize))

@@ -752,7 +752,8 @@ fn desktop_launch_unverified_still_captures() {
     let image = json!({"id":1,"ok":true,"result":{
         "png":"iVBORw0KGgo=","width":1,"height":2}});
     for message in ["application started but no window was verified in front",
-        "application opened but could not be brought to the front"] {
+        "application opened but could not be brought to the front",
+        "application started but no window was verified in front (the program ended with code 1)"] {
         let error = json!({"id":1,"error":{"code":"internal","message":message}});
         let (result, requests) = mutating("desktop_launch", args.clone(), "--allow-desktop",
             vec![vec![error], vec![image.clone()]]);

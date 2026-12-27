@@ -110,7 +110,9 @@ async fn desktop_launch_unverified_still_captures() {
         let fake = tokio::spawn(async move {
             for message in ["application started but no window was verified in front",
                 "application opened but could not be brought to the front",
-                "application ended with an error (code 1) and opened no window"] {
+                "application started but no window was verified in front \
+                 (the program ended with code 1)",
+                "No such file or directory"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -119,7 +121,7 @@ async fn desktop_launch_unverified_still_captures() {
                 assert_eq!(request["args"]["request"]["type"], "desktop.launch");
                 let error = json!({"ok":false,"error":{"code":"internal","message":message}});
                 write.write_all(format!("{error}\n").as_bytes()).await.unwrap();
-                if message.starts_with("application ended") { continue; }
+                if message == "No such file or directory" { continue; }
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
@@ -138,7 +140,9 @@ async fn desktop_launch_unverified_still_captures() {
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
         for (id, message) in [(1, "application started but no window was verified in front"),
             (2, "application opened but could not be brought to the front"),
-            (3, "application ended with an error (code 1) and opened no window")] {
+            (3, "application started but no window was verified in front \
+                (the program ended with code 1)"),
+            (4, "No such file or directory")] {
             let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
                 "params":{"name":"desktop_launch","arguments":{"node":"n","token":"s",
                 "program":"app","screenshot":true,"settle_ms":0}}});
@@ -146,10 +150,10 @@ async fn desktop_launch_unverified_still_captures() {
             let line = output.next_line().await.unwrap().unwrap();
             let response: Value = serde_json::from_str(&line).unwrap();
             let result = &response["result"];
-            assert_eq!(result["isError"], id == 3);
+            assert_eq!(result["isError"], id == 4);
             let text = result["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(message));
-            if id != 3 {
+            if id != 4 {
                 assert!(text.contains("do not launch it again"));
                 assert_eq!(result["content"][1]["mimeType"], "image/png");
             }

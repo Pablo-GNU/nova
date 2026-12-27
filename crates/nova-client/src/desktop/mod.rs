@@ -27,7 +27,8 @@ fn reuse_allowed(_last: bool, success: bool, elapsed: std::time::Duration) -> bo
     success && elapsed >= std::time::Duration::from_millis(700)
 }
 
-fn launch_failure(status: std::process::ExitStatus) -> DesktopError {
+fn launch_failure(last: bool, status: std::process::ExitStatus) -> Option<DesktopError> {
+    if !last || status.success() { return None; }
     let detail = match status.code() {
         Some(code) => format!("code {code}"),
         None => {
@@ -38,8 +39,9 @@ fn launch_failure(status: std::process::ExitStatus) -> DesktopError {
             { "unknown status".into() }
         }
     };
-    (ErrorCode::Internal,
-        format!("application ended with an error ({detail}) and opened no window"))
+    Some((ErrorCode::Internal, format!(
+        "{}no window was verified in front (the program ended with {detail})",
+        nova_proto::LAUNCH_STARTED_UNVERIFIED)))
 }
 
 #[cfg(any(windows, test))]
@@ -77,10 +79,13 @@ mod launch_reuse_tests {
         let code = std::process::Command::new("/bin/sh").args(["-c", "exit 1"]).status().unwrap();
         let signal = std::process::Command::new("/bin/sh")
             .args(["-c", "kill -TERM $$"]).status().unwrap();
-        assert_eq!(launch_failure(code).1,
-            "application ended with an error (code 1) and opened no window");
-        assert_eq!(launch_failure(signal).1,
-            "application ended with an error (signal 15) and opened no window");
+        assert!(launch_failure(false, code).is_none() && launch_failure(false, signal).is_none());
+        assert_eq!(launch_failure(true, code).unwrap().1,
+            "application started but no window was verified in front \
+             (the program ended with code 1)");
+        assert_eq!(launch_failure(true, signal).unwrap().1,
+            "application started but no window was verified in front \
+             (the program ended with signal 15)");
         let success = std::process::Command::new("/bin/true").status().unwrap();
         let old = vec![helpers::WindowInfo { handle: 1, pid: 3, image: "app.exe".into() }];
         for (status, expected) in [(success, Some(1)), (code, None), (signal, None)] {
