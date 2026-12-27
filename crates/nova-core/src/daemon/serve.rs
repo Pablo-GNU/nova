@@ -1012,8 +1012,10 @@ async fn start_with_cert_options(
     let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
     let scheduler_store = Arc::new(Mutex::new(Store::open(config.state_dir.join("core.db"))?));
     let schedule_wake = Arc::new(tokio::sync::Notify::new());
+    super::file_ops::reset_control_retries(&config.state_dir);
     if let Ok(guard) = shared.lock() {
-        if let Err(error) = crate::services::file_store::FileStore::new(&guard.0, &config.state_dir).recover_deliveries() {
+        let files = crate::services::file_store::FileStore::new(&guard.0, &config.state_dir);
+        if let Err(error) = files.recover_deliveries() {
             eprintln!("file recovery: {error}");
         }
     } else { eprintln!("file recovery: storage unavailable"); }

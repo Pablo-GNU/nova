@@ -257,6 +257,8 @@ fn file_tools_require_brain_environment() {
                 assert!(tool["description"].as_str().unwrap().contains("pending_approval"));
             }
             let send = tools.iter().find(|tool| tool["name"] == "file_send").unwrap();
+            assert!(send["inputSchema"]["properties"]["to"]["description"]
+                .as_str().unwrap().contains("connected controls that can receive files"));
             assert!(send["description"].as_str().unwrap().contains("do not resend"));
             assert!(send["description"].as_str().unwrap().contains("en curso"));
             assert!(send["inputSchema"]["properties"]["note"]["description"].as_str().unwrap().contains("4096 bytes"));

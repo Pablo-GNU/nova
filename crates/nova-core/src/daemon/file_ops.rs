@@ -147,14 +147,26 @@ pub(crate) async fn operator_send_with_wait(shared: &Shared, state_dir: &Path,
         vec![FileParty { kind:FilePartyKind::Core,id:None }]
     } else if destination == "control" {
         let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return fail("Almacenamiento no disponible") };
-        let mut ids: Vec<_> = guard.7.iter().filter(|(_, entry)| !entry.sender.is_closed()).map(|(id,_)| id.clone()).collect(); ids.sort();
+        let mut ids: Vec<_> = guard.7.iter().filter(|(id, entry)| {
+            !entry.sender.is_closed() && guard.0.get_node(id)
+                .is_ok_and(|node| !node.os.eq_ignore_ascii_case("esp32"))
+        }).map(|(id,_)| id.clone()).collect(); ids.sort();
         ids.into_iter().map(|id| FileParty { kind:FilePartyKind::Control,id:Some(id) }).collect()
     } else if let Some(id) = destination.strip_prefix("control:").filter(|s| !s.is_empty()) {
+        let guard = match shared.lock() {
+            Ok(guard) => guard,
+            Err(_) => return fail("Almacenamiento no disponible"),
+        };
+        if guard.0.get_node(id).is_ok_and(|node| node.os.eq_ignore_ascii_case("esp32")) {
+            return fail("Destino inválido");
+        }
         vec![FileParty { kind:FilePartyKind::Control,id:Some(id.into()) }]
     } else if let Some(id) = destination.strip_prefix("node:").filter(|s| !s.is_empty()) {
         vec![FileParty { kind:FilePartyKind::Node,id:Some(id.into()) }]
     } else { return fail("Destino inválido"); };
-    if destinations.is_empty() { return fail("No hay controles conectados"); }
+    if destinations.is_empty() {
+        return fail("No hay controles disponibles para recibir archivos");
+    }
     if let Some(session) = &session {
         if destinations.len() != 1 || destinations[0].kind != FilePartyKind::Node { return fail("Destino inválido"); }
         let node = destinations[0].id.as_deref().unwrap_or("");
@@ -306,6 +318,24 @@ fn in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<DeliveryKe
     static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<DeliveryKey>>> = std::sync::OnceLock::new();
     IN_FLIGHT.get_or_init(Default::default)
 }
+struct ControlRetry {
+    sender: tokio::sync::mpsc::Sender<Envelope>,
+    failures: usize,
+    next: tokio::time::Instant,
+}
+fn control_retries()
+    -> &'static std::sync::Mutex<std::collections::HashMap<DeliveryKey, ControlRetry>>
+{
+    static RETRIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<DeliveryKey, ControlRetry>>
+    > = std::sync::OnceLock::new();
+    RETRIES.get_or_init(Default::default)
+}
+pub(crate) fn reset_control_retries(state_dir: &Path) {
+    if let Ok(mut retries) = control_retries().lock() {
+        retries.retain(|(dir, _), _| dir != state_dir);
+    }
+}
 struct DeliveryGuard(DeliveryKey);
 impl Drop for DeliveryGuard {
     fn drop(&mut self) {
@@ -322,8 +352,59 @@ async fn deliver(shared: &Shared, state_dir: &Path, transfer_id: &str, kind: Fil
         let mut active = in_flight().lock().map_err(|_| "delivery tracking unavailable".to_string())?;
         if !active.insert(key.clone()) { return Ok(None); }
     }
-    let _guard = DeliveryGuard(key);
+    let _guard = DeliveryGuard(key.clone());
+    let control = if kind == FilePartyKind::Control {
+        let guard = shared.lock().map_err(|_| "storage unavailable".to_string())?;
+        let files = FileStore::new(&guard.0, state_dir);
+        let transfer = files.get(transfer_id).map_err(|error| {
+            eprintln!("files: entrega {transfer_id} falló: {error}");
+            error
+        })?;
+        if transfer.offer.to.kind == FilePartyKind::Control
+            && transfer.offer.to.id.as_deref().is_some_and(|id| {
+                guard.0.get_node(id).is_ok_and(|node| node.os.eq_ignore_ascii_case("esp32"))
+            }) { return Ok(None); }
+        transfer.offer.to.id.and_then(|id| {
+            guard.7.get(&id).filter(|entry| !entry.sender.is_closed())
+                .map(|entry| (id, entry.sender.clone()))
+        })
+    } else { None };
+    if let Some((_, sender)) = &control {
+        let mut retries = control_retries().lock().map_err(|_| "retry tracking unavailable")?;
+        if retries.get(&key).is_some_and(|retry| !retry.sender.same_channel(sender)) {
+            retries.remove(&key);
+        }
+        if retries.get(&key).is_some_and(|retry| {
+            retry.failures >= 5 || tokio::time::Instant::now() < retry.next
+        }) { return Ok(None); }
+    }
     let result = deliver_inner(shared, state_dir, transfer_id, kind, uncertain.as_deref()).await;
+    if result.as_ref().is_err_and(|error| error == "timeout") {
+        if let Some((id, sender)) = control {
+            let connected = shared.lock().ok().is_some_and(|guard| {
+                guard.7.get(&id).is_some_and(|entry| {
+                    !entry.sender.is_closed() && entry.sender.same_channel(&sender)
+                })
+            });
+            if connected {
+                let mut retries = control_retries().lock()
+                    .map_err(|_| "retry tracking unavailable")?;
+                let retry = retries.entry(key).or_insert_with(|| ControlRetry {
+                    sender, failures:0, next:tokio::time::Instant::now(),
+                });
+                retry.failures += 1;
+                if retry.failures == 5 {
+                    eprintln!("files: entrega {transfer_id} detenida tras 5 tiempos de espera");
+                } else {
+                    let delay = [60, 300, 900, 3600][retry.failures - 1];
+                    retry.next = tokio::time::Instant::now() + Duration::from_secs(delay);
+                }
+                return result.map(Some);
+            }
+        }
+    } else if result.is_ok() {
+        if let Ok(mut retries) = control_retries().lock() { retries.remove(&key); }
+    }
     if let Err(err) = &result { eprintln!("files: entrega {transfer_id} falló: {err}"); }
     result.map(Some)
 }
