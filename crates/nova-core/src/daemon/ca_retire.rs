@@ -125,6 +125,7 @@ pub(crate) fn retire_at_start(
                 })?;
             }
             store.set_setting("ca.switch.agreed", "")?;
+            store.set_setting("ca.retire.ready", "")?;
             store.conn.execute(
                 "DELETE FROM trust_confirmations WHERE fingerprint = ?1", [&current_id],
             )?;
@@ -133,24 +134,61 @@ pub(crate) fn retire_at_start(
         Ok(())
     };
     if marker(&dir)?.is_some() { return recover(&dir, &record); }
-    if !synchronized { return Ok(Outcome::NothingToDo); }
-    let last = store.list_audit()?.iter().map(|entry| entry.ts).max().unwrap_or(i64::MIN);
-    let seen = store.get_setting("ca.switch.agreed")?.and_then(|value| {
-        serde_json::from_str::<serde_json::Value>(&value).ok()
-            .and_then(|value| value.get("seen").and_then(|seen| seen.as_i64()))
-    }).unwrap_or(i64::MIN);
-    if now < last.max(seen) { return Ok(Outcome::NothingToDo); }
     if !exists(&dir.join("next"), true)? { return Ok(Outcome::NothingToDo); }
     let current = pair(&dir)?;
-    let next = pair(&dir.join("next"))?;
     let (_, expiry) = nova_pki::cert_validity(current.cert_der())?;
-    if now < expiry { return Ok(Outcome::NothingToDo); }
+    let ready = store.get_setting("ca.retire.ready")?.as_deref()
+        == Some(fingerprint(&current).as_str());
+    if now < expiry && !ready { return Ok(Outcome::NothingToDo); }
+    if !ready {
+        let reason = if !synchronized {
+            Some("clock is not synchronized")
+        } else {
+            let last = store.latest_audit_time()?.unwrap_or(i64::MIN);
+            let seen = store.get_setting("ca.switch.agreed")?.and_then(|value| {
+                serde_json::from_str::<serde_json::Value>(&value).ok()
+                    .and_then(|value| value.get("seen").and_then(|seen| seen.as_i64()))
+            }).unwrap_or(i64::MIN);
+            (now < last.max(seen)).then_some("clock is behind recorded time")
+        };
+        if let Some(reason) = reason {
+            eprintln!("CA retirement waits: {reason}");
+            return Ok(Outcome::NothingToDo);
+        }
+    }
+    let next = pair(&dir.join("next"))?;
     let leaf = super::server_cert::load(state_dir)?;
     let key = PkiKey::load(&state_dir.join("server/server.key"))?;
-    if next.server_names_verified(&leaf.der, &key, now, true).is_err() {
+    let verify_at = if ready {
+        let (start, _) = nova_pki::cert_validity(&leaf.der)?;
+        let (ca_start, _) = nova_pki::cert_validity(next.cert_der())?;
+        start.max(ca_start)
+    } else { now };
+    if next.server_names_verified(&leaf.der, &key, verify_at, true).is_err() {
+        eprintln!("CA retirement waits: server certificate is not signed by the successor");
         return Ok(Outcome::NothingToDo);
     }
     retire(&dir, &record)
+}
+
+pub(crate) fn mark_ready(
+    state_dir: &Path, shared: &super::serve::Shared, leaf: &[u8], now: i64,
+) -> Result<bool, Error> {
+    let _guard = super::server_cert::lock(state_dir, false)?;
+    let dir = state_dir.join("ca");
+    if !exists(&dir.join("next"), true)? { return Ok(false); }
+    let current = pair(&dir)?;
+    if now < nova_pki::cert_validity(current.cert_der())?.1 { return Ok(false); }
+    let next = pair(&dir.join("next"))?;
+    let key = PkiKey::load(&state_dir.join("server/server.key"))?;
+    if next.server_names_verified(leaf, &key, now, true).is_err() { return Ok(false); }
+    let id = fingerprint(&current);
+    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+    if guard.0.get_setting("ca.retire.ready")?.as_deref() != Some(id.as_str()) {
+        guard.0.set_setting("ca.retire.ready", &id)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(crate) fn retire(
@@ -479,6 +517,36 @@ mod tests {
         let next = Ca::generate_next(1_800_000_001, &old).unwrap();
         next.save_next(temp.path()).unwrap();
         (temp, old, next)
+    }
+
+    #[test]
+    fn retirement_refuses_old_signed_leaf_and_future_seen_without_changes() {
+        for old_leaf in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("core");
+            let now = chrono::Utc::now().timestamp();
+            super::super::init::init(&dir, &["127.0.0.1".into()],
+                now - (10 * 365 - 1) * 86_400).unwrap();
+            let old = pair(&dir.join("ca")).unwrap();
+            let expiry = nova_pki::cert_validity(old.cert_der()).unwrap().1;
+            let next = Ca::generate_next(now, &old).unwrap();
+            next.save_next(&dir.join("ca")).unwrap();
+            let store = crate::storage::Store::open(dir.join("core.db")).unwrap();
+            if !old_leaf {
+                super::super::server_cert::switch_server_cert(&dir, now).unwrap();
+                store.set_setting("ca.switch.agreed",
+                    &serde_json::json!({"seen": expiry + 100}).to_string()).unwrap();
+            }
+            drop(super::super::server_cert::lock(&dir, true).unwrap());
+            let before_ca = snapshot(&dir.join("ca"));
+            let before_server = snapshot(&dir.join("server"));
+            let audits = store.list_audit().unwrap().len();
+            assert_eq!(super::retire_at_start(&dir, &store, expiry + 1, true).unwrap(),
+                Outcome::NothingToDo);
+            assert_eq!(snapshot(&dir.join("ca")), before_ca);
+            assert_eq!(snapshot(&dir.join("server")), before_server);
+            assert_eq!(store.list_audit().unwrap().len(), audits);
+        }
     }
 
     #[test]

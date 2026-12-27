@@ -4,11 +4,18 @@
 
 Retirement happens only at core startup, before CA material is loaded. The old CA remains on
 disk until the next start so a running core does not need to replace shared CA state. Core starts
-retirement only when the successor signed the server certificate, the old CA has expired, the
-clock is synchronized, and its time is not behind recorded audit or switch-agreement time.
+retirement only when the successor signed the server certificate and the old CA has expired.
+A synchronized, credible running clock records the expired CA fingerprint in `ca.retire.ready`;
+on a later start the matching mark allows retirement before clock synchronization. Without the
+mark, startup requires synchronization and time not behind the audit or switch-agreement time.
+The successor must still have signed the server certificate in either case. The mark is cleared
+with the retirement audit record. When retirement is due but waiting, core logs one line beginning
+`CA retirement waits: ` with the reason.
 
-A durable marker makes an interrupted promotion resumable on the next start. The successor is
-installed in `ca/ca.crt` and `ca/ca.key`; the old certificate is retained under `ca/retired/`.
+A durable marker makes an interrupted promotion resumable on the next start. The successor pair
+is staged, synced and verified in `ca/promoted/` before the old pair is moved. Its key and then
+certificate are renamed into `ca/ca.key` and `ca/ca.crt`; the old certificate is retained under
+`ca/retired/`. A foreign successor found during cleanup is preserved there instead of deleted.
 Core overwrites, syncs and unlinks the old private key. This is best-effort erasure: SSD wear
 leveling, copy-on-write filesystems, snapshots, backups and storage caches can retain copies.
 The audit and rotation-record cleanup happen before the marker is removed; a failed write is

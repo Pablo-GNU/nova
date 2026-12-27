@@ -1662,6 +1662,11 @@ impl Store {
         )
     }
 
+    /// Greatest recorded audit timestamp, independent of insertion order.
+    pub(crate) fn latest_audit_time(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MAX(ts) FROM audit_log", [], |row| row.get(0))?)
+    }
+
     /// All audit entries in seq order.
     pub fn list_audit(&self) -> Result<Vec<AuditEntry>> {
         collect(
@@ -1887,6 +1892,19 @@ mod ca_switch_audit_tests {
         assert!(first.iter().chain(&second).all(|row| row.actor.starts_with("web:")));
         assert!(store.web_activity(Some(second.last().unwrap().seq), 2).unwrap().is_empty());
         assert_eq!(store.web_activity(None, 1).unwrap()[0].seq, 6);
+    }
+
+    #[test]
+    fn latest_audit_time_uses_maximum_timestamp_not_sequence() {
+        let store = Store::open(":memory:").unwrap();
+        assert_eq!(store.latest_audit_time().unwrap(), None);
+        for ts in [10, 30, 20] {
+            store.append_audit(&NewAuditEntry {
+                ts, actor: "core".into(), action: "test".into(), target_node: None,
+                params_json: "{}".into(), outcome: "ok".into(),
+            }).unwrap();
+        }
+        assert_eq!(store.latest_audit_time().unwrap(), Some(30));
     }
 
     #[test]

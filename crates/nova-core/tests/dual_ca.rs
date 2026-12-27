@@ -788,7 +788,7 @@ async fn expired_ca_is_retired_after_the_switch() {
 #[cfg(unix)]
 #[tokio::test]
 async fn startup_retirement_requires_expiry_synchronization_and_forward_clock() {
-    for case in 0..3 {
+    for case in 0..4 {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("core");
         let now = chrono::Utc::now().timestamp();
@@ -805,16 +805,94 @@ async fn startup_retirement_requires_expiry_synchronization_and_forward_clock() 
                 target_node: None, params_json: "{}".into(), outcome: "ok".into(),
             }).unwrap();
         }
+        if case == 3 {
+            store.set_setting("ca.retire.ready", &nova_pki::sha384_hex(next.cert_der())).unwrap();
+        }
         let at = if case == 0 { expiry - 1 } else { expiry + 1 };
         let server = serve::start_with_server_cert_clocks_and_sync(
             Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
-            TestTime::new(at).source(), Arc::new(move || case != 1), Duration::from_secs(60),
+            TestTime::new(at).source(), Arc::new(move || case != 1 && case != 3),
+            Duration::from_secs(60),
         ).await.unwrap();
         assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), current.cert_der());
         assert_eq!(Ca::load_next(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
         assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.retired"));
         server.shutdown().await;
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsynchronized_retirement_wait_is_logged_once() {
+    const CHILD: &str = "NOVA_RETIRE_WAIT_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unsynchronized_retirement_wait_is_logged_once", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.matches("CA retirement waits: clock is not synchronized").count(), 1,
+            "{stderr}");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - (10 * 365 - 1) * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let expiry = nova_pki::cert_validity(current.cert_der()).unwrap().1;
+    let next = Ca::generate_next(now, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let server = serve::start_with_server_cert_clocks_and_sync(
+            Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+            TestTime::new(expiry + 1).source(), Arc::new(|| false), Duration::from_millis(50),
+        ).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), current.cert_der());
+        server.shutdown().await;
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn synchronized_running_core_marks_retirement_for_unsynchronized_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - (10 * 365 - 1) * 86_400).unwrap();
+    let old = Ca::load(&dir.join("ca")).unwrap();
+    let (_, expiry) = nova_pki::cert_validity(old.cert_der()).unwrap();
+    let next = Ca::generate_next(now, &old).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let clock = TestTime::new(now);
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    clock.advance(expiry - now + 1);
+    let fingerprint = nova_pki::sha384_hex(old.cert_der());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.get_setting("ca.retire.ready").unwrap().as_deref()
+                == Some(fingerprint.as_str()) { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("synchronized worker did not record retirement readiness");
+    server.shutdown().await;
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| false), Duration::from_secs(60),
+    ).await.unwrap();
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    assert_eq!(store.get_setting("ca.retire.ready").unwrap().as_deref(), Some(""));
+    server.shutdown().await;
 }
 
 #[cfg(unix)]

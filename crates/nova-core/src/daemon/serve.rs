@@ -1810,6 +1810,19 @@ async fn server_cert_worker(
             }
             preparation_blocked = blocked;
         }
+        if credible && synchronized {
+            let dir = state_dir.clone();
+            let shared = shared.clone();
+            let leaf = loaded.der.clone();
+            match tokio::task::spawn_blocking(move || {
+                super::ca_retire::mark_ready(&dir, &shared, &leaf, at)
+            }).await {
+                Ok(Ok(true)) => eprintln!("CA retirement waits: restart required"),
+                Ok(Ok(false)) => (),
+                Ok(Err(error)) => eprintln!("CA retirement readiness failed: {error}"),
+                Err(error) => eprintln!("CA retirement readiness task failed: {error}"),
+            }
+        }
         let preparation_credible = credible && !blocked;
         let due = nova_pki::cert_validity(&ca).is_ok_and(|(start, expiry)| {
             super::ca_preparation::decide(
