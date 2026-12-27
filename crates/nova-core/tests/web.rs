@@ -122,6 +122,311 @@ async fn brain_requires_a_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn restart_routes_require_session_and_confirmation() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (head, _) = request(address, "GET", "/api/restart", "", "").await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let anonymous = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/restart", &anonymous,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(!store.list_audit().unwrap().iter().any(|row| row.action == "web.restart"));
+    let (headers, _) = pairing_login(address).await;
+    let wrong = headers.replace("X-Nova-CSRF:", "X-Wrong-CSRF:");
+    let (head, _) = request(address, "POST", "/api/restart", &wrong,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let (head, _) = request(address, "POST", "/api/restart", &headers, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.restart").collect();
+    assert_eq!(audits.len(), 2);
+    assert!(audits.iter().all(|row| row.actor == "web:admin" && row.outcome == "refused"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_fires_once_after_client_disconnect() {
+    use nova_core::brain_jobs::BrainJobs;
+    use nova_core::restart::RestartService;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, dir.path().join("restart-disconnect.lock"), || 1));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.set_restart_for_test(Arc::new(RestartService::with_brain_jobs(Some("test"),
+        move |code| { let _ = tx.send(code); }, jobs)));
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = connector.connect(ServerName::try_from("127.0.0.1").unwrap(), socket)
+        .await.unwrap();
+    let body = r#"{"confirm":true}"#;
+    let prefix = format!("POST /api/restart HTTP/1.1\r\nHost: {address}\r\n\
+        Content-Length: {}\r\n{headers}\r\n", body.len());
+    tls.write_all(format!("{prefix}{{").as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    drop(tls);
+    assert!(tokio::time::timeout(Duration::from_millis(200), rx.recv()).await.is_err());
+    assert!(!store.list_audit().unwrap().iter()
+        .any(|row| row.action == "web.restart" && row.outcome == "ok"));
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = connector.connect(ServerName::try_from("127.0.0.1").unwrap(), socket)
+        .await.unwrap();
+    tls.write_all(format!("{prefix}{body}").as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store.list_audit().unwrap().iter()
+                .any(|row| row.action == "web.restart" && row.outcome == "ok") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("restart was not accepted");
+    drop(tls);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(75));
+    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.restart" && row.outcome == "ok").collect();
+    assert_eq!(audits.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_closes_keep_alive_connection() {
+    use nova_core::brain_jobs::BrainJobs;
+    use nova_core::restart::RestartService;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, dir.path().join("restart-keepalive.lock"), || 1));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.set_restart_for_test(Arc::new(RestartService::with_brain_jobs(Some("test"),
+        move |code| { let _ = tx.send(code); }, jobs)));
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), socket).await.unwrap();
+    tls.write_all(format!("GET /api/session HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n")
+        .as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let length: usize = head.lines().find_map(|line| line.to_ascii_lowercase()
+        .strip_prefix("content-length: ").and_then(|value| value.parse().ok())).unwrap();
+    let mut body = vec![0; length];
+    tls.read_exact(&mut body).await.unwrap();
+    let post = r#"{"confirm":true}"#;
+    tls.write_all(format!("POST /api/restart HTTP/1.1\r\nHost: {address}\r\n\
+        Content-Length: {}\r\n{headers}\r\n{post}", post.len()).as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut response))
+        .await.unwrap().unwrap();
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    assert!(response.to_ascii_lowercase().contains("connection: close\r\n"));
+    assert!(response.ends_with("\r\n\r\n{}"));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(75));
+    assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_response_survives_orderly_shutdown_repeatedly() {
+    use nova_core::brain_jobs::BrainJobs;
+    use nova_core::restart::RestartService;
+    use std::sync::Mutex;
+    for _ in 0..20 {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+            AdminLimits::default()).await;
+        set_password(dir.path(), "test-password-123").await;
+        let address = bound(&server).await;
+        let (headers, _) = pairing_login(address).await;
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, dir.path().join("restart-order.lock"), || 1));
+        let handle = Arc::new(Mutex::new(Some(server)));
+        let captured = handle.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = tokio::runtime::Handle::current();
+        let restart = RestartService::with_brain_jobs(Some("test"), move |code| {
+            let server = captured.lock().unwrap().take().unwrap();
+            let tx = tx.clone();
+            runtime.spawn(async move {
+                server.shutdown().await;
+                let _ = tx.send(code);
+            });
+        }, jobs);
+        handle.lock().unwrap().as_ref().unwrap().set_restart_for_test(Arc::new(restart));
+        let (head, body) = request_bytes(address, "POST", "/api/restart", &headers,
+            r#"{"confirm":true}"#).await;
+        assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+        assert_eq!(body, b"{}");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap(),
+            Some(75));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_proceeds_when_audit_insert_fails() {
+    use nova_core::brain_jobs::BrainJobs;
+    use nova_core::restart::RestartService;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let database = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
+    database.execute_batch("CREATE TRIGGER fail_restart BEFORE INSERT ON audit_log \
+        WHEN NEW.action='web.restart' BEGIN SELECT RAISE(FAIL, 'test failure'); END;")
+        .unwrap();
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, dir.path().join("restart-audit.lock"), || 1));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    server.set_restart_for_test(Arc::new(RestartService::with_brain_jobs(Some("test"),
+        move |code| { let _ = tx.send(code); }, jobs)));
+    let (head, body) = request(address, "POST", "/api/restart", &headers,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    assert_eq!(body, serde_json::json!({}));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(75));
+    assert!(!store.list_audit().unwrap().iter().any(|row| row.action == "web.restart"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_requires_systemd() {
+    use nova_core::brain_jobs::BrainJobs;
+    use nova_core::restart::RestartService;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, dir.path().join("restart-unsupported.lock"), || 1));
+    server.set_restart_for_test(Arc::new(RestartService::with_brain_jobs(None, |_| {
+        panic!("unsupported restart fired");
+    }, jobs)));
+    let (head, body) = request(address, "POST", "/api/restart", &headers,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(body["error"], "unsupported");
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.restart").collect();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].actor, "web:admin");
+    assert_eq!(audits[0].outcome, "refused");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reports_busy_job_without_private_output() {
+    use nova_core::brain_jobs::{BrainJobs, Kind, Start};
+    use nova_core::restart::RestartService;
+    use std::sync::{Condvar, Mutex};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker = release.clone();
+    let jobs = Arc::new(BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
+        output(b"private-value\n");
+        let (lock, cond) = &*worker;
+        let mut ready = lock.lock().unwrap();
+        while !*ready { ready = cond.wait(ready).unwrap(); }
+        0
+    }, || false, dir.path().join("restart-busy.lock"), || 1));
+    let restart = Arc::new(RestartService::with_brain_jobs(Some("test"), |_| {
+        panic!("busy restart fired");
+    }, jobs.clone()));
+    server.set_brain_jobs_for_test(jobs.clone());
+    server.set_restart_for_test(restart);
+    assert_eq!(jobs.start(Kind::Update), Start::Started);
+    let (head, running) = request(address, "GET", "/api/restart", &headers, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(running["running"], serde_json::json!([
+        {"kind":"agent", "name":"Una tarea del cerebro"}
+    ]));
+    assert!(!running.to_string().contains("private-value"));
+    let (head, body) = request(address, "POST", "/api/restart", &headers,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    assert_eq!(body["error"], "busy");
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.restart").collect();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].actor, "web:admin");
+    assert_eq!(audits[0].outcome, "refused");
+    let (lock, cond) = &*release;
+    *lock.lock().unwrap() = true;
+    cond.notify_all();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_accepts_once_and_records_shutdown() {
+    use nova_core::brain_jobs::BrainJobs;
+    use nova_core::restart::RestartService;
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, dir.path().join("restart-test.lock"), || 1));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let restart = Arc::new(RestartService::with_brain_jobs(Some("test"), move |code| {
+        let _ = tx.send(code);
+    }, jobs));
+    server.set_restart_for_test(restart);
+    let (head, body) = request(address, "POST", "/api/restart", &headers,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    assert_eq!(body, serde_json::json!({}));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(75));
+    let (head, body) = request(address, "POST", "/api/restart", &headers,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    assert_eq!(body["error"], "busy");
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.restart").collect();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits.iter().filter(|row| row.outcome == "ok").count(), 1);
+    assert_eq!(audits.iter().filter(|row| row.outcome == "refused").count(), 1);
+    assert!(audits.iter().all(|row| row.actor == "web:admin"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn brain_jobs_over_https() {
     use nova_core::brain_jobs::{BrainJobs, Kind};
     use std::sync::{Condvar, Mutex};
@@ -169,6 +474,7 @@ async fn brain_jobs_over_https() {
         r#"{"kind":"update"}"#).await;
     assert!(head.starts_with("HTTP/1.1 401"), "{head}");
     assert!(calls.lock().unwrap().is_empty());
+    assert!(!store.list_audit().unwrap().iter().any(|row| row.action == "web.brain.job"));
 
     let wrong = headers.replace("X-Nova-CSRF:", "X-Wrong-CSRF:");
     let (head, _) = request(address, "POST", "/api/brain/job", &wrong,
@@ -224,11 +530,10 @@ async fn brain_jobs_over_https() {
     assert_eq!(*calls.lock().unwrap(), vec![Kind::Update, Kind::Upgrade, Kind::Extensions]);
     let audits: Vec<_> = store.list_audit().unwrap().into_iter()
         .filter(|row| row.action == "web.brain.job").collect();
-    assert_eq!(audits.len(), 8);
+    assert_eq!(audits.len(), 7);
     assert_eq!(audits.iter().filter(|row| row.outcome == "ok").count(), 3);
-    assert_eq!(audits.iter().filter(|row| row.outcome == "refused").count(), 5);
+    assert_eq!(audits.iter().filter(|row| row.outcome == "refused").count(), 4);
     assert_eq!(audits.iter().filter(|row| row.actor == "web:admin").count(), 7);
-    assert_eq!(audits.iter().filter(|row| row.actor == "web").count(), 1);
     assert!(!format!("{audits:?}").contains("private-value"));
     server.shutdown().await;
 }

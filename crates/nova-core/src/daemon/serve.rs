@@ -133,6 +133,8 @@ pub struct ServeHandle {
     admin_addr: watch::Receiver<Option<SocketAddr>>,
     password_hash_hook: super::web::PasswordHashHook,
     brain_jobs_override: super::web::BrainJobsOverride,
+    restart_override: super::web::RestartOverride,
+    restart_rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     shared: Shared,
@@ -169,6 +171,16 @@ impl ServeHandle {
     #[doc(hidden)]
     pub fn set_brain_jobs_for_test(&self, jobs: Arc<crate::brain_jobs::BrainJobs>) {
         *self.brain_jobs_override.lock().unwrap() = Some(jobs);
+    }
+
+    #[doc(hidden)]
+    pub fn set_restart_for_test(&self, restart: Arc<crate::restart::RestartService>) {
+        *self.restart_override.lock().unwrap() = Some(restart);
+    }
+
+    pub fn take_restart_receiver(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<i32> {
+        let (_, replacement) = crate::restart::shutdown_channel();
+        std::mem::replace(&mut self.restart_rx, replacement)
     }
 
     #[doc(hidden)]
@@ -999,6 +1011,12 @@ async fn start_with_cert_options(
         now,
     ).with_turn_gate_source(move || gate_watch.borrow().as_ref().map(|client| client.job_gate()))
         .with_versions(move || crate::brain_jobs::production_versions(&version_env)));
+    let (restart_tx, restart_rx) = crate::restart::shutdown_channel();
+    let invocation = std::env::var("INVOCATION_ID").ok();
+    let restart = Arc::new(crate::restart::RestartService::with_brain_jobs(
+        invocation.as_deref(), move |code| { let _ = restart_tx.send(code); }, jobs.clone()));
+    let restart_override: super::web::RestartOverride = Arc::new(Mutex::new(None));
+    let handle_restart_override = restart_override.clone();
     let brain_jobs_override: super::web::BrainJobsOverride = Arc::new(Mutex::new(None));
     let handle_brain_jobs_override = brain_jobs_override.clone();
     let brain_exit = brain_watch.clone();
@@ -1050,6 +1068,8 @@ async fn start_with_cert_options(
                 brain_status: brain_status.clone(),
                 brain_jobs: Some(jobs.clone()),
                 brain_jobs_override: brain_jobs_override.clone(),
+                restart: restart.clone(),
+                restart_override: restart_override.clone(),
                 #[cfg(unix)]
                 pairing: pairing.clone(),
                 #[cfg(unix)]
@@ -1485,6 +1505,8 @@ async fn start_with_cert_options(
         admin_addr,
         password_hash_hook,
         brain_jobs_override: handle_brain_jobs_override,
+        restart_override: handle_restart_override,
+        restart_rx,
         stop,
         task,
         shared: handle_shared,

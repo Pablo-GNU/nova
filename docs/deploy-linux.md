@@ -46,6 +46,11 @@ on the internet or use a Tailscale address. As the core user:
    warn about the self-signed certificate. Compare its SHA-256 fingerprint with the full
    fingerprint printed by `nova web status` before accepting it.
 
+A web-requested restart shuts core down with exit code 75. The systemd unit must use
+`Restart=on-failure` or `Restart=always` to start it again. The supplied
+`deploy/linux/nova-core.service` uses `Restart=on-failure` and `RestartSec=5s`;
+exit code 75 is treated as a failure and triggers that restart.
+
 ## Server certificate renewal
 
 Core automatically renews its server certificate 30 days before expiry without interrupting

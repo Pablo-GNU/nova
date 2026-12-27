@@ -121,6 +121,8 @@ pub(crate) struct WebConfig {
     pub brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
     pub brain_jobs: Option<Arc<crate::brain_jobs::BrainJobs>>,
     pub brain_jobs_override: BrainJobsOverride,
+    pub restart: Arc<crate::restart::RestartService>,
+    pub restart_override: RestartOverride,
     #[cfg(unix)]
     pub pairing: Arc<super::operator::PairingState>,
     #[cfg(unix)]
@@ -129,6 +131,10 @@ pub(crate) struct WebConfig {
 
 pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 pub(crate) type BrainJobsOverride = Arc<Mutex<Option<Arc<crate::brain_jobs::BrainJobs>>>>;
+pub(crate) type RestartOverride = Arc<Mutex<Option<Arc<crate::restart::RestartService>>>>;
+
+#[derive(Clone)]
+struct PendingRestart(Arc<Mutex<Option<crate::restart::RestartPermit>>>);
 
 #[derive(Clone)]
 pub(crate) struct AdminStatus {
@@ -247,6 +253,9 @@ enum WebOperation {
     Home,
     Activity,
     Brain,
+    RestartState,
+    #[cfg(unix)]
+    Restart,
     #[cfg(unix)]
     BrainJob,
     #[cfg(unix)]
@@ -264,12 +273,13 @@ impl WebOperation {
     fn audit_action(self) -> Option<&'static str> {
         match self {
             Self::BrainJob => Some("web.brain.job"),
+            Self::Restart => Some("web.restart"),
             Self::Revoke => Some("web.revoke"),
             Self::PairStart => Some("web.pair.start"),
             Self::PairConfirm => Some("web.pair.confirm"),
             Self::PairCancel => Some("web.pair.cancel"),
             Self::Login | Self::Logout | Self::Session | Self::Devices | Self::Home
-                | Self::Activity | Self::Brain => None,
+                | Self::Activity | Self::Brain | Self::RestartState => None,
         }
     }
 
@@ -288,8 +298,9 @@ impl WebOperation {
             #[cfg(unix)]
             Self::PairCancel => &[],
             #[cfg(unix)]
-            Self::BrainJob => &[],
-            Self::Login | Self::Logout | Self::Session | Self::Activity | Self::Brain => &[],
+            Self::BrainJob | Self::Restart => &[],
+            Self::Login | Self::Logout | Self::Session | Self::Activity | Self::Brain
+                | Self::RestartState => &[],
         }
     }
 }
@@ -313,6 +324,11 @@ const WEB_ROUTES: &[WebRoute] = &[
         writes: false },
     WebRoute { method: "GET", path: "/api/brain", operation: WebOperation::Brain,
         writes: false },
+    WebRoute { method: "GET", path: "/api/restart", operation: WebOperation::RestartState,
+        writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/restart", operation: WebOperation::Restart,
+        writes: true },
     #[cfg(unix)]
     WebRoute { method: "POST", path: "/api/brain/job", operation: WebOperation::BrainJob,
         writes: true },
@@ -337,6 +353,8 @@ struct WebState {
     brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
     brain_jobs: Option<Arc<crate::brain_jobs::BrainJobs>>,
     brain_jobs_override: BrainJobsOverride,
+    restart: Arc<crate::restart::RestartService>,
+    restart_override: RestartOverride,
     versions: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
     #[cfg(unix)]
     pairing: Arc<super::operator::PairingState>,
@@ -533,9 +551,6 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
         || hosts.next().is_some()
         || request.uri().authority()
             .is_some_and(|authority| !authority_matches(authority.as_str(), &state.host)) {
-        if request.method() == Method::POST && request.uri().path() == "/api/brain/job" {
-            audit_web(&state.shared, "web.brain.job", "refused", peer, None, false);
-        }
         return error(StatusCode::MISDIRECTED_REQUEST, "host");
     }
     if let Some(file) = STATIC_FILES.iter().find(|file| file.path == request.uri().path()) {
@@ -568,7 +583,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             || origins.next().is_some() {
             #[cfg(unix)]
             if let Some(action) = change_action {
-                if change_user.is_some() || action == "web.brain.job" {
+                if change_user.is_some() {
                     audit_web(&state.shared, action, "refused", peer,
                         change_user.as_deref(), false);
                 }
@@ -588,7 +603,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             if !valid {
                 #[cfg(unix)]
                 if let Some(action) = change_action {
-                    if change_user.is_some() || action == "web.brain.job" {
+                    if change_user.is_some() {
                         audit_web(&state.shared, action, "refused", peer,
                             change_user.as_deref(), false);
                     }
@@ -615,7 +630,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             Ok(Err(_)) => {
                 #[cfg(unix)]
                 if let Some(action) = change_action {
-                    if change_user.is_some() || action == "web.brain.job" {
+                    if change_user.is_some() {
                         audit_web(&state.shared, action, "refused", peer,
                             change_user.as_deref(), false);
                     }
@@ -625,7 +640,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(action) = change_action {
-                    if change_user.is_some() || action == "web.brain.job" {
+                    if change_user.is_some() {
                         audit_web(&state.shared, action, "refused", peer,
                             change_user.as_deref(), false);
                     }
@@ -643,9 +658,6 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
     let change_input = if operation.is_some_and(|entry| entry.writes
         && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
         let Some(user) = change_user.as_deref() else {
-            if change_action == Some("web.brain.job") {
-                audit_web(&state.shared, "web.brain.job", "refused", peer, None, false);
-            }
             return error(StatusCode::UNAUTHORIZED, "session");
         };
         let Some(action) = change_action else {
@@ -671,6 +683,80 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
         None
     };
     match operation.map(|entry| entry.operation) {
+        Some(WebOperation::RestartState) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let mut running = Vec::new();
+            let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
+                .or_else(|| state.brain_jobs.clone());
+            if jobs.as_ref().is_some_and(|jobs| jobs.is_running()) {
+                running.push(serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"}));
+            }
+            if state.brain.borrow().as_ref()
+                .is_some_and(|client| client.job_gate().try_lock().is_err()) {
+                running.push(serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"}));
+            }
+            let transfers = state.shared.lock().ok().and_then(|guard| {
+                guard.0.conn.query_row("SELECT count(*) FROM file_transfers WHERE state IN \
+                    ('receiving','received','delivering')", [], |row| row.get::<_, i64>(0)).ok()
+            });
+            let Some(transfers) = transfers else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            for _ in 0..transfers {
+                running.push(serde_json::json!({"kind":"transfer", "name":"Una transferencia"}));
+            }
+            #[cfg(unix)]
+            {
+                let Ok(desktop) = state.desktop.lock() else {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                for _ in desktop.snapshot().active {
+                    running.push(serde_json::json!({
+                        "kind":"desktop", "name":"Una sesión de escritorio"
+                    }));
+                }
+            }
+            json(StatusCode::OK, serde_json::json!({"running":running}))
+        }
+        #[cfg(unix)]
+        Some(WebOperation::Restart) => {
+            let user = change_user.expect("validated change session");
+            let confirmed = change_input.as_ref().is_some_and(|input| input["confirm"] == true);
+            if !confirmed {
+                audit_web(&state.shared, "web.restart", "refused", peer, Some(&user), false);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "confirm");
+            }
+            let service = state.restart_override.lock().ok().and_then(|value| value.clone())
+                .unwrap_or_else(|| state.restart.clone());
+            // Do not await after accepting: the permit must reach the connection task intact.
+            match service.request_restart() {
+                Ok(permit) => {
+                    audit_web(&state.shared, "web.restart", "ok", peer, Some(&user), false);
+                    let mut response = json(StatusCode::ACCEPTED, serde_json::json!({}));
+                    response.headers_mut().insert(hyper::header::CONNECTION,
+                        hyper::header::HeaderValue::from_static("close"));
+                    response.extensions_mut().insert(PendingRestart(Arc::new(Mutex::new(
+                        Some(permit)))));
+                    response
+                }
+                Err(error_value) => {
+                    audit_web(&state.shared, "web.restart", "refused", peer, Some(&user), false);
+                    match error_value {
+                        crate::restart::RestartError::Busy
+                        | crate::restart::RestartError::AlreadyRequested => {
+                            error(StatusCode::CONFLICT, "busy")
+                        }
+                        crate::restart::RestartError::Unsupported(_) => {
+                            error(StatusCode::SERVICE_UNAVAILABLE, "unsupported")
+                        }
+                    }
+                }
+            }
+        }
         #[cfg(unix)]
         Some(WebOperation::PairStart) => {
             let user = change_user.expect("validated change session");
@@ -1456,6 +1542,7 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         commits: Arc::new(Semaphore::new(1)),
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
         brain_jobs: cfg.brain_jobs.clone(), brain_jobs_override: cfg.brain_jobs_override.clone(),
+        restart: cfg.restart.clone(), restart_override: cfg.restart_override.clone(),
         versions: tokio::sync::Mutex::new(None),
         #[cfg(unix)]
         pairing: cfg.pairing.clone(),
@@ -1519,14 +1606,38 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
                         let stream = ResponseGuard { inner: IdleStream::new(stream, limits.idle),
                             methods: methods.clone(), head: Vec::new(), pending: Vec::new(),
                             pending_pos: 0, body_left: 0 };
+                        let pending = Arc::new(Mutex::new(None));
+                        let notify = Arc::new(tokio::sync::Notify::new());
+                        let connection_pending = pending.clone();
+                        let connection_notify = notify.clone();
                         let service = service_fn(move |request: Request<Incoming>| {
                             let state = state.clone();
+                            let pending = connection_pending.clone();
+                            let notify = connection_notify.clone();
                             methods.lock().unwrap().push_back(request.method() == Method::HEAD);
                             async move {
-                                Ok::<_, Infallible>(route(request, peer.ip(), &state).await)
+                                let mut response = route(request, peer.ip(), &state).await;
+                                if let Some(restart) = response.extensions_mut()
+                                    .remove::<PendingRestart>() {
+                                    *pending.lock().unwrap() = restart.0.lock().unwrap().take();
+                                    notify.notify_one();
+                                }
+                                Ok::<_, Infallible>(response)
                             }
                         });
-                        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                        let connection = builder.serve_connection(TokioIo::new(stream), service);
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            _ = &mut connection => (),
+                            _ = notify.notified() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(5),
+                                    &mut connection).await;
+                            }
+                        }
+                        let permit = pending.lock().unwrap().take();
+                        if let Some(permit) = permit {
+                            permit.response_sent();
+                        }
                     });
                 }
                 Err(error) => {

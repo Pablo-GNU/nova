@@ -242,15 +242,29 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     admin, nova_core::daemon::serve::AnnouncementConfig {
                         idle: std::time::Duration::from_secs(announcement_idle_secs),
                     }, admin_error).await.map_err(|e| e.to_string())?;
+                let mut restart = server.take_restart_receiver();
                 #[cfg(unix)]
-                {
-                    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-                    tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, _ = term.recv() => {}, result = server.finished() => return Err(format!("server stopped unexpectedly: {result:?}")) }
-                }
+                let code = {
+                    let mut term = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+                    tokio::select! {
+                        result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; 0 },
+                        _ = term.recv() => 0,
+                        code = restart.recv() => code.unwrap_or(0),
+                        result = server.finished() => {
+                            return Err(format!("server stopped unexpectedly: {result:?}"));
+                        }
+                    }
+                };
                 #[cfg(not(unix))]
-                tokio::select! { result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; }, result = server.finished() => return Err(format!("server stopped unexpectedly: {result:?}")) }
-                // The web step must select on its restart receiver and set this code to 75.
-                let code = finish_serve(0, server.shutdown()).await;
+                let code = tokio::select! {
+                    result = tokio::signal::ctrl_c() => { result.map_err(|e| e.to_string())?; 0 },
+                    code = restart.recv() => code.unwrap_or(0),
+                    result = server.finished() => {
+                        return Err(format!("server stopped unexpectedly: {result:?}"));
+                    }
+                };
+                let code = finish_serve(code, server.shutdown()).await;
                 Ok::<i32, String>(code)
             })?;
             return Ok(code);
