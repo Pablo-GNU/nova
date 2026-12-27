@@ -15,6 +15,26 @@ pub mod brain {
         process::Command,
     };
 
+    pub fn resolve_node(explicit: Option<&std::ffi::OsStr>) -> std::io::Result<PathBuf> {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let path = if let Some(path) = explicit {
+            PathBuf::from(path)
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("node"))
+                .find(|path| std::fs::metadata(path).is_ok_and(|m| {
+                    #[cfg(unix)]
+                    { m.is_file() && m.permissions().mode() & 0o111 != 0 }
+                    #[cfg(not(unix))]
+                    { m.is_file() }
+                }))
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound,
+                    "node >= 22 not found; install it or pass --node <path>"))?
+        };
+        if path.is_absolute() { Ok(path) } else { Ok(std::env::current_dir()?.join(path)) }
+    }
+
     static TEST_BWRAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
     #[doc(hidden)]

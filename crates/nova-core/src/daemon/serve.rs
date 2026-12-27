@@ -134,6 +134,8 @@ pub struct ServeHandle {
     password_hash_hook: super::web::PasswordHashHook,
     brain_jobs_override: super::web::BrainJobsOverride,
     restart_override: super::web::RestartOverride,
+    #[cfg(unix)]
+    providers_override: super::web::ProvidersOverride,
     restart_rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -176,6 +178,19 @@ impl ServeHandle {
     #[doc(hidden)]
     pub fn set_restart_for_test(&self, restart: Arc<crate::restart::RestartService>) {
         *self.restart_override.lock().unwrap() = Some(restart);
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_providers_for_test(
+        &self,
+        service: crate::provider_login::ProviderLogin<
+            Box<dyn crate::provider_login::Launcher + Send + Sync>>,
+        jobs: Arc<crate::brain_jobs::BrainJobs>,
+        lock_path: PathBuf,
+    ) {
+        *self.providers_override.lock().unwrap() = Some(Arc::new(
+            super::web_providers::WebProviders::new(service, jobs, lock_path)));
     }
 
     /// The binary receives the exit code and performs an orderly shutdown before exiting.
@@ -1007,13 +1022,27 @@ async fn start_with_cert_options(
     let nova = std::env::current_exe().ok().map(|path| path.with_file_name("nova"))
         .unwrap_or_default();
     let jobs = Arc::new(crate::brain_jobs::BrainJobs::new(
-        crate::brain_jobs::production_runner(brain_env.clone(), nova),
+        crate::brain_jobs::production_runner(brain_env.clone(), nova.clone()),
         || false,
         brain_env.root.parent().expect("brain root has parent").join("update.lock"),
         now,
     ).with_turn_gate_source(move || gate_watch.borrow().as_ref().map(|client| client.job_gate()))
         .with_running_flag(brain.job_flag())
         .with_versions(move || crate::brain_jobs::production_versions(&version_env)));
+    #[cfg(unix)]
+    let providers = {
+        let node = crate::brain::resolve_node(None).unwrap_or_else(|_| "/nonexistent/node".into());
+        let launcher = crate::provider_login::BrainLauncher::new(
+            brain_env.clone(), node, Some(nova));
+        let service = crate::provider_login::ProviderLogin::new(
+            Box::new(launcher) as Box<dyn crate::provider_login::Launcher + Send + Sync>);
+        Arc::new(super::web_providers::WebProviders::new(service, jobs.clone(),
+            brain_env.root.parent().expect("brain root has parent").join("update.lock")))
+    };
+    #[cfg(unix)]
+    let providers_override: super::web::ProvidersOverride = Arc::new(Mutex::new(None));
+    #[cfg(unix)]
+    let handle_providers_override = providers_override.clone();
     let (restart_tx, restart_rx) = crate::restart::shutdown_channel();
     let invocation = std::env::var("INVOCATION_ID").ok();
     let restart = Arc::new(crate::restart::RestartService::with_brain_jobs(
@@ -1075,6 +1104,10 @@ async fn start_with_cert_options(
                 brain_jobs_override: brain_jobs_override.clone(),
                 restart: restart.clone(),
                 restart_override: restart_override.clone(),
+                #[cfg(unix)]
+                providers: providers.clone(),
+                #[cfg(unix)]
+                providers_override: providers_override.clone(),
                 #[cfg(unix)]
                 pairing: pairing.clone(),
                 #[cfg(unix)]
@@ -1500,6 +1533,12 @@ async fn start_with_cert_options(
         if tokio::time::timeout_at(deadline, model_transactions.acquire_many(1024)).await.is_err() {
             eprintln!("timed out waiting for model transactions during shutdown");
         }
+        #[cfg(unix)]
+        {
+            providers.shutdown().await;
+            let injected = providers_override.lock().ok().and_then(|value| value.clone());
+            if let Some(injected) = injected { injected.shutdown().await; }
+        }
         let _ = brain_stop.send(true);
         if let Some(proxy_task) = proxy_task { shutdown_proxy_after_brain(brain_exit, proxy_stop, proxy_task).await; }
     });
@@ -1510,6 +1549,8 @@ async fn start_with_cert_options(
         password_hash_hook,
         brain_jobs_override: handle_brain_jobs_override,
         restart_override: handle_restart_override,
+        #[cfg(unix)]
+        providers_override: handle_providers_override,
         restart_rx,
         stop,
         task,

@@ -46,6 +46,10 @@ on the internet or use a Tailscale address. As the core user:
    warn about the self-signed certificate. Compare its SHA-256 fingerprint with the full
    fingerprint printed by `nova web status` before accepting it.
 
+From the web's Cerebro page, connect or disconnect a provider and follow its sign-in prompts.
+Credentials remain in the private brain directory. If the result reports `restart_required`,
+restart the brain so it can pick up the changed credentials.
+
 A web-requested restart shuts core down with exit code 75. The systemd unit must use
 `Restart=on-failure` or `Restart=always` to start it again. The supplied
 `deploy/linux/nova-core.service` uses `Restart=on-failure` and `RestartSec=5s`;

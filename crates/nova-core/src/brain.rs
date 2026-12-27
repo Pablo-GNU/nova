@@ -176,32 +176,7 @@ const INSTALLER_INTEGRITY: &str = "sha512-Kctkwr9OUsafN1vXAIR7NsukWEukwxrDUMt8Nt
 type SetupResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn resolve_node(explicit: Option<&OsStr>) -> SetupResult<PathBuf> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    let path = if let Some(path) = explicit {
-        PathBuf::from(path)
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join("node"))
-            .find(|path| {
-                std::fs::metadata(path).is_ok_and(|m| {
-                    #[cfg(unix)]
-                    {
-                        m.is_file() && m.permissions().mode() & 0o111 != 0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        m.is_file()
-                    }
-                })
-            })
-            .ok_or("node >= 22 not found; install it or pass --node <path>")?
-    };
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir()?.join(path)
-    })
+    Ok(nova_core::brain::resolve_node(explicit)?)
 }
 
 fn spawn_error(program: &str, step: &str, error: std::io::Error) -> std::io::Error {

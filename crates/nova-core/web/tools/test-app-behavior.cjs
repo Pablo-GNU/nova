@@ -10,7 +10,7 @@ const source = modules.map(name => fs.readFileSync(path.join(root, `${name}.js`)
   .replace(/^export /gm, '')).join('\n') + '\n' +
   fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/^import .*;\n/gm, '');
 
-function harness(hash, search = '', providerLogin = true) {
+function harness(hash, search = '') {
   const calls = [], timers = new Map(), events = {}, windowEvents = {}, statuses = {};
   const handlers = {};
   let timerId = 0, document;
@@ -105,9 +105,7 @@ function harness(hash, search = '', providerLogin = true) {
     return id;
   };
   const clearTimeout = id => timers.delete(id);
-  const appSource = providerLogin ? source.replace('const PROVIDER_LOGIN = false;',
-    'const PROVIDER_LOGIN = true;') : source;
-  vm.runInNewContext(appSource, { document, location, fetch, setTimeout, clearTimeout,
+  vm.runInNewContext(source, { document, location, fetch, setTimeout, clearTimeout,
     setInterval: setTimeout, clearInterval: clearTimeout, URL,
     window: { addEventListener: (type, fn) => { windowEvents[type] = fn; } },
     ResizeObserver: class { observe() {} } });
@@ -144,7 +142,8 @@ test('activity reports started updates and refused pairing', async () => {
     { at: 1, action: 'brain_update', result: 'ok' },
     { at: 1, action: 'brain_update', result: 'refused' },
     { at: 1, action: 'device_pair_start', result: 'refused' },
-    { at: 1, action: 'login', result: 'ok' }
+    { at: 1, action: 'login', result: 'ok' },
+    { at: 1, action: 'provider_login', result: 'ok' }
   ] };
   await h.flush();
   const rows = h.nodes.page.children.filter(node => node.tagName === 'SECTION');
@@ -154,6 +153,8 @@ test('activity reports started updates and refused pairing', async () => {
   assert.equal(rows[2].children[0].textContent, 'Vincular un equipo');
   assert.match(rows[2].children[1].textContent, /· Rechazado ·/);
   assert.match(rows[3].children[1].textContent, /· Hecho ·/);
+  assert.equal(rows[4].children[0].textContent, 'Conexión con un proveedor');
+  assert.match(rows[4].children[1].textContent, /· Hecho ·/);
 });
 test('query parameters never cause a POST on startup', async () => {
   for (const hash of ['#reiniciar', '#dispositivos', '#cerebro']) {
@@ -165,18 +166,11 @@ test('query parameters never cause a POST on startup', async () => {
     }
   }
 });
-test('default configuration hides provider controls and rejects its route', async () => {
-  const h = harness('#cerebro', '', false);
+test('default configuration shows provider controls', async () => {
+  const h = harness('#cerebro');
   await h.flush();
-  assert.equal(h.document.getElementById('provider-card'), null);
-  assert.equal(h.calls.some(call => call.url.startsWith('/api/providers')), false);
-  assert.equal(h.nodes.page.querySelectorAll('a').length, 0);
-  assert.equal(h.nodes.page.querySelectorAll('button')
-    .some(button => /proveedor|conectar/i.test(button.textContent)), false);
-  const direct = harness('#proveedor', '', false);
-  await direct.flush();
-  assert.equal(direct.calls.some(call => call.url === '/api/home'), true);
-  assert.equal(direct.calls.some(call => call.url.startsWith('/api/providers')), false);
+  assert.ok(h.document.getElementById('provider-card'));
+  assert.equal(h.calls.some(call => call.url === '/api/providers'), true);
 });
 test('provider polling re-arms while hidden and refreshes on visibility', async () => {
   const h = harness('#cerebro');

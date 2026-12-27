@@ -148,6 +148,128 @@ async fn post_bodies_reject_unknown_fields_and_non_objects() {
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_routes_require_session_and_validate_changes() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (head, _) = request(address, "GET", "/api/providers", "", "").await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let anonymous = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let (head, _) = request(address, "POST", "/api/providers/login", &anonymous,
+        r#"{"provider":"maple","method":"oauth"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(!store.list_audit().unwrap().iter()
+        .any(|row| row.action.starts_with("web.provider.")));
+    let (headers, _) = pairing_login(address).await;
+    let wrong = headers.replace("X-Nova-CSRF:", "X-Wrong-CSRF:");
+    let (head, _) = request(address, "POST", "/api/providers/login", &wrong,
+        r#"{"provider":"maple","method":"oauth"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let (head, result) = request(address, "POST", "/api/providers/login", &headers,
+        r#"{"provider":"maple","method":"oauth","extra":1}"#).await;
+    assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+    assert_eq!(result["error"], "invalid");
+    let audits: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.provider.login").collect();
+    assert_eq!(audits.len(), 2);
+    assert!(audits.iter().all(|row| row.actor == "web:admin" && row.outcome == "refused"));
+    server.shutdown().await;
+}
+
+struct WebProviderLauncher;
+impl nova_core::provider_login::Launcher for WebProviderLauncher {
+    fn command(&self) -> Result<std::process::Command, &'static str> {
+        let mut command = std::process::Command::new("node");
+        command.args(["-e", r#"
+          require('readline').createInterface({input:process.stdin}).on('line', line => {
+            const r = JSON.parse(line), emit = e => console.log(JSON.stringify(e));
+            if (r.command === 'list') emit({event:'list', providers:[{id:'maple',name:'Maple',
+              oauth:true,api_key:true,connected:false}]});
+            if (r.command === 'login' && r.method === 'oauth') {
+              emit({event:'page',url:'https://example.test/'});
+              emit({event:'prompt',type:'manual_code',id:'prompt'});
+            }
+            if (r.command === 'login' && r.method === 'api_key')
+              emit({event:'prompt',type:'secret',id:'prompt'});
+            if (r.command === 'answer' || r.command === 'logout') emit({event:'done'});
+          });
+        "#]);
+        Ok(command)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn providers_over_https_are_isolated_and_secret_free() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("provider.lock");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(WebProviderLauncher) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path);
+    let (first, _) = pairing_login(address).await;
+    let (second, _) = pairing_login(address).await;
+    let start = r#"{"provider":"maple","method":"oauth"}"#;
+    let (head, _) = request(address, "POST", "/api/providers/login", &first, start).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let view = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (head, view) = request(address, "GET", "/api/providers", &first, "").await;
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            if view["login"]["awaiting"] == true { break view; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(view["login"]["url"], "https://example.test/");
+    let id = view["login"]["id"].as_str().unwrap();
+    let (_, other) = request(address, "GET", "/api/providers", &second, "").await;
+    assert!(other["login"].is_null());
+    let (head, _) = request(address, "POST", "/api/providers/login", &second, start).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    let answer = serde_json::json!({"id":id,"value":"DistinctiveAuthCode"}).to_string();
+    let (head, _) = request(address, "POST", "/api/providers/answer", &second, &answer).await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let cancel = serde_json::json!({"id":id}).to_string();
+    let (head, _) = request(address, "POST", "/api/providers/cancel", &second, &cancel).await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (head, response) = request(address, "POST", "/api/providers/answer", &first, &answer).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    assert!(!response.to_string().contains("DistinctiveAuthCode"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, view) = request(address, "GET", "/api/providers", &first, "").await;
+            assert!(!view.to_string().contains("DistinctiveAuthCode"));
+            if view["login"]["state"] == "done" { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let rejected = r#"{"provider":"maple","method":"api_key","key":"!refused"}"#;
+    let (head, _) = request(address, "POST", "/api/providers/login", &first, rejected).await;
+    assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+    let key = r#"{"provider":"maple","method":"api_key","key":"DistinctivePrivateKey"}"#;
+    let (head, _) = request(address, "POST", "/api/providers/login", &first, key).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, view) = request(address, "GET", "/api/providers", &first, "").await;
+            assert!(!view.to_string().contains("DistinctivePrivateKey"));
+            if view["login"]["state"] == "done" { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let audits = format!("{:?}", store.list_audit().unwrap());
+    assert!(!audits.contains("DistinctivePrivateKey"));
+    assert!(!audits.contains("DistinctiveAuthCode"));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn brain_requires_a_session() {
     let (tmp, store, server) = start_fixture("127.0.0.1:0".parse().unwrap(),

@@ -11,7 +11,7 @@ import { createActivity, actionName, activityDay, resultName } from './activity.
 import { createRestart } from './restart.js';
 import { createProviders } from './providers.js';
 
-const PROVIDER_LOGIN = false;
+const PROVIDER_LOGIN = true;
 const byId = id => document.getElementById(id);
 const api = createApi();
 const password = byId('password');

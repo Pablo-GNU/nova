@@ -4,6 +4,7 @@ export function actionName(action) {
     extensions: 'Actualización de extensiones', upgrade: 'Cambio de versión',
     restart: 'Reinicio de Nova', device_paired: 'Equipo vinculado',
     device_removed: 'Equipo quitado', device_pair_start: 'Vincular un equipo',
+    provider_login: 'Conexión con un proveedor',
     provider_connected: 'Proveedor conectado', provider_disconnected: 'Proveedor desconectado'
   }[action] || 'Otra acción';
 }

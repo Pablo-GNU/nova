@@ -1678,7 +1678,8 @@ impl Store {
         collect(
             &self.conn,
             "SELECT * FROM audit_log WHERE actor GLOB 'web:*' \
-             AND action NOT IN ('node.revoke', 'node.approve') \
+             AND action NOT IN ('node.revoke', 'node.approve', \
+                 'web.provider.answer', 'web.provider.cancel') \
              AND seq <= ?1 ORDER BY seq DESC LIMIT ?2",
             params![before.map_or(i64::MAX, |seq| seq.saturating_sub(1)), limit],
             audit_row,

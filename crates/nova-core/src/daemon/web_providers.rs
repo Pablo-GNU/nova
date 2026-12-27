@@ -434,6 +434,69 @@ mod tests {
         web.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn dropped_login_continues_to_done() {
+        use std::{future::Future, task::{Context, Poll, Waker}};
+        let (_dir, path, _jobs, web) = setup("flow", Duration::from_secs(5));
+        let session = [1; 32];
+        web.view(session).await.unwrap();
+        let mut login = Box::pin(web.login(session, "maple", "oauth", None));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(login.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        drop(login);
+        assert!(crate::brain::operator::lock(&path).is_err());
+        wait_until(|| web.inner.service.state_now().awaiting).await;
+        let view = web.view(session).await.unwrap();
+        let id = view["login"]["id"].as_str().unwrap();
+        web.answer(session, id, Secret::new("code".into())).await.unwrap();
+        wait_until(|| web.inner.service.state_now().state == "done").await;
+        wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
+        assert_eq!(web.view(session).await.unwrap()["login"]["state"], "done");
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn successful_login_invalidates_list_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let path = dir.path().join("lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 0));
+        let launcher = Script { mode: "flow", count: Some(count.clone()) };
+        let service = ProviderLogin::new(Box::new(launcher) as Box<dyn Launcher + Send + Sync>);
+        let web = WebProviders::new(service, jobs, path);
+        let session = [1; 32];
+        web.view(session).await.unwrap();
+        assert_eq!(std::fs::read(&count).unwrap().len(), 1);
+        web.login(session, "maple", "oauth", None).await.unwrap();
+        wait_until(|| web.inner.service.state_now().awaiting).await;
+        let view = web.view(session).await.unwrap();
+        let id = view["login"]["id"].as_str().unwrap();
+        web.answer(session, id, Secret::new("code".into())).await.unwrap();
+        wait_until(|| web.inner.owner.lock().unwrap().as_ref().is_some_and(|o| !o.active)).await;
+        web.view(session).await.unwrap();
+        assert_eq!(std::fs::read(&count).unwrap().len(), 2);
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn key_is_absent_from_intermediate_views() {
+        let (_dir, _path, _jobs, web) = setup("key", Duration::from_secs(5));
+        let session = [1; 32];
+        let key = "DistinctivePrivateKey";
+        web.login(session, "maple", "api_key", Some(Secret::new(key.into())))
+            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let view = web.view(session).await.unwrap();
+                assert!(!view.to_string().contains(key));
+                if view["login"]["state"] == "done" { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        web.shutdown().await;
+    }
+
     #[test]
     fn unsafe_addresses_are_withheld() {
         assert_eq!(safe_url(Some("http://example.test")), None);

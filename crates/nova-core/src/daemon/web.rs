@@ -127,6 +127,10 @@ pub(crate) struct WebConfig {
     pub restart: Arc<crate::restart::RestartService>,
     pub restart_override: RestartOverride,
     #[cfg(unix)]
+    pub providers: Arc<super::web_providers::WebProviders>,
+    #[cfg(unix)]
+    pub providers_override: ProvidersOverride,
+    #[cfg(unix)]
     pub pairing: Arc<super::operator::PairingState>,
     #[cfg(unix)]
     pub desktop: Arc<Mutex<super::operator::DesktopState>>,
@@ -135,6 +139,8 @@ pub(crate) struct WebConfig {
 pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 pub(crate) type BrainJobsOverride = Arc<Mutex<Option<Arc<crate::brain_jobs::BrainJobs>>>>;
 pub(crate) type RestartOverride = Arc<Mutex<Option<Arc<crate::restart::RestartService>>>>;
+#[cfg(unix)]
+pub(crate) type ProvidersOverride = Arc<Mutex<Option<Arc<super::web_providers::WebProviders>>>>;
 
 #[derive(Clone)]
 struct PendingRestart(Arc<Mutex<Option<crate::restart::RestartPermit>>>);
@@ -258,6 +264,16 @@ enum WebOperation {
     Brain,
     RestartState,
     #[cfg(unix)]
+    Providers,
+    #[cfg(unix)]
+    ProviderLogin,
+    #[cfg(unix)]
+    ProviderAnswer,
+    #[cfg(unix)]
+    ProviderCancel,
+    #[cfg(unix)]
+    ProviderLogout,
+    #[cfg(unix)]
     Restart,
     #[cfg(unix)]
     BrainJob,
@@ -285,6 +301,14 @@ impl WebOperation {
             Self::BrainJob => &["kind"],
             #[cfg(unix)]
             Self::Restart => &["confirm"],
+            #[cfg(unix)]
+            Self::ProviderLogin => &["provider", "method", "key"],
+            #[cfg(unix)]
+            Self::ProviderAnswer => &["id", "value"],
+            #[cfg(unix)]
+            Self::ProviderCancel => &["id"],
+            #[cfg(unix)]
+            Self::ProviderLogout => &["provider"],
             _ => &[],
         }
     }
@@ -294,6 +318,11 @@ impl WebOperation {
         match self {
             Self::BrainJob => Some("web.brain.job"),
             Self::Restart => Some("web.restart"),
+            Self::ProviderLogin => Some("web.provider.login"),
+            Self::ProviderAnswer => Some("web.provider.answer"),
+            Self::ProviderCancel => Some("web.provider.cancel"),
+            Self::ProviderLogout => Some("web.provider.logout"),
+            Self::Providers => None,
             Self::Revoke => Some("web.revoke"),
             Self::PairStart => Some("web.pair.start"),
             Self::PairConfirm => Some("web.pair.confirm"),
@@ -318,7 +347,8 @@ impl WebOperation {
             #[cfg(unix)]
             Self::PairCancel => &[],
             #[cfg(unix)]
-            Self::BrainJob | Self::Restart => &[],
+            Self::BrainJob | Self::Restart | Self::Providers | Self::ProviderLogin
+                | Self::ProviderAnswer | Self::ProviderCancel | Self::ProviderLogout => &[],
             Self::Login | Self::Logout | Self::Session | Self::Activity | Self::Brain
                 | Self::RestartState => &[],
         }
@@ -350,6 +380,21 @@ const WEB_ROUTES: &[WebRoute] = &[
         writes: false },
     WebRoute { method: "GET", path: "/api/brain", operation: WebOperation::Brain,
         writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "GET", path: "/api/providers", operation: WebOperation::Providers,
+        writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/providers/login", operation: WebOperation::ProviderLogin,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/providers/answer",
+        operation: WebOperation::ProviderAnswer, writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/providers/cancel",
+        operation: WebOperation::ProviderCancel, writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/providers/logout",
+        operation: WebOperation::ProviderLogout, writes: true },
     WebRoute { method: "GET", path: "/api/restart", operation: WebOperation::RestartState,
         writes: false },
     #[cfg(unix)]
@@ -381,6 +426,10 @@ struct WebState {
     brain_jobs_override: BrainJobsOverride,
     restart: Arc<crate::restart::RestartService>,
     restart_override: RestartOverride,
+    #[cfg(unix)]
+    providers: Arc<super::web_providers::WebProviders>,
+    #[cfg(unix)]
+    providers_override: ProvidersOverride,
     versions: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
     #[cfg(unix)]
     pairing: Arc<super::operator::PairingState>,
@@ -626,6 +675,34 @@ fn expire_pair(state: &WebState) {
     }
 }
 
+#[cfg(unix)]
+fn provider_service(state: &WebState) -> Arc<super::web_providers::WebProviders> {
+    state.providers_override.lock().ok().and_then(|value| value.clone())
+        .unwrap_or_else(|| state.providers.clone())
+}
+
+#[cfg(unix)]
+fn provider_error(refusal: super::web_providers::Refusal) -> Response<Full<Bytes>> {
+    use super::web_providers::Refusal;
+    let (status, code) = match refusal {
+        Refusal::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        Refusal::Busy => (StatusCode::CONFLICT, "busy"),
+        Refusal::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        Refusal::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    error(status, code)
+}
+
+#[cfg(unix)]
+async fn expire_providers(state: &WebState) {
+    let generation = state.shared.lock().ok().and_then(|guard|
+        crate::services::web_auth::credentials(&guard.0).ok().flatten())
+        .map(|credentials| credentials.generation);
+    provider_service(state).session_ended(|session| generation.is_some_and(|generation|
+        state.auth.lock().ok().is_some_and(|mut auth| auth.has_session_hash(generation, session))))
+        .await;
+}
+
 fn restart_brain_running(job: bool, turn: bool) -> Vec<serde_json::Value> {
     if job || turn {
         vec![serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"})]
@@ -747,7 +824,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
         Bytes::new()
     };
     #[cfg(unix)]
-    let change_input = if operation.is_some_and(|entry| entry.writes
+    let mut change_input = if operation.is_some_and(|entry| entry.writes
         && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
         let Some(user) = change_user.as_deref() else {
             return error(StatusCode::UNAUTHORIZED, "session");
@@ -775,6 +852,70 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
         None
     };
     match operation.map(|entry| entry.operation) {
+        #[cfg(unix)]
+        Some(WebOperation::Providers) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() { return error(StatusCode::UNAUTHORIZED, "session"); }
+            let owner = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            match provider_service(state).view(owner).await {
+                Ok(view) => json(StatusCode::OK, view),
+                Err(refusal) => provider_error(refusal),
+            }
+        }
+        #[cfg(unix)]
+        Some(op @ (WebOperation::ProviderLogin | WebOperation::ProviderAnswer
+            | WebOperation::ProviderCancel | WebOperation::ProviderLogout)) => {
+            use crate::provider_login::Secret;
+            let user = change_user.expect("validated change session");
+            let action = op.audit_action().unwrap();
+            let owner = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            let mut input = change_input.take().expect("validated body");
+            let secret = match op {
+                WebOperation::ProviderLogin => input.as_object_mut().unwrap().remove("key"),
+                WebOperation::ProviderAnswer => input.as_object_mut().unwrap().remove("value"),
+                _ => None,
+            };
+            let secret = match secret {
+                Some(serde_json::Value::String(value)) => Some(Secret::new(value)),
+                None => None,
+                Some(_) => {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+                }
+            };
+            let field = |name| input.get(name).and_then(|value| value.as_str());
+            let service = provider_service(state);
+            let result = match op {
+                WebOperation::ProviderLogin => match (field("provider"), field("method")) {
+                    (Some(provider), Some(method)) => {
+                        service.login(owner, provider, method, secret).await
+                    },
+                    _ => Err(super::web_providers::Refusal::Invalid),
+                },
+                WebOperation::ProviderAnswer => match (field("id"), secret) {
+                    (Some(id), Some(value)) => service.answer(owner, id, value).await,
+                    _ => Err(super::web_providers::Refusal::Invalid),
+                },
+                WebOperation::ProviderCancel => match field("id") {
+                    Some(id) => service.cancel(owner, id).await,
+                    None => Err(super::web_providers::Refusal::Invalid),
+                },
+                WebOperation::ProviderLogout => match field("provider") {
+                    Some(provider) => service.logout(owner, provider).await,
+                    None => Err(super::web_providers::Refusal::Invalid),
+                },
+                _ => unreachable!(),
+            };
+            audit_web(&state.shared, action, if result.is_ok() { "ok" } else { "refused" },
+                peer, Some(&user), false);
+            match result {
+                Ok(()) => json(if matches!(op, WebOperation::ProviderLogin
+                    | WebOperation::ProviderAnswer) { StatusCode::ACCEPTED }
+                    else { StatusCode::OK }, serde_json::json!({})),
+                Err(refusal) => provider_error(refusal),
+            }
+        }
         Some(WebOperation::RestartState) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
@@ -1306,6 +1447,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                         "web.restart" => "restart",
                         "web.brain.job" => "brain_update",
                         "web.brain.job.end" => "brain_update_end",
+                        "web.provider.login" => "provider_login",
+                        "web.provider.logout" => "provider_disconnected",
                         _ => "other",
                     };
                     let result = match row.outcome.as_str() {
@@ -1456,7 +1599,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             if let Some(token) = token {
                 if let Ok(mut auth) = state.auth.lock() { auth.logout(&token); }
                 #[cfg(unix)]
-                cancel_web_pair(state, Sha256::digest(token.as_bytes()).into(), None, "logout");
+                {
+                    let owner: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                    cancel_web_pair(state, owner, None, "logout");
+                    provider_service(state).session_ended(|session| *session != owner).await;
+                }
             }
             audit_web(&state.shared, "web.logout", "ok", peer, Some(&session.user), false);
             let mut response = respond(StatusCode::NO_CONTENT, "", "application/json");
@@ -1746,6 +1893,10 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
         brain_jobs: cfg.brain_jobs.clone(), brain_jobs_override: cfg.brain_jobs_override.clone(),
         restart: cfg.restart.clone(), restart_override: cfg.restart_override.clone(),
+        #[cfg(unix)]
+        providers: cfg.providers.clone(),
+        #[cfg(unix)]
+        providers_override: cfg.providers_override.clone(),
         versions: tokio::sync::Mutex::new(None),
         #[cfg(unix)]
         pairing: cfg.pairing.clone(),
@@ -1765,7 +1916,10 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
             _ = audit_tick.tick() => {
                 flush_wait_audits(&state, false);
                 #[cfg(unix)]
-                expire_pair(&state);
+                {
+                    expire_pair(&state);
+                    expire_providers(&state).await;
+                }
             },
             _ = renew.tick() => match tls_config(&cfg) {
                 Ok((next, hash)) => {
