@@ -18,8 +18,10 @@ complete successor in `ca/next/`, `ca/promoted/`, `ca/`, or split between the la
 stages, syncs and verifies that pair before destroying current key material. Its key and then
 certificate are renamed into `ca/ca.key` and `ca/ca.crt`. The old certificate is retained under
 `ca/retired/` when available; its absence is logged. A foreign successor found during cleanup is
-preserved there instead of deleted.
-Core overwrites, syncs and unlinks the old private key. This is best-effort erasure: SSD wear
+preserved there instead of deleted. `ca/promoted/` belongs to core alone; its files may be
+replaced or removed during recovery.
+Core overwrites, syncs and unlinks the old private key. If that key has other hard links,
+overwriting changes the data visible through all of them. This is best-effort erasure: SSD wear
 leveling, copy-on-write filesystems, snapshots, backups and storage caches can retain copies.
 The audit and rotation-record cleanup happen before the marker is removed; a failed write is
 retried at the next start. Manual server-certificate reissue is refused while the marker exists.

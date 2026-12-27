@@ -46,9 +46,20 @@ fn exists(path: &Path, directory: bool) -> Result<bool, Error> {
     }
 }
 
-fn sync(dir: &Path) -> Result<(), Error> {
-    fs::File::open(dir)?.sync_all()?;
+#[cfg(test)]
+thread_local! { static SKIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+fn sync_file(file: &fs::File) -> Result<(), Error> {
+    #[cfg(test)]
+    if SKIP_SYNC.with(|skip| skip.get()) { return Ok(()); }
+    file.sync_all()?;
     Ok(())
+}
+
+fn sync(dir: &Path) -> Result<(), Error> {
+    #[cfg(test)]
+    if SKIP_SYNC.with(|skip| skip.get()) { return Ok(()); }
+    sync_file(&fs::File::open(dir)?)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
@@ -223,7 +234,7 @@ pub(crate) fn retire(
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&tmp)?;
     file.write_all(&data)?;
-    file.sync_all()?;
+    sync_file(&file)?;
     fs::rename(&tmp, dir.join("retire.json"))?;
     sync(dir)?;
     stop(3)?;
@@ -290,7 +301,7 @@ fn overwrite(path: &Path) -> Result<(), Error> {
         file.write_all(&zeros[..count])?;
         left -= count as u64;
     }
-    file.sync_all()?;
+    sync_file(&file)?;
     Ok(())
 }
 
@@ -393,7 +404,7 @@ fn finish(
             let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
                 .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&archive_tmp)?;
             file.write_all(&bytes)?;
-            file.sync_all()?;
+            sync_file(&file)?;
             fs::rename(&archive_tmp, &archive)?;
         } else {
             if exists(&archive, false)? { fs::remove_file(&archive)?; }
@@ -423,11 +434,11 @@ fn finish(
                 #[cfg(test)]
                 if name == "ca.key" && STOP.with(|stop| stop.get() == 10) {
                     file.write_all(b"partial staged key")?;
-                    file.sync_all()?;
+                    sync_file(&file)?;
                     stop(10)?;
                 }
                 file.write_all(bytes)?;
-                file.sync_all()?;
+                sync_file(&file)?;
             }
             sync(&promoted)?;
         }
@@ -526,6 +537,7 @@ mod tests {
 
     #[test]
     fn every_file_state_with_a_marker_is_completed() {
+        // This enumerates logical file states, not crash durability; other tests retain fsyncs.
         let (source, old, next) = setup();
         let old_id = fingerprint(&old);
         let new_id = fingerprint(&next);
@@ -534,8 +546,7 @@ mod tests {
         let new_key = fs::read(source.path().join("next/ca.key")).unwrap();
         let new_cert = fs::read(source.path().join("next/ca.crt")).unwrap();
         let marker = serde_json::to_vec(&Marker { old: old_id.clone(), new: new_id }).unwrap();
-        let mut failures = Vec::new();
-        let mut count = 0;
+        let next_der = next.cert_der().to_vec();
         let write = |path: &Path, state: usize, old: &[u8], new: &[u8]| {
             let bytes = match state {
                 0 => return,
@@ -547,7 +558,15 @@ mod tests {
             };
             fs::write(path, bytes).unwrap();
         };
-        for key in [0, 1, 2, 3, 4] {
+        let (count, failures) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for key in [0, 1, 2, 3, 4] {
+                let (old_id, old_key, old_cert, new_key, new_cert, marker, next_der) =
+                    (&old_id, &old_key, &old_cert, &new_key, &new_cert, &marker, &next_der);
+                workers.push(scope.spawn(move || {
+                    SKIP_SYNC.with(|skip| skip.set(true));
+                    let mut failures = Vec::new();
+                    let mut count = 0;
             for cert in [0, 1, 2, 3, 4] {
                 for dying in [0, 2, 3] {
                     for staged in 0..65 {
@@ -601,7 +620,7 @@ mod tests {
                             let error = if !matches!(result, Ok(Outcome::Retired { .. })) {
                                 Some(format!("recovery: {result:?}"))
                             } else if pair(dir).is_err_and(|_| true)
-                                || pair(dir).is_ok_and(|ca| ca.cert_der() != next.cert_der()) {
+                                || pair(dir).is_ok_and(|ca| ca.cert_der() != next_der) {
                                 Some("current pair".into())
                             } else if snapshot(dir).iter().any(|(_, _, bytes)| {
                                 bytes.windows(old_key.len()).any(|window| window == old_key)
@@ -611,7 +630,7 @@ mod tests {
                                 || dir.join("promoted").exists() || dir.join("next").exists() {
                                 Some("cleanup incomplete".into())
                             } else if (cert == 3 || so == 3 || archive == 3)
-                                && fs::read(&archived).ok().as_deref() != Some(&old_cert) {
+                                && fs::read(&archived).ok().as_deref() != Some(old_cert.as_slice()) {
                                 Some("old certificate not archived".into())
                             } else if calls.get() != 1 {
                                 Some(format!("record calls: {}", calls.get()))
@@ -628,7 +647,18 @@ mod tests {
                     }
                 }
             }
-        }
+                    (count, failures)
+                }));
+            }
+            let mut count = 0;
+            let mut failures = Vec::new();
+            for worker in workers {
+                let (worker_count, worker_failures) = worker.join().unwrap();
+                count += worker_count;
+                failures.extend(worker_failures);
+            }
+            (count, failures)
+        });
         println!("retirement file states: {count}; failures: {}", failures.len());
         assert!(count >= 3000 && failures.is_empty(),
             "{count} states, {} failures; first ten:\n{}", failures.len(),
@@ -786,8 +816,9 @@ mod tests {
         super::super::server_cert::switch_server_cert(&dir, now).unwrap();
         let store = crate::storage::Store::open(dir.join("core.db")).unwrap();
         let key = PkiKey::generate().unwrap();
-        let issued = old.issue_client(&key.csr_der().unwrap(), "peer", nova_pki::Role::Node, now)
-            .unwrap();
+        let issued = next.issue_client(
+            &key.csr_der().unwrap(), "peer", nova_pki::Role::Node, expiry + 1,
+        ).unwrap();
         store.insert_node(&crate::storage::Node {
             id: "peer".into(), display_name: "peer".into(), parent_id: None, os: "linux".into(),
             user: "user".into(), host: "host".into(), fingerprint: key.spki_fingerprint(),
