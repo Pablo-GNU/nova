@@ -12,6 +12,8 @@ pub enum Error {
     RenewalBusy,
     #[error("server certificate reload pending; retry")]
     ReloadPending,
+    #[error("start nova-core once to finish the CA retirement")]
+    RetirementPending,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -54,6 +56,11 @@ pub fn reissue_server(state_dir: &Path, names: &[String], now: i64) -> Result<In
         return Err(nova_pki::Error::InvalidMaterial("server directory and certificate must not be symlinks".into()).into());
     }
     let _lock = super::server_cert::lock(state_dir, true)?;
+    match fs::symlink_metadata(state_dir.join("ca/retire.json")) {
+        Ok(_) => return Err(Error::RetirementPending),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
     let old_pem = fs::read(&leaf)?;
     let old_der = pem::parse(&old_pem).map_err(|e| nova_pki::Error::InvalidMaterial(format!("server certificate PEM: {e}")))?.into_contents();
     let ca = Ca::load(&state_dir.join("ca"))?;

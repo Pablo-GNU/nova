@@ -108,10 +108,57 @@ fn remove_marker_temp(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn retire(dir: &Path) -> Result<Outcome, Error> {
+pub(crate) fn retire_at_start(
+    state_dir: &Path, store: &crate::storage::Store, now: i64, synchronized: bool,
+) -> Result<Outcome, Error> {
+    let _guard = super::server_cert::lock(state_dir, true)?;
+    let dir = state_dir.join("ca");
+    let record = |old: &str| -> Result<(), Error> {
+        let current = pair(&dir)?;
+        let current_id = fingerprint(&current);
+        let params = serde_json::json!({"fingerprint": old}).to_string();
+        store.transaction(|store| {
+            if !store.has_audit("ca.retired", &params)? {
+                store.append_audit(&crate::storage::NewAuditEntry {
+                    ts: now, actor: "core".into(), action: "ca.retired".into(),
+                    target_node: None, params_json: params.clone(), outcome: "ok".into(),
+                })?;
+            }
+            store.set_setting("ca.switch.agreed", "")?;
+            store.conn.execute(
+                "DELETE FROM trust_confirmations WHERE fingerprint = ?1", [&current_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    };
+    if marker(&dir)?.is_some() { return recover(&dir, &record); }
+    if !synchronized { return Ok(Outcome::NothingToDo); }
+    let last = store.list_audit()?.iter().map(|entry| entry.ts).max().unwrap_or(i64::MIN);
+    let seen = store.get_setting("ca.switch.agreed")?.and_then(|value| {
+        serde_json::from_str::<serde_json::Value>(&value).ok()
+            .and_then(|value| value.get("seen").and_then(|seen| seen.as_i64()))
+    }).unwrap_or(i64::MIN);
+    if now < last.max(seen) { return Ok(Outcome::NothingToDo); }
+    if !exists(&dir.join("next"), true)? { return Ok(Outcome::NothingToDo); }
+    let current = pair(&dir)?;
+    let next = pair(&dir.join("next"))?;
+    let (_, expiry) = nova_pki::cert_validity(current.cert_der())?;
+    if now < expiry { return Ok(Outcome::NothingToDo); }
+    let leaf = super::server_cert::load(state_dir)?;
+    let key = PkiKey::load(&state_dir.join("server/server.key"))?;
+    if next.server_names_verified(&leaf.der, &key, now, true).is_err() {
+        return Ok(Outcome::NothingToDo);
+    }
+    retire(&dir, &record)
+}
+
+pub(crate) fn retire(
+    dir: &Path, record: &dyn Fn(&str) -> Result<(), Error>,
+) -> Result<Outcome, Error> {
     if !exists(dir, true)? { return Err(invalid("missing CA directory")); }
     remove_marker_temp(dir)?;
-    if marker(dir)?.is_some() { return recover(dir); }
+    if marker(dir)?.is_some() { return recover(dir, record); }
     let next_dir = dir.join("next");
     if !exists(&next_dir, true)? { return Ok(Outcome::NothingToDo); }
     let current = pair(dir)?;
@@ -135,7 +182,7 @@ pub(crate) fn retire(dir: &Path) -> Result<Outcome, Error> {
     fs::rename(&tmp, dir.join("retire.json"))?;
     sync(dir)?;
     stop(3)?;
-    recover(dir)
+    recover(dir, record)
 }
 
 fn preserve_next_entries(next: &Path, retired: &Path, old: &str) -> Result<(), Error> {
@@ -186,7 +233,9 @@ fn overwrite(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
+pub(crate) fn recover(
+    dir: &Path, record: &dyn Fn(&str) -> Result<(), Error>,
+) -> Result<Outcome, Error> {
     if !exists(dir, true)? { return Err(invalid("missing CA directory")); }
     remove_marker_temp(dir)?;
     let Some(m) = marker(dir)? else { return Ok(Outcome::NothingToDo) };
@@ -308,6 +357,7 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
         sync(dir)?;
     }
     stop(8)?;
+    record(&m.old)?;
     fs::remove_file(dir.join("retire.json"))?;
     sync(dir)?;
     Ok(Outcome::Retired { fingerprint: m.old })
@@ -317,6 +367,9 @@ pub(crate) fn recover(dir: &Path) -> Result<Outcome, Error> {
 mod tests {
     use super::*;
     use std::os::unix::{ffi::OsStrExt, fs::{symlink, PermissionsExt}};
+
+    fn retire(dir: &Path) -> Result<Outcome, Error> { super::retire(dir, &|_| Ok(())) }
+    fn recover(dir: &Path) -> Result<Outcome, Error> { super::recover(dir, &|_| Ok(())) }
 
     fn snapshot(dir: &Path) -> Vec<(Vec<u8>, u32, Vec<u8>)> {
         fn visit(base: &Path, path: &Path, out: &mut Vec<(Vec<u8>, u32, Vec<u8>)>) {
@@ -345,6 +398,20 @@ mod tests {
         let next = Ca::generate_next(1_800_000_001, &old).unwrap();
         next.save_next(temp.path()).unwrap();
         (temp, old, next)
+    }
+
+    #[test]
+    fn failed_record_preserves_marker_for_retry() {
+        let (temp, old, next) = setup();
+        let dir = temp.path();
+        let old_id = fingerprint(&old);
+        assert!(super::retire(dir, &|_| Err(std::io::Error::other("audit failed").into()))
+            .is_err());
+        assert!(dir.join("retire.json").exists());
+        assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+        assert_eq!(super::recover(dir, &|id| { assert_eq!(id, old_id); Ok(()) }).unwrap(),
+            Outcome::Retired { fingerprint: old_id });
+        assert!(!dir.join("retire.json").exists());
     }
 
     #[test]

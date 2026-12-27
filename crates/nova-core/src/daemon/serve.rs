@@ -762,10 +762,17 @@ async fn start_with_cert_options(
             .into());
         }
     }
+    let store = Store::open(config.state_dir.join("core.db"))?;
+    let (cert_now, cert_monotonic) = cert_clock();
+    #[cfg(unix)]
+    if let Err(error) = super::ca_retire::retire_at_start(
+        &config.state_dir, &store, cert_now, clock_synchronized(),
+    ) {
+        eprintln!("CA retirement failed: {error}");
+    }
     let ca = pem::parse(std::fs::read(config.state_dir.join("ca/ca.crt"))?)?.into_contents();
     let mut loaded = super::server_cert::load(&config.state_dir)?;
     let previous = loaded.clone();
-    let (cert_now, cert_monotonic) = cert_clock();
     let mut renewed_at_start = None;
     let mut startup_renewal_failed = false;
     let mut startup_clock_logged = false;
@@ -800,7 +807,6 @@ async fn start_with_cert_options(
         })?,
     };
     loaded = selected;
-    let store = Store::open(config.state_dir.join("core.db"))?;
     if let Some(not_after) = renewed_at_start {
         let date = chrono::DateTime::from_timestamp(not_after, 0)
             .map(|date| date.to_rfc3339()).unwrap_or_else(|| not_after.to_string());
@@ -1898,6 +1904,7 @@ pub(crate) fn error_kind(error: &super::init::Error) -> &'static str {
         super::init::Error::InsecureDirectory(_) => "insecure_directory",
         super::init::Error::RenewalBusy => "busy",
         super::init::Error::ReloadPending => "reload_pending",
+        super::init::Error::RetirementPending => "retirement_pending",
         super::init::Error::Io(_) => "io",
         super::init::Error::Pki(_) => "pki",
         super::init::Error::Store(_) => "store",

@@ -1,5 +1,21 @@
 # Client CA trust during rotation
 
+## Retiring an expired CA
+
+Retirement happens only at core startup, before CA material is loaded. The old CA remains on
+disk until the next start so a running core does not need to replace shared CA state. Core starts
+retirement only when the successor signed the server certificate, the old CA has expired, the
+clock is synchronized, and its time is not behind recorded audit or switch-agreement time.
+
+A durable marker makes an interrupted promotion resumable on the next start. The successor is
+installed in `ca/ca.crt` and `ca/ca.key`; the old certificate is retained under `ca/retired/`.
+Core overwrites, syncs and unlinks the old private key. This is best-effort erasure: SSD wear
+leveling, copy-on-write filesystems, snapshots, backups and storage caches can retain copies.
+The audit and rotation-record cleanup happen before the marker is removed; a failed write is
+retried at the next start. Manual server-certificate reissue is refused while the marker exists.
+The previous core version can start after retirement because the current pair remains at the
+same paths it already reads.
+
 ## Core rotation clock safeguards
 
 The switch agreement stores the successor fingerprint, reason, accumulated proven seconds and

@@ -39,6 +39,21 @@ fn load_accepts_regular_symlink_but_rejects_fifo_and_fifo_symlink_promptly() {
 }
 
 #[test]
+fn manual_reissue_refuses_pending_retirement() {
+    let (_tmp, dir) = setup();
+    let marker = dir.join("ca/retire.json");
+    fs::write(&marker, b"pending").unwrap();
+    let before = fs::read(dir.join("server/server.crt")).unwrap();
+    let error = match init::reissue_server(&dir, &["localhost".into()], NOW) {
+        Ok(_) => panic!("pending retirement was not refused"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("start nova-core once to finish the CA retirement"));
+    assert_eq!(fs::read(dir.join("server/server.crt")).unwrap(), before);
+    assert_eq!(fs::read(marker).unwrap(), b"pending");
+}
+
+#[test]
 fn oversized_certificate_is_rejected() {
     let (_tmp, dir) = setup();
     fs::write(dir.join("server/server.crt"), vec![b'x'; 65_537]).unwrap();

@@ -714,6 +714,190 @@ async fn daemon_switches_live_after_both_roles_confirm() {
     restarted.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_ca_is_retired_after_the_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp() - 86_400;
+    init::init(&dir, &["127.0.0.1".into()], now - (10 * 365 - 3) * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let (_, expiry) = nova_pki::cert_validity(current.cert_der()).unwrap();
+    let next = Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let _peer = register(&store, &current, "maple", now, false);
+    let successor_peer = register(&store, &next, "magnet", now, true);
+    store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    store.confirm_trust("magnet", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
+    let clock = TestTime::new(now);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    clock.advance(86_400);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.server.switch") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("switch did not occur");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    clock.advance(expiry - now - 86_400 + 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.retired"));
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), current.cert_der());
+    server.shutdown().await;
+    store.set_setting("ca.switch.agreed", &serde_json::json!({"seen": expiry - 1}).to_string())
+        .unwrap();
+    let restarted = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+    let old_id = nova_pki::sha384_hex(current.cert_der());
+    assert!(dir.join("ca/retired").join(format!("{old_id}.crt")).exists());
+    assert!(!dir.join("ca").join(format!("{old_id}.key.dying")).exists());
+    assert!(!dir.join("ca/next").exists());
+    assert_eq!(store.get_setting("ca.switch.agreed").unwrap().as_deref(), Some(""));
+    assert!(!store.trust_confirmed("magnet", &nova_pki::sha384_hex(next.cert_der())).unwrap());
+    let mut session = dial(restarted.local_addr, &next, &successor_peer).await.unwrap();
+    let (issuer, _) = renewal_ca(&mut session, &successor_peer).await;
+    assert_eq!(issuer, nova_pair::hex(next.cert_der()));
+    let (client, listener) = begin_pair(
+        &dir, &tmp.path().join("new-client"), "new-client", nova_pair::App::Client,
+    ).await;
+    finish_pair(&dir, &client, listener, "new-client").await;
+    assert_eq!(client.status().core_fingerprint, Some(nova_pki::sha384_hex(next.cert_der())));
+    assert!(dial_bound(restarted.local_addr, &client).await.is_ok());
+    restarted.shutdown().await;
+    let third = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_millis(50),
+    ).await.unwrap();
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    third.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_retirement_requires_expiry_synchronization_and_forward_clock() {
+    for case in 0..3 {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        init::init(&dir, &["127.0.0.1".into()], now - (10 * 365 - 1) * 86_400).unwrap();
+        let current = Ca::load(&dir.join("ca")).unwrap();
+        let (_, expiry) = nova_pki::cert_validity(current.cert_der()).unwrap();
+        let next = Ca::generate_next(now, &current).unwrap();
+        next.save_next(&dir.join("ca")).unwrap();
+        nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        if case == 2 {
+            store.append_audit(&nova_core::storage::NewAuditEntry {
+                ts: expiry + 100, actor: "core".into(), action: "test.clock".into(),
+                target_node: None, params_json: "{}".into(), outcome: "ok".into(),
+            }).unwrap();
+        }
+        let at = if case == 0 { expiry - 1 } else { expiry + 1 };
+        let server = serve::start_with_server_cert_clocks_and_sync(
+            Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+            TestTime::new(at).source(), Arc::new(move || case != 1), Duration::from_secs(60),
+        ).await.unwrap();
+        assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), current.cert_der());
+        assert_eq!(Ca::load_next(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+        assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.retired"));
+        server.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_retries_retirement_when_audit_is_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - (10 * 365 - 1) * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let (_, expiry) = nova_pki::cert_validity(current.cert_der()).unwrap();
+    let next = Ca::generate_next(now, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let peer = register(&store, &next, "magnet", now, true);
+    store.set_setting("test.retirement.block", "yes").unwrap();
+    let sql = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    sql.execute_batch("CREATE TRIGGER test_retirement_block BEFORE INSERT ON audit_log \
+        WHEN NEW.action = 'ca.retired' AND EXISTS (SELECT 1 FROM settings \
+        WHERE key = 'test.retirement.block' AND value = 'yes') \
+        BEGIN SELECT RAISE(FAIL, 'test audit refusal'); END;").unwrap();
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    let clock = TestTime::new(expiry + 1);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(dir.join("ca/retire.json").exists());
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+    assert!(dial(server.local_addr, &next, &peer).await.is_ok());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.retired"));
+    server.shutdown().await;
+    store.set_setting("test.retirement.block", "no").unwrap();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(!dir.join("ca/retire.json").exists());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    assert!(dial(server.local_addr, &next, &peer).await.is_ok());
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_completes_interrupted_retirement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(now, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
+    let old = nova_pki::sha384_hex(current.cert_der());
+    let new = nova_pki::sha384_hex(next.cert_der());
+    std::fs::create_dir(dir.join("ca/retired")).unwrap();
+    std::fs::write(dir.join("ca/retire.json"),
+        serde_json::json!({"old": old, "new": new}).to_string()).unwrap();
+    std::fs::rename(dir.join("ca/ca.key"), dir.join("ca").join(format!("{old}.key.dying")))
+        .unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        TestTime::new(now).source(), Arc::new(|| false), Duration::from_secs(60),
+    ).await.unwrap();
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+    assert!(!dir.join("ca/retire.json").exists());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    server.shutdown().await;
+    std::fs::write(dir.join("ca/retire.json"),
+        serde_json::json!({"old": old, "new": new}).to_string()).unwrap();
+    let restarted = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() },
+        TestTime::new(now).source(), Arc::new(|| false), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(!dir.join("ca/retire.json").exists());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    restarted.shutdown().await;
+}
+
 #[tokio::test]
 async fn missing_or_old_control_waits_until_last_year() {
     let tmp = tempfile::tempdir().unwrap();
