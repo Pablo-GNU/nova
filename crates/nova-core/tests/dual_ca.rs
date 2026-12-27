@@ -93,6 +93,27 @@ async fn dial_minor(
 }
 
 #[tokio::test]
+async fn injected_clock_enforces_client_certificate_expiry_on_each_handshake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let ca = Ca::load(&dir.join("ca")).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let peer = register(&store, &ca, "peer", now, false);
+    let expiry = nova_pki::cert_validity(&peer.cert).unwrap().1;
+    let clock = TestTime::new(expiry - 1);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() },
+        clock.source(), Arc::new(|| true), Duration::from_secs(60),
+    ).await.unwrap();
+    assert!(dial(server.local_addr, &ca, &peer).await.is_ok());
+    clock.advance(2);
+    assert!(dial(server.local_addr, &ca, &peer).await.is_err());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn reload_retries_after_brief_lock_contention_without_waiting_for_period() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
@@ -975,7 +996,7 @@ async fn staging_error_keeps_core_usable_until_next_start() {
     next.save_next(&dir.join("ca")).unwrap();
     nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
-    let peer = register(&store, &current, "maple", now, false);
+    let peer = register(&store, &next, "maple", expiry + 1, false);
     symlink("missing", dir.join("ca/promoted")).unwrap();
     let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
     let clock = TestTime::new(expiry + 1);
@@ -1261,12 +1282,17 @@ async fn noncredible_clock_does_not_switch() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");
     let now = chrono::Utc::now().timestamp();
-    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    init::init(&dir, &["127.0.0.1".into()], now - 2_000).unwrap();
     let current = Ca::load(&dir.join("ca")).unwrap();
+    let server_key = PkiKey::load(&dir.join("server/server.key")).unwrap();
+    let leaf = current.issue_server(&["127.0.0.1".into()], &server_key, now).unwrap();
+    std::fs::write(dir.join("server/server.crt"), pem::encode(&pem::Pem::new(
+        "CERTIFICATE", leaf.der,
+    ))).unwrap();
     let next = Ca::generate_next(now + 60, &current).unwrap();
     next.save_next(&dir.join("ca")).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
-    let maple = register(&store, &current, "maple", now, false);
+    let maple = register(&store, &current, "maple", now - 1_000, false);
     store.confirm_trust("maple", &nova_pki::sha384_hex(next.cert_der()), now).unwrap();
     let original = nova_core::daemon::server_cert::load(&dir).unwrap().der;
     let server = serve::start_with_server_cert_clock(
