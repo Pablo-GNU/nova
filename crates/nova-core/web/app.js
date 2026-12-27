@@ -280,6 +280,10 @@ function renderProvider(view) {
   const changed = providerLastState !== view.state;
   providerLastState = view.state; providerSignature = signature;
   node.replaceChildren(element('h2', 'Proveedor'));
+  if (view.restartRequired) {
+    node.append(element('p', 'Reinicia Nova para que use el cambio.'));
+    const link = element('a', 'Reiniciar Nova'); link.href = '#reiniciar'; node.append(link);
+  }
   if (view.state !== 'list' || view.message.title === 'No ha salido bien.') speech(view.message);
   if (view.state === 'list') {
     if (!view.providers.length) node.append(element('p', 'No hay proveedores disponibles.'));

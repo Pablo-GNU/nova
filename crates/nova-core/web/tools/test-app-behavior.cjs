@@ -143,7 +143,9 @@ test('activity reports started updates and refused pairing', async () => {
     { at: 1, action: 'brain_update', result: 'refused' },
     { at: 1, action: 'device_pair_start', result: 'refused' },
     { at: 1, action: 'login', result: 'ok' },
-    { at: 1, action: 'provider_login', result: 'ok' }
+    { at: 1, action: 'provider_login', result: 'ok' },
+    { at: 1, action: 'provider_login_end', result: 'ok' },
+    { at: 1, action: 'provider_login_end', result: 'failed' }
   ] };
   await h.flush();
   const rows = h.nodes.page.children.filter(node => node.tagName === 'SECTION');
@@ -154,7 +156,10 @@ test('activity reports started updates and refused pairing', async () => {
   assert.match(rows[2].children[1].textContent, /· Rechazado ·/);
   assert.match(rows[3].children[1].textContent, /· Hecho ·/);
   assert.equal(rows[4].children[0].textContent, 'Conexión con un proveedor');
-  assert.match(rows[4].children[1].textContent, /· Hecho ·/);
+  assert.match(rows[4].children[1].textContent, /· Empezada ·/);
+  assert.equal(rows[5].children[0].textContent, 'Conexión con un proveedor');
+  assert.match(rows[5].children[1].textContent, /· Conectado ·/);
+  assert.match(rows[6].children[1].textContent, /· No conectado ·/);
 });
 test('query parameters never cause a POST on startup', async () => {
   for (const hash of ['#reiniciar', '#dispositivos', '#cerebro']) {
@@ -171,6 +176,15 @@ test('default configuration shows provider controls', async () => {
   await h.flush();
   assert.ok(h.document.getElementById('provider-card'));
   assert.equal(h.calls.some(call => call.url === '/api/providers'), true);
+});
+test('provider changes show a link to restart Nova', async () => {
+  const h = harness('#cerebro');
+  h.data['/api/providers'] = { providers: [], login: null, restart_required: true };
+  await h.flush();
+  const card = h.document.getElementById('provider-card');
+  assert.ok(card.children.some(node =>
+    node.textContent === 'Reinicia Nova para que use el cambio.'));
+  assert.ok(card.querySelectorAll('a').some(link => link.href === '#reiniciar'));
 });
 test('provider polling re-arms while hidden and refreshes on visibility', async () => {
   const h = harness('#cerebro');

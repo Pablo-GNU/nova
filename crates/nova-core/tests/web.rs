@@ -192,7 +192,7 @@ impl nova_core::provider_login::Launcher for SlowProviderLauncher {
               setTimeout(() => console.log(JSON.stringify({event:'list', providers:[
                 {id:'maple',name:'Maple',oauth:true,api_key:true,connected:false}]})), 1000);
             }
-            if (r.command === 'login') {
+            if (r.command === 'login' || r.command === 'logout') {
               fs.writeFileSync(process.env.LOGIN, 'started');
               console.log(JSON.stringify({event:'progress'}));
             }
@@ -239,6 +239,43 @@ async fn provider_login_does_not_start_after_logout_during_list() {
         .filter(|row| row.action == "web.provider.login").collect();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].outcome, "refused");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_logout_does_not_start_after_web_logout_during_list() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("slow-provider.lock");
+    let list_started = dir.path().join("list-started");
+    let operation_started = dir.path().join("operation-started");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(SlowProviderLauncher {
+        list_started: list_started.clone(), login_started: operation_started.clone(),
+    }) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path);
+    let (headers, _) = pairing_login(address).await;
+    let request_headers = headers.clone();
+    let logout = tokio::spawn(async move {
+        request(address, "POST", "/api/providers/logout", &request_headers,
+            r#"{"provider":"maple"}"#).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !list_started.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let (head, _) = request(address, "POST", "/api/logout", &headers, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    let (head, body) = logout.await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert_eq!(body["error"], "session");
+    assert!(!operation_started.exists());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|row| row.action == "web.provider.logout").count(), 1);
     server.shutdown().await;
 }
 
@@ -357,6 +394,22 @@ async fn providers_over_https_are_isolated_and_secret_free() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
+    let (_, second_view) = request(address, "GET", "/api/providers", &second, "").await;
+    assert!(second_view["login"].is_null());
+    assert_eq!(second_view["restart_required"], true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows: Vec<_> = store.list_audit().unwrap().into_iter()
+                .filter(|row| row.action == "web.provider.login.end").collect();
+            if !rows.is_empty() {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].actor, "web:admin");
+                assert_eq!(rows[0].outcome, "ok");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
     let rejected = r#"{"provider":"maple","method":"api_key","key":"!refused"}"#;
     let (head, _) = request(address, "POST", "/api/providers/login", &first, rejected).await;
     assert!(head.starts_with("HTTP/1.1 422"), "{head}");
@@ -383,7 +436,7 @@ async fn provider_logout_and_brain_job_exclusion_over_https() {
         restart::RestartService};
     use std::sync::{Condvar, Mutex};
     let listen = "127.0.0.1:0".parse().unwrap();
-    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
         AdminLimits::default()).await;
     set_password(dir.path(), "test-password-123").await;
     let address = bound(&server).await;
@@ -421,6 +474,12 @@ async fn provider_logout_and_brain_job_exclusion_over_https() {
     }).await.unwrap();
     let (_, view) = request(address, "GET", "/api/providers", &second, "").await;
     assert!(view["login"].is_null());
+    let ends: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.provider.login.end").collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].actor, "web:admin");
+    assert_eq!(ends[0].outcome, "failed");
+    assert!(ends[0].params_json.contains("127.0.0.1"));
     let (head, _) = request(address, "POST", "/api/brain/job", &second,
         r#"{"kind":"update"}"#).await;
     assert!(head.starts_with("HTTP/1.1 202"), "{head}");
@@ -477,6 +536,306 @@ async fn provider_http_address_is_withheld_over_https() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
+    server.shutdown().await;
+}
+
+const PROOF_KEY: &str = "ProofDistinctiveProviderKey";
+const PROOF_CODE: &str = "ProofDistinctiveProviderCode";
+
+async fn proof_request(address: std::net::SocketAddr, method: &str, path: &str, headers: &str,
+    body: &str) -> (String, serde_json::Value)
+{
+    let (head, bytes) = request_bytes(address, method, path, headers, body).await;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(!head.contains(PROOF_KEY) && !head.contains(PROOF_CODE));
+    assert!(!raw.contains(PROOF_KEY) && !raw.contains(PROOF_CODE));
+    (head, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+struct ProofProviderLauncher { mode: &'static str }
+impl nova_core::provider_login::Launcher for ProofProviderLauncher {
+    fn command(&self) -> Result<std::process::Command, &'static str> {
+        let mut command = std::process::Command::new("node");
+        command.args(["-e", r#"
+          require('readline').createInterface({input:process.stdin}).on('line', line => {
+            const r = JSON.parse(line), emit = e => console.log(JSON.stringify(e));
+            if (r.command === 'list') emit({event:'list', providers:[{id:'maple',name:'Maple',
+              oauth:true,api_key:true,connected:false}]});
+            if (r.command === 'login') emit({event:'prompt',id:'prompt',
+              type:r.method === 'api_key' ? 'secret' : 'manual_code'});
+            if (r.command === 'answer') {
+              if (process.env.MODE === 'stderr') console.error(r.value);
+              if (process.env.MODE === 'crash') process.exit(1);
+              emit({event:'done'});
+            }
+          });
+        "#]).env("MODE", self.mode);
+        Ok(command)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_secrets_never_reach_responses_audit_activity_or_process_logs() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    const KEY: &str = PROOF_KEY;
+    const CODE: &str = PROOF_CODE;
+    if std::env::var_os("NOVA_PROVIDER_PROOF_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",
+                "provider_secrets_never_reach_responses_audit_activity_or_process_logs", "--nocapture"])
+            .env("NOVA_PROVIDER_PROOF_CHILD", "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        assert!(!stdout.contains(KEY) && !stdout.contains(CODE));
+        assert!(!stderr.contains(KEY) && !stderr.contains(CODE));
+        return;
+    }
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    for mode in ["success", "stderr", "crash"] {
+        let path = dir.path().join("proof-provider.lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 0));
+        let launcher = Box::new(ProofProviderLauncher { mode }) as Box<dyn Launcher + Send + Sync>;
+        server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path.clone());
+        for method in ["oauth", "api_key"] {
+            let input = if method == "oauth" {
+                serde_json::json!({"provider":"maple", "method":method})
+            } else { serde_json::json!({"provider":"maple", "method":method, "key":KEY}) };
+            let (head, response) = proof_request(address, "POST", "/api/providers/login", &headers,
+                &input.to_string()).await;
+            assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+            assert!(!response.to_string().contains(KEY) && !response.to_string().contains(CODE));
+            if method == "oauth" {
+                let view = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let (_, view) = proof_request(address, "GET", "/api/providers",
+                            &headers, "").await;
+                        assert!(!view.to_string().contains(KEY));
+                        assert!(!view.to_string().contains(CODE));
+                        if view["login"]["awaiting"] == true { break view; }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                let input = serde_json::json!({"id":view["login"]["id"],"value":CODE});
+                let (head, response) = proof_request(address, "POST", "/api/providers/answer",
+                    &headers, &input.to_string()).await;
+                assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+                assert!(!response.to_string().contains(KEY));
+                assert!(!response.to_string().contains(CODE));
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (_, view) = proof_request(address, "GET", "/api/providers",
+                        &headers, "").await;
+                    assert!(!view.to_string().contains(KEY) && !view.to_string().contains(CODE));
+                    if matches!(view["login"]["state"].as_str(), Some("done" | "failed"))
+                        && nova_core::brain::operator::lock(&path).is_ok() {
+                        assert_eq!(view["login"]["state"],
+                            if mode == "crash" { "failed" } else { "done" });
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        }
+        for input in [format!(r#"{{"provider":"maple","method":"api_key","key":"!{KEY}"}}"#),
+            format!(r#"{{"provider":"maple","method":"api_key","key":"{KEY}","extra":1}}"#),
+            format!(r#"{{"provider":"{KEY}""#)] {
+            let (head, response) = proof_request(address, "POST", "/api/providers/login",
+                &headers, &input).await;
+            assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+            assert!(!response.to_string().contains(KEY) && !response.to_string().contains(CODE));
+        }
+    }
+    let mut path = "/api/activity".to_owned();
+    loop {
+        let (_, activity) = proof_request(address, "GET", &path, &headers, "").await;
+        assert!(!activity.to_string().contains(KEY) && !activity.to_string().contains(CODE));
+        if activity["more"] != true { break; }
+        let id = activity["items"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap();
+        path = format!("/api/activity?before={id}");
+    }
+    let audits = format!("{:?}", store.list_audit().unwrap());
+    assert!(!audits.contains(KEY) && !audits.contains(CODE));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_logout_validates_and_audits_over_https() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("logout-provider.lock");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(WebProviderLauncher) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path);
+    let (headers, _) = pairing_login(address).await;
+    let wrong = headers.replace("X-Nova-CSRF:", "X-Wrong-CSRF:");
+    for (headers, body, expected) in [
+        (wrong.as_str(), r#"{"provider":"maple"}"#, 403),
+        (headers.as_str(), r#"{"provider":"unknown"}"#, 404),
+        (headers.as_str(), r#"{"provider":"maple","extra":1}"#, 422),
+        (headers.as_str(), r#"{"provider":"maple""#, 422),
+        (headers.as_str(), r#"{"provider":"maple"}"#, 200),
+    ] {
+        let (head, result) = request(address, "POST", "/api/providers/logout", headers, body).await;
+        assert!(head.starts_with(&format!("HTTP/1.1 {expected}")), "{head}");
+        if expected == 200 { assert_eq!(result, serde_json::json!({})); }
+    }
+    let (_, view) = request(address, "GET", "/api/providers", &headers, "").await;
+    assert_eq!(view["restart_required"], true);
+    let rows: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.provider.logout").collect();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.iter().filter(|row| row.outcome == "ok").count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.outcome == "refused").count(), 4);
+    assert!(rows.iter().all(|row| row.actor == "web:admin"));
+    server.shutdown().await;
+}
+
+struct PidProviderLauncher { pid: std::path::PathBuf }
+impl nova_core::provider_login::Launcher for PidProviderLauncher {
+    fn command(&self) -> Result<std::process::Command, &'static str> {
+        let mut command = std::process::Command::new("node");
+        command.args(["-e", r#"
+          require('readline').createInterface({input:process.stdin}).on('line', line => {
+            const r = JSON.parse(line);
+            if (r.command === 'list') console.log(JSON.stringify({event:'list', providers:[
+              {id:'maple',name:'Maple',oauth:true,api_key:true,connected:false}]}));
+            if (r.command === 'login') {
+              require('fs').writeFileSync(process.env.PID, String(process.pid));
+              console.log(JSON.stringify({event:'progress'}));
+            }
+          });
+        "#]).env("PID", &self.pid);
+        Ok(command)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn password_change_and_shutdown_reap_provider_process() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    for shutdown in [false, true] {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+            AdminLimits::default()).await;
+        let mut server = Some(server);
+        set_password(dir.path(), "test-password-123").await;
+        let address = bound(server.as_ref().unwrap()).await;
+        let path = dir.path().join("pid-provider.lock");
+        let pidfile = dir.path().join("pid");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 0));
+        let launcher = Box::new(PidProviderLauncher { pid: pidfile.clone() })
+            as Box<dyn Launcher + Send + Sync>;
+        server.as_ref().unwrap().set_providers_for_test(ProviderLogin::new(launcher), jobs,
+            path.clone());
+        let (headers, _) = pairing_login(address).await;
+        let (head, _) = request(address, "POST", "/api/providers/login", &headers,
+            r#"{"provider":"maple","method":"oauth"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+        let pid = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(value) = std::fs::read_to_string(&pidfile) {
+                    if let Ok(pid) = value.parse::<i32>() { break pid; }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let group = rustix::process::Pid::from_raw(pid).unwrap();
+        assert!(rustix::process::test_kill_process_group(group).is_ok());
+        assert!(nova_core::brain::operator::lock(&path).is_err());
+        if shutdown { server.take().unwrap().shutdown().await; }
+        else { set_password(dir.path(), "different-password-123").await; }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rustix::process::test_kill_process_group(group).is_ok()
+                || nova_core::brain::operator::lock(&path).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        if let Some(server) = server { server.shutdown().await; }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_login_excludes_cli_operator_lock() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("update.lock");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(WebProviderLauncher) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path.clone());
+    let (headers, _) = pairing_login(address).await;
+    let input = r#"{"provider":"maple","method":"oauth"}"#;
+    let cli_lock = nova_core::brain::operator::lock(&path).unwrap();
+    let (head, _) = request(address, "POST", "/api/providers/login", &headers, input).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    drop(cli_lock);
+    let (head, _) = request(address, "POST", "/api/providers/login", &headers, input).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    assert_eq!(nova_core::brain::operator::lock(&path).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_provider_post_rejects_bad_origin_host_size_and_anonymous_requests() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let anonymous = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    for (path, body) in [
+        ("/api/providers/login", r#"{"provider":"maple","method":"oauth"}"#),
+        ("/api/providers/answer", r#"{"id":"abc","value":"answer"}"#),
+        ("/api/providers/cancel", r#"{"id":"abc"}"#),
+        ("/api/providers/logout", r#"{"provider":"maple"}"#),
+    ] {
+        let before = store.list_audit().unwrap().iter()
+            .filter(|row| row.action.starts_with("web.provider.")).count();
+        let (head, _) = request(address, "POST", path, &anonymous, body).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{path}: {head}");
+        let bad_origin = anonymous.replace(&format!("Origin: https://{address}"),
+            "Origin: https://wrong.test");
+        let (head, _) = request(address, "POST", path, &bad_origin, body).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{path}: {head}");
+        let bad_host = format!("{anonymous}Host: wrong.test\r\n");
+        let (head, _) = request(address, "POST", path, &bad_host, body).await;
+        assert!(head.starts_with("HTTP/1.1 421"), "{path}: {head}");
+        let oversized = "x".repeat(16 * 1024 + 1);
+        let (head, _) = request(address, "POST", path, &anonymous, &oversized).await;
+        assert!(head.starts_with("HTTP/1.1 413"), "{path}: {head}");
+        let after = store.list_audit().unwrap().iter()
+            .filter(|row| row.action.starts_with("web.provider.")).count();
+        assert_eq!(before, after);
+        let wrong_origin = headers.replace(&format!("Origin: https://{address}"),
+            "Origin: https://wrong.test");
+        let (head, _) = request(address, "POST", path, &wrong_origin, body).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{path}: {head}");
+        let wrong_host = format!("{headers}Host: wrong.test\r\n");
+        let (head, _) = request(address, "POST", path, &wrong_host, body).await;
+        assert!(head.starts_with("HTTP/1.1 421"), "{path}: {head}");
+        let oversized = "x".repeat(16 * 1024 + 1);
+        let (head, _) = request(address, "POST", path, &headers, &oversized).await;
+        assert!(head.starts_with("HTTP/1.1 413"), "{path}: {head}");
+    }
     server.shutdown().await;
 }
 

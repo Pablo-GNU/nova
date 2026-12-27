@@ -21,29 +21,48 @@ impl Launcher for Box<dyn Launcher + Send + Sync> {
 /// Runs the embedded bridge in the brain's operator sandbox.
 pub struct BrainLauncher {
     env: crate::brain::BrainEnv,
-    node: PathBuf,
+    node: Option<PathBuf>,
+    node_error_logged: std::sync::atomic::AtomicBool,
     nova: Option<PathBuf>,
 }
 impl BrainLauncher {
     pub fn new(env: crate::brain::BrainEnv, node: PathBuf, nova: Option<PathBuf>) -> Self {
-        Self { env, node, nova }
+        Self { env, node: Some(node), node_error_logged: false.into(), nova }
+    }
+    /// Resolve Node on each launch so a later installation becomes usable.
+    pub fn new_dynamic(env: crate::brain::BrainEnv, nova: Option<PathBuf>) -> Self {
+        let error = crate::brain::resolve_node(None).err();
+        if let Some(error) = &error { eprintln!("provider login: Node unavailable: {error}"); }
+        Self { env, node: None, node_error_logged: error.is_some().into(), nova }
     }
 }
 impl Launcher for BrainLauncher {
     fn command(&self) -> Result<Command, &'static str> {
         use crate::brain::sandbox::{self, Mode};
+        let node = match &self.node {
+            Some(node) => node.clone(),
+            None => match crate::brain::resolve_node(None) {
+                Ok(node) => node,
+                Err(error) => {
+                    if !self.node_error_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("provider login: Node unavailable: {error}");
+                    }
+                    return Err("launch");
+                }
+            },
+        };
         let root = crate::brain_fs::BrainRoot::open(&self.env.root).map_err(|_| "launch")?;
         root.write_atomic(Path::new("provider-login.mjs"),
             include_bytes!("../../brain/provider-login.mjs"), 0o600).map_err(|_| "launch")?;
         let helper = self.env.root.join("provider-login.mjs");
         let mut mounts = sandbox::daemon_mounts(&self.env,
             self.nova.as_deref().unwrap_or(Path::new("/nonexistent")));
-        if !self.node.starts_with(&self.env.root) && !self.node.starts_with("/usr") {
-            mounts.read_only.push(self.node.clone());
+        if !node.starts_with(&self.env.root) && !node.starts_with("/usr") {
+            mounts.read_only.push(node.clone());
         }
         let work = self.env.root.join("work");
         let cwd = if work.is_dir() { work.as_path() } else { self.env.root.as_path() };
-        sandbox::command(&self.env, Mode::Operator, &self.node,
+        sandbox::command(&self.env, Mode::Operator, &node,
             &[helper.into_os_string()], cwd, &mounts).map_err(|_| "launch")
     }
 }
@@ -109,6 +128,7 @@ struct Shared {
     prompt_id: Option<String>,
     prompt_sensitive: bool,
     restart_pending: bool,
+    restart_at: Option<tokio::time::Instant>,
 }
 enum Operation { List, Login(String, String, Option<Secret>), Logout(String) }
 struct Completion { providers: Option<Vec<Provider>> }
@@ -127,7 +147,7 @@ impl<L: Launcher> ProviderLogin<L> {
                 cancel: None, stopped: false, login_active: false, terminal_received: false,
                 generation: 0, task: None, prompt_id: None,
                 prompt_sensitive: false,
-                restart_pending: false,
+                restart_pending: false, restart_at: None,
             })),
             ended: Arc::new(Notify::new()),
             timeout: Duration::from_secs(900),
@@ -146,7 +166,16 @@ impl<L: Launcher> ProviderLogin<L> {
     }
     pub async fn state(&self) -> State { self.state_now() }
     pub fn acknowledge_restart(&self) {
-        self.shared.lock().unwrap().restart_pending = false;
+        let mut shared = self.shared.lock().unwrap();
+        shared.restart_pending = false;
+        shared.restart_at = None;
+    }
+    pub(crate) fn acknowledge_restart_after(&self, started: tokio::time::Instant) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.restart_at.is_some_and(|at| started > at) {
+            shared.restart_pending = false;
+            shared.restart_at = None;
+        }
     }
     fn begin(&self, operation: Operation)
         -> Result<oneshot::Receiver<Result<Completion, &'static str>>, &'static str>
@@ -221,6 +250,7 @@ impl<L: Launcher> ProviderLogin<L> {
                         }
                         if !is_list {
                             shared.restart_pending = true;
+                            shared.restart_at = Some(tokio::time::Instant::now());
                             shared.state = State {
                                 id: shared.state.id.clone(), state: "failed".into(),
                                 message: Some("No he podido completar la conexión.".into()),
@@ -257,6 +287,14 @@ impl<L: Launcher> ProviderLogin<L> {
     {
         let done = self.begin(Operation::Login(provider.into(), method.into(), key))?;
         Ok(async move { let _ = done.await; })
+    }
+    /// Starts a sign-in and returns its result after it has ended completely.
+    pub fn start_tracked_result(&self, provider: &str, method: &str, key: Option<Secret>)
+        -> Result<impl std::future::Future<Output = Result<(), &'static str>> + Send + 'static,
+            &'static str>
+    {
+        let done = self.begin(Operation::Login(provider.into(), method.into(), key))?;
+        Ok(async move { done.await.map_err(|_| "crash")??; Ok(()) })
     }
     /// Starts a sign-out and returns its result after it has ended completely.
     pub fn logout_tracked(&self, provider: &str)
@@ -625,6 +663,7 @@ async fn worker(command: Command, shared: Arc<Mutex<Shared>>, mut receiver: mpsc
                 shared.providers = providers.clone();
             } else {
                 shared.restart_pending = true;
+                shared.restart_at = Some(tokio::time::Instant::now());
                 shared.state = State {
                     id: shared.state.id.clone(),
                     state: "done".into(),
@@ -636,6 +675,7 @@ async fn worker(command: Command, shared: Arc<Mutex<Shared>>, mut receiver: mpsc
         Err(kind) if !matches!(operation, Operation::List) => {
             // Pi can persist a credential before its local snapshot synchronization fails.
             shared.restart_pending = true;
+            shared.restart_at = Some(tokio::time::Instant::now());
             shared.state = State {
                 id: shared.state.id.clone(),
                 state: "failed".into(),

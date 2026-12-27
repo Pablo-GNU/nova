@@ -54,6 +54,20 @@ test('provider flow, key rejection, single flight and cancellation', async () =>
   login = { id: 'l', provider: 'a', state: 'device', user_code: '1234' }; await flow.refresh();
   assert.equal(view.state, 'device'); await flow.cancel(); assert.equal(view.state, 'list');
 });
+test('busy list displays working and refresh recovers', async () => {
+  const { createProviders } = await load();
+  let view, busy = true;
+  const flow = createProviders({ api: { providers: async () => busy ?
+    { status: 409, data: { error: 'busy' } } :
+    { status: 200, data: { providers: [], login: null } } },
+    render: value => { view = value; } });
+  await flow.start();
+  assert.equal(view.state, 'working');
+  assert.equal(view.message.title, 'Estoy trabajando…');
+  busy = false;
+  await flow.refresh();
+  assert.equal(view.state, 'list');
+});
 test('provider rejection and conflict explain the server response', async () => {
   const { createProviders } = await load();
   let view, status = 422;

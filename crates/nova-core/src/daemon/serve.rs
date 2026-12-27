@@ -1031,9 +1031,8 @@ async fn start_with_cert_options(
         .with_versions(move || crate::brain_jobs::production_versions(&version_env)));
     #[cfg(unix)]
     let providers = {
-        let node = crate::brain::resolve_node(None).unwrap_or_else(|_| "/nonexistent/node".into());
-        let launcher = crate::provider_login::BrainLauncher::new(
-            brain_env.clone(), node, Some(nova));
+        let launcher = crate::provider_login::BrainLauncher::new_dynamic(
+            brain_env.clone(), Some(nova));
         let service = crate::provider_login::ProviderLogin::new(
             Box::new(launcher) as Box<dyn crate::provider_login::Launcher + Send + Sync>);
         Arc::new(super::web_providers::WebProviders::new(service, jobs.clone(),

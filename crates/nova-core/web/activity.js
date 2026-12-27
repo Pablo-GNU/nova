@@ -5,12 +5,18 @@ export function actionName(action) {
     restart: 'Reinicio de Nova', device_paired: 'Equipo vinculado',
     device_removed: 'Equipo quitado', device_pair_start: 'Vincular un equipo',
     provider_login: 'Conexión con un proveedor',
+    provider_login_end: 'Conexión con un proveedor',
     provider_connected: 'Proveedor conectado', provider_disconnected: 'Proveedor desconectado'
   }[action] || 'Otra acción';
 }
 export function resultName(action, result) {
   if (action === 'brain_update_end') return { ok: 'Terminada', failed: 'Fallida' }[result] || '';
-  if (action === 'brain_update' && result === 'ok') return 'Empezada';
+  if (action === 'provider_login_end') {
+    return { ok: 'Conectado', failed: 'No conectado' }[result] || '';
+  }
+  if ((action === 'brain_update' || action === 'provider_login') && result === 'ok') {
+    return 'Empezada';
+  }
   return { ok: 'Hecho', failed: 'No salió bien', refused: 'Rechazado' }[result] || '';
 }
 export function activityDay(at) {

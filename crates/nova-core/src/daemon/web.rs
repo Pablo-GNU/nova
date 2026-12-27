@@ -889,16 +889,23 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             };
             let field = |name| input.get(name).and_then(|value| value.as_str());
             let service = provider_service(&state);
+            let (audit_started, start_audited) = tokio::sync::oneshot::channel();
             let result = match op {
                 WebOperation::ProviderLogin => match (field("provider"), field("method")) {
                     (Some(provider), Some(method)) => {
                         let check_state = state.clone();
+                        let audit_state = state.shared.clone();
+                        let audit_user = user.clone();
                         service.login(owner, provider, method, secret, move || {
                             let generation = check_state.shared.lock().ok().and_then(|guard|
                                 web_auth::credentials(&guard.0).ok().flatten())
                                 .map(|credentials| credentials.generation);
                             generation.is_some_and(|generation| check_state.auth.lock().ok()
                                 .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)))
+                        }, move |ok| async move {
+                            let _ = start_audited.await;
+                            audit_web(&audit_state, "web.provider.login.end",
+                                if ok { "ok" } else { "failed" }, peer, Some(&audit_user), false);
                         }).await
                     },
                     _ => Err(super::web_providers::Refusal::Invalid),
@@ -912,13 +919,23 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     None => Err(super::web_providers::Refusal::Invalid),
                 },
                 WebOperation::ProviderLogout => match field("provider") {
-                    Some(provider) => service.logout(owner, provider).await,
+                    Some(provider) => {
+                        let check_state = state.clone();
+                        service.logout(owner, provider, move || {
+                            let generation = check_state.shared.lock().ok().and_then(|guard|
+                                web_auth::credentials(&guard.0).ok().flatten())
+                                .map(|credentials| credentials.generation);
+                            generation.is_some_and(|generation| check_state.auth.lock().ok()
+                                .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)))
+                        }).await
+                    },
                     None => Err(super::web_providers::Refusal::Invalid),
                 },
                 _ => unreachable!(),
             };
             audit_web(&state.shared, action, if result.is_ok() { "ok" } else { "refused" },
                 peer, Some(&user), false);
+            let _ = audit_started.send(());
             match result {
                 Ok(()) => json(if matches!(op, WebOperation::ProviderLogin
                     | WebOperation::ProviderAnswer) { StatusCode::ACCEPTED }
@@ -1460,6 +1477,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                         "web.brain.job" => "brain_update",
                         "web.brain.job.end" => "brain_update_end",
                         "web.provider.login" => "provider_login",
+                        "web.provider.login.end" => "provider_login_end",
                         "web.provider.logout" => "provider_disconnected",
                         _ => "other",
                     };
@@ -1930,6 +1948,9 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
                 #[cfg(unix)]
                 {
                     expire_pair(&state);
+                    if let Some(client) = state.brain.borrow().as_ref() {
+                        provider_service(&state).acknowledge_restart_after(client.spawned_at());
+                    }
                     expire_providers(&state).await;
                 }
             },

@@ -20,6 +20,7 @@ struct Inner {
     lock_path: PathBuf,
     owner: Mutex<Option<Owner>>,
     next_id: AtomicU64,
+    ended: tokio::sync::Notify,
     list: tokio::sync::Mutex<Option<(Instant, Vec<Provider>)>>,
 }
 pub(crate) struct WebProviders { inner: Arc<Inner> }
@@ -43,7 +44,8 @@ fn safe_url(url: Option<&str>) -> Option<String> {
 impl WebProviders {
     pub(crate) fn new(service: Service, jobs: Arc<BrainJobs>, lock_path: PathBuf) -> Self {
         Self { inner: Arc::new(Inner { service, jobs, lock_path, owner: Mutex::new(None),
-            next_id: AtomicU64::new(0), list: tokio::sync::Mutex::new(None) }) }
+            next_id: AtomicU64::new(0), ended: tokio::sync::Notify::new(),
+            list: tokio::sync::Mutex::new(None) }) }
     }
 
     async fn providers(&self) -> Result<Vec<Provider>, Refusal> {
@@ -56,7 +58,7 @@ impl WebProviders {
                 *list = Some((Instant::now(), providers.clone()));
                 Ok(providers)
             }
-            Err("busy") => Ok(list.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()),
+            Err("busy") => list.as_ref().map(|(_, p)| p.clone()).ok_or(Refusal::Busy),
             Err(code) => Err(refusal(code)),
         }
     }
@@ -76,7 +78,8 @@ impl WebProviders {
             }),
             _ => serde_json::Value::Null,
         };
-        Ok(serde_json::json!({ "providers": providers, "login": login }))
+        Ok(serde_json::json!({ "providers": providers, "login": login,
+            "restart_required": state.restart_required }))
     }
 
     #[cfg(test)]
@@ -84,13 +87,16 @@ impl WebProviders {
         &self, session: Session, provider: &str, method: &str, key: Option<Secret>,
     ) -> Result<(), Refusal>
     {
-        self.login(session, provider, method, key, || true).await
+        self.login(session, provider, method, key, || true, |_| async {}).await
     }
 
-    pub(crate) async fn login(
+    pub(crate) async fn login<Fut>(
         &self, session: Session, provider: &str, method: &str, key: Option<Secret>,
         still_valid: impl Fn() -> bool + Send + 'static,
-    ) -> Result<(), Refusal> {
+        on_end: impl FnOnce(bool) -> Fut + Send + 'static,
+    ) -> Result<(), Refusal>
+    where Fut: std::future::Future<Output = ()> + Send + 'static
+    {
         self.providers().await?;
         let mut owner = self.inner.owner.lock().unwrap();
         if !still_valid() { return Err(Refusal::SessionEnded); }
@@ -98,7 +104,7 @@ impl WebProviders {
             return Err(Refusal::Busy);
         }
         let lock = crate::brain::operator::lock(&self.inner.lock_path).map_err(|_| Refusal::Busy)?;
-        let done = match self.inner.service.start_tracked(provider, method, key) {
+        let done = match self.inner.service.start_tracked_result(provider, method, key) {
             Ok(done) => done,
             Err(code) => { *owner = None; return Err(refusal(code)); }
         };
@@ -107,14 +113,16 @@ impl WebProviders {
             abandoned: false });
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            done.await;
+            let result = done.await;
             drop(lock);
+            on_end(result.is_ok()).await;
             let mut list = inner.list.lock().await;
             let mut owner = inner.owner.lock().unwrap();
             if let Some(current) = owner.as_mut().filter(|owner| owner.id == id) {
                 *list = None;
                 if current.abandoned { *owner = None; } else { current.active = false; }
             }
+            inner.ended.notify_waiters();
         });
         Ok(())
     }
@@ -138,12 +146,19 @@ impl WebProviders {
         self.inner.service.cancel_now().map_err(refusal)
     }
 
-    pub(crate) async fn logout(&self, session: Session, provider: &str) -> Result<(), Refusal> {
+    #[cfg(test)]
+    async fn logout_for_test(&self, session: Session, provider: &str) -> Result<(), Refusal> {
+        self.logout(session, provider, || true).await
+    }
+
+    pub(crate) async fn logout(&self, session: Session, provider: &str,
+        still_valid: impl Fn() -> bool + Send + 'static) -> Result<(), Refusal> {
         if !self.providers().await?.iter().any(|item| item.id == provider) {
             return Err(Refusal::NotFound);
         }
         let receiver = {
             let mut owner = self.inner.owner.lock().unwrap();
+            if !still_valid() { return Err(Refusal::SessionEnded); }
             if owner.as_ref().is_some_and(|owner| owner.active) || self.inner.jobs.is_running() {
                 return Err(Refusal::Busy);
             }
@@ -168,6 +183,7 @@ impl WebProviders {
                     *owner = None;
                 }
                 let _ = send.send(result);
+                inner.ended.notify_waiters();
             });
             receive
         };
@@ -187,8 +203,21 @@ impl WebProviders {
         }
     }
 
+    pub(crate) fn acknowledge_restart_after(&self, started: tokio::time::Instant) {
+        self.inner.service.acknowledge_restart_after(started);
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.inner.service.shutdown().await;
+        loop {
+            let notified = self.inner.ended.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.inner.owner.lock().unwrap().as_ref().is_some_and(|owner| owner.active) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -382,7 +411,7 @@ mod tests {
         wait_until(|| crate::brain::operator::lock(&path).is_ok()).await;
         wait_until(|| !web.inner.owner.lock().unwrap().as_ref().unwrap().active).await;
         web.view([1; 32]).await.unwrap();
-        let mut logout = Box::pin(web.logout([1; 32], "maple"));
+        let mut logout = Box::pin(web.logout_for_test([1; 32], "maple"));
         assert!(matches!(logout.as_mut().poll(&mut cx), Poll::Pending));
         assert!(crate::brain::operator::lock(&path).is_err());
         drop(logout);
@@ -438,7 +467,7 @@ mod tests {
         wait_until(|| web.inner.owner.lock().unwrap().as_ref().is_some_and(|o| !o.active)).await;
         web.view([1; 32]).await.unwrap();
         assert_eq!(std::fs::read(&count).unwrap().len(), 3);
-        web.logout([1; 32], "maple").await.unwrap();
+        web.logout_for_test([1; 32], "maple").await.unwrap();
         web.view([1; 32]).await.unwrap();
         assert_eq!(std::fs::read(&count).unwrap().len(), 4);
         web.shutdown().await;
@@ -504,6 +533,39 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_acknowledgement_requires_newer_brain() {
+        let (_dir, _path, _jobs, web) = setup("flow", Duration::from_secs(5));
+        let before = tokio::time::Instant::now();
+        web.login_for_test([1; 32], "maple", "oauth", None).await.unwrap();
+        wait_until(|| web.inner.service.state_now().awaiting).await;
+        let id = web.inner.service.state_now().id.unwrap();
+        web.answer([1; 32], &id, Secret::new("code".into())).await.unwrap();
+        wait_until(|| web.inner.service.state_now().restart_required).await;
+        web.acknowledge_restart_after(before);
+        assert!(web.view([1; 32]).await.unwrap()["restart_required"].as_bool().unwrap());
+        let after = tokio::time::Instant::now();
+        web.acknowledge_restart_after(after);
+        assert!(!web.view([1; 32]).await.unwrap()["restart_required"].as_bool().unwrap());
+        web.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn busy_without_a_cached_list_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 0));
+        let launcher = Script { mode: "hang", count: None };
+        let service = ProviderLogin::new(Box::new(launcher) as Box<dyn Launcher + Send + Sync>);
+        service.list().await.unwrap();
+        let done = service.logout_tracked("maple").unwrap();
+        let web = WebProviders::new(service, jobs, path);
+        assert_eq!(web.view([1; 32]).await, Err(Refusal::Busy));
+        done.await.unwrap();
         web.shutdown().await;
     }
 

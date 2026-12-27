@@ -169,7 +169,8 @@ fn job_credential(line: &str) -> bool {
             if *marker == "token " { return length >= 8 && (digit || mixed); }
             length >= 16 || length >= 6 && (digit
                 || value.bytes().any(|c| b"+/=._~-".contains(&c))
-                || *marker == "basic " && mixed)
+                || *marker == "basic " && mixed
+                    && value.bytes().skip(1).any(|c| c.is_ascii_uppercase()))
         })
     })
 }
@@ -806,14 +807,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = concat!("Bearer abc123)\n", "Bearer abc123;\n", "Bearer  abc123\n",
             "Basic [dXNlcjpwYXNz]\n", "using token abcdef123456\n",
-            "using token abCdefgh\n", "Basic setup\n", "using token abc1234\n",
+            "using token abCdefgh\n", "Basic setup\n", "Basic Settings\n",
+            "using token abc1234\n",
             "missing bearer token in request\n");
         let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
             for byte in input.bytes() { output(&[byte]); }
             0
         }, || false, dir.path().join("lock"), || 42);
         assert_eq!(jobs.start(Kind::Update), Start::Started);
-        let expected = format!("{}Basic setup\nusing token abc1234\n\
+        let expected = format!("{}Basic setup\nBasic Settings\nusing token abc1234\n\
             missing bearer token in request\n",
             "[línea oculta: podía contener una clave]\n".repeat(6));
         assert_eq!(wait(&jobs).output, expected);

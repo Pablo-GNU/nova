@@ -7,6 +7,7 @@ export function safeProviderUrl(value) {
 }
 export function createProviders({ api, render, csrf = () => null, expire = () => {} }) {
   let providers = [], login = null, selected = null, state = 'list', busy = false;
+  let restartRequired = false;
   let message, poll, queued = false, generation = 0;
   function show(next, text) {
     state = next;
@@ -23,14 +24,17 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
       error: { title: 'No puedo hablar con Nova.', detail: 'Comprueba la conexión.' },
       'confirm-disconnect': { title: '¿Desconecto este proveedor?', detail: '' }
     }[next]);
-    render({ state, providers, login, selected, message, url: safeProviderUrl(login?.url) });
+    render({ state, providers, login, selected, message, restartRequired,
+      url: safeProviderUrl(login?.url) });
   }
   async function fetchState(current, text) {
     const result = await api.providers();
     if (current !== generation) return;
     if (result.status === 401) { expire(); return; }
+    if (result.status === 409 && result.data?.error === 'busy') { show('working'); return; }
     if (result.status !== 200 || !Array.isArray(result.data?.providers)) throw Error('unavailable');
     providers = result.data.providers; login = result.data.login;
+    restartRequired = result.data.restart_required === true;
     const next = login?.state;
     show(['working', 'open', 'code', 'device', 'choose', 'done', 'failed'].includes(next) ?
       next : 'list', text);
@@ -85,7 +89,7 @@ export function createProviders({ api, render, csrf = () => null, expire = () =>
     start: refresh, refresh,
     reset() {
       generation++;
-      providers = []; login = null; selected = null; state = 'list';
+      providers = []; login = null; selected = null; state = 'list'; restartRequired = false;
       message = undefined; busy = false; poll = null; queued = false;
     },
     select(id) {

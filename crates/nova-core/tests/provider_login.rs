@@ -31,6 +31,36 @@ fn production_launcher_uses_private_home_and_operator_sandbox() {
     assert!(command.get_args().any(|arg| arg == env.root.join("provider-login.mjs")));
 }
 
+#[cfg(unix)]
+#[test]
+fn dynamic_node_resolution_recovers_after_install() {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = std::env::var_os("NOVA_TEST_DYNAMIC_NODE_DIR") {
+        let dir = PathBuf::from(dir);
+        let wrapper = dir.join("bwrap");
+        std::fs::write(&wrapper, "").unwrap();
+        let env = BrainEnv::new(&dir).with_bwrap(wrapper);
+        env.prepare_root().unwrap();
+        let launcher = BrainLauncher::new_dynamic(env, None);
+        assert!(launcher.command().is_err());
+        assert!(launcher.command().is_err());
+        let node = dir.join("node");
+        std::fs::write(&node, "").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(launcher.command().is_ok());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dynamic_node_resolution_recovers_after_install", "--nocapture"])
+        .env("PATH", dir.path())
+        .env("NOVA_TEST_DYNAMIC_NODE_DIR", dir.path())
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stderr)
+        .matches("provider login: Node unavailable:").count(), 1);
+}
+
 #[tokio::test]
 async fn provider_login_open_answer_done() {
     let home = tempfile::tempdir().unwrap();
