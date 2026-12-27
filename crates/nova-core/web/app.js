@@ -11,6 +11,7 @@ import { createActivity, actionName, activityDay } from './activity.js';
 import { createRestart } from './restart.js';
 import { createProviders } from './providers.js';
 
+const PROVIDER_LOGIN = false;
 const byId = id => document.getElementById(id);
 const api = createApi();
 const password = byId('password');
@@ -84,7 +85,9 @@ function renderHome(data) {
   const page = byId('page');
   page.replaceChildren();
   page.classList.toggle('offline', !data);
-  speech(homeMessage(data));
+  const homeData = data && !PROVIDER_LOGIN ?
+    { ...data, brain: { ...data.brain, provider: null } } : data;
+  speech(homeMessage(homeData));
   if (!data) {
     for (const name of ['Nova', 'Cerebro', 'Dispositivos']) page.append(card(name, 'Sin conexión'));
     return;
@@ -92,7 +95,8 @@ function renderHome(data) {
   document.documentElement.dataset.theme = data.theme === 'gentle' ? 'gentle' : 'pablo';
   page.append(card('Nova', `Versión ${data.version} · En marcha desde ${startedAt(data.started_at)}`, 'inicio'));
   const state = { ready: 'Listo', starting: 'Arrancando', down: 'Sin conexión' }[data.brain.state];
-  page.append(card('Cerebro', `${state} · ${providerStatus(data.brain.provider)}`, 'cerebro'));
+  const detail = PROVIDER_LOGIN ? `${state} · ${providerStatus(data.brain.provider)}` : state;
+  page.append(card('Cerebro', detail, 'cerebro'));
   const devices = card('Dispositivos', `${data.devices.online} de ${data.devices.total} conectados`,
     'dispositivos');
   const list = element('p');
@@ -122,11 +126,13 @@ function renderBrain(data) {
   if (keep) page.insertBefore(versions, existing);
   else {
     page.append(versions);
-    const provider = card('Proveedor', 'Cargando proveedores…');
-    provider.id = 'provider-card';
-    page.append(provider);
-    providerSignature = '';
-    if (providerView) renderProvider(providerView);
+    if (PROVIDER_LOGIN) {
+      const provider = card('Proveedor', 'Cargando proveedores…');
+      provider.id = 'provider-card';
+      page.append(provider);
+      providerSignature = '';
+      if (providerView) renderProvider(providerView);
+    }
   }
   const job = data.job;
   if (job) {
@@ -421,7 +427,7 @@ const poller = createPoller({
 });
 function refresh() {
   const current = routeFor(location.hash);
-  if (current === 'cerebro' && !providerActive) {
+  if (PROVIDER_LOGIN && current === 'cerebro' && !providerActive) {
     providerActive = true; providerView = null; providerLastState = undefined;
     providerFlow.start();
   } else if (current !== 'cerebro') {

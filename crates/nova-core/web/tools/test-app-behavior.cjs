@@ -10,7 +10,7 @@ const source = modules.map(name => fs.readFileSync(path.join(root, `${name}.js`)
   .replace(/^export /gm, '')).join('\n') + '\n' +
   fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/^import .*;\n/gm, '');
 
-function harness(hash, search = '') {
+function harness(hash, search = '', providerLogin = true) {
   const calls = [], timers = new Map(), events = {}, windowEvents = {}, statuses = {};
   const handlers = {};
   let timerId = 0, document;
@@ -105,7 +105,9 @@ function harness(hash, search = '') {
     return id;
   };
   const clearTimeout = id => timers.delete(id);
-  vm.runInNewContext(source, { document, location, fetch, setTimeout, clearTimeout,
+  const appSource = providerLogin ? source.replace('const PROVIDER_LOGIN = false;',
+    'const PROVIDER_LOGIN = true;') : source;
+  vm.runInNewContext(appSource, { document, location, fetch, setTimeout, clearTimeout,
     setInterval: setTimeout, clearInterval: clearTimeout, URL,
     window: { addEventListener: (type, fn) => { windowEvents[type] = fn; } },
     ResizeObserver: class { observe() {} } });
@@ -130,6 +132,19 @@ test('query parameters never cause a POST on startup', async () => {
       assert.deepEqual(h.calls.filter(call => call.method === 'POST'), [], `${hash}${search}`);
     }
   }
+});
+test('default configuration hides provider controls and rejects its route', async () => {
+  const h = harness('#cerebro', '', false);
+  await h.flush();
+  assert.equal(h.document.getElementById('provider-card'), null);
+  assert.equal(h.calls.some(call => call.url.startsWith('/api/providers')), false);
+  assert.equal(h.nodes.page.querySelectorAll('a').length, 0);
+  assert.equal(h.nodes.page.querySelectorAll('button')
+    .some(button => /proveedor|conectar/i.test(button.textContent)), false);
+  const direct = harness('#proveedor', '', false);
+  await direct.flush();
+  assert.equal(direct.calls.some(call => call.url === '/api/home'), true);
+  assert.equal(direct.calls.some(call => call.url.startsWith('/api/providers')), false);
 });
 test('provider polling re-arms while hidden and refreshes on visibility', async () => {
   const h = harness('#cerebro');
