@@ -12,6 +12,12 @@ pub trait Launcher: Send + Sync + 'static {
     fn command(&self) -> Result<Command, &'static str>;
 }
 
+impl Launcher for Box<dyn Launcher + Send + Sync> {
+    fn command(&self) -> Result<Command, &'static str> {
+        (**self).command()
+    }
+}
+
 /// Runs the embedded bridge in the brain's operator sandbox.
 pub struct BrainLauncher {
     env: crate::brain::BrainEnv,

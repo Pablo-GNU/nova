@@ -21,6 +21,8 @@ pub mod secret_proposals;
 mod mcp_relay;
 mod mcp_proxy;
 pub mod web;
+#[cfg(unix)]
+pub(crate) mod web_providers;
 mod http_request;
 pub(crate) mod pending_actions;
 pub(crate) mod quiet_ops;
