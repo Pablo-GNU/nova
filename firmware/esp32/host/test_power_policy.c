@@ -5,6 +5,17 @@
 int main(void)
 {
     power_policy_input input = { .voice = POWER_VOICE_IDLE, .link = POWER_LINK_CONNECTED };
+    power_policy_state dim_state = { .mode = POWER_FULL, .last_busy_ms = 0 };
+    assert(power_policy_screen_active(true, false, false));
+    assert(!power_policy_screen_active(false, true, false));
+    assert(power_policy_screen_active(false, true, true));
+    assert(!power_policy_screen_active(false, false, true));
+    input.screen_active = power_policy_screen_active(false, true, false);
+    assert(power_policy_decide(&dim_state, &input, 4999) == POWER_FULL);
+    assert(power_policy_decide(&dim_state, &input, 5000) == POWER_IDLE);
+    input.setup_open = true;
+    assert(power_policy_decide(&dim_state, &input, 5001) == POWER_FULL);
+    input.setup_open = false;
     power_policy_state state = { .mode = POWER_FULL, .last_busy_ms = 100 };
     assert(power_policy_decide(&state, &input, 5099) == POWER_FULL);
     assert(power_policy_decide(&state, &input, 5100) == POWER_IDLE);

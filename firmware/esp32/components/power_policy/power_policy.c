@@ -1,5 +1,10 @@
 #include "power_policy.h"
 
+bool power_policy_screen_active(bool screen_on, bool screen_dim, bool continuous)
+{
+    return screen_on || (screen_dim && continuous);
+}
+
 power_mode power_policy_decide(power_policy_state *state, const power_policy_input *input,
                                uint32_t now_ms)
 {

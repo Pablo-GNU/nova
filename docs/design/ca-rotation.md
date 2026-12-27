@@ -1,5 +1,27 @@
 # Client CA trust during rotation
 
+## Core rotation clock safeguards
+
+The switch agreement stores the successor fingerprint, reason, accumulated proven seconds and
+last synchronized wall time. While core runs, matching checks add only monotonic elapsed time;
+wall-clock jumps and suspension therefore do not count. A stay or invalid clock ends the agreement.
+A failed clear is retried and prevents a new agreement from passing until it succeeds. Writes are
+retried without discarding the running process's proven time. A successful switch clears the record;
+its audit entry prevents reuse of an old record if clearing failed. Every check that cannot reach
+an explicit switch decision, including unreadable CA or server material and storage errors, ends
+the agreement and retries clearing if necessary. If the database refuses writes, the process stops,
+and the database later recovers, a stale record can remain; switching still requires a current
+positive decision.
+
+On restart, time off counts only if the saved record has a synchronized timestamp and the clock is
+synchronized at the new check. This lets a server used a few hours a day complete rotation. Between
+the last check and process stop, suspension cannot be distinguished from time off and counts.
+The first periodic check runs within five minutes.
+
+An unexplained wall-clock jump blocks successor preparation until synchronization returns,
+except during the current CA's last 365 days. The preparation wait then starts again. This
+sticky preparation safeguard does not change the server certificate switch decision.
+
 The bound CA is always returned, regardless of the local clock. Other authorised CAs are
 filtered by their validity at the time of each dial; the unfiltered set remains in memory so a
 clock correction can restore them. TLS independently validates certificates at handshake.
