@@ -18,6 +18,25 @@ static int64_t clock_us;
 static size_t sent;
 static unsigned endpoint_frames;
 static int16_t first_endpoint;
+static size_t report_pre;
+static size_t report_sent;
+
+void turn_report_preroll(const int16_t *samples, size_t count)
+{
+    (void)samples;
+    report_pre += count;
+}
+
+void turn_report_sent(size_t count)
+{
+    report_sent += count;
+}
+
+void nova_endpoint_get_stats(const nova_endpoint_t *endpoint, nova_endpoint_stats *stats)
+{
+    (void)endpoint;
+    *stats = (nova_endpoint_stats){0};
+}
 
 int64_t esp_timer_get_time(void)
 {
@@ -133,6 +152,8 @@ static void setup(size_t before, size_t total)
     position = 0;
     preroll_count = before;
     sent = 0;
+    report_pre = 0;
+    report_sent = 0;
     healthy = 1;
     overflow = 0;
     prelisten_failure = 0;
@@ -160,6 +181,7 @@ int main(void)
         assert(sent - prior <= 8 * AUDIO_FRAME_SAMPLES);
     }
     assert(sent == available);
+    assert(report_pre == 12801 && report_sent == available);
     assert(endpoint_frames == 2 && first_endpoint == 13120);
     stop();
 

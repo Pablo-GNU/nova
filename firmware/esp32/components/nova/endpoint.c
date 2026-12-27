@@ -31,6 +31,40 @@ void nova_endpoint_start(nova_endpoint_t *endpoint, uint32_t no_speech_ms)
     endpoint->no_speech_blocks = no_speech_ms / BLOCK_MS + (no_speech_ms % BLOCK_MS != 0);
 }
 
+static uint32_t integer_sqrt(uint64_t value)
+{
+    uint64_t result = 0;
+    uint64_t bit = (uint64_t)1 << 62;
+    while (bit > value)
+    {
+        bit >>= 2;
+    }
+    while (bit)
+    {
+        if (value >= result + bit)
+        {
+            value -= result + bit;
+            result = (result >> 1) + bit;
+        }
+        else
+        {
+            result >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)result;
+}
+
+void nova_endpoint_get_stats(const nova_endpoint_t *endpoint, nova_endpoint_stats *stats)
+{
+    stats->blocks = endpoint->blocks;
+    stats->loud = endpoint->diagnostic_loud;
+    stats->started_ms = endpoint->diagnostic_started_block ?
+        (int32_t)(endpoint->diagnostic_started_block * BLOCK_MS) : -1;
+    stats->floor_rms = integer_sqrt(endpoint->floor);
+    stats->peak_rms = integer_sqrt(endpoint->diagnostic_peak_energy);
+}
+
 void nova_endpoint_reset(nova_endpoint_t *endpoint)
 {
     nova_endpoint_start(endpoint, DEFAULT_NO_SPEECH_MS);
@@ -66,6 +100,19 @@ static void process_block(nova_endpoint_t *endpoint)
                        (uint64_t)(endpoint->sum * endpoint->sum)) /
                       (BLOCK_SAMPLES * BLOCK_SAMPLES);
     uint64_t threshold;
+    uint64_t start_threshold = endpoint->floor * START_FLOOR_MULTIPLIER;
+    if (start_threshold < MIN_START_ENERGY)
+    {
+        start_threshold = MIN_START_ENERGY;
+    }
+    if (energy >= start_threshold)
+    {
+        endpoint->diagnostic_loud++;
+    }
+    if (energy > endpoint->diagnostic_peak_energy)
+    {
+        endpoint->diagnostic_peak_energy = (uint32_t)energy;
+    }
     endpoint->blocks++;
     if (endpoint->blocks <= STARTUP_BLOCKS) {
         return;
@@ -113,6 +160,7 @@ static void process_block(nova_endpoint_t *endpoint)
     }
     if (loud >= START_LOUD_BLOCKS && (uint64_t)maximum >= (uint64_t)minimum * MODULATION_RATIO) {
         endpoint->started = 1;
+        endpoint->diagnostic_started_block = endpoint->blocks;
         return;
     }
     if (energy * STABLE_RATIO_DENOMINATOR <=

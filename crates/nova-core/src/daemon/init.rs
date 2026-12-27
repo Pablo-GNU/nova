@@ -10,6 +10,8 @@ pub enum Error {
     InsecureDirectory(String),
     #[error("server certificate renewal is busy; retry later")]
     RenewalBusy,
+    #[error("server certificate reload pending; retry")]
+    ReloadPending,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

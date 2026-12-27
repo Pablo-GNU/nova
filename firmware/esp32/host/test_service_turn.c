@@ -12,6 +12,37 @@ static int fail_wifi;
 static int errors;
 static bool accept = true;
 static int start_result = 1;
+static unsigned report_begins;
+static int report_wake;
+static unsigned report_mean;
+static size_t report_preroll;
+
+void nova_audio_report_begin(void)
+{
+}
+
+void turn_report_discard(void)
+{
+}
+
+bool turn_report_active(void)
+{
+    return false;
+}
+
+const nova_voice_info *nova_voice_status(const nova_voice *voice)
+{
+    (void)voice;
+    return NULL;
+}
+
+void turn_report_begin(int wake, unsigned mean, size_t preroll)
+{
+    report_begins++;
+    report_wake = wake;
+    report_mean = mean;
+    report_preroll = preroll;
+}
 
 static void record(char event)
 {
@@ -111,6 +142,7 @@ static void run(int source, int failing)
     {
         nova_service_wake_result result = nova_service_turn_wake(NULL, 200, true);
         assert(result.started == 1 && result.wake && result.preroll_samples == 12);
+        assert(report_begins && report_wake == 1 && report_mean == 200 && report_preroll == 12);
         assert(strcmp(trace, "RCWOS") == 0);
     }
     else

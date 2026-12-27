@@ -78,6 +78,54 @@ fn outcomes_and_repeated_rotation() {
 }
 
 #[test]
+fn successor_switch_preserves_key_names_and_backup() {
+    let (_tmp, dir) = setup();
+    let ca = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(NOW + 60, &ca).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let previous = server_cert::load(&dir).unwrap();
+    let original = fs::read(dir.join("server/server.crt")).unwrap();
+    assert!(matches!(server_cert::switch_server_cert(&dir, NOW - 301).unwrap(),
+        Outcome::ClockNotCredible));
+    let switched = match server_cert::switch_server_cert(&dir, NOW).unwrap() {
+        Outcome::Renewed(cert) => cert,
+        other => panic!("expected switch: {other:?}"),
+    };
+    let key = PkiKey::load(&dir.join("server/server.key")).unwrap();
+    assert_eq!(next.server_names_verified(&switched.der, &key, NOW, false).unwrap(),
+        vec!["localhost", "127.0.0.1"]);
+    assert_eq!(nova_pki::cert_spki_fingerprint(&previous.der).unwrap(),
+        nova_pki::cert_spki_fingerprint(&switched.der).unwrap());
+    assert_eq!(fs::read(dir.join("server/server.crt.auto.bak")).unwrap(), original);
+    assert!(matches!(server_cert::switch_server_cert(&dir, NOW).unwrap(), Outcome::NotDue));
+    assert_eq!(server_cert::load(&dir).unwrap().der, switched.der);
+}
+
+#[test]
+fn automatic_renewal_keeps_the_successor_issuer() {
+    let (_tmp, dir) = setup();
+    let ca = Ca::load(&dir.join("ca")).unwrap();
+    let next = Ca::generate_next(NOW + 60, &ca).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    let key = PkiKey::load(&dir.join("server/server.key")).unwrap();
+    let issued = next.issue_server(&["localhost".into(), "127.0.0.1".into()], &key, NOW + 60)
+        .unwrap();
+    let path = dir.join("server/server.crt");
+    let pem = pem::encode(&pem::Pem::new("CERTIFICATE", issued.der));
+    nova_pki::write_certificate(&path, pem.as_bytes()).unwrap();
+    let old = server_cert::load(&dir).unwrap();
+    let at = old.not_after - 30 * DAY;
+    let renewed = match server_cert::renew_if_due(&dir, &old, at).unwrap() {
+        Outcome::Renewed(renewed) => renewed,
+        other => panic!("expected successor renewal: {other:?}"),
+    };
+    assert_eq!(next.server_names_verified(&renewed.der, &key, at, false).unwrap(),
+        vec!["localhost", "127.0.0.1"]);
+    assert!(ca.server_names_verified(&renewed.der, &key, at, false).is_err());
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), ca.cert_der());
+}
+
+#[test]
 fn tls_build_failure_after_write_restores_old_leaf() {
     let (_tmp, dir) = setup();
     let old = server_cert::load(&dir).unwrap();

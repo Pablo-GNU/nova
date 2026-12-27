@@ -1,5 +1,5 @@
 //! nova-core: storage (phase 1, design §7 and §5).
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub(crate) mod brain_fs;
 
@@ -101,4 +101,5 @@ pub use services::secret_store;
 pub use services::attention_voice;
 pub use services::brain_jobs;
 pub use services::restart;
+pub use services::provider_login;
 pub mod storage;

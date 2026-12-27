@@ -5,6 +5,25 @@ use nova_proto::{Message, TrustUpdate, TrustUpdateResult};
 
 use crate::storage::{NewAuditEntry, Node, NodeStatus, Store};
 
+/// Record confirmation and its audit entry inside the caller's transaction.
+pub(crate) fn record_confirmation(
+    store: &Store, node_id: &str, fingerprint: &str, now: i64,
+) -> crate::storage::Result<()> {
+    let confirmed = store.trust_confirmed(node_id, fingerprint)?;
+    store.confirm_trust(node_id, fingerprint, now)?;
+    if !confirmed {
+        store.append_audit(&NewAuditEntry {
+            ts: now,
+            actor: node_id.into(),
+            action: "trust.confirmed".into(),
+            target_node: Some(node_id.into()),
+            params_json: serde_json::json!({"fingerprint": fingerprint}).to_string(),
+            outcome: "ok".into(),
+        })?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct TrustState {
     offer: Option<TrustOffer>,
@@ -111,21 +130,8 @@ impl TrustState {
             eprintln!("trust update from {} has unexpected fingerprint", node.id);
             return;
         }
-        let entry = NewAuditEntry {
-            ts: now,
-            actor: node.id.clone(),
-            action: "trust.confirmed".into(),
-            target_node: Some(node.id.clone()),
-            params_json: serde_json::json!({"fingerprint": self.fingerprint}).to_string(),
-            outcome: "ok".into(),
-        };
         if let Err(error) = store.transaction(|store| {
-            let confirmed = store.trust_confirmed(&node.id, &self.fingerprint)?;
-            store.confirm_trust(&node.id, &self.fingerprint, now)?;
-            if !confirmed {
-                store.append_audit(&entry)?;
-            }
-            Ok(())
+            record_confirmation(store, &node.id, &self.fingerprint, now)
         }) {
             eprintln!("trust confirmation for {}: {error}", node.id);
         }

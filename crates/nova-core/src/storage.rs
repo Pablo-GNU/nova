@@ -5,7 +5,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
@@ -562,6 +563,7 @@ pub struct Store {
     warnings: Vec<String>,
     /// Nesting depth of [`Store::transaction`] on this handle (0 = none open).
     depth: Cell<u32>,
+    unknown_protocol: RefCell<HashSet<String>>,
 }
 
 impl Store {
@@ -609,7 +611,10 @@ impl Store {
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let store = Store { conn, warnings: Vec::new(), depth: Cell::new(0) };
+        let store = Store {
+            conn, warnings: Vec::new(), depth: Cell::new(0),
+            unknown_protocol: RefCell::new(HashSet::new()),
+        };
         let version = store.schema_version()?;
         if version != SCHEMA_VERSION {
             return Err(Error::InvalidState(format!("database schema version {version} does not match {SCHEMA_VERSION}")));
@@ -628,6 +633,7 @@ impl Store {
             conn,
             warnings: Vec::new(),
             depth: Cell::new(0),
+            unknown_protocol: RefCell::new(HashSet::new()),
         };
         s.migrate()?;
         Ok(s)
@@ -948,6 +954,49 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM trust_confirmations
              WHERE node_id = ?1 AND fingerprint = ?2)",
+            params![node_id, fingerprint],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn record_peer_minor(&self, node_id: &str, minor: u64) -> Result<()> {
+        let key = format!("ca.rotation.protocol.{node_id}");
+        let failed_key = format!("ca.rotation.protocol_failed.{node_id}");
+        let value = minor.to_string();
+        let result = self.transaction(|store| {
+            if store.get_setting(&key)?.as_deref() != Some(value.as_str()) {
+                store.set_setting(&key, &value)?;
+            }
+            if store.get_setting(&failed_key)?.is_some_and(|value| value != "0") {
+                store.set_setting(&failed_key, "0")?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.unknown_protocol.borrow_mut().insert(node_id.to_owned());
+            let _ = self.set_setting(&failed_key, "1");
+        } else {
+            self.unknown_protocol.borrow_mut().remove(node_id);
+        }
+        result
+    }
+
+    pub(crate) fn peer_protocol_unknown(&self, node_id: &str) -> Result<bool> {
+        Ok(self.unknown_protocol.borrow().contains(node_id)
+            || self.get_setting(&format!("ca.rotation.protocol_failed.{node_id}"))?
+                .is_some_and(|value| value != "0"))
+    }
+
+    pub(crate) fn peer_minor(&self, node_id: &str) -> Result<Option<u64>> {
+        if self.peer_protocol_unknown(node_id)? { return Ok(Some(0)); }
+        Ok(self.get_setting(&format!("ca.rotation.protocol.{node_id}"))?
+            .map(|value| value.parse().unwrap_or(0)))
+    }
+
+    pub(crate) fn trust_confirmed_at(&self, node_id: &str, fingerprint: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(confirmed_at) FROM trust_confirmations
+             WHERE node_id = ?1 AND fingerprint = ?2",
             params![node_id, fingerprint],
             |row| row.get(0),
         )?)
@@ -1601,6 +1650,18 @@ impl Store {
         )?)
     }
 
+    /// Switch audit entries in seq order, without loading unrelated audit history.
+    pub(crate) fn list_ca_switch_audit(&self) -> Result<Vec<AuditEntry>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM audit_log WHERE action IN \
+             ('ca.server.switch.intent', 'ca.server.switch', 'ca.server.switch.cancelled') \
+             ORDER BY seq",
+            [],
+            audit_row,
+        )
+    }
+
     /// All audit entries in seq order.
     pub fn list_audit(&self) -> Result<Vec<AuditEntry>> {
         collect(
@@ -1802,4 +1863,27 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditEntry> {
         prev_hash: r.get("prev_hash")?,
         hash: r.get("hash")?,
     })
+}
+
+#[cfg(test)]
+mod ca_switch_audit_tests {
+    use super::*;
+
+    #[test]
+    fn switch_query_returns_only_exact_actions_in_sequence() {
+        let store = Store::open(":memory:").unwrap();
+        for action in ["task.done", "ca.server.switch.intent", "ca.server.switch.other",
+            "ca.server.switch", "ca.server.switch.cancelled"]
+        {
+            store.append_audit(&NewAuditEntry {
+                ts: 1, actor: "core".into(), action: action.into(), target_node: None,
+                params_json: "{}".into(), outcome: "ok".into(),
+            }).unwrap();
+        }
+        let entries = store.list_ca_switch_audit().unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.action.as_str()).collect::<Vec<_>>(),
+            ["ca.server.switch.intent", "ca.server.switch", "ca.server.switch.cancelled"]);
+        assert!(entries.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert_eq!(store.list_audit().unwrap().len(), 5);
+    }
 }

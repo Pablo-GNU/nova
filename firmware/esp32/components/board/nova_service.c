@@ -1,4 +1,5 @@
 #include "nova_service.h"
+#include "nova_service_power.h"
 #include "nova_service_turn.h"
 #include "power_board.h"
 #include "nova_service_wants.h"
@@ -28,6 +29,7 @@
 #include "speech_total.h"
 #include "store.h"
 #include "wake_service.h"
+#include "turn_report.h"
 
 static nova_link *link;
 static nova_voice *voice;
@@ -165,9 +167,62 @@ static void voice_play_stop(void *ctx)
     }
 }
 
+/* The nova-service task owns reports, including audio pumping and voice callbacks. */
 static void voice_changed(void *ctx)
 {
     (void)ctx;
+    const nova_voice_info *info = nova_voice_status(voice);
+    if (!info)
+    {
+        return;
+    }
+    static nova_voice_state previous = NOVA_VOICE_OFFLINE;
+    nova_voice_state before = previous;
+    previous = info->state;
+    if (info->state == NOVA_VOICE_LISTENING && before != NOVA_VOICE_LISTENING &&
+        (!nova_service_turn_starting() || before == NOVA_VOICE_THINKING ||
+         before == NOVA_VOICE_SPEAKING))
+    {
+        if (turn_report_active())
+        {
+            nova_endpoint_stats stats;
+            nova_audio_report_stats(&stats);
+            turn_report_end("replaced", &stats);
+        }
+        turn_report_begin(0, 0, 0);
+        nova_audio_report_begin();
+    }
+    else if ((info->state == NOVA_VOICE_IDLE || info->state == NOVA_VOICE_OFFLINE) &&
+             turn_report_active())
+    {
+        static const char *const names[] = {
+            "none", "rejected", "nothing_heard", "timeout", "core_error",
+            "connection_lost", "playback"
+        };
+        unsigned reason = (unsigned)info->reason;
+        const char *end = reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "none";
+        nova_endpoint_result endpoint_result = nova_audio_report_result();
+        if (endpoint_result == NOVA_ENDPOINT_HEARD)
+        {
+            end = "heard";
+        }
+        else if (endpoint_result == NOVA_ENDPOINT_NOTHING)
+        {
+            end = "nothing_heard";
+        }
+        else if (info->recording_limit_reached)
+        {
+            end = "limit";
+        }
+        nova_endpoint_stats stats;
+        nova_audio_report_stats(&stats);
+        turn_report_end(end, &stats);
+    }
+}
+
+void turn_report_emit(const char *line)
+{
+    ESP_LOGI("nova-service", "%s", line);
 }
 
 static void played(void *ctx, uint32_t stream, int ok)
@@ -563,7 +618,7 @@ static void service_task(void *arg)
         }
         trust_step(link, link_state, quiet);
         power_inputs_t power = {
-            .voice = (power_voice)wake_info->state,
+            .voice = nova_service_power_voice(wake_info->state),
             .link = link_state == NOVA_LINK_CONNECTED ? POWER_LINK_CONNECTED :
                 link_state == NOVA_LINK_CONNECTING ? POWER_LINK_CONNECTING : POWER_LINK_DOWN,
             .wake = atomic_load(&wake_requested) != 0,

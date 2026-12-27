@@ -4,6 +4,14 @@
 #include "nova_audio.h"
 #include "nova_wake.h"
 #include "power_board.h"
+#include "turn_report.h"
+
+static bool starting;
+
+bool nova_service_turn_starting(void)
+{
+    return starting;
+}
 
 nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean,
                                                  bool wake_protocol)
@@ -16,7 +24,15 @@ nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean
         audio_preroll_stats(&result.preroll_samples, &result.copy_us);
         if (nova_wake_accept(mean, result.wake))
         {
+            turn_report_begin(1, mean, result.wake ? result.preroll_samples : 0);
+            nova_audio_report_begin();
+            starting = true;
             result.started = result.wake ? nova_voice_start_wake(voice) : nova_voice_start(voice);
+            starting = false;
+            if (result.started != 1)
+            {
+                turn_report_discard();
+            }
         }
         if (result.started != 1)
         {
@@ -25,7 +41,15 @@ nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean
     }
     else if (nova_wake_accept(mean, false))
     {
+        turn_report_begin(1, mean, 0);
+        nova_audio_report_begin();
+        starting = true;
         result.started = nova_voice_start(voice);
+        starting = false;
+        if (result.started != 1)
+        {
+            turn_report_discard();
+        }
         if (result.started == 1)
         {
             (void)nova_audio_prelisten(false);
@@ -38,5 +62,13 @@ nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean
 void nova_service_turn_press(nova_voice *voice)
 {
     power_board_raise();
+    starting = true;
     nova_voice_press(voice);
+    starting = false;
+    if (nova_voice_status(voice) && nova_voice_status(voice)->state == NOVA_VOICE_LISTENING &&
+        !turn_report_active())
+    {
+        turn_report_begin(0, 0, 0);
+        nova_audio_report_begin();
+    }
 }

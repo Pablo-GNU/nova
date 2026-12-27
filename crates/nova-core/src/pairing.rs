@@ -52,6 +52,10 @@ pub enum PairingError {
     FingerprintChanged(String),
     #[error("issued certificate key fingerprint differs from the reviewed fingerprint for {0}")]
     IssuedKeyMismatch(String),
+    #[error("El certificado cambió; comienza el emparejamiento de nuevo")]
+    CertificateChanged,
+    #[error("No se pudo leer el certificado")]
+    IssuerUnavailable,
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("address {addr} is unreachable: {cause}")]
@@ -69,6 +73,35 @@ pub enum PairingError {
 }
 
 type Result<T> = std::result::Result<T, PairingError>;
+
+async fn send_bundle_bounded<F>(send: F) -> std::result::Result<(), PairError>
+where
+    F: std::future::Future<Output = std::result::Result<(), PairError>>,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(10), send)
+        .await.map_err(|_| PairError::Timeout("bundle"))?
+}
+
+#[cfg(test)]
+mod bundle_timeout_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn bundle_exchange_is_limited_to_ten_seconds() {
+        let start = tokio::time::Instant::now();
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+            Ok(())
+        };
+        assert!(matches!(send_bundle_bounded(slow).await, Err(PairError::Timeout("bundle"))));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn successful_bundle_exchange_is_preserved() {
+        assert!(send_bundle_bounded(async { Ok(()) }).await.is_ok());
+    }
+}
 
 pub(crate) fn pki_role(r: Role) -> nova_pki::Role {
     match r {
@@ -120,12 +153,18 @@ pub struct Pairing<'a> {
     store: &'a Mutex<Store>,
     ca: &'a Ca,
     cfg: PairingConfig,
+    server_guard: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
 impl<'a> Pairing<'a> {
     /// The store sits behind a mutex that is never held across a network wait.
     pub fn new(store: &'a Mutex<Store>, ca: &'a Ca, cfg: PairingConfig) -> Self {
-        Pairing { store, ca, cfg }
+        Pairing { store, ca, cfg, server_guard: None }
+    }
+
+    pub(crate) fn with_server_guard(mut self, dir: std::path::PathBuf, leaf: Vec<u8>) -> Self {
+        self.server_guard = Some((dir, leaf));
+        self
     }
 
     fn db(&self) -> MutexGuard<'_, Store> {
@@ -384,13 +423,13 @@ impl<'a> Pairing<'a> {
             return Err(err);
         }
         match self.exchange(&p, role, now).await {
-            Ok((issued, recovered)) => {
+            Ok((issued, recovered, _guard, confirmation)) => {
                 let active_guard = active.map(|active| active.lock());
                 if active_guard.as_ref().is_some_and(|guard|
                     guard.as_ref().map_or(true, |guard| !**guard)) {
                     return Err(PairingError::Conflict("pairing cancelled".into()));
                 }
-                self.record(&p, role, &issued, recovered, now, web)
+                self.record(&p, role, &issued, recovered, confirmation.as_deref(), now, web)
                     .inspect_err(|e| {
                         // The client is Bound but the store has no record: leave a trace with
                         // the issued serial (unknown to the store, so rejected) and fingerprint.
@@ -435,7 +474,9 @@ impl<'a> Pairing<'a> {
         );
     }
 
-    async fn exchange(&self, p: &PendingNode, role: Role, now: i64) -> Result<(IssuedCert, bool)> {
+    async fn exchange(
+        &self, p: &PendingNode, role: Role, now: i64,
+    ) -> Result<(IssuedCert, bool, Option<std::fs::File>, Option<String>)> {
         let primary = nova_pair::dial(&p.pairing_endpoint, Some(&p.fingerprint)).await;
         let dial_result = if matches!(primary, Err(PairError::Unreachable { .. })) {
             let fallback = self
@@ -479,10 +520,33 @@ impl<'a> Pairing<'a> {
             );
         }
         let csr = c.fetch_csr().await?;
+        let (guard, confirmation) = if let Some((dir, leaf)) = &self.server_guard {
+            let (guard, issuer) = match crate::daemon::server_cert::issuing_ca(dir, leaf, now) {
+                Ok(value) => value,
+                Err(crate::daemon::init::Error::RenewalBusy
+                    | crate::daemon::init::Error::ReloadPending) => {
+                    return Err(PairingError::CertificateChanged);
+                }
+                Err(error) => {
+                    eprintln!("pairing issuer failed ({}): {error}",
+                        crate::daemon::serve::error_kind(&error));
+                    return Err(PairingError::IssuerUnavailable);
+                }
+            };
+            if issuer.cert_der() != self.ca.cert_der() {
+                return Err(PairingError::CertificateChanged);
+            }
+            let current = Ca::load(&dir.join("ca"))?;
+            let confirmation = (issuer.cert_der() != current.cert_der())
+                .then(|| nova_pki::sha384_hex(issuer.cert_der()));
+            (Some(guard), confirmation)
+        } else {
+            (None, None)
+        };
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
         let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
-        c.send_bundle(&bundle).await?;
-        Ok((issued, false))
+        send_bundle_bounded(c.send_bundle(&bundle)).await?;
+        Ok((issued, false, guard, confirmation))
     }
 
     fn record(
@@ -491,6 +555,7 @@ impl<'a> Pairing<'a> {
         role: Role,
         c: &IssuedCert,
         recovered: bool,
+        confirmation: Option<&str>,
         now: i64,
         web: bool,
     ) -> Result<Node> {
@@ -526,6 +591,9 @@ impl<'a> Pairing<'a> {
                 bundle_sent_at: Some(now), not_before: c.not_before, not_after: c.not_after,
                 revoked_at: None, revoke_reason: None,
             })?;
+            if let Some(fingerprint) = confirmation {
+                crate::daemon::trust::record_confirmation(s, &p.id, fingerprint, now)?;
+            }
             Self::audit(s, now, "operator", "node.approve", &p.id, serde_json::json!({"role": role.as_str(), "fingerprint": p.fingerprint, "serial": c.serial, "recovered": recovered}), "ok")
         });
         match recorded {

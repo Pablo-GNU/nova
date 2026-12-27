@@ -11,6 +11,14 @@ typedef enum {
 } nova_endpoint_result;
 
 typedef struct {
+    uint32_t blocks;
+    uint32_t loud;
+    int32_t started_ms;
+    uint32_t floor_rms;
+    uint32_t peak_rms;
+} nova_endpoint_stats;
+
+typedef struct {
     int64_t sum;
     uint64_t squares;
     uint64_t floor;
@@ -25,6 +33,9 @@ typedef struct {
     uint32_t recent_energy[60];
     uint32_t recent_count;
     uint32_t recent_next;
+    uint32_t diagnostic_loud;
+    uint32_t diagnostic_peak_energy;
+    uint32_t diagnostic_started_block;
     int started;
     nova_endpoint_result result;
 } nova_endpoint_t;
@@ -35,6 +46,7 @@ typedef struct {
 /* no_speech_ms is rounded up to 20 ms blocks. Reset uses 6000 ms. */
 void nova_endpoint_start(nova_endpoint_t *endpoint, uint32_t no_speech_ms);
 void nova_endpoint_reset(nova_endpoint_t *endpoint);
+void nova_endpoint_get_stats(const nova_endpoint_t *endpoint, nova_endpoint_stats *stats);
 nova_endpoint_result nova_endpoint_feed(nova_endpoint_t *endpoint, const int16_t *samples,
                                         size_t count);
 

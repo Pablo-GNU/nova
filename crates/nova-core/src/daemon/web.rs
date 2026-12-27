@@ -741,10 +741,23 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 return respond(StatusCode::NO_CONTENT, "", "application/json");
             }
             let Ok(permit) = state.commits.clone().try_acquire_owned() else {
+                audit_web(&state.shared, action, "refused", peer, Some(&user), false);
                 return error(StatusCode::CONFLICT, "busy");
+            };
+            let issuer = match state.pairing.issuer((state.clock)() as i64) {
+                Ok(issuer) => issuer,
+                Err(super::operator::server::IssuerError::Changing) => {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::CONFLICT, "busy");
+                }
+                Err(super::operator::server::IssuerError::Unreadable) => {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                }
             };
             let pending = {
                 let Ok(mut slot) = state.pairing.slot.lock() else {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
                     return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
                 };
                 match slot.as_mut() {
@@ -766,11 +779,12 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 _permit: permit };
             let task = tokio::spawn(async move {
                 let state = &guard.state;
-                let pairing = state.pairing.pairing();
+                let pairing = state.pairing.pairing_with(issuer.as_ref());
                 let result = pairing.approve_web(&pending.id, &pending.fingerprint,
                     (state.clock)() as i64).await;
                 match result {
                     Ok(node) => {
+                        state.pairing.cert_expiry_wake.notify_one();
                         audit_web(&state.shared, action, "ok", peer, Some(&user), false);
                         json(StatusCode::OK, serde_json::json!({"id":node.id}))
                     }

@@ -15,6 +15,8 @@ pub struct ClientIdentity {
     pub serial: String,
     /// Lowercase hex SHA-384 of the leaf DER.
     pub fingerprint: String,
+    /// Lowercase hex SHA-384 of the leaf public-key SubjectPublicKeyInfo.
+    pub key_fingerprint: String,
 }
 
 /// Verify a presented client chain (leaf first) against the CA certificate `ca_cert_der` at
@@ -104,5 +106,6 @@ pub fn verify_client_chain_with_trust(
         role,
         serial: x.raw_serial_as_string().replace(':', ""),
         fingerprint: sha384_hex(leaf),
+        key_fingerprint: sha384_hex(x.public_key().raw),
     })
 }

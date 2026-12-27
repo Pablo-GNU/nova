@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "nova/endpoint.h"
 
 typedef enum {
     NOVA_AUDIO_END_NONE,
@@ -12,6 +13,10 @@ typedef enum {
     NOVA_AUDIO_END_NOTHING,
     NOVA_AUDIO_END_FAILED
 } nova_audio_end;
+
+void nova_audio_report_begin(void);
+void nova_audio_report_stats(nova_endpoint_stats *stats);
+nova_endpoint_result nova_audio_report_result(void);
 
 esp_err_t nova_audio_init(void (*played)(void *, uint32_t, int), void *ctx);
 bool nova_audio_prelisten(bool wake_allowed);

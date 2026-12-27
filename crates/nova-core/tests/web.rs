@@ -537,6 +537,179 @@ async fn web_pair_confirms_device_and_does_not_grant_approval() {
     server.shutdown().await;
 }
 
+async fn check_pair_issuer_failure(failure: &str) {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&dir.path().join("issuer-device"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Issuer Device".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listening = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listening.endpoint.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    let confirm = serde_json::json!({"request":pair["request"]}).to_string();
+    let before_pending = store.list_pending(0).unwrap();
+    let before_audit = refused_pair_confirms(&store);
+    let guard = std::fs::OpenOptions::new().read(true).write(true)
+        .open(dir.path().join("core/server/renew.lock")).unwrap();
+    let cert_path = dir.path().join("core/server/server.crt");
+    let original = std::fs::read(&cert_path).unwrap();
+    if failure == "busy" {
+        guard.lock().unwrap();
+    } else {
+        std::fs::write(&cert_path, b"invalid certificate").unwrap();
+    }
+    let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm)
+        .await;
+    drop(guard);
+    if failure == "unreadable" {
+        std::fs::write(&cert_path, original).unwrap();
+    }
+    let (status, error) = if failure == "busy" { ("409", "busy") } else { ("503", "unavailable") };
+    assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head} {result}");
+    assert_eq!(result["error"], error);
+    assert_eq!(refused_pair_confirms(&store), before_audit + 1);
+    assert_eq!(store.list_pending(0).unwrap(), before_pending);
+    assert!(store.get_node("issuer-device").is_err());
+    let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm)
+        .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+    listening.wait().await;
+    assert_eq!(client.state(), nova_pair::State::Bound);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_pair_busy_issuer_is_audited_and_retry_succeeds() {
+    check_pair_issuer_failure("busy").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_pair_unreadable_issuer_is_audited_and_retry_succeeds() {
+    check_pair_issuer_failure("unreadable").await;
+}
+
+fn refused_pair_confirms(store: &Store) -> usize {
+    store.list_audit().unwrap().iter().filter(|row| row.actor == "web:admin"
+        && row.action == "web.pair.confirm" && row.outcome == "refused"
+        && row.params_json == r#"{"address":"127.0.0.1"}"#).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_pair_uses_presented_next_ca() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let current = nova_pki::Ca::load(&dir.join("ca")).unwrap();
+    let next = nova_pki::Ca::generate_next(now + 60, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    assert!(matches!(nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap(),
+        nova_core::daemon::server_cert::Outcome::Renewed(_)));
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let mut limits = AdminLimits::default();
+    limits.credential_poll = Duration::from_millis(40);
+    limits.bind_retry = Duration::from_millis(60);
+    let admin = AdminConfig { listen, net: AdminNet::for_listen(listen), limits };
+    let server = serve::start_with_admin(Config { state_dir: dir, listen }, vec![listen],
+        Some(admin)).await.unwrap();
+    set_password(tmp.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&tmp.path().join("next-device"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Next Device".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listening = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listening.endpoint.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    let confirm = serde_json::json!({"request":pair["request"]}).to_string();
+    let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm)
+        .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+    listening.wait().await;
+    let credentials = client.bound_credentials().unwrap().unwrap();
+    assert_eq!(credentials.ca_cert_der, next.cert_der());
+    assert_ne!(credentials.ca_cert_der, current.cert_der());
+    let chain: Vec<CertificateDer<'_>> = credentials.client_cert_chain.iter().cloned()
+        .map(Into::into).collect();
+    assert!(nova_pki::verify_client_chain(&chain, next.cert_der(), now).is_ok());
+    assert!(nova_pki::verify_client_chain(&chain, current.cert_der(), now).is_err());
+    server.shutdown().await;
+}
+
+fn add_expiring_node(store: &Store, id: &str, now: i64) {
+    use nova_core::storage::{Certificate, Node, NodeStatus, Role};
+    store.insert_node(&Node {
+        id: id.into(), display_name: id.into(), parent_id: None, os: "linux".into(),
+        user: "user".into(), host: "host".into(), fingerprint: id.into(), role: Role::Node,
+        status: NodeStatus::Offline, bound_at: now, last_seen: None, client_version: None,
+        inventory_json: None,
+    }).unwrap();
+    store.insert_certificate(&Certificate {
+        serial: id.into(), node_id: id.into(), role: Role::Node, fingerprint: id.into(),
+        bundle_sent_at: None, not_before: now - 100, not_after: now + 100,
+        revoked_at: None, revoke_reason: None,
+    }).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_pair_success_wakes_certificate_expiry_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    add_expiring_node(&store, "initial", now);
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let mut limits = AdminLimits::default();
+    limits.credential_poll = Duration::from_millis(40);
+    let admin = AdminConfig { listen, net: AdminNet::for_listen(listen), limits };
+    let server = serve::start_with_admin(Config { state_dir: dir, listen }, vec![listen],
+        Some(admin)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter().any(|item| item.node == "initial") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("initial certificate check did not run");
+    set_password(tmp.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let client = nova_pair::PairingClient::open(&tmp.path().join("wake-device"),
+        nova_pair::App::Client, nova_pair::ClientInfo {
+            name: "Wake Device".into(), os: "linux".into(), user: "user".into(),
+        }).unwrap();
+    let listening = client.start(Arc::new(PairNoop), listen).await.unwrap();
+    let body = serde_json::json!({"address":listening.endpoint.to_string()}).to_string();
+    let (head, pair) = request(address, "POST", "/api/devices/pair", &auth, &body).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
+    add_expiring_node(&store, "after-start", now);
+    assert!(!store.list_attention(true).unwrap().iter().any(|item| item.node == "after-start"));
+    let confirm = serde_json::json!({"request":pair["request"]}).to_string();
+    let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm)
+        .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+    listening.wait().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.list_attention(true).unwrap().iter().any(|item| item.node == "after-start") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("web pairing did not wake certificate expiry worker");
+    server.shutdown().await;
+}
+
 struct PairNoop;
 
 impl nova_pair::Announcer for PairNoop {
@@ -780,13 +953,24 @@ async fn confirm_interruption(mode: &str) {
     assert!(head.starts_with("HTTP/1.1 202"), "{head} {pair}");
     let confirm = serde_json::json!({"request":pair["request"]}).to_string();
     let confirm_auth = auth.clone();
+    let busy_confirm = confirm.clone();
     let task = tokio::spawn(async move {
         request(address, "POST", "/api/devices/pair/confirm", &confirm_auth, &confirm).await
     });
     tokio::time::timeout(Duration::from_secs(5), started).await.unwrap().unwrap();
     let mut server = Some(server);
     let mut shutdown = None;
-    if mode == "logout" {
+    if mode == "busy" {
+        let before = refused_pair_confirms(&store);
+        let pending = store.list_pending(0).unwrap();
+        let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth,
+            &busy_confirm).await;
+        assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
+        assert_eq!(result["error"], "busy");
+        assert_eq!(refused_pair_confirms(&store), before + 1);
+        assert_eq!(store.list_pending(0).unwrap(), pending);
+        assert!(store.get_node("device").is_err());
+    } else if mode == "logout" {
         let (head, result) = request(address, "POST", "/api/logout", &logout, "").await;
         assert!(head.starts_with("HTTP/1.1 204"), "{head} {result}");
     } else if mode == "disconnect" {
@@ -843,6 +1027,11 @@ async fn confirm_interruption(mode: &str) {
     let (head, result) = request(address, "POST", "/api/devices/pair", &other, &body).await;
     assert!(head.starts_with("HTTP/1.1 202"), "{head} {result}");
     server.unwrap().shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_busy_confirm_is_audited_and_original_succeeds() {
+    confirm_interruption("busy").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

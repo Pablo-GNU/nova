@@ -16,6 +16,7 @@ fn test_clock(at: i64) -> (TestClock, Arc<AtomicU64>, Arc<dyn Fn() -> (i64, Dura
     (clock, calls, provider)
 }
 
+// A check samples the clock for both the gate and notices; wait for several samples.
 async fn wait_checks(calls: &AtomicU64, count: u64) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while calls.load(Ordering::SeqCst) < count {
@@ -49,7 +50,7 @@ async fn prepares_at_threshold_without_restart() {
     assert!(!dir.join("ca/next").exists());
     *clock.lock().unwrap() = (threshold, Duration::from_secs(86_400));
     let count = calls.load(Ordering::SeqCst);
-    wait_checks(&calls, count + 2).await;
+    wait_checks(&calls, count + 6).await;
     assert!(!dir.join("ca/next").exists());
     *clock.lock().unwrap() = (threshold + 86_400, Duration::from_secs(172_800));
     let prepared = wait_next(&dir).await;
@@ -151,7 +152,7 @@ async fn connected_peer_receives_new_offer() {
     let elapsed = (threshold - now) as u64;
     *clock.lock().unwrap() = (threshold, Duration::from_secs(elapsed));
     let count = calls.load(Ordering::SeqCst);
-    wait_checks(&calls, count + 2).await;
+    wait_checks(&calls, count + 6).await;
     *clock.lock().unwrap() = (threshold + 86_400, Duration::from_secs(elapsed + 86_400));
     let message = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -203,10 +204,10 @@ async fn read_only_ca_directory_does_not_stop_core() {
     let elapsed = (threshold - now) as u64;
     *clock.lock().unwrap() = (threshold, Duration::from_secs(elapsed));
     let count = calls.load(Ordering::SeqCst);
-    wait_checks(&calls, count + 2).await;
+    wait_checks(&calls, count + 6).await;
     *clock.lock().unwrap() = (threshold + 86_400, Duration::from_secs(elapsed + 86_400));
     let count = calls.load(Ordering::SeqCst);
-    wait_checks(&calls, count + 2).await;
+    wait_checks(&calls, count + 6).await;
     let no_next = !dir.join("ca/next").exists();
     let listening = tokio::net::TcpStream::connect(server.local_addr).await.is_ok();
     std::fs::set_permissions(dir.join("ca"), std::fs::Permissions::from_mode(0o700)).unwrap();

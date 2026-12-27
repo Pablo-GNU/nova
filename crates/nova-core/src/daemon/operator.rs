@@ -148,6 +148,8 @@ pub struct Response {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<Node>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Vec<PendingNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +198,8 @@ pub(super) mod server {
     pub(crate) struct PairingState {
         pub store: Mutex<Store>,
         pub ca: nova_pki::Ca,
+        pub state_dir: Option<std::path::PathBuf>,
+        pub presented: Option<Arc<Mutex<Vec<u8>>>>,
         pub config: PairingConfig,
         pub cert_expiry_wake: Arc<tokio::sync::Notify>,
         pub slot: Mutex<Option<PairSlot>>,
@@ -214,7 +218,45 @@ pub(super) mod server {
         pub active: Arc<Mutex<bool>>,
     }
 
+    pub(crate) enum IssuerError { Changing, Unreadable }
+    pub(crate) struct Issuer {
+        ca: nova_pki::Ca,
+        dir: std::path::PathBuf,
+        leaf: Vec<u8>,
+    }
+
     impl PairingState {
+        /// The CA that signs a pairing approved now: the one that core presents.
+        pub(crate) fn issuer(&self, at: i64) -> Result<Option<Issuer>, IssuerError> {
+            let (Some(dir), Some(presented)) = (&self.state_dir, &self.presented) else {
+                return Ok(None);
+            };
+            let leaf = presented.lock().map_err(|_| IssuerError::Unreadable)?.clone();
+            match super::super::server_cert::issuing_ca(dir, &leaf, at) {
+                Ok((guard, ca)) => {
+                    drop(guard);
+                    Ok(Some(Issuer { ca, dir: dir.clone(), leaf }))
+                }
+                Err(super::super::init::Error::RenewalBusy
+                    | super::super::init::Error::ReloadPending) => Err(IssuerError::Changing),
+                Err(error) => {
+                    eprintln!("pairing issuer failed ({}): {error}",
+                        super::super::serve::error_kind(&error));
+                    Err(IssuerError::Unreadable)
+                }
+            }
+        }
+
+        /// Pairing bound to that issuer, or to the current CA when there is none (tests).
+        pub(crate) fn pairing_with<'a>(&'a self, issuer: Option<&'a Issuer>) -> Pairing<'a> {
+            let ca = issuer.map_or(&self.ca, |issuer| &issuer.ca);
+            let mut pairing = Pairing::new(&self.store, ca, self.config.clone());
+            if let Some(issuer) = issuer {
+                pairing = pairing.with_server_guard(issuer.dir.clone(), issuer.leaf.clone());
+            }
+            pairing
+        }
+
         pub(crate) fn pairing(&self) -> Pairing<'_> {
             Pairing::new(&self.store, &self.ca, self.config.clone())
         }
@@ -1118,6 +1160,8 @@ pub(super) mod server {
         let pairing = PairingState {
             store: Mutex::new(Store::open_in_memory().unwrap()),
             ca: nova_pki::Ca::generate(now()).unwrap(),
+            state_dir: None,
+            presented: None,
             config: PairingConfig::new(Vec::new()),
             cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
             slot: Mutex::new(None),
@@ -1731,6 +1775,7 @@ pub(super) mod server {
             id,
             ok: false,
             nodes: None,
+            rotation: None,
             pending: None,
             pending_node: None,
             node: None,
@@ -1820,12 +1865,12 @@ pub(super) mod server {
     async fn respond(request: Request, shared: &Shared, state: &PairingState, desktop: &Arc<Mutex<DesktopState>>) -> Response {
         let op = serde_json::from_value::<Op>(Value::String(request.op.clone())).ok();
         if matches!(op, Some(Op::NodeAdd | Op::NodeApprove)) {
-            let pairing = state.pairing();
             let id = request.id;
             let mut response = Response {
                 id: id.clone(),
                 ok: true,
                 nodes: None,
+                rotation: None,
                 pending: None,
                 pending_node: None,
                 node: None,
@@ -1837,6 +1882,7 @@ pub(super) mod server {
                 let Some(address) = request.address else {
                     return failure(id, "invalid", "missing address");
                 };
+                let pairing = state.pairing();
                 {
                     let mut slot = state.slot.lock().unwrap_or_else(|error| error.into_inner());
                     if slot.is_some() {
@@ -1993,6 +2039,18 @@ pub(super) mod server {
                         Err(_) => return failure(id, "invalid", "invalid role"),
                     },
                 };
+                let issuer = match state.issuer(now()) {
+                    Ok(issuer) => issuer,
+                    Err(IssuerError::Changing) => {
+                        return failure(
+                            id, "busy", "El certificado está cambiando; vuelve a intentarlo",
+                        );
+                    }
+                    Err(IssuerError::Unreadable) => {
+                        return failure(id, "internal", "No se pudo leer el certificado");
+                    }
+                };
+                let pairing = state.pairing_with(issuer.as_ref());
                 let (ephemeral, active, mut cancelled) = {
                     let mut slot = state.slot.lock().unwrap_or_else(|error| error.into_inner());
                     match slot.as_mut() {
@@ -2026,7 +2084,9 @@ pub(super) mod server {
                 };
                 if let Ok(mut slot) = state.slot.lock() {
                     if slot.as_ref().is_some_and(|pair| Arc::ptr_eq(&pair.active, &active)) {
-                        if result.is_ok() || ephemeral {
+                        if result.is_ok() || ephemeral
+                            || matches!(result, Err(PairingError::CertificateChanged))
+                        {
                             *slot = None;
                         } else if let Some(pair) = slot.as_mut() {
                             pair.busy = false;
@@ -2034,6 +2094,7 @@ pub(super) mod server {
                     }
                 }
                 result.map(|n| {
+                    state.cert_expiry_wake.notify_one();
                     response.node = Some(ApprovedNode {
                         id: n.id,
                         role: n.role.as_str().into(),
@@ -2049,6 +2110,7 @@ pub(super) mod server {
                         | PairingError::RoleMismatch { .. }
                         | PairingError::FingerprintChanged(_)
                         | PairingError::IssuedKeyMismatch(_)
+                        | PairingError::CertificateChanged
                         | PairingError::Conflict(_)
                         | PairingError::BoundUnrecorded => "conflict",
                         PairingError::InvalidFingerprint => "invalid",
@@ -2066,7 +2128,8 @@ pub(super) mod server {
                             eprintln!("operator {}: {e}", request.op);
                             "internal"
                         }
-                        PairingError::Pair(_) | PairingError::Pki(_) => "internal",
+                        PairingError::Pair(_) | PairingError::Pki(_)
+                        | PairingError::IssuerUnavailable => "internal",
                     };
                     failure(id, code, &e.to_string())
                 }
@@ -2082,6 +2145,7 @@ pub(super) mod server {
                         id: request.id,
                         ok: true,
                         nodes: None,
+                        rotation: None,
                         pending: None,
                         pending_node: None,
                         node: None,
@@ -2259,6 +2323,7 @@ pub(super) mod server {
                 id: request.id,
                 ok: true,
                 nodes: None,
+                rotation: None,
                 pending: None,
                 pending_node: None,
                 node: None,
@@ -2281,6 +2346,7 @@ pub(super) mod server {
             id: request.id,
             ok: true,
             nodes: None,
+            rotation: None,
             pending: None,
             pending_node: None,
             node: None,
@@ -2297,6 +2363,13 @@ pub(super) mod server {
                 }
             }
         } else {
+            if let Some(dir) = &state.state_dir {
+                response.rotation = super::super::serve::rotation_status(dir, &guard, now())
+                    .unwrap_or_else(|error| {
+                        eprintln!("rotation status: {error}");
+                        None
+                    });
+            }
             match guard.0.list_nodes() {
                 Ok(rows) => {
                     response.nodes = Some(
