@@ -79,6 +79,20 @@ test('device flow: errors, retry and session expiry', async () => {
   await flow.start(); assert.equal(view.state, 'error');
   assert.equal(view.message.title, 'No puedo hablar con Nova.');
 });
+test('confirmation explains a device role mismatch', async () => {
+  const { createDevices } = await load();
+  let view;
+  const flow = createDevices({ api: {
+    devices: async () => ({ status: 200, data: { devices: [] } }),
+    pair: async () => ({ status: 202, data: { request: 'r', fingerprint: '1234' } }),
+    pairConfirm: async () => ({ status: 422, data: { error: 'invalid' } })
+  }, render: value => { view = value; } });
+  await flow.start(); flow.beginPair(); await flow.pair('x'); await flow.confirmPair();
+  assert.equal(view.state, 'error');
+  assert.equal(view.message.title, 'Ese equipo no se puede vincular así.');
+  assert.equal(view.message.detail,
+    'No es del tipo que esperaba. Reinicia su vinculación y prueba otra vez.');
+});
 test('confirmation explains unreachable device and unavailable core', async () => {
   const { createDevices } = await load();
   let response;

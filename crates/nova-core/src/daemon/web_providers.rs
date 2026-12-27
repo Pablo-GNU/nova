@@ -11,7 +11,7 @@ pub(crate) type Service = ProviderLogin<Box<dyn Launcher + Send + Sync>>;
 pub(crate) type Session = [u8; 32];
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Refusal { Invalid, Busy, NotFound, Unavailable }
+pub(crate) enum Refusal { Invalid, Busy, NotFound, SessionEnded, Unavailable }
 
 struct Owner { session: Session, provider: String, id: u64, active: bool, abandoned: bool }
 struct Inner {
@@ -79,11 +79,21 @@ impl WebProviders {
         Ok(serde_json::json!({ "providers": providers, "login": login }))
     }
 
+    #[cfg(test)]
+    async fn login_for_test(
+        &self, session: Session, provider: &str, method: &str, key: Option<Secret>,
+    ) -> Result<(), Refusal>
+    {
+        self.login(session, provider, method, key, || true).await
+    }
+
     pub(crate) async fn login(
         &self, session: Session, provider: &str, method: &str, key: Option<Secret>,
+        still_valid: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), Refusal> {
         self.providers().await?;
         let mut owner = self.inner.owner.lock().unwrap();
+        if !still_valid() { return Err(Refusal::SessionEnded); }
         if owner.as_ref().is_some_and(|owner| owner.active) || self.inner.jobs.is_running() {
             return Err(Refusal::Busy);
         }
@@ -214,7 +224,7 @@ mod tests {
         let web = WebProviders::new(service, jobs, path.clone());
         let session = [1; 32];
         web.view(session).await.unwrap();
-        web.login(session, "maple", "oauth", None).await.unwrap();
+        web.login_for_test(session, "maple", "oauth", None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if web.inner.service.state().await.state == "done" { break; }
@@ -235,7 +245,7 @@ mod tests {
             || false, path.clone(), || 0));
         let service = ProviderLogin::new(Box::new(Fake) as Box<dyn Launcher + Send + Sync>);
         let web = WebProviders::new(service, jobs, path);
-        assert_eq!(web.login([1; 32], "maple", "oauth", None).await, Ok(()));
+        assert_eq!(web.login_for_test([1; 32], "maple", "oauth", None).await, Ok(()));
         web.shutdown().await;
     }
 
@@ -296,7 +306,7 @@ mod tests {
         let (_dir, path, jobs, web) = setup("flow", Duration::from_secs(5));
         let owner = [1; 32];
         let other = [2; 32];
-        web.login(owner, "maple", "oauth", None).await.unwrap();
+        web.login_for_test(owner, "maple", "oauth", None).await.unwrap();
         assert!(crate::brain::operator::lock(&path).is_err());
         assert_eq!(jobs.start(crate::brain_jobs::Kind::Update),
             crate::brain_jobs::Start::Busy(None));
@@ -306,7 +316,7 @@ mod tests {
         assert_eq!(view["login"]["url"], "https://example.test/");
         let id = view["login"]["id"].as_str().unwrap();
         assert!(web.view(other).await.unwrap()["login"].is_null());
-        assert_eq!(web.login(other, "maple", "oauth", None).await, Err(Refusal::Busy));
+        assert_eq!(web.login_for_test(other, "maple", "oauth", None).await, Err(Refusal::Busy));
         assert_eq!(web.answer(other, id, Secret::new("code".into())).await,
             Err(Refusal::NotFound));
         assert_eq!(web.cancel(other, id).await, Err(Refusal::NotFound));
@@ -320,13 +330,13 @@ mod tests {
     async fn keys_are_validated_and_hidden() {
         let (_dir, path, _jobs, web) = setup("key", Duration::from_secs(5));
         for key in ["!bad".to_owned(), "x".repeat(8193)] {
-            assert_eq!(web.login([1; 32], "maple", "api_key", Some(Secret::new(key)))
+            assert_eq!(web.login_for_test([1; 32], "maple", "api_key", Some(Secret::new(key)))
                 .await, Err(Refusal::Invalid));
             assert!(crate::brain::operator::lock(&path).is_ok());
             assert!(web.view([1; 32]).await.unwrap()["login"].is_null());
         }
         let key = "DistinctivePrivateKey";
-        web.login([1; 32], "maple", "api_key", Some(Secret::new(key.into())))
+        web.login_for_test([1; 32], "maple", "api_key", Some(Secret::new(key.into())))
             .await.unwrap();
         wait_until(|| web.inner.service.state_now().state == "done").await;
         assert!(!web.view([1; 32]).await.unwrap().to_string().contains(key));
@@ -342,7 +352,7 @@ mod tests {
             let (_dir, path, _jobs, web) = setup(if mode == "fail" { "fail" } else { "hang" },
                 timeout);
             let session = [1; 32];
-            web.login(session, "maple", "oauth", None).await.unwrap();
+            web.login_for_test(session, "maple", "oauth", None).await.unwrap();
             assert!(crate::brain::operator::lock(&path).is_err());
             let id = web.inner.service.state_now().id.unwrap();
             if mode == "cancel" { web.cancel(session, &id).await.unwrap(); }
@@ -351,7 +361,7 @@ mod tests {
             if mode == "session" {
                 assert!(web.view(session).await.unwrap()["login"].is_null());
                 wait_until(|| web.inner.owner.lock().unwrap().is_none()).await;
-                web.login([2; 32], "maple", "oauth", None).await.unwrap();
+                web.login_for_test([2; 32], "maple", "oauth", None).await.unwrap();
             }
             web.shutdown().await;
         }
@@ -362,7 +372,7 @@ mod tests {
         use std::{future::Future, task::{Context, Poll, Waker}};
         let (_dir, path, _jobs, web) = setup("flow", Duration::from_secs(5));
         web.view([1; 32]).await.unwrap();
-        let mut login = Box::pin(web.login([1; 32], "maple", "oauth", None));
+        let mut login = Box::pin(web.login_for_test([1; 32], "maple", "oauth", None));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(login.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         drop(login);
@@ -397,13 +407,13 @@ mod tests {
             as Box<dyn Launcher + Send + Sync>);
         let web = WebProviders::new(service, jobs.clone(), path);
         assert_eq!(jobs.start(crate::brain_jobs::Kind::Update), crate::brain_jobs::Start::Started);
-        assert_eq!(web.login([1; 32], "maple", "oauth", None).await, Err(Refusal::Busy));
+        assert_eq!(web.login_for_test([1; 32], "maple", "oauth", None).await, Err(Refusal::Busy));
         let (lock, wake) = &*gate;
         *lock.lock().unwrap() = true;
         wake.notify_all();
         wait_until(|| !jobs.is_running()).await;
         let reservation = jobs.reserve_restart().unwrap();
-        assert_eq!(web.login([1; 32], "maple", "oauth", None).await, Err(Refusal::Busy));
+        assert_eq!(web.login_for_test([1; 32], "maple", "oauth", None).await, Err(Refusal::Busy));
         drop(reservation);
         web.shutdown().await;
     }
@@ -424,7 +434,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         web.view([1; 32]).await.unwrap();
         assert_eq!(std::fs::read(&count).unwrap().len(), 2);
-        web.login([1; 32], "maple", "oauth", None).await.unwrap();
+        web.login_for_test([1; 32], "maple", "oauth", None).await.unwrap();
         wait_until(|| web.inner.owner.lock().unwrap().as_ref().is_some_and(|o| !o.active)).await;
         web.view([1; 32]).await.unwrap();
         assert_eq!(std::fs::read(&count).unwrap().len(), 3);
@@ -440,7 +450,7 @@ mod tests {
         let (_dir, path, _jobs, web) = setup("flow", Duration::from_secs(5));
         let session = [1; 32];
         web.view(session).await.unwrap();
-        let mut login = Box::pin(web.login(session, "maple", "oauth", None));
+        let mut login = Box::pin(web.login_for_test(session, "maple", "oauth", None));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(login.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
         drop(login);
@@ -468,7 +478,7 @@ mod tests {
         let session = [1; 32];
         web.view(session).await.unwrap();
         assert_eq!(std::fs::read(&count).unwrap().len(), 1);
-        web.login(session, "maple", "oauth", None).await.unwrap();
+        web.login_for_test(session, "maple", "oauth", None).await.unwrap();
         wait_until(|| web.inner.service.state_now().awaiting).await;
         let view = web.view(session).await.unwrap();
         let id = view["login"]["id"].as_str().unwrap();
@@ -484,7 +494,7 @@ mod tests {
         let (_dir, _path, _jobs, web) = setup("key", Duration::from_secs(5));
         let session = [1; 32];
         let key = "DistinctivePrivateKey";
-        web.login(session, "maple", "api_key", Some(Secret::new(key.into())))
+        web.login_for_test(session, "maple", "api_key", Some(Secret::new(key.into())))
             .await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

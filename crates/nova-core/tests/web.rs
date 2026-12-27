@@ -179,6 +179,113 @@ async fn provider_routes_require_session_and_validate_changes() {
     server.shutdown().await;
 }
 
+struct SlowProviderLauncher { list_started: std::path::PathBuf, login_started: std::path::PathBuf }
+impl nova_core::provider_login::Launcher for SlowProviderLauncher {
+    fn command(&self) -> Result<std::process::Command, &'static str> {
+        let mut command = std::process::Command::new("node");
+        command.args(["-e", r#"
+          const fs = require('fs');
+          require('readline').createInterface({input:process.stdin}).on('line', line => {
+            const r = JSON.parse(line);
+            if (r.command === 'list') {
+              fs.writeFileSync(process.env.LIST, 'started');
+              setTimeout(() => console.log(JSON.stringify({event:'list', providers:[
+                {id:'maple',name:'Maple',oauth:true,api_key:true,connected:false}]})), 1000);
+            }
+            if (r.command === 'login') {
+              fs.writeFileSync(process.env.LOGIN, 'started');
+              console.log(JSON.stringify({event:'progress'}));
+            }
+          });
+        "#]);
+        command.env("LIST", &self.list_started).env("LOGIN", &self.login_started);
+        Ok(command)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_login_does_not_start_after_logout_during_list() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("slow-provider.lock");
+    let list_started = dir.path().join("list-started");
+    let login_started = dir.path().join("login-started");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(SlowProviderLauncher {
+        list_started: list_started.clone(), login_started: login_started.clone(),
+    }) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path);
+    let (headers, _) = pairing_login(address).await;
+    let request_headers = headers.clone();
+    let login = tokio::spawn(async move {
+        request(address, "POST", "/api/providers/login", &request_headers,
+            r#"{"provider":"maple","method":"oauth"}"#).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !list_started.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let (head, _) = request(address, "POST", "/api/logout", &headers, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    let (head, body) = login.await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert_eq!(body["error"], "session");
+    assert!(!login_started.exists());
+    let rows: Vec<_> = store.list_audit().unwrap().into_iter()
+        .filter(|row| row.action == "web.provider.login").collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "refused");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_provider_login_is_audited_once() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("slow-provider.lock");
+    let list_started = dir.path().join("list-started");
+    let login_started = dir.path().join("login-started");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(SlowProviderLauncher {
+        list_started: list_started.clone(), login_started: login_started.clone(),
+    }) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path);
+    let (headers, _) = pairing_login(address).await;
+    let request_task = tokio::spawn(async move {
+        request(address, "POST", "/api/providers/login", &headers,
+            r#"{"provider":"maple","method":"oauth"}"#).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !list_started.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    request_task.abort();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows: Vec<_> = store.list_audit().unwrap().into_iter()
+                .filter(|row| row.action == "web.provider.login").collect();
+            if !rows.is_empty() {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].outcome, "ok");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !login_started.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    server.shutdown().await;
+}
+
 struct WebProviderLauncher;
 impl nova_core::provider_login::Launcher for WebProviderLauncher {
     fn command(&self) -> Result<std::process::Command, &'static str> {
@@ -267,6 +374,109 @@ async fn providers_over_https_are_isolated_and_secret_free() {
     let audits = format!("{:?}", store.list_audit().unwrap());
     assert!(!audits.contains("DistinctivePrivateKey"));
     assert!(!audits.contains("DistinctiveAuthCode"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_logout_and_brain_job_exclusion_over_https() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin},
+        restart::RestartService};
+    use std::sync::{Condvar, Mutex};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("provider-jobs.lock");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker = gate.clone();
+    let jobs = Arc::new(BrainJobs::new(move |_, _: &mut dyn FnMut(&[u8])| {
+        let (lock, wake) = &*worker;
+        let mut released = lock.lock().unwrap();
+        while !*released { released = wake.wait(released).unwrap(); }
+        0
+    }, || false, path.clone(), || 0));
+    let launcher = Box::new(WebProviderLauncher) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs.clone(), path.clone());
+    server.set_brain_jobs_for_test(jobs.clone());
+    server.set_restart_for_test(Arc::new(RestartService::with_brain_jobs(
+        Some("test"), |_| {}, jobs.clone())));
+    let (first, _) = pairing_login(address).await;
+    let (second, _) = pairing_login(address).await;
+    let start = r#"{"provider":"maple","method":"oauth"}"#;
+    let (head, _) = request(address, "POST", "/api/providers/login", &first, start).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let (head, _) = request(address, "POST", "/api/brain/job", &second,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    let (head, _) = request(address, "POST", "/api/restart", &second,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    let (head, _) = request(address, "POST", "/api/logout", &first, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while nova_core::brain::operator::lock(&path).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let (_, view) = request(address, "GET", "/api/providers", &second, "").await;
+    assert!(view["login"].is_null());
+    let (head, _) = request(address, "POST", "/api/brain/job", &second,
+        r#"{"kind":"update"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let (head, _) = request(address, "POST", "/api/providers/login", &second, start).await;
+    let (lock, wake) = &*gate;
+    *lock.lock().unwrap() = true;
+    wake.notify_all();
+    assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+    server.shutdown().await;
+}
+
+struct UnsafeProviderLauncher;
+impl nova_core::provider_login::Launcher for UnsafeProviderLauncher {
+    fn command(&self) -> Result<std::process::Command, &'static str> {
+        let mut command = std::process::Command::new("node");
+        command.args(["-e", r#"
+          require('readline').createInterface({input:process.stdin}).on('line', line => {
+            const r = JSON.parse(line);
+            if (r.command === 'list') console.log(JSON.stringify({event:'list', providers:[
+              {id:'maple',name:'Maple',oauth:true,api_key:true,connected:false}]}));
+            if (r.command === 'login') console.log(JSON.stringify({event:'page',
+              url:'http://evil.test/'}));
+          });
+        "#]);
+        Ok(command)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_http_address_is_withheld_over_https() {
+    use nova_core::{brain_jobs::BrainJobs, provider_login::{Launcher, ProviderLogin}};
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let path = dir.path().join("unsafe-provider.lock");
+    let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+        || false, path.clone(), || 0));
+    let launcher = Box::new(UnsafeProviderLauncher) as Box<dyn Launcher + Send + Sync>;
+    server.set_providers_for_test(ProviderLogin::new(launcher), jobs, path);
+    let (headers, _) = pairing_login(address).await;
+    let (head, _) = request(address, "POST", "/api/providers/login", &headers,
+        r#"{"provider":"maple","method":"oauth"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, view) = request(address, "GET", "/api/providers", &headers, "").await;
+            assert!(!view.to_string().contains("http://evil.test"));
+            if view["login"]["state"] == "failed" {
+                assert!(view["login"]["url"].is_null());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
     server.shutdown().await;
 }
 

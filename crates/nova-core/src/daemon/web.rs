@@ -688,6 +688,7 @@ fn provider_error(refusal: super::web_providers::Refusal) -> Response<Full<Bytes
         Refusal::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Refusal::Busy => (StatusCode::CONFLICT, "busy"),
         Refusal::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        Refusal::SessionEnded => (StatusCode::UNAUTHORIZED, "session"),
         Refusal::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     error(status, code)
@@ -871,6 +872,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             let action = op.audit_action().unwrap();
             let owner = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
             let mut input = change_input.take().expect("validated body");
+            let state = state.clone();
+            let task = tokio::spawn(async move {
             let secret = match op {
                 WebOperation::ProviderLogin => input.as_object_mut().unwrap().remove("key"),
                 WebOperation::ProviderAnswer => input.as_object_mut().unwrap().remove("value"),
@@ -885,11 +888,18 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 }
             };
             let field = |name| input.get(name).and_then(|value| value.as_str());
-            let service = provider_service(state);
+            let service = provider_service(&state);
             let result = match op {
                 WebOperation::ProviderLogin => match (field("provider"), field("method")) {
                     (Some(provider), Some(method)) => {
-                        service.login(owner, provider, method, secret).await
+                        let check_state = state.clone();
+                        service.login(owner, provider, method, secret, move || {
+                            let generation = check_state.shared.lock().ok().and_then(|guard|
+                                web_auth::credentials(&guard.0).ok().flatten())
+                                .map(|credentials| credentials.generation);
+                            generation.is_some_and(|generation| check_state.auth.lock().ok()
+                                .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)))
+                        }).await
                     },
                     _ => Err(super::web_providers::Refusal::Invalid),
                 },
@@ -915,6 +925,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     else { StatusCode::OK }, serde_json::json!({})),
                 Err(refusal) => provider_error(refusal),
             }
+            });
+            task.await.unwrap_or_else(|_| error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))
         }
         Some(WebOperation::RestartState) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()

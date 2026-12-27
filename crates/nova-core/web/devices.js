@@ -97,6 +97,10 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
           show('error', message); retryAction = start;
         } else if (result.status === 422 && result.data?.error === 'unreachable') {
           show('error', problem('No puedo conectar con ese equipo.')); retryAction = start;
+        } else if (result.status === 422 && result.data?.error === 'invalid') {
+          show('error', { title: 'Ese equipo no se puede vincular así.',
+            detail: 'No es del tipo que esperaba. Reinicia su vinculación y prueba otra vez.' });
+          retryAction = start;
         } else offline(start);
       });
     },

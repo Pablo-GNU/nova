@@ -155,15 +155,23 @@ fn job_credential(line: &str) -> bool {
     if ["token=", "key=", "password=", "secret="].iter().any(|marker| lower.contains(marker)) {
         return true;
     }
-    ["bearer ", "basic "].iter().any(|marker| lower.match_indices(marker).any(|(index, _)| {
-        if index > 0 && lower.as_bytes()[index - 1].is_ascii_alphanumeric() { return false; }
-        let tail = line[index + marker.len()..].trim_start_matches(['"', '\'']);
-        let value = tail.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-            .next().unwrap_or("");
-        value.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/=._~-".contains(&c))
-            && (value.len() >= 16 || value.len() >= 6 && value.bytes()
-                .any(|c| c.is_ascii_digit() || b"+/=._~-".contains(&c)))
-    }))
+    ["bearer ", "basic ", "token "].iter().any(|marker| {
+        lower.match_indices(marker).any(|(index, _)| {
+            if index > 0 && lower.as_bytes()[index - 1].is_ascii_alphanumeric() { return false; }
+            let tail = line[index + marker.len()..].trim_start_matches(|c: char|
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{'));
+            let length = tail.bytes().take_while(|c|
+                c.is_ascii_alphanumeric() || b"+/=._~-".contains(c)).count();
+            let value = &tail[..length];
+            let mixed = value.bytes().any(|c| c.is_ascii_lowercase())
+                && value.bytes().any(|c| c.is_ascii_uppercase());
+            let digit = value.bytes().any(|c| c.is_ascii_digit());
+            if *marker == "token " { return length >= 8 && (digit || mixed); }
+            length >= 16 || length >= 6 && (digit
+                || value.bytes().any(|c| b"+/=._~-".contains(&c))
+                || *marker == "basic " && mixed)
+        })
+    })
 }
 
 fn redact_paths_and_urls(line: &str) -> String {
@@ -790,6 +798,24 @@ mod tests {
         let expected = format!("{}Basic setup complete\nbasic authentication failed for registry\n\
             missing bearer token in request\n",
             "[línea oculta: podía contener una clave]\n".repeat(11));
+        assert_eq!(wait(&jobs).output, expected);
+    }
+
+    #[test]
+    fn credential_tokens_with_punctuation_and_prose_are_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = concat!("Bearer abc123)\n", "Bearer abc123;\n", "Bearer  abc123\n",
+            "Basic [dXNlcjpwYXNz]\n", "using token abcdef123456\n",
+            "using token abCdefgh\n", "Basic setup\n", "using token abc1234\n",
+            "missing bearer token in request\n");
+        let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
+            for byte in input.bytes() { output(&[byte]); }
+            0
+        }, || false, dir.path().join("lock"), || 42);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        let expected = format!("{}Basic setup\nusing token abc1234\n\
+            missing bearer token in request\n",
+            "[línea oculta: podía contener una clave]\n".repeat(6));
         assert_eq!(wait(&jobs).output, expected);
     }
 
