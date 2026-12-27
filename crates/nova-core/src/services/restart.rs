@@ -117,6 +117,27 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn restart_refuses_cli_update_lock() {
+        use crate::brain::operator;
+        use crate::brain_jobs::{BrainJobs, Kind, Start};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let jobs = Arc::new(BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0,
+            || false, path.clone(), || 1));
+        let service = RestartService::with_brain_jobs(Some("systemd"), |_| {}, jobs.clone());
+        let cli = operator::lock(&path).unwrap();
+        assert_eq!(service.request_restart().err(), Some(RestartError::Busy));
+        drop(cli);
+        let permit = service.request_restart().unwrap();
+        assert_eq!(operator::lock(&path).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(jobs.start(Kind::Update), Start::Busy(None));
+        drop(permit);
+        drop(operator::lock(&path).unwrap());
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        while jobs.is_running() { std::thread::yield_now(); }
+    }
+
+    #[test]
     fn brain_job_refuses_restart_and_reservation_blocks_new_jobs() {
         use crate::brain_jobs::{BrainJobs, Kind, Start};
         use std::sync::Condvar;

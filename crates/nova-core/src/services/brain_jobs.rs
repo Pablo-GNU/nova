@@ -123,7 +123,7 @@ impl State {
             .any(|word| credential_name(word) || credential_value(word));
         let line = if self.long_line {
             "[línea demasiado larga]".to_owned()
-        } else if contains_credential {
+        } else if contains_credential || job_credential(&self.line) {
             "[línea oculta: podía contener una clave]".to_owned()
         } else {
             redact_paths_and_urls(&self.line)
@@ -145,6 +145,15 @@ impl State {
     }
 }
 
+fn job_credential(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["bearer ", "basic ", "token=", "key=", "password=", "secret="].iter().any(|marker| {
+        lower.match_indices(marker).any(|(index, _)| {
+            line[index + marker.len()..].trim_start_matches(['"', '\'']).chars().count() >= 6
+        })
+    })
+}
+
 fn redact_paths_and_urls(line: &str) -> String {
     let mut homes = String::new();
     let mut rest = line;
@@ -154,17 +163,16 @@ fn redact_paths_and_urls(line: &str) -> String {
         }).min_by_key(|(index, _)| *index);
         let Some((index, prefix)) = next else { break };
         let tail = &rest[index + prefix.len()..];
-        let end = tail.find(|c: char| c == '/' || c.is_whitespace());
-        match end {
-            Some(end) if end > 0 && tail.as_bytes()[end] == b'/' => {
-                homes.push_str(&rest[..index]);
-                homes.push_str("~/");
-                rest = &tail[end + 1..];
-            }
-            _ => {
-                homes.push_str(&rest[..index + prefix.len()]);
-                rest = tail;
-            }
+        let end = tail.find(|c: char| {
+            c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',')
+        }).unwrap_or(tail.len());
+        if end > 0 {
+            homes.push_str(&rest[..index]);
+            homes.push('~');
+            rest = &tail[end..];
+        } else {
+            homes.push_str(&rest[..index + prefix.len()]);
+            rest = tail;
         }
     }
     homes.push_str(rest);
@@ -343,18 +351,35 @@ impl BrainJobs {
     pub fn reserve_restart(&self) -> Option<RestartReservation> {
         let mut state = self.state.lock().unwrap();
         if state.restart || matches!(state.status, Status::Running { .. }) { return None; }
+        let lock = match operator::lock(&self.lock_path) {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return None,
+            Err(error) => {
+                eprintln!("restart lock unavailable: {error}");
+                None
+            }
+        };
         state.restart = true;
-        Some(RestartReservation { state: self.state.clone(), committed: false })
+        Some(RestartReservation { state: self.state.clone(), committed: false, lock })
     }
 }
 
-pub struct RestartReservation { state: Arc<Mutex<State>>, committed: bool }
+pub struct RestartReservation {
+    state: Arc<Mutex<State>>,
+    committed: bool,
+    lock: Option<std::fs::File>,
+}
 impl RestartReservation {
     pub fn commit(&mut self) { self.committed = true; }
 }
 impl Drop for RestartReservation {
     fn drop(&mut self) {
-        if !self.committed { self.state.lock().unwrap().restart = false; }
+        if self.committed {
+            if let Some(lock) = self.lock.take() { std::mem::forget(lock); }
+        } else {
+            self.lock.take();
+            self.state.lock().unwrap().restart = false;
+        }
     }
 }
 
@@ -680,6 +705,21 @@ mod tests {
             assert_eq!(jobs.start(Kind::Update), Start::Started);
             assert_eq!(wait(&jobs).output, "~/file ~/file https://example.test/x\n");
         }
+    }
+
+    #[test]
+    fn job_output_hides_home_and_credentials_byte_by_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = BrainJobs::new(|_, output: &mut dyn FnMut(&[u8])| {
+            for byte in b"/home/ava\nBearer abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN\n" {
+                output(&[*byte]);
+            }
+            0
+        }, || false, dir.path().join("lock"), || 42);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        let output = wait(&jobs).output;
+        assert!(!output.contains("/home/ava"), "{output}");
+        assert!(!output.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"), "{output}");
     }
 
     #[test]
