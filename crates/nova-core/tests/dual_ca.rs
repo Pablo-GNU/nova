@@ -860,6 +860,41 @@ async fn startup_retries_retirement_when_audit_is_unavailable() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn staging_error_keeps_core_usable_until_next_start() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = chrono::Utc::now().timestamp();
+    init::init(&dir, &["127.0.0.1".into()], now - (10 * 365 - 1) * 86_400).unwrap();
+    let current = Ca::load(&dir.join("ca")).unwrap();
+    let (_, expiry) = nova_pki::cert_validity(current.cert_der()).unwrap();
+    let next = Ca::generate_next(now, &current).unwrap();
+    next.save_next(&dir.join("ca")).unwrap();
+    nova_core::daemon::server_cert::switch_server_cert(&dir, now).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let peer = register(&store, &current, "maple", now, false);
+    symlink("missing", dir.join("ca/promoted")).unwrap();
+    let config = || Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() };
+    let clock = TestTime::new(expiry + 1);
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_secs(60),
+    ).await.unwrap();
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), current.cert_der());
+    assert!(dial(server.local_addr, &next, &peer).await.is_ok());
+    assert!(!store.list_audit().unwrap().iter().any(|entry| entry.action == "ca.retired"));
+    server.shutdown().await;
+    std::fs::remove_file(dir.join("ca/promoted")).unwrap();
+    let server = serve::start_with_server_cert_clocks_and_sync(
+        config(), clock.source(), Arc::new(|| true), Duration::from_secs(60),
+    ).await.unwrap();
+    assert_eq!(Ca::load(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+    assert_eq!(store.list_audit().unwrap().iter()
+        .filter(|entry| entry.action == "ca.retired").count(), 1);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn startup_completes_interrupted_retirement() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("core");

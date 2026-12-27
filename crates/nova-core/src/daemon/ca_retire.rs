@@ -5,7 +5,7 @@
 //! marker present, old key rename done or undone: retry its same-directory rename.
 //! certificate copied partially, copied, or still present twice: retry the copy or remove the copy
 //! in the CA directory only after the archive is durable.
-//! successor pair absent or half saved: retain the complete successor in next and retry its save.
+//! successor staged or half promoted: use the complete next pair to restage before continuing.
 //! successor pair present: verify it before overwriting and unlinking the retired key.
 //! next partially removed or absent: use the verified current pair and finish cleanup.
 //! marker removed or still present: the current pair has already been made durable.
@@ -168,7 +168,8 @@ pub(crate) fn retire(
     if old == new { return Err(invalid("identical CA pairs")); }
     stop(1)?;
     let retired = dir.join("retired");
-    if !exists(&retired, true)? {
+    let made_retired = !exists(&retired, true)?;
+    if made_retired {
         fs::DirBuilder::new().mode(0o700).create(&retired)?;
         sync(dir)?;
     }
@@ -182,7 +183,62 @@ pub(crate) fn retire(
     fs::rename(&tmp, dir.join("retire.json"))?;
     sync(dir)?;
     stop(3)?;
-    recover(dir, record)
+    let result = recover(dir, record);
+    if result.is_err() && made_retired && marker(dir)?.is_none() {
+        fs::remove_dir(&retired)?;
+        sync(dir)?;
+    }
+    result
+}
+
+fn remove_promoted(dir: &Path) -> Result<(), Error> {
+    let promoted = dir.join("promoted");
+    if !exists(&promoted, true)? { return Ok(()); }
+    let entries = fs::read_dir(&promoted)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in &entries {
+        if !fs::symlink_metadata(entry.path())?.file_type().is_file() {
+            return Err(invalid("invalid promoted CA entry"));
+        }
+    }
+    for entry in entries { fs::remove_file(entry.path())?; }
+    sync(&promoted)?;
+    fs::remove_dir(&promoted)?;
+    sync(dir)
+}
+
+fn stage_promoted(dir: &Path, next: &Ca, expected: &str, old: &str) -> Result<(), Error> {
+    remove_promoted(dir)?;
+    let promoted = dir.join("promoted");
+    let result = (|| {
+        fs::DirBuilder::new().mode(0o700).create(&promoted)?;
+        sync(dir)?;
+        #[cfg(test)]
+        if STOP.with(|stop| stop.get() == 10) {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(promoted.join("ca.key"))?;
+            file.write_all(b"partial staged key")?;
+            file.sync_all()?;
+            stop(10)?;
+        }
+        next.save(&promoted)?;
+        let archive = dir.join("retired").join(format!("{old}.crt"));
+        if !exists(&archive, false)? {
+            let cert = dir.join("ca.crt");
+            if cert_fingerprint(&cert)? != old { return Err(invalid("missing old certificate")); }
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(promoted.join("old.crt"))?;
+            file.write_all(&read(&cert)?)?;
+            file.sync_all()?;
+        }
+        sync(&promoted)?;
+        if fingerprint(&pair(&promoted)?) != expected {
+            return Err(invalid("promoted CA mismatch"));
+        }
+        Ok(())
+    })();
+    if result.is_err() { remove_promoted(dir)?; }
+    result
 }
 
 fn preserve_next_entries(next: &Path, retired: &Path, old: &str) -> Result<(), Error> {
@@ -255,9 +311,29 @@ pub(crate) fn recover(
     }
     let current = pair(dir).ok();
     let already_new = current.as_ref().is_some_and(|ca| fingerprint(ca) == m.new);
+    let promoted = dir.join("promoted");
     let next = if already_new { None } else {
-        let next = pair(&next_dir)?;
-        if fingerprint(&next) != m.new { return Err(invalid("foreign retirement marker")); }
+        let staged = if exists(&promoted, true)? { pair(&promoted).ok() } else { None };
+        let staged = staged.filter(|ca| fingerprint(ca) == m.new);
+        let ready = staged.is_some() && (exists(&archive, false)?
+            || exists(&promoted.join("old.crt"), false)?);
+        let next = match staged {
+            Some(next) => next,
+            None => {
+                let next = pair(&next_dir)?;
+                if fingerprint(&next) != m.new { return Err(invalid("foreign retirement marker")); }
+                next
+            }
+        };
+        if !ready {
+            if let Err(error) = stage_promoted(dir, &next, &m.new, &m.old) {
+                if current.as_ref().is_some_and(|ca| fingerprint(ca) == m.old) {
+                    fs::remove_file(dir.join("retire.json"))?;
+                    sync(dir)?;
+                }
+                return Err(error);
+            }
+        }
         Some(next)
     };
     if exists(&archive, false)? && cert_fingerprint(&archive)? != m.old {
@@ -266,7 +342,7 @@ pub(crate) fn recover(
     if exists(&cert, false)? {
         let id = cert_fingerprint(&cert);
         let partial_new = !already_new && exists(&archive, false)?
-            && read(&next_dir.join("ca.crt"))?.starts_with(&read(&cert)?);
+            && read(&promoted.join("ca.crt"))?.starts_with(&read(&cert)?);
         if !matches!(id, Ok(ref id) if *id == m.old || *id == m.new) && !partial_new {
             return Err(invalid("foreign current certificate"));
         }
@@ -274,6 +350,16 @@ pub(crate) fn recover(
     if exists(&archive_tmp, false)? {
         fs::remove_file(&archive_tmp)?;
         sync(&retired)?;
+    }
+    if !already_new && !exists(&archive, false)? {
+        let staged_old = promoted.join("old.crt");
+        if cert_fingerprint(&staged_old)? != m.old {
+            return Err(invalid("invalid staged old certificate"));
+        }
+        fs::rename(&staged_old, &archive)?;
+        sync(&retired)?;
+        sync(&promoted)?;
+        sync(dir)?;
     }
     if !already_new && !exists(&dying, false)? {
         if !current.as_ref().is_some_and(|ca| fingerprint(ca) == m.old) {
@@ -289,9 +375,9 @@ pub(crate) fn recover(
             a.dev() == b.dev() && a.ino() == b.ino()
         };
         if !same_inode {
-            let successor = PkiKey::load(&next_dir.join("ca.key"))?;
+            let successor = PkiKey::load(&promoted.join("ca.key"))?;
             let a = read(&key)?;
-            let next_bytes = read(&next_dir.join("ca.key"))?;
+            let next_bytes = read(&promoted.join("ca.key"))?;
             let is_new = next_bytes.starts_with(&a)
                 || PkiKey::load(&key).is_ok_and(|k| k.spki_der() == successor.spki_der());
             if !is_new {
@@ -316,30 +402,20 @@ pub(crate) fn recover(
     }
     stop(4)?;
     if !already_new && exists(&cert, false)? {
-        if exists(&archive, false)? {
-            fs::remove_file(&cert)?;
-            sync(dir)?;
-        } else {
-            let tmp = &archive_tmp;
-            let bytes = read(&cert)?;
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&tmp, &archive)?;
-            sync(&retired)?;
-            sync(dir)?;
-            fs::remove_file(&cert)?;
-            sync(dir)?;
-        }
+        fs::remove_file(&cert)?;
+        sync(dir)?;
     }
     if !exists(&archive, false)? { return Err(invalid("missing retired certificate")); }
     stop(5)?;
-    if let Some(next) = next {
-        next.save(dir)?;
-        sync(dir)?;
+    if next.is_some() {
+        for name in ["ca.key", "ca.crt"] {
+            fs::rename(promoted.join(name), dir.join(name))?;
+            sync(&promoted)?;
+            sync(dir)?;
+        }
         if fingerprint(&pair(dir)?) != m.new { return Err(invalid("promoted CA mismatch")); }
     }
+    remove_promoted(dir)?;
     stop(6)?;
     if exists(&dying, false)? {
         overwrite(&dying)?;
@@ -348,9 +424,14 @@ pub(crate) fn recover(
     }
     stop(7)?;
     if exists(&next_dir, true)? {
-        for name in ["ca.key", "ca.crt"] {
-            let path = next_dir.join(name);
-            if exists(&path, false)? { fs::remove_file(path)?; sync(&next_dir)?; }
+        let next_cert = next_dir.join("ca.crt");
+        let matches = exists(&next_cert, false)?
+            && cert_fingerprint(&next_cert).is_ok_and(|fingerprint| fingerprint == m.new);
+        if matches {
+            for name in ["ca.key", "ca.crt"] {
+                let path = next_dir.join(name);
+                if exists(&path, false)? { fs::remove_file(path)?; sync(&next_dir)?; }
+            }
         }
         preserve_next_entries(&next_dir, &retired, &m.old)?;
         fs::remove_dir(&next_dir)?;
@@ -398,6 +479,77 @@ mod tests {
         let next = Ca::generate_next(1_800_000_001, &old).unwrap();
         next.save_next(temp.path()).unwrap();
         (temp, old, next)
+    }
+
+    #[test]
+    fn staging_write_failure_keeps_both_authorities_unchanged() {
+        let (temp, old, next) = setup();
+        let dir = temp.path();
+        let before = snapshot(dir);
+        STOP.with(|s| s.set(10));
+        assert!(retire(dir).is_err());
+        STOP.with(|s| s.set(0));
+        assert_eq!(snapshot(dir), before);
+        assert_eq!(pair(dir).unwrap().cert_der(), old.cert_der());
+        assert_eq!(pair(&dir.join("next")).unwrap().cert_der(), next.cert_der());
+        assert!(matches!(retire(dir).unwrap(), Outcome::Retired { .. }));
+    }
+
+    #[tokio::test]
+    async fn startup_survives_injected_staging_write_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        super::super::init::init(&dir, &["127.0.0.1".into()],
+            now - (10 * 365 - 1) * 86_400).unwrap();
+        let old = pair(&dir.join("ca")).unwrap();
+        let (_, expiry) = nova_pki::cert_validity(old.cert_der()).unwrap();
+        let next = Ca::generate_next(now, &old).unwrap();
+        next.save_next(&dir.join("ca")).unwrap();
+        super::super::server_cert::switch_server_cert(&dir, now).unwrap();
+        let store = crate::storage::Store::open(dir.join("core.db")).unwrap();
+        let key = PkiKey::generate().unwrap();
+        let issued = old.issue_client(&key.csr_der().unwrap(), "peer", nova_pki::Role::Node, now)
+            .unwrap();
+        store.insert_node(&crate::storage::Node {
+            id: "peer".into(), display_name: "peer".into(), parent_id: None, os: "linux".into(),
+            user: "user".into(), host: "host".into(), fingerprint: key.spki_fingerprint(),
+            role: crate::storage::Role::Node, status: crate::storage::NodeStatus::Offline,
+            bound_at: now, last_seen: None, client_version: None, inventory_json: None,
+        }).unwrap();
+        store.insert_certificate(&crate::storage::Certificate {
+            serial: issued.serial, node_id: "peer".into(), role: crate::storage::Role::Node,
+            fingerprint: issued.fingerprint, bundle_sent_at: Some(now),
+            not_before: issued.not_before, not_after: issued.not_after, revoked_at: None,
+            revoke_reason: None,
+        }).unwrap();
+        let config = || super::super::serve::Config {
+            state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        let clock = std::sync::Arc::new(move || (expiry + 1, std::time::Duration::ZERO));
+        STOP.with(|stop| stop.set(10));
+        let server = super::super::serve::start_with_server_cert_clocks_and_sync(
+            config(), clock.clone(), std::sync::Arc::new(|| true),
+            std::time::Duration::from_secs(60),
+        ).await.unwrap();
+        STOP.with(|stop| stop.set(0));
+        assert_eq!(pair(&dir.join("ca")).unwrap().cert_der(), old.cert_der());
+        assert!(!dir.join("ca/retire.json").exists());
+        let tls = nova_pki::client_config(next.cert_der(), vec![issued.der.into()], &key).unwrap();
+        let dialer = nova_link::Dialer::new(server.local_addr.to_string(), "127.0.0.1",
+            std::sync::Arc::new(tls), nova_link::Config::new("peer"));
+        let hello = nova_proto::Hello {
+            node_id: "peer".into(), client_version: "test".into(), protocol_version: 1,
+            protocol_minor: 17, os: "linux".into(), child_nodes: vec![], app: None,
+            capabilities: None,
+        };
+        assert!(dialer.connect(&hello, Some(1)).await.is_ok());
+        server.shutdown().await;
+        let restarted = super::super::serve::start_with_server_cert_clocks_and_sync(
+            config(), clock, std::sync::Arc::new(|| true), std::time::Duration::from_secs(60),
+        ).await.unwrap();
+        assert_eq!(pair(&dir.join("ca")).unwrap().cert_der(), next.cert_der());
+        restarted.shutdown().await;
     }
 
     #[test]
@@ -526,6 +678,36 @@ mod tests {
         assert_eq!(fs::read(dest.join("folder/child")).unwrap(), b"inside");
         assert_eq!(fs::read_link(dest.join("link")).unwrap(), Path::new("missing"));
         assert!(!dir.join("next").exists());
+    }
+
+    #[test]
+    fn recovery_restages_after_only_the_key_was_promoted() {
+        let (temp, _, next) = setup();
+        let dir = temp.path();
+        STOP.with(|stop| stop.set(5));
+        assert!(retire(dir).is_err());
+        STOP.with(|stop| stop.set(0));
+        fs::rename(dir.join("promoted/ca.key"), dir.join("ca.key")).unwrap();
+        assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
+        assert_eq!(pair(dir).unwrap().cert_der(), next.cert_der());
+        assert!(!dir.join("promoted").exists());
+    }
+
+    #[test]
+    fn foreign_next_pair_is_preserved_when_promoted_pair_is_complete() {
+        let (temp, old, successor) = setup();
+        let dir = temp.path();
+        STOP.with(|stop| stop.set(5));
+        assert!(retire(dir).is_err());
+        STOP.with(|stop| stop.set(0));
+        fs::remove_file(dir.join("next/ca.key")).unwrap();
+        fs::remove_file(dir.join("next/ca.crt")).unwrap();
+        let foreign = Ca::generate_next(1_800_000_100, &old).unwrap();
+        foreign.save(&dir.join("next")).unwrap();
+        assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
+        assert_eq!(pair(dir).unwrap().cert_der(), successor.cert_der());
+        let archived = dir.join("retired").join(format!("next-{}", &fingerprint(&old)[..16]));
+        assert_eq!(pair(&archived).unwrap().cert_der(), foreign.cert_der());
     }
 
     #[test]
