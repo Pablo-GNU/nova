@@ -657,6 +657,61 @@ mod tests {
     }
 
     #[test]
+    fn recovery_completes_split_successor_with_or_without_next() {
+        let (source, old, next) = setup();
+        let old_key = fs::read(source.path().join("ca.key")).unwrap();
+        let old_cert = fs::read(source.path().join("ca.crt")).unwrap();
+        let new_key = fs::read(source.path().join("next/ca.key")).unwrap();
+        let new_cert = fs::read(source.path().join("next/ca.crt")).unwrap();
+        let old_id = fingerprint(&old);
+        let marker = serde_json::to_vec(&Marker {
+            old: old_id.clone(), new: fingerprint(&next),
+        }).unwrap();
+        let mut failures = Vec::new();
+        for key_in_current in [true, false] {
+            for has_next in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path();
+                let promoted = dir.join("promoted");
+                let retired = dir.join("retired");
+                fs::create_dir(&promoted).unwrap();
+                fs::create_dir(&retired).unwrap();
+                fs::write(dir.join("retire.json"), &marker).unwrap();
+                fs::write(retired.join(format!("{old_id}.crt")), &old_cert).unwrap();
+                if has_next {
+                    fs::create_dir(dir.join("next")).unwrap();
+                    fs::write(dir.join("next/ca.key"), &new_key).unwrap();
+                    fs::write(dir.join("next/ca.crt"), &new_cert).unwrap();
+                }
+                let (key_dir, cert_dir) = if key_in_current { (dir, promoted.as_path()) }
+                    else { (promoted.as_path(), dir) };
+                fs::write(key_dir.join("ca.key"), &new_key).unwrap();
+                fs::write(cert_dir.join("ca.crt"), &new_cert).unwrap();
+                let calls = std::cell::Cell::new(0);
+                let record = |id: &str| {
+                    assert_eq!(id, old_id);
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                };
+                let result = super::recover(dir, &record);
+                if !matches!(result, Ok(Outcome::Retired { .. }))
+                    || !pair(dir).is_ok_and(|ca| ca.cert_der() == next.cert_der())
+                    || calls.get() != 1 || dir.join("retire.json").exists()
+                    || dir.join("promoted").exists() || dir.join("next").exists()
+                    || snapshot(dir).iter().any(|(_, _, bytes)| {
+                        bytes.windows(old_key.len()).any(|window| window == old_key)
+                    })
+                    || !matches!(super::recover(dir, &record), Ok(Outcome::NothingToDo))
+                {
+                    failures.push(format!("key_in_current={key_in_current} \
+                        next={has_next}: {result:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn recovery_without_a_successor_does_not_change_anything() {
         let (temp, old, next) = setup();
         let dir = temp.path();
