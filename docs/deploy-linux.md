@@ -111,6 +111,8 @@ Inspect logs with `journalctl --user -u nova-whisper.service -b` and `journalctl
 
 ## Upgrade and uninstall
 
+Brain update rollback behavior is provided by the external launcher, not guaranteed by core.
+
 Rebuild and rerun the corresponding installer with the new `--bin-dir`; unchanged files are not recopied, env files are preserved, and an existing `core.db` prevents reinitialization. Reload the user manager if units changed and restart the corresponding unit with `systemctl --user restart nova-core.service` or `nova-client.service`. Restart is manual unless explicitly using `--enable`. Back up state securely before upgrades.
 
 For uninstall, stop and disable the relevant user unit with `systemctl --user disable --now nova-core.service` (or `nova-client.service`), remove that unit from `~/.config/systemd/user/`, run `systemctl --user daemon-reload`, and remove the relevant executables and env file if desired. Keep `~/.local/state/nova-core` and `~/.local/state/nova-client` to retain identities and database. Do not disable linger if other services need it.

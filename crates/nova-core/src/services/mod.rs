@@ -8,6 +8,7 @@ pub mod attention_voice;
 pub(crate) mod ntfy;
 pub(crate) mod terminal_notices;
 pub mod brain;
+pub mod brain_jobs;
 #[allow(dead_code)] // The announcer will use this state machine.
 pub mod conversation;
 pub mod desktop;
