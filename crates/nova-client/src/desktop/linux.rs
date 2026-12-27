@@ -430,7 +430,7 @@ impl super::DesktopBackend for LinuxBackend {
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn()
             .map_err(|e| (nova_proto::ErrorCode::Internal, e.to_string()))?;
         let watch = before.map(|before| {
-            super::x11::X11::launch_watch(env, before, program.into(), child.id())
+            super::x11::X11::launch_watch(env, before, program.into(), child)
         });
         Ok(Some(watch.unwrap_or_else(|error| Box::new(FailedLaunchWatch(error)))))
     }

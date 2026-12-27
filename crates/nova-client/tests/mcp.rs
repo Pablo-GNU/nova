@@ -103,6 +103,64 @@ async fn desktop_tools_forward_to_fake_daemon() {
 }
 
 #[tokio::test]
+async fn desktop_launch_unverified_still_captures() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            for message in ["application started but no window was verified in front",
+                "application opened but could not be brought to the front",
+                "application ended with an error (code 1) and opened no window"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["args"]["request"]["type"], "desktop.launch");
+                let error = json!({"ok":false,"error":{"code":"internal","message":message}});
+                write.write_all(format!("{error}\n").as_bytes()).await.unwrap();
+                if message.starts_with("application ended") { continue; }
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["args"]["request"]["type"], "desktop.screenshot");
+                let image = json!({"ok":true,"result":{
+                    "png":"iVBORw0KGgo=","width":1,"height":2}});
+                write.write_all(format!("{image}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["--state-dir", dir.path().to_str().unwrap(), "mcp", "--caller", "agent"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        for (id, message) in [(1, "application started but no window was verified in front"),
+            (2, "application opened but could not be brought to the front"),
+            (3, "application ended with an error (code 1) and opened no window")] {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"desktop_launch","arguments":{"node":"n","token":"s",
+                "program":"app","screenshot":true,"settle_ms":0}}});
+            input.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let line = output.next_line().await.unwrap().unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            let result = &response["result"];
+            assert_eq!(result["isError"], id == 3);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(message));
+            if id != 3 {
+                assert!(text.contains("do not launch it again"));
+                assert_eq!(result["content"][1]["mimeType"], "image/png");
+            }
+        }
+        fake.await.unwrap();
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn desktop_click_with_capture() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let dir = tempfile::tempdir().unwrap();

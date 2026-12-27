@@ -24,6 +24,8 @@ impl LaunchWatch for Watch {
         }
         match window {
             Some(-1) => Err((ErrorCode::Internal, "poll failed".into())),
+            Some(-2) => Err((ErrorCode::Internal,
+                "application ended with an error (code 1) and opened no window".into())),
             value => Ok(value),
         }
     }
@@ -40,6 +42,7 @@ impl LaunchWatch for Watch {
         Ok(match window {
             44 => self.fronts != 2,
             45 => self.fronts == 1,
+            46 => self.raised.lock().unwrap().len() >= 2,
             _ => true,
         })
     }
@@ -161,6 +164,22 @@ async fn failed_poll(error: bool) {
 async fn no_window_reports_started_but_unverified() { failed_poll(false).await; }
 #[tokio::test]
 async fn poll_error() { failed_poll(true).await; }
+#[tokio::test]
+async fn failed_launch_keeps_exact_error() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (window_tx, window_rx) = channel::channel();
+    let (poll_tx, _) = channel::channel();
+    let backend = Backend { fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
+        raised: Arc::new(Mutex::new(Vec::new())), slow: None };
+    let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
+    send(&h, &mut rx, open("old")).await;
+    window_tx.send(-2).unwrap();
+    let reply = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
+        session: "old".into(), program: "app".into(), args: vec![],
+    })).await;
+    assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
+        && e.message == "application ended with an error (code 1) and opened no window"));
+}
 async fn during_raise(close_session: bool, before_focus: bool) {
     let (tx, mut rx) = mpsc::channel(16);
     let (window_tx, window_rx) = channel::channel();
@@ -216,7 +235,7 @@ async fn stolen(window: isize) {
     let reply = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
         session: "old".into(), program: "app".into(), args: vec![],
     })).await;
-    if window == 44 {
+    if window == 44 || window == 46 {
         assert!(matches!(reply, Message::DesktopResult(r) if r.ok));
     } else {
         assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
@@ -228,6 +247,8 @@ async fn stolen(window: isize) {
 async fn focus_stolen_and_recovered() { stolen(44).await; }
 #[tokio::test]
 async fn focus_stolen_for_good() { stolen(45).await; }
+#[tokio::test]
+async fn focus_retry_when_never_seen() { stolen(46).await; }
 #[tokio::test]
 async fn close_during_wait() { scenario(0).await; }
 #[tokio::test]

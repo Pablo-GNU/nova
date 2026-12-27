@@ -144,12 +144,24 @@ fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
                 }
             }
         }
-        let data = desktop_call(dir, name, &action_args, caller)?;
+        let (data, notice) = match desktop_call(dir, name, &action_args, caller) {
+            Ok(data) => (data, None),
+            Err(error) if name == "desktop_launch"
+                && nova_proto::launch_unverified(
+                    error.strip_prefix("internal: ").unwrap_or(&error)) => {
+                (Value::Null, Some(format!("{}; do not launch it again",
+                    error.strip_prefix("internal: ").unwrap_or(&error))))
+            }
+            Err(error) => return Err(error),
+        };
         if name == "desktop_screenshot" {
             let (image, text) = screenshot_content(&data)?;
             return Ok(json!({"content":[image,{"type":"text","text":text}]}));
         }
         if !capture {
+            if let Some(notice) = notice {
+                return Ok(json!({"isError":false,"content":[{"type":"text","text":notice}]}));
+            }
             return Ok(json!({"content":[{"type":"text","text":data.to_string()}],
                 "structuredContent":data}));
         }
@@ -159,10 +171,16 @@ fn desktop_answer(dir: &Path, name: &str, args: &Value, caller: &str) -> Value {
         let image = desktop_call(dir, "desktop_screenshot", &capture_args, caller)
             .and_then(|data| screenshot_content(&data));
         match image {
-            Ok((image, text)) => Ok(json!({"content":[
-                {"type":"text","text":format!("{}\n{text}", data)}, image]})),
+            Ok((image, text)) => {
+                let unverified = notice.is_some();
+                let mut result = json!({"content":[{"type":"text","text":format!("{}\n{text}",
+                    notice.unwrap_or_else(|| data.to_string()))}, image]});
+                if unverified { result["isError"] = json!(false); }
+                Ok(result)
+            },
             Err(reason) => Ok(json!({"isError":false,"content":[{"type":"text",
-                "text":format!("Action done. The capture failed: {reason}.")}]})),
+                "text":format!("{} The capture failed: {reason}.",
+                    notice.unwrap_or_else(|| "Action done.".into()))}]})),
         }
     })();
     result.unwrap_or_else(|message| {

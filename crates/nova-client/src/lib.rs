@@ -218,11 +218,16 @@ impl Handler {
                                     std::time::Instant::now(),
                                 );
                                 let window = watch.poll(remaining.is_zero());
-                                if let Err((_, error)) = &window {
+                                if let Err((code, error)) = &window {
                                     handler.desktop.lock().expect("desktop mutex poisoned")
                                         .launch_check(&wait)?;
+                                    if error.starts_with("application ended with an error (") {
+                                        return Err((*code, error.clone()));
+                                    }
                                     return Err((ErrorCode::Internal, format!(
-                            "application started but its window could not be checked: {error}")));
+                                        "{}its window could not be checked: {error}",
+                                        nova_proto::LAUNCH_STARTED_UNVERIFIED)));
+
                                 }
                                 if let Some(window) = window? {
                                     let check = || handler.desktop.lock()
@@ -234,15 +239,17 @@ impl Handler {
                                         watch.focus(window)
                                     };
                                     submit(&mut watch)?;
-                                    let end = std::time::Instant::now()
-                                        + Duration::from_millis(600);
+                                    let start = std::time::Instant::now();
+                                    let end = start + Duration::from_millis(600);
                                     let (mut seen, mut retried) = (0, false);
                                     while seen < 2 {
                                         std::thread::sleep(Duration::from_millis(50));
                                         check()?;
                                         match watch.front(window) {
                                             Ok(true) => seen += 1,
-                                            _ if seen > 0 && !retried => {
+                                            _ if !retried && (seen > 0
+                                                || start.elapsed() >= Duration::from_millis(150))
+                                                => {
                                                 seen = 0;
                                                 retried = true;
                                                 submit(&mut watch)?;
@@ -251,8 +258,10 @@ impl Handler {
                                         }
                                         if seen < 2 && std::time::Instant::now() >= end {
                                             check()?;
-                                            return Err((ErrorCode::Internal,
-                                "application opened but could not be brought to the front".into()));
+                                            return Err((ErrorCode::Internal, format!(
+                                                "{}could not be brought to the front",
+                                                nova_proto::LAUNCH_OPENED_UNVERIFIED)));
+
                                         }
                                     }
                                     check()?;
@@ -262,8 +271,10 @@ impl Handler {
                                 if remaining.is_zero() {
                                     handler.desktop.lock().expect("desktop mutex poisoned")
                                         .launch_check(&wait)?;
-                                    return Err((ErrorCode::Internal,
-                            "application started but no window was verified in front".into()));
+                                    return Err((ErrorCode::Internal, format!(
+                                        "{}no window was verified in front",
+                                        nova_proto::LAUNCH_STARTED_UNVERIFIED)));
+
                                 }
                                 std::thread::sleep(remaining.min(Duration::from_millis(100)));
                             }

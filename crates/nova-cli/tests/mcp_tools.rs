@@ -746,6 +746,43 @@ fn desktop_screenshot_formats_and_default_size() {
 }
 
 #[test]
+fn desktop_launch_unverified_still_captures() {
+    let args = json!({"node":"n","token":"s","program":"app",
+        "screenshot":true,"settle_ms":0});
+    let image = json!({"id":1,"ok":true,"result":{
+        "png":"iVBORw0KGgo=","width":1,"height":2}});
+    for message in ["application started but no window was verified in front",
+        "application opened but could not be brought to the front"] {
+        let error = json!({"id":1,"error":{"code":"internal","message":message}});
+        let (result, requests) = mutating("desktop_launch", args.clone(), "--allow-desktop",
+            vec![vec![error], vec![image.clone()]]);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["request"]["type"], "desktop.screenshot");
+        assert_eq!(result["isError"], false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(message));
+        assert!(text.contains("do not launch it again"));
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+    }
+    for message in ["application ended with an error (code 1) and opened no window",
+        "No such file or directory"] {
+        let error = json!({"id":1,"error":{"code":"internal","message":message}});
+        let (result, requests) = mutating("desktop_launch", args.clone(), "--allow-desktop",
+            vec![vec![error]]);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(message));
+    }
+    let message = "application started but no window was verified in front";
+    let error = json!({"id":1,"error":{"code":"internal","message":message}});
+    let args = json!({"node":"n","token":"s","program":"app"});
+    let (result, requests) = mutating("desktop_launch", args, "--allow-desktop", vec![vec![error]]);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(result["isError"], false);
+    assert!(result["content"][0]["text"].as_str().unwrap().contains("do not launch it again"));
+}
+
+#[test]
 fn desktop_click_with_capture() {
     let args = json!({"node":"n","token":"s","x":1,"y":2,
         "screenshot":true,"max_dimension":400,"settle_ms":0});

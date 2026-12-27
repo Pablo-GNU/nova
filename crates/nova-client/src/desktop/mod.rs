@@ -23,8 +23,23 @@ pub type DesktopError = (ErrorCode, String);
 type Result<T> = std::result::Result<T, DesktopError>;
 fn no_screen<T>() -> Result<T> { Err((ErrorCode::NoScreen, "no screen".into())) }
 
-fn reuse_allowed(last: bool, ended: bool, elapsed: std::time::Duration) -> bool {
-    last || (ended && elapsed >= std::time::Duration::from_millis(700))
+fn reuse_allowed(_last: bool, success: bool, elapsed: std::time::Duration) -> bool {
+    success && elapsed >= std::time::Duration::from_millis(700)
+}
+
+fn launch_failure(status: std::process::ExitStatus) -> DesktopError {
+    let detail = match status.code() {
+        Some(code) => format!("code {code}"),
+        None => {
+            #[cfg(unix)]
+            { use std::os::unix::process::ExitStatusExt;
+                format!("signal {}", status.signal().unwrap_or_default()) }
+            #[cfg(not(unix))]
+            { "unknown status".into() }
+        }
+    };
+    (ErrorCode::Internal,
+        format!("application ended with an error ({detail}) and opened no window"))
 }
 
 #[cfg(any(windows, test))]
@@ -39,7 +54,8 @@ fn choose_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo], 
     if let Some(first) = new.next() {
         return if last && new.next().is_none() { Some(first.handle) } else { None };
     }
-    if reuse { helpers::choose_window(before, after, program, pids, true) } else { None }
+    if reuse { helpers::choose_window(before, after, program, pids, true) }
+    else { after.iter().find(|window| pids.contains(&window.pid)).map(|window| window.handle) }
 }
 
 #[cfg(test)]
@@ -52,7 +68,27 @@ mod launch_reuse_tests {
         assert!(!reuse_allowed(false, true, Duration::from_millis(699)));
         assert!(reuse_allowed(false, true, Duration::from_millis(700)));
         assert!(!reuse_allowed(false, false, Duration::from_secs(5)));
-        assert!(reuse_allowed(true, false, Duration::ZERO));
+        assert!(!reuse_allowed(true, false, Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_exit_reports_code_or_signal() {
+        let code = std::process::Command::new("/bin/sh").args(["-c", "exit 1"]).status().unwrap();
+        let signal = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -TERM $$"]).status().unwrap();
+        assert_eq!(launch_failure(code).1,
+            "application ended with an error (code 1) and opened no window");
+        assert_eq!(launch_failure(signal).1,
+            "application ended with an error (signal 15) and opened no window");
+        let success = std::process::Command::new("/bin/true").status().unwrap();
+        let old = vec![helpers::WindowInfo { handle: 1, pid: 3, image: "app.exe".into() }];
+        for (status, expected) in [(success, Some(1)), (code, None), (signal, None)] {
+            let reuse = reuse_allowed(true, status.success(), Duration::from_secs(1));
+            assert_eq!(choose_window(&old, &old, "app", &[], true, reuse), expected);
+        }
+        assert_eq!(choose_window(&old, &old, "app", &[], true,
+            reuse_allowed(true, false, Duration::from_secs(10))), None);
     }
 
     #[test]
@@ -70,6 +106,8 @@ mod launch_reuse_tests {
         let stacked = vec![window(5, 50, "NOTEPAD.EXE"), before[0].clone()];
         assert_eq!(choose_window(&stacked, &stacked, "notepad", &[], false, true), Some(5));
         assert_eq!(choose_window(&stacked, &stacked, "missing", &[10], true, true), Some(1));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[10], false, false), Some(1));
+        assert_eq!(choose_window(&stacked, &stacked, "notepad", &[], true, false), None);
         assert_eq!(choose_window(&stacked, &stacked, "missing", &[], true, true), None);
         let mut after = unrelated.clone();
         after.insert(0, window(3, 30, "NOTEPAD.EXE"));

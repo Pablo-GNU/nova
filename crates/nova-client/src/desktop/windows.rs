@@ -186,10 +186,19 @@ impl LaunchWatch for WindowsLaunchWatch {
         for pid in descendant_pids(self.pid) {
             if !self.pids.contains(&pid) { self.pids.push(pid); }
         }
-        let ended = self.child.try_wait().is_ok_and(|status| status.is_some());
-        let reuse = super::reuse_allowed(last, ended, self.started.elapsed());
-        Ok(choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last, reuse)
-            .map(|window| window as isize))
+        let status = self.child.try_wait().map_err(internal)?;
+        let reuse = super::reuse_allowed(last, status.is_some_and(|s| s.success()),
+            self.started.elapsed());
+        let after = visible_windows();
+        let found = choose_window(&self.before, &after, &self.program, &self.pids, last, reuse);
+        if found.is_none()
+            && after.iter().all(|w| self.before.iter().any(|old| old.handle == w.handle))
+            && self.started.elapsed() >= std::time::Duration::from_millis(700) {
+            if let Some(status) = status.filter(|status| !status.success()) {
+                return Err(super::launch_failure(status));
+            }
+        }
+        Ok(found.map(|window| window as isize))
     }
     fn focus(&mut self, window: isize) -> Result<()> {
         super::foreground::raise(&mut ForegroundWindow { hwnd: window as HWND, attached: None });
