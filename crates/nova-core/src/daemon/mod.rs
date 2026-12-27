@@ -3,6 +3,8 @@ pub mod server_cert;
 mod cert_renew;
 mod ca_preparation;
 mod ca_switch;
+#[cfg(unix)]
+pub(crate) mod ca_retire;
 pub(crate) mod trust;
 mod file_ops;
 mod file_targets;

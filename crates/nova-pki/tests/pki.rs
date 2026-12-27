@@ -666,6 +666,7 @@ fn both_leaf_types_clamp_to_both_ca_boundaries() {
                 365,
             ),
             (ca.issue_client(&csr, "desk", Role::Control, t).unwrap(), 30),
+            (ca.issue_client(&csr, "desk", Role::Node, t).unwrap(), 30),
         ] {
             let x = X509Certificate::from_der(&c.der).unwrap().1;
             let expected = ((t - 300).max(first), (t + days * DAY).min(last));
