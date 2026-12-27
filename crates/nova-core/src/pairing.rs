@@ -309,9 +309,8 @@ impl<'a> Pairing<'a> {
         id: &str,
         expected_fingerprint: &str,
         now: i64,
-        active: &Mutex<bool>,
     ) -> Result<Node> {
-        self.approve_inner(id, expected_fingerprint, None, now, true, Some(active)).await
+        self.approve_inner(id, expected_fingerprint, None, now, true, None).await
     }
 
     pub(crate) async fn approve_operator_slot(

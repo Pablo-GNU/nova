@@ -332,6 +332,28 @@ struct WebState {
     instance: &'static str,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     wait_audits: Mutex<HashMap<IpAddr, WaitAudit>>,
+    #[cfg(unix)]
+    commits: Arc<Semaphore>,
+}
+
+#[cfg(unix)]
+struct CommitGuard {
+    state: Arc<WebState>,
+    owner: [u8; 32],
+    request: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(unix)]
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.state.pairing.slot.lock() {
+            if slot.as_ref().is_some_and(|pair| pair.owner == Some(self.owner)
+                && pair.request == self.request) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 struct WaitAudit {
@@ -443,7 +465,7 @@ fn authority_matches(value: &str, expected: &str) -> bool {
 #[cfg(unix)]
 fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, outcome: &str) {
     let pair = state.pairing.slot.lock().ok().and_then(|mut slot| {
-        if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
+        if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner) && !pair.committing
             && request.is_none_or(|request| request == pair.request)) {
             if let Some(pair) = slot.as_ref() {
                 *pair.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
@@ -485,7 +507,7 @@ fn expire_pair(state: &WebState) {
     }
 }
 
-async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
+async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
     -> Response<Full<Bytes>> {
     use crate::services::web_auth::{self, LoginError};
     let mut hosts = request.headers().get_all(hyper::header::HOST).iter();
@@ -640,7 +662,8 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 }
                 *slot = Some(super::operator::PairSlot {
                     owner: Some(owner), request: request_id.clone(), pending: None,
-                    created: false, busy: true, user: user.clone(), peer, cancel,
+                    created: false, busy: true, committing: false, user: user.clone(), peer,
+                    cancel,
                     active: Arc::new(Mutex::new(true)),
                 });
             }
@@ -717,6 +740,9 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 cancel_web_pair(state, owner, requested, "ok");
                 return respond(StatusCode::NO_CONTENT, "", "application/json");
             }
+            let Ok(permit) = state.commits.clone().try_acquire_owned() else {
+                return error(StatusCode::CONFLICT, "busy");
+            };
             let pending = {
                 let Ok(mut slot) = state.pairing.slot.lock() else {
                     return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
@@ -726,40 +752,37 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                         && Some(pair.request.as_str()) == requested => {
                         let pending = pair.pending.clone();
                         pair.busy = pending.is_some();
-                        pending.map(|pending| (pending, pair.cancel.subscribe(),
-                            pair.active.clone()))
+                        pair.committing = pending.is_some();
+                        pending.map(|pending| (pending, pair.request.clone()))
                     }
                     _ => None,
                 }
             };
-            let Some((pending, mut cancelled, active)) = pending else {
+            let Some((pending, request_id)) = pending else {
                 audit_web(&state.shared, action, "refused", peer, Some(&user), false);
                 return error(StatusCode::NOT_FOUND, "expired");
             };
-            let pairing = state.pairing.pairing();
-            let result = tokio::select! {
-                biased;
-                _ = cancelled.wait_for(|cancelled| *cancelled) => {
-                    return error(StatusCode::NOT_FOUND, "expired");
+            let guard = CommitGuard { state: state.clone(), owner, request: request_id,
+                _permit: permit };
+            let task = tokio::spawn(async move {
+                let state = &guard.state;
+                let pairing = state.pairing.pairing();
+                let result = pairing.approve_web(&pending.id, &pending.fingerprint,
+                    (state.clock)() as i64).await;
+                match result {
+                    Ok(node) => {
+                        audit_web(&state.shared, action, "ok", peer, Some(&user), false);
+                        json(StatusCode::OK, serde_json::json!({"id":node.id}))
+                    }
+                    Err(_) => {
+                        audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                        error(StatusCode::CONFLICT, "expired")
+                    }
                 }
-                result = pairing.approve_web(&pending.id, &pending.fingerprint,
-                    (state.clock)() as i64, &active) => result,
-            };
-            if let Ok(mut slot) = state.pairing.slot.lock() {
-                if slot.as_ref().is_some_and(|slot| slot.owner == Some(owner)
-                    && Some(slot.request.as_str()) == requested) {
-                    *slot = None;
-                }
-            }
-            match result {
-                Ok(node) => {
-                    audit_web(&state.shared, action, "ok", peer, Some(&user), false);
-                    json(StatusCode::OK, serde_json::json!({"id":node.id}))
-                }
-                Err(_) => {
-                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
-                    error(StatusCode::CONFLICT, "expired")
-                }
+            });
+            match task.await {
+                Ok(response) => response,
+                Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             }
         }
         #[cfg(unix)]
@@ -1287,6 +1310,8 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         hash_slots: Arc::new(Semaphore::new(2)),
         hash_observer_for_test: cfg.admin.limits.hash_observer_for_test.clone(),
         clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
+        #[cfg(unix)]
+        commits: Arc::new(Semaphore::new(1)),
         started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
         #[cfg(unix)]
         pairing: cfg.pairing.clone(),
@@ -1380,6 +1405,8 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
     }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
+    #[cfg(unix)]
+    let _commit = state.commits.acquire().await;
     flush_wait_audits(&state, true);
     drop(listener);
 }

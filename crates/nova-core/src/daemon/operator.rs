@@ -207,6 +207,7 @@ pub(super) mod server {
         pub pending: Option<storage::PendingNode>,
         pub created: bool,
         pub busy: bool,
+        pub committing: bool,
         pub user: String,
         pub peer: std::net::IpAddr,
         pub cancel: tokio::sync::watch::Sender<bool>,
@@ -221,7 +222,7 @@ pub(super) mod server {
 
     pub(crate) fn expire_operator_pair(state: &PairingState, at: i64) {
         let pair = state.slot.lock().ok().and_then(|mut slot| {
-            if slot.as_ref().is_some_and(|pair| pair.owner.is_none()
+            if slot.as_ref().is_some_and(|pair| pair.owner.is_none() && !pair.committing
                 && pair.pending.as_ref().is_some_and(|pending| pending.expires_at <= at)) {
                 if let Some(pair) = slot.as_ref() {
                     *pair.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
@@ -1843,7 +1844,7 @@ pub(super) mod server {
                     }
                     let (cancel, _) = tokio::sync::watch::channel(false);
                     *slot = Some(PairSlot { owner: None, request: String::new(), pending: None,
-                        created: false, busy: true, user: String::new(),
+                        created: false, busy: true, committing: false, user: String::new(),
                         peer: std::net::Ipv4Addr::LOCALHOST.into(),
                         cancel, active: Arc::new(Mutex::new(true)) });
                 }
@@ -2008,7 +2009,7 @@ pub(super) mod server {
                             let active = Arc::new(Mutex::new(true));
                             let cancelled = cancel.subscribe();
                             *slot = Some(PairSlot { owner: None, request: String::new(), pending,
-                                created: false, busy: true, user: String::new(),
+                                created: false, busy: true, committing: false, user: String::new(),
                                 peer: std::net::Ipv4Addr::LOCALHOST.into(), cancel,
                                 active: active.clone() });
                             (true, active, cancelled)
