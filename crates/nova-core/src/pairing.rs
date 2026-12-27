@@ -101,6 +101,20 @@ mod bundle_timeout_tests {
     async fn successful_bundle_exchange_is_preserved() {
         assert!(send_bundle_bounded(async { Ok(()) }).await.is_ok());
     }
+
+    #[test]
+    fn interrupted_web_exchange_records_web_actor_and_address() {
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        drop(WebIssuedTrace { store: &store, id: "device".into(), serial: "serial".into(),
+            fingerprint: "fingerprint".into(), now: 1, armed: true,
+            actor: "web:admin".into(), address: "127.0.0.1".parse().unwrap() });
+        let rows = store.lock().unwrap().list_audit().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor, "web:admin");
+        let params: serde_json::Value = serde_json::from_str(&rows[0].params_json).unwrap();
+        assert_eq!(params["address"], "127.0.0.1");
+        assert_eq!(rows[0].outcome, "failed: exchange interrupted");
+    }
 }
 
 pub(crate) fn pki_role(r: Role) -> nova_pki::Role {
@@ -160,15 +174,18 @@ struct WebIssuedTrace<'a> {
     fingerprint: String,
     now: i64,
     armed: bool,
+    actor: String,
+    address: std::net::IpAddr,
 }
 
 impl Drop for WebIssuedTrace<'_> {
     fn drop(&mut self) {
         if self.armed {
             let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-            let _ = Pairing::audit(&store, self.now, "operator", "node.approve", &self.id,
+            let _ = Pairing::audit(&store, self.now, &self.actor, "node.approve", &self.id,
                 serde_json::json!({"serial":self.serial,"fingerprint":self.fingerprint,
-                    "recovered":false}), "failed: exchange interrupted");
+                    "recovered":false,"address":self.address.to_string()}),
+                "failed: exchange interrupted");
         }
     }
 }
@@ -364,7 +381,7 @@ impl<'a> Pairing<'a> {
         role: Option<Role>,
         now: i64,
     ) -> Result<Node> {
-        self.approve_inner(id, expected_fingerprint, role, now, false).await
+        self.approve_inner(id, expected_fingerprint, role, now, None).await
     }
 
     pub(crate) async fn approve_web(
@@ -372,8 +389,10 @@ impl<'a> Pairing<'a> {
         id: &str,
         expected_fingerprint: &str,
         now: i64,
+        user: &str,
+        address: std::net::IpAddr,
     ) -> Result<Node> {
-        self.approve_inner(id, expected_fingerprint, None, now, true).await
+        self.approve_inner(id, expected_fingerprint, None, now, Some((user, address))).await
     }
 
     async fn approve_inner(
@@ -382,7 +401,7 @@ impl<'a> Pairing<'a> {
         expected_fingerprint: &str,
         role: Option<Role>,
         now: i64,
-        web: bool,
+        web: Option<(&str, std::net::IpAddr)>,
     ) -> Result<Node> {
         let expected: String = expected_fingerprint
             .chars()
@@ -436,7 +455,8 @@ impl<'a> Pairing<'a> {
         }
         match self.exchange(&p, role, now, web).await {
             Ok((issued, recovered, _guard, confirmation)) => {
-                self.record(&p, role, &issued, recovered, confirmation.as_deref(), now, web)
+                self.record(&p, role, &issued, recovered, confirmation.as_deref(), now,
+                    web.is_some())
                     .inspect_err(|e| {
                         // The client is Bound but the store has no record: leave a trace with
                         // the issued serial (unknown to the store, so rejected) and fingerprint.
@@ -482,7 +502,7 @@ impl<'a> Pairing<'a> {
     }
 
     async fn exchange(
-        &self, p: &PendingNode, role: Role, now: i64, web: bool,
+        &self, p: &PendingNode, role: Role, now: i64, web: Option<(&str, std::net::IpAddr)>,
     ) -> Result<(IssuedCert, bool, Option<std::fs::File>, Option<String>)> {
         let primary = nova_pair::dial(&p.pairing_endpoint, Some(&p.fingerprint)).await;
         let dial_result = if matches!(primary, Err(PairError::Unreachable { .. })) {
@@ -552,8 +572,11 @@ impl<'a> Pairing<'a> {
         };
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
         let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
-        let mut trace = web.then(|| WebIssuedTrace { store: self.store, id: p.id.clone(),
-            serial: issued.serial.clone(), fingerprint: issued.fingerprint.clone(), now, armed: true });
+        let mut trace = web.map(|(user, address)| WebIssuedTrace {
+            store: self.store, id: p.id.clone(), serial: issued.serial.clone(),
+            fingerprint: issued.fingerprint.clone(), now, armed: true,
+            actor: format!("web:{user}"), address,
+        });
         send_bundle_bounded(c.send_bundle(&bundle)).await?;
         if let Some(trace) = &mut trace { trace.armed = false; }
         Ok((issued, false, guard, confirmation))

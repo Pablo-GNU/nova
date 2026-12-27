@@ -86,9 +86,12 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
         if (result.status === 200) show('pair-done', { title: 'Equipo vinculado.',
           detail: 'Ya puede conectarse.' });
         else if (result.status === 409) {
-          const detail = result.data?.error === 'changed' ? 'La huella ha cambiado.' :
-            'La solicitud ha caducado.';
-          show('error', problem(detail)); retryAction = start;
+          const message = result.data?.error === 'changed' ? {
+            title: 'Ese no es el mismo equipo.',
+            detail: 'La huella ha cambiado y no lo he registrado. ' +
+              'Si ese equipo dice que está vinculado, reinicia su vinculación.'
+          } : problem('La solicitud ha caducado.');
+          show('error', message); retryAction = start;
         } else if (result.status === 422 && result.data?.error === 'unreachable') {
           show('error', problem('No puedo conectar con ese equipo.')); retryAction = start;
         } else offline(start);

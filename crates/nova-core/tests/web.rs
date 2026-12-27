@@ -1093,6 +1093,9 @@ async fn web_parent_revocation_audits_each_child_once_but_one_activity() {
     set_password(dir.path(), "test-password-123").await;
     let address = bound(&server).await;
     let (auth, _) = pairing_login(address).await;
+    let (_, before) = request(address, "GET", "/api/activity", &auth, "").await;
+    let previous: Vec<_> = before["items"].as_array().unwrap().iter()
+        .map(|item| item["id"].clone()).collect();
     for _ in 0..2 {
         let (head, result) = request(address, "POST", "/api/devices/remove", &auth,
             r#"{"id":"parent","name":"parent"}"#).await;
@@ -1107,8 +1110,10 @@ async fn web_parent_revocation_audits_each_child_once_but_one_activity() {
             "missing or duplicate audit for {id}: {audit:?}");
     }
     let (_, activity) = request(address, "GET", "/api/activity", &auth, "").await;
-    assert_eq!(activity["items"].as_array().unwrap().iter()
-        .filter(|item| item["action"] == "device_removed").count(), 1);
+    let added: Vec<_> = activity["items"].as_array().unwrap().iter()
+        .filter(|item| !previous.contains(&item["id"]))
+        .map(|item| item["action"].as_str().unwrap()).collect();
+    assert_eq!(added, ["device_removed"]);
     server.shutdown().await;
 }
 
@@ -1893,6 +1898,10 @@ async fn pairing_confirm_failure(kind: &str) {
     let pending = store.get_pending("failure").unwrap();
     if kind == "unreachable" {
         listener.stop().await;
+    } else if kind == "changed" {
+        let db = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
+        db.execute("UPDATE pending_nodes SET fingerprint = ?1 WHERE id = 'failure'",
+            ["a".repeat(96)]).unwrap();
     } else {
         let db = rusqlite::Connection::open(dir.path().join("core/core.db")).unwrap();
         db.execute_batch("CREATE TRIGGER fail_pair BEFORE INSERT ON nodes \
@@ -1901,11 +1910,14 @@ async fn pairing_confirm_failure(kind: &str) {
     let confirm = serde_json::json!({"request":pair["request"]}).to_string();
     let (head, result) = request(address, "POST", "/api/devices/pair/confirm", &auth, &confirm)
         .await;
-    let (status, error) = if kind == "unreachable" { ("422", "unreachable") }
-        else { ("503", "unavailable") };
+    let (status, error) = match kind {
+        "unreachable" => ("422", "unreachable"),
+        "changed" => ("409", "changed"),
+        _ => ("503", "unavailable"),
+    };
     assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head} {result}");
     assert_eq!(result["error"], error);
-    assert_eq!(store.get_pending("failure").unwrap(), pending);
+    if kind != "changed" { assert_eq!(store.get_pending("failure").unwrap(), pending); }
     assert!(store.get_node("failure").is_err());
     if kind == "storage" {
         assert!(store.list_audit().unwrap().iter().any(|entry| entry.action == "node.approve"
@@ -1917,6 +1929,11 @@ async fn pairing_confirm_failure(kind: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn pairing_confirmation_reports_unreachable() {
     pairing_confirm_failure("unreachable").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_confirmation_reports_changed_fingerprint() {
+    pairing_confirm_failure("changed").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

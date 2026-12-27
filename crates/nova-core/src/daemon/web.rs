@@ -548,6 +548,21 @@ fn authority_matches(value: &str, expected: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn pair_confirmation_error(error: &crate::pairing::PairingError) -> (StatusCode, &'static str) {
+    use crate::pairing::PairingError;
+    match error {
+        PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. }
+        | PairingError::Pair(nova_pair::PairError::Unreachable { .. }) =>
+            (StatusCode::UNPROCESSABLE_ENTITY, "unreachable"),
+        PairingError::Expired(_) | PairingError::NotFound(_) => (StatusCode::CONFLICT, "expired"),
+        PairingError::FingerprintChanged(_) => (StatusCode::CONFLICT, "changed"),
+        PairingError::Conflict(_) => (StatusCode::CONFLICT, "busy"),
+        PairingError::RoleMismatch { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    }
+}
+
+#[cfg(unix)]
 #[derive(PartialEq, Eq)]
 enum CancelPair { Cancelled, Busy, Missing }
 
@@ -1034,7 +1049,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 let pairing = state.pairing.pairing_with(issuer.as_ref());
                 let result = tokio::time::timeout(state.pair_confirm,
                     pairing.approve_web(&pending.id, &pending.fingerprint,
-                        (state.clock)() as i64)).await;
+                        (state.clock)() as i64, &user, peer)).await;
                 match result {
                     Ok(Ok(node)) => {
                         state.pairing.cert_expiry_wake.notify_one();
@@ -1043,14 +1058,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     }
                     Ok(Err(error_value)) => {
                         use crate::pairing::PairingError;
-                        let (status, reason) = match &error_value {
-                            PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. }
-                            | PairingError::Pair(nova_pair::PairError::Unreachable { .. }) =>
-                                (StatusCode::UNPROCESSABLE_ENTITY, "unreachable"),
-                            PairingError::Expired(_) | PairingError::NotFound(_) =>
-                                (StatusCode::CONFLICT, "expired"),
-                            _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-                        };
+                        let (status, reason) = pair_confirmation_error(&error_value);
                         let kind = match &error_value {
                             PairingError::NotFound(_) => "not_found",
                             PairingError::Expired(_) => "expired",
@@ -1872,6 +1880,19 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[cfg(unix)]
+    #[test]
+    fn pairing_confirmation_error_mappings() {
+        use crate::pairing::PairingError;
+        assert_eq!(pair_confirmation_error(&PairingError::Conflict("conflict".into())),
+            (StatusCode::CONFLICT, "busy"));
+        assert_eq!(pair_confirmation_error(&PairingError::RoleMismatch {
+            app: "client", role: "control",
+        }), (StatusCode::UNPROCESSABLE_ENTITY, "invalid"));
+        assert_eq!(pair_confirmation_error(&PairingError::FingerprintChanged("id".into())),
+            (StatusCode::CONFLICT, "changed"));
+    }
 
     #[test]
     fn restart_reports_one_brain_entry_for_job_and_held_gate() {

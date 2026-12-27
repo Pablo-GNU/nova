@@ -116,17 +116,10 @@ impl State {
     }
 
     fn flush_line(&mut self, newline: bool) {
-        use crate::daemon::pending_actions::{credential_name, credential_value};
-        let contains_credential = self.line.split(|c: char| {
-            c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | ',' | '{' | '}')
-        }).filter(|word| !word.is_empty())
-            .any(|word| credential_name(word) || credential_value(word));
         let line = if self.long_line {
             "[línea demasiado larga]".to_owned()
-        } else if contains_credential || job_credential(&self.line) {
-            "[línea oculta: podía contener una clave]".to_owned()
         } else {
-            redact_paths_and_urls(&self.line)
+            redact_paths_and_urls(&redact_job_credentials(&self.line))
         };
         self.text.push_str(&line);
         self.next += line.len() as u64;
@@ -145,13 +138,60 @@ impl State {
     }
 }
 
-fn job_credential(line: &str) -> bool {
+fn redact_job_credentials(line: &str) -> String {
+    const HIDDEN: &str = "[línea oculta: podía contener una clave]";
     let lower = line.to_ascii_lowercase();
-    ["bearer ", "basic ", "token=", "key=", "password=", "secret="].iter().any(|marker| {
-        lower.match_indices(marker).any(|(index, _)| {
-            line[index + marker.len()..].trim_start_matches(['"', '\'']).chars().count() >= 6
-        })
-    })
+    let mut result = String::new();
+    let mut pos = 0;
+    while pos < line.len() {
+        let next = ["bearer ", "basic ", "token=", "key=", "password=", "secret="]
+            .iter().flat_map(|marker| lower[pos..].match_indices(marker)
+                .map(move |(offset, _)| (pos + offset, *marker)))
+            .filter(|(index, _)| *index == 0 || !line.as_bytes()[index - 1].is_ascii_alphanumeric())
+            .min_by_key(|(index, _)| *index);
+        let Some((index, marker)) = next else { break };
+        let mut start = index + marker.len();
+        let quote = line[start..].chars().next().filter(|c| matches!(c, '"' | '\''));
+        if quote.is_some() { start += 1; }
+        let auth = marker.ends_with(' ');
+        let end = if let Some(quote) = quote {
+            line[start..].find(quote).map_or(line.len(), |end| start + end)
+        } else {
+            line[start..].find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'') || auth && matches!(c, ',' | '}')
+            }).map_or(line.len(), |end| start + end)
+        };
+        let value = &line[start..end];
+        let hide = if auth {
+            value.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/=._~-".contains(&c))
+                && (value.len() >= 16 || value.len() >= 6 && value.bytes()
+                    .any(|c| c.is_ascii_digit() || b"+/=._~-".contains(&c)))
+        } else { value.chars().count() >= 6 };
+        if hide {
+            result.push_str(&line[pos..start]);
+            result.push_str(HIDDEN);
+            pos = end;
+        } else {
+            result.push_str(&line[pos..index + marker.len()]);
+            pos = index + marker.len();
+        }
+    }
+    result.push_str(&line[pos..]);
+    let mut masked = String::new();
+    let mut start = 0;
+    for (index, c) in result.char_indices().chain(std::iter::once((result.len(), ' '))) {
+        if c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | ',' | '{' | '}') {
+            let word = &result[start..index];
+            if crate::daemon::pending_actions::credential_value(word) {
+                masked.push_str(HIDDEN);
+            } else {
+                masked.push_str(word);
+            }
+            if index < result.len() { masked.push(c); }
+            start = index + c.len_utf8();
+        }
+    }
+    masked
 }
 
 fn redact_paths_and_urls(line: &str) -> String {
@@ -740,7 +780,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut input = String::new();
         for marker in ["bEaReR ", "BaSiC ", "ToKeN=", "KeY=", "PaSsWoRd=", "SeCrEt="] {
-            input.push_str(&format!("{marker}abc!@#\nprefix {marker}\"abc!@#\" suffix\n"));
+            input.push_str(&format!("{marker}abc123\nprefix {marker}\"abc123\" suffix\n"));
         }
         input.push_str(concat!(
             "/home/x /home/x\" /home/x: /home/x, /home/x\n",
@@ -753,10 +793,37 @@ mod tests {
         }, || false, dir.path().join("lock"), || 42);
         assert_eq!(jobs.start(Kind::Update), Start::Started);
         let output = wait(&jobs).output;
-        assert!(!output.contains("abc!@#"), "{output}");
+        assert!(!output.contains("abc123"), "{output}");
+        assert!(output.contains("bEaReR [línea oculta: podía contener una clave]"), "{output}");
+        assert!(output.contains(
+            "prefix BaSiC \"[línea oculta: podía contener una clave]\" suffix"));
         assert_eq!(output.lines().filter(|line| line.contains("línea oculta")).count(), 12);
         assert!(output.contains("~ ~\" ~: ~, ~\n~ ~\" ~: ~, ~\n"), "{output}");
         assert!(output.ends_with("keyboard=us\n/homework\n"), "{output}");
+    }
+
+    #[test]
+    fn job_redaction_preserves_ordinary_output_and_hides_only_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = concat!("Basic setup complete\n", "basic authentication failed for registry\n",
+            "missing bearer token in request\n", "monkey=banana\n",
+            "Bearer abc123\n", "Bearer abc123,\n", "Basic abcdefghijklmnop\n",
+            "api_key=abc!@# end\n",
+            "token=ab,cd! next\n", "raw abcdefghijklmnopqrstuvwxyz123456\n");
+        let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {
+            for byte in input.bytes() { output(&[byte]); }
+            0
+        }, || false, dir.path().join("lock"), || 42);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        assert_eq!(wait(&jobs).output, concat!(
+            "Basic setup complete\nbasic authentication failed for registry\n",
+            "missing bearer token in request\nmonkey=banana\n",
+            "Bearer [línea oculta: podía contener una clave]\n",
+            "Bearer [línea oculta: podía contener una clave],\n",
+            "Basic [línea oculta: podía contener una clave]\n",
+            "api_key=[línea oculta: podía contener una clave] end\n",
+            "token=[línea oculta: podía contener una clave] next\n",
+            "raw [línea oculta: podía contener una clave]\n"));
     }
 
     #[test]
@@ -781,9 +848,9 @@ mod tests {
         };
         let jobs = BrainJobs::new(runner, || false, dir.path().join("lock"), || 42);
         assert_eq!(jobs.start(Kind::Update), Start::Started);
-        assert_eq!(wait(&jobs).output, concat!("Maple\n", 
-            "[línea oculta: podía contener una clave]\n", "Magnet\n",
-            "[línea oculta: podía contener una clave]"));
+        assert_eq!(wait(&jobs).output, concat!("Maple\n",
+            "api_key=[línea oculta: podía contener una clave]\n", "Magnet\n",
+            "password=[línea oculta: podía contener una clave]"));
     }
 
     #[test]

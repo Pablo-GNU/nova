@@ -125,6 +125,8 @@ test('removal and confirmation errors are explained', async () => {
   await flow.confirmRemove(); assert.equal(view.message.detail, 'Ese equipo ya no está aquí.');
   flow.back(); flow.beginPair(); await flow.pair('x');
   response = { status: 409, data: { error: 'changed' } }; await flow.confirmPair();
-  assert.equal(view.message.detail, 'La huella ha cambiado.');
+  assert.equal(view.message.title, 'Ese no es el mismo equipo.');
+  assert.equal(view.message.detail, 'La huella ha cambiado y no lo he registrado. ' +
+    'Si ese equipo dice que está vinculado, reinicia su vinculación.');
   await flow.retry(); assert.equal(view.state, 'list');
 });
