@@ -23,4 +23,6 @@ test('activity pagination, empty, retry and expiry', async () => {
   assert.equal(view.message.title, 'No puedo hablar con Nova.');
   reply = { status: 401 }; await flow.retry(); assert.equal(expired, 1);
   assert.equal(actionName('login'), 'Entrada'); assert.equal(actionName('unknown'), 'Otra acción');
+  assert.equal(actionName('restart'), 'Reinicio de Nova');
+  assert.equal(actionName('brain_update'), 'Actualización del cerebro');
 });

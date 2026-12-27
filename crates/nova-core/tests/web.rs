@@ -993,6 +993,32 @@ async fn web_pair_confirms_device_and_does_not_grant_approval() {
     let line = tokio::io::BufReader::new(operator).lines().next_line().await.unwrap().unwrap();
     let approvals: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(approvals["devices"][0]["approved"], false, "{approvals}");
+    let (head, _) = request(address, "POST", "/api/devices/remove", &auth,
+        r#"{"id":"maple","name":"Maple"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    let revoke = store.list_audit().unwrap().into_iter()
+        .find(|row| row.action == "web.revoke" && row.outcome == "ok").unwrap();
+    assert_eq!(revoke.target_node.as_deref(), Some("maple"));
+    let jobs = Arc::new(nova_core::brain_jobs::BrainJobs::new(
+        |_, _: &mut dyn FnMut(&[u8])| 0, || false, dir.path().join("activity.lock"), || 1));
+    server.set_brain_jobs_for_test(jobs.clone());
+    let restart = nova_core::restart::RestartService::with_brain_jobs(Some("test"), |_| {}, jobs);
+    server.set_restart_for_test(Arc::new(restart));
+    let (head, _) = request(address, "POST", "/api/brain/job", &auth,
+        r#"{"kind":"unknown"}"#).await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    let (head, _) = request(address, "POST", "/api/restart", &auth,
+        r#"{"confirm":true}"#).await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head}");
+    let (head, activity) = request(address, "GET", "/api/activity", &auth, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let items = activity["items"].as_array().unwrap();
+    for (action, outcome) in [("device_paired", "ok"), ("device_removed", "ok"),
+        ("restart", "ok"), ("brain_update", "refused")] {
+        assert!(items.iter().any(|item| item["action"] == action && item["result"] == outcome),
+            "missing {action}: {activity}");
+    }
+    assert!(!activity.to_string().contains("maple"));
     server.shutdown().await;
 }
 
@@ -1671,6 +1697,20 @@ async fn confirm_interruption(mode: &str) {
         assert_eq!(refused_pair_confirms(&store), before + 1);
         assert_eq!(store.list_pending(0).unwrap(), pending);
         assert!(store.get_node("device").is_err());
+    } else if mode == "cancel" {
+        let before = store.list_audit().unwrap().iter()
+            .filter(|row| row.action == "web.pair.cancel").count();
+        let pending = store.list_pending(0).unwrap();
+        let (head, result) = request(address, "POST", "/api/devices/pair/cancel", &auth,
+            &busy_confirm).await;
+        assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
+        assert_eq!(result["error"], "busy");
+        let rows: Vec<_> = store.list_audit().unwrap().into_iter()
+            .filter(|row| row.action == "web.pair.cancel").collect();
+        assert_eq!(rows.len(), before + 1);
+        assert_eq!(rows.last().unwrap().outcome, "refused");
+        assert_eq!(store.list_pending(0).unwrap(), pending);
+        assert!(store.get_node("device").is_err());
     } else if mode == "logout" {
         let (head, result) = request(address, "POST", "/api/logout", &logout, "").await;
         assert!(head.starts_with("HTTP/1.1 204"), "{head} {result}");
@@ -1733,6 +1773,11 @@ async fn confirm_interruption(mode: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn pairing_web_commit_allows_other_operator_device_only() {
     confirm_interruption("operator").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_cancel_while_committing_is_refused() {
+    confirm_interruption("cancel").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

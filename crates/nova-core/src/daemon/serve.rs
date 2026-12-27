@@ -1012,6 +1012,7 @@ async fn start_with_cert_options(
         brain_env.root.parent().expect("brain root has parent").join("update.lock"),
         now,
     ).with_turn_gate_source(move || gate_watch.borrow().as_ref().map(|client| client.job_gate()))
+        .with_running_flag(brain.job_flag())
         .with_versions(move || crate::brain_jobs::production_versions(&version_env)));
     let (restart_tx, restart_rx) = crate::restart::shutdown_channel();
     let invocation = std::env::var("INVOCATION_ID").ok();

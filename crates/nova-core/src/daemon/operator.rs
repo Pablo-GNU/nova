@@ -1823,7 +1823,7 @@ pub(super) mod server {
             if let Some((user, peer, _)) = web {
                 store.append_audit(&storage::NewAuditEntry {
                     ts: at, actor: format!("web:{user}"), action: "web.revoke".into(),
-                    target_node: None,
+                    target_node: Some(node_id.to_owned()),
                     params_json: serde_json::json!({"address":peer.to_string()}).to_string(),
                     outcome: "ok".into(),
                 })?;

@@ -192,6 +192,7 @@ pub struct BrainJobs {
     lock_path: PathBuf,
     versions: Arc<dyn Fn() -> Result<serde_json::Value, String> + Send + Sync>,
     turn_gate: Arc<dyn Fn() -> Option<Arc<tokio::sync::Mutex<()>>> + Send + Sync>,
+    running_flag: tokio::sync::watch::Sender<bool>,
 }
 
 impl BrainJobs {
@@ -215,6 +216,7 @@ impl BrainJobs {
                 None => Err("Versiones no disponibles.".into()),
             }),
             turn_gate: Arc::new(|| None),
+            running_flag: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -227,6 +229,11 @@ impl BrainJobs {
         source: impl Fn() -> Option<Arc<tokio::sync::Mutex<()>>> + Send + Sync + 'static,
     ) -> Self {
         self.turn_gate = Arc::new(source);
+        self
+    }
+
+    pub fn with_running_flag(mut self, flag: tokio::sync::watch::Sender<bool>) -> Self {
+        self.running_flag = flag;
         self
     }
 
@@ -246,7 +253,8 @@ impl BrainJobs {
         let mut state = self.state.lock().unwrap();
         if let Status::Running { kind, .. } = state.status { return Start::Busy(Some(kind)); }
         if state.restart { return Start::Busy(None); }
-        let turn_guard = match (self.turn_gate)() {
+        let original_gate = (self.turn_gate)();
+        let turn_guard = match &original_gate {
             Some(gate) => match gate.clone().try_lock_owned() {
                 Ok(guard) => Some(guard),
                 Err(_) => return Start::TurnRunning,
@@ -265,6 +273,20 @@ impl BrainJobs {
                 return Start::Unavailable;
             }
         };
+        self.running_flag.send_replace(true);
+        let replacement_gate = (self.turn_gate)();
+        let replacement_guard = match replacement_gate {
+            Some(gate) if original_gate.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &gate)) => {
+                match gate.try_lock_owned() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        self.running_flag.send_replace(false);
+                        return Start::TurnRunning;
+                    }
+                }
+            }
+            _ => None,
+        };
         let started = (self.clock)();
         state.text.clear();
         state.base = state.next;
@@ -274,6 +296,7 @@ impl BrainJobs {
         state.line.clear();
         state.long_line = false;
         state.status = Status::Running { kind, started };
+        let flag = self.running_flag.clone();
         let shared = self.state.clone();
         let runner = self.runner.clone();
         let clock = self.clock.clone();
@@ -281,6 +304,7 @@ impl BrainJobs {
             // An administrator stopping core ends the sandbox, as it does for the CLI.
             let _lock = lock;
             let _turn_guard = turn_guard;
+            let _replacement_guard = replacement_guard;
             let mut output = |bytes: &[u8]| shared.lock().unwrap().append(bytes);
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 runner(kind, &mut output)
@@ -296,8 +320,10 @@ impl BrainJobs {
             let ended = clock();
             drop(_lock);
             drop(_turn_guard);
+            drop(_replacement_guard);
             state.status = if code == 0 { Status::Ok { kind, started, ended } }
                 else { Status::Failed { kind, started, ended, code } };
+            flag.send_replace(false);
         });
         Start::Started
     }
@@ -498,6 +524,26 @@ mod tests {
         cond.notify_all();
         wait(&jobs);
         assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn replacement_during_job_start_is_checked_before_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let held = gate.try_lock().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let selected = calls.clone();
+        let replacement = gate.clone();
+        let jobs = BrainJobs::new(|_, _: &mut dyn FnMut(&[u8])| 0, || false,
+            dir.path().join("lock"), || 42)
+            .with_turn_gate_source(move || {
+                if selected.fetch_add(1, Ordering::SeqCst) == 0 { None }
+                else { Some(replacement.clone()) }
+            });
+        assert_eq!(jobs.start(Kind::Update), Start::TurnRunning);
+        assert!(!jobs.is_running());
+        drop(held);
     }
 
     #[test]

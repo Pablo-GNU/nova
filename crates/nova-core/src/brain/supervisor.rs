@@ -28,6 +28,7 @@ pub struct BrainSupervisor {
     status: watch::Receiver<BrainStatus>,
     fallback: watch::Sender<Option<(String, String)>>,
     restart: Arc<Notify>,
+    job_flag: watch::Sender<bool>,
 }
 
 impl BrainSupervisor {
@@ -64,8 +65,14 @@ impl BrainSupervisor {
         let (status_tx, status) = watch::channel(launcher_status(&env));
         let (fallback, _) = watch::channel(None);
         let restart = Arc::new(Notify::new());
-        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial, max, healthy, token, proxy));
-        Self { clients, status, fallback, restart }
+        let (job_flag, job_receiver) = watch::channel(false);
+        tokio::spawn(run(env, shutdown, tx, status_tx, fallback.clone(), restart.clone(), initial,
+            max, healthy, token, proxy, job_receiver));
+        Self { clients, status, fallback, restart, job_flag }
+    }
+
+    pub(crate) fn job_flag(&self) -> watch::Sender<bool> {
+        self.job_flag.clone()
     }
 
     pub fn restarter(&self) -> Arc<Notify> {
@@ -100,6 +107,7 @@ async fn run(
     healthy: Duration,
     token: Option<String>,
     proxy: Option<super::config::McpProxy>,
+    job_flag: watch::Receiver<bool>,
 ) {
     if !env.root.is_absolute() {
         match std::env::current_dir() {
@@ -192,7 +200,9 @@ async fn run(
                         }
                     }
                 });
-                let client = BrainClient::new(stdout, stdin).with_spawned_at(started).with_spawn_sequence(spawn_sequence).with_sessions(env.root.join("sessions"));
+                let client = BrainClient::new(stdout, stdin).with_job_flag(job_flag.clone())
+                    .with_spawned_at(started).with_spawn_sequence(spawn_sequence)
+                    .with_sessions(env.root.join("sessions"));
                 let stopping = tokio::select! {
                     result = initialize(&client, &env, &fallback) => {
                         match result {

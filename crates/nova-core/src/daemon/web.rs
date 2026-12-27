@@ -518,8 +518,17 @@ fn authority_matches(value: &str, expected: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, outcome: &str) {
+#[derive(PartialEq, Eq)]
+enum CancelPair { Cancelled, Busy, Missing }
+
+#[cfg(unix)]
+fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, outcome: &str)
+    -> CancelPair {
     let pair = state.pairing.slot.lock().ok().and_then(|mut slot| {
+        if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
+            && request.is_none_or(|request| request == pair.request) && pair.committing) {
+            return Some(Err(CancelPair::Busy));
+        }
         if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner) && !pair.committing
             && request.is_none_or(|request| request == pair.request)) {
             if let Some(pair) = slot.as_ref() {
@@ -535,13 +544,18 @@ fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, out
                     }
                 }
             }
-            slot.take()
+            slot.take().map(Ok)
         } else {
             None
         }
     });
-    let Some(pair) = pair else { return };
+    let pair = match pair {
+        Some(Ok(pair)) => pair,
+        Some(Err(result)) => return result,
+        None => return CancelPair::Missing,
+    };
     audit_web(&state.shared, "web.pair.cancel", outcome, pair.peer, Some(&pair.user), false);
+    CancelPair::Cancelled
 }
 
 #[cfg(unix)]
@@ -558,6 +572,14 @@ fn expire_pair(state: &WebState) {
         let live = generation.is_some_and(|generation| state.auth.lock().ok()
             .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)));
         if expired || !live { cancel_web_pair(state, owner, Some(&request), "expired"); }
+    }
+}
+
+fn restart_brain_running(job: bool, turn: bool) -> Vec<serde_json::Value> {
+    if job || turn {
+        vec![serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"})]
+    } else {
+        Vec::new()
     }
 }
 
@@ -708,16 +730,12 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             if session.is_none() {
                 return error(StatusCode::UNAUTHORIZED, "session");
             }
-            let mut running = Vec::new();
             let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
                 .or_else(|| state.brain_jobs.clone());
-            if jobs.as_ref().is_some_and(|jobs| jobs.is_running()) {
-                running.push(serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"}));
-            }
-            if state.brain.borrow().as_ref()
-                .is_some_and(|client| client.job_gate().try_lock().is_err()) {
-                running.push(serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"}));
-            }
+            let job_running = jobs.as_ref().is_some_and(|jobs| jobs.is_running());
+            let turn_running = state.brain.borrow().as_ref()
+                .is_some_and(|client| client.job_gate().try_lock().is_err());
+            let mut running = restart_brain_running(job_running, turn_running);
             let transfers = state.shared.lock().ok().and_then(|guard| {
                 guard.0.conn.query_row("SELECT count(*) FROM file_transfers WHERE state IN \
                     ('receiving','received','delivering')", [], |row| row.get::<_, i64>(0)).ok()
@@ -915,8 +933,19 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     audit_web(&state.shared, action, "refused", peer, Some(&user), false);
                     return error(StatusCode::NOT_FOUND, "expired");
                 }
-                cancel_web_pair(state, owner, requested, "ok");
-                return respond(StatusCode::NO_CONTENT, "", "application/json");
+                return match cancel_web_pair(state, owner, requested, "ok") {
+                    CancelPair::Cancelled => {
+                        respond(StatusCode::NO_CONTENT, "", "application/json")
+                    }
+                    result => {
+                        audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                        if result == CancelPair::Busy {
+                            error(StatusCode::CONFLICT, "busy")
+                        } else {
+                            error(StatusCode::NOT_FOUND, "expired")
+                        }
+                    }
+                };
             }
             let Ok(permit) = state.commits.clone().try_acquire_owned() else {
                 audit_web(&state.shared, action, "refused", peer, Some(&user), false);
@@ -1172,8 +1201,10 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     let action = match row.action.as_str() {
                         "web.login" => "login",
                         "web.logout" => "logout",
-                        "web.pair" => "device_paired",
+                        "web.pair" | "web.pair.confirm" => "device_paired",
                         "web.revoke" => "device_removed",
+                        "web.restart" => "restart",
+                        "web.brain.job" => "brain_update",
                         _ => "other",
                     };
                     let result = match row.outcome.as_str() {
@@ -1736,6 +1767,14 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn restart_reports_one_brain_entry_for_job_and_held_gate() {
+        assert_eq!(restart_brain_running(true, true).len(), 1);
+        assert_eq!(restart_brain_running(true, false).len(), 1);
+        assert_eq!(restart_brain_running(false, true).len(), 1);
+        assert!(restart_brain_running(false, false).is_empty());
+    }
 
     #[test]
     fn operator_operations_are_classified_against_the_routing_table() {

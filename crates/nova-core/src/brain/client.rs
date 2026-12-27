@@ -21,6 +21,42 @@ mod scheduled_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replacement_client_waits_for_running_job() {
+        use crate::brain_jobs::{BrainJobs, Kind, Start};
+        use std::sync::Condvar;
+        let dir = tempfile::tempdir().unwrap();
+        let (first_io, _first_peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(first_io);
+        let (flag, receiver) = watch::channel(false);
+        let first = BrainClient::new(reader, writer).with_job_flag(receiver.clone());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = release.clone();
+        let jobs = BrainJobs::new(move |_, _: &mut dyn FnMut(&[u8])| {
+            let (lock, cond) = &*worker;
+            let mut ready = lock.lock().unwrap();
+            while !*ready { ready = cond.wait(ready).unwrap(); }
+            0
+        }, || false, dir.path().join("lock"), || 42)
+            .with_turn_gate(first.job_gate()).with_running_flag(flag);
+        assert_eq!(jobs.start(Kind::Update), Start::Started);
+        let (second_io, second_peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(second_io);
+        let second = BrainClient::new(reader, writer).with_job_flag(receiver);
+        assert!(matches!(second.try_ask_when_idle("scheduled", Duration::from_secs(1)).await,
+            Err(BrainError::Busy)));
+        let mut lines = BufReader::new(second_peer).lines();
+        let ask = tokio::spawn(async move { second.ask("hello", Duration::from_secs(2)).await });
+        assert!(tokio::time::timeout(Duration::from_millis(50), lines.next_line()).await.is_err());
+        let (lock, cond) = &*release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        let prompt = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&prompt).unwrap()["type"], "prompt");
+        ask.abort();
+    }
+
     #[tokio::test]
     async fn effective_origin_turns_are_unique_across_clients() {
         let (first_io, first_peer) = tokio::io::duplex(8192);
@@ -352,6 +388,7 @@ pub struct BrainClient {
     next_id: Arc<AtomicU64>,
     origin: Arc<Mutex<BrainOrigin>>,
     ask_lock: Arc<AsyncMutex<()>>,
+    job_flag: Option<watch::Receiver<bool>>,
     scheduled: Arc<Mutex<Option<watch::Sender<bool>>>>,
     default_model: Arc<Mutex<Option<(String, String, String)>>>,
     sessions: Option<Arc<std::path::PathBuf>>,
@@ -366,6 +403,11 @@ pub struct BrainClient {
 }
 
 impl BrainClient {
+    pub(crate) fn with_job_flag(mut self, flag: watch::Receiver<bool>) -> Self {
+        self.job_flag = Some(flag);
+        self
+    }
+
     /// Share the active client's turn gate with an administrative brain job.
     pub fn job_gate(&self) -> Arc<AsyncMutex<()>> {
         self.ask_lock.clone()
@@ -545,6 +587,7 @@ impl BrainClient {
             next_id: Arc::new(AtomicU64::new(1)),
             origin: Arc::new(Mutex::new(BrainOrigin::default())),
             ask_lock: Arc::new(AsyncMutex::new(())),
+            job_flag: None,
             scheduled: Arc::new(Mutex::new(None)),
             default_model: Arc::new(Mutex::new(None)),
             sessions: None,
@@ -869,6 +912,9 @@ impl BrainClient {
         let _guard = if idle_only {
             let mut scheduled = self.scheduled.lock().unwrap();
             let guard = self.ask_lock.try_lock().map_err(|_| BrainError::Busy)?;
+            if self.job_flag.as_ref().is_some_and(|flag| *flag.borrow()) {
+                return Err(BrainError::Busy);
+            }
             let (tx, rx) = watch::channel(false);
             *scheduled = Some(tx);
             preempt = Some(rx);
@@ -885,6 +931,14 @@ impl BrainClient {
                 }
             }
         };
+        if !idle_only {
+            if let Some(mut flag) = self.job_flag.clone() {
+                if *flag.borrow() {
+                    tokio::time::timeout_at(deadline, flag.wait_for(|running| !*running)).await
+                        .map_err(|_| BrainError::Timeout)?.map_err(|_| BrainError::Closed)?;
+                }
+            }
+        }
         let mut scheduled_guard = idle_only.then(|| ScheduledGuard {
             scheduled: self.scheduled.clone(), lines: self.lines.clone(), run: self.run.clone(), abort_on_drop: false,
         });

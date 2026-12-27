@@ -1,7 +1,8 @@
 export function actionName(action) {
   return { login: 'Entrada', logout: 'Salida', brain_update: 'Actualización del cerebro',
     extensions: 'Actualización de extensiones', upgrade: 'Cambio de versión',
-    restart: 'Reinicio', device_paired: 'Equipo vinculado', device_removed: 'Equipo quitado',
+    restart: 'Reinicio de Nova', device_paired: 'Equipo vinculado',
+    device_removed: 'Equipo quitado',
     provider_connected: 'Proveedor conectado', provider_disconnected: 'Proveedor desconectado'
   }[action] || 'Otra acción';
 }
