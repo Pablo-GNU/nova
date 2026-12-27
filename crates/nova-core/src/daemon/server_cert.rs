@@ -117,10 +117,17 @@ pub(crate) fn client_roots(
 pub(crate) fn tls_config_with_roots(
     state_dir: &Path, loaded: &Loaded, roots: &[Vec<u8>],
 ) -> Result<Arc<ServerConfig>, Error> {
+    tls_config_with_clock(state_dir, loaded, roots, None)
+}
+
+pub(crate) fn tls_config_with_clock(
+    state_dir: &Path, loaded: &Loaded, roots: &[Vec<u8>],
+    clock: Option<Arc<dyn tokio_rustls::rustls::time_provider::TimeProvider>>,
+) -> Result<Arc<ServerConfig>, Error> {
     let key = PkiKey::load(&state_dir.join("server/server.key"))?;
     let roots: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
     Ok(Arc::new(nova_pki::server_config_with(
-        &roots, vec![loaded.der.clone().into()], &key, None,
+        &roots, vec![loaded.der.clone().into()], &key, clock,
     )?))
 }
 

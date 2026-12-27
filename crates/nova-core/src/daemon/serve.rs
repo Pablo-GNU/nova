@@ -581,6 +581,19 @@ pub(crate) fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+struct CertTime(Arc<dyn Fn() -> (i64, Duration) + Send + Sync>);
+impl std::fmt::Debug for CertTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CertTime")
+    }
+}
+impl tokio_rustls::rustls::time_provider::TimeProvider for CertTime {
+    fn current_time(&self) -> Option<rustls_pki_types::UnixTime> {
+        let seconds = (self.0)().0.try_into().ok()?;
+        Some(rustls_pki_types::UnixTime::since_unix_epoch(Duration::from_secs(seconds)))
+    }
+}
+
 /// Start the listener and reset stale presence before accepting connections.
 pub async fn start(config: Config) -> Result<ServeHandle, Error> {
     start_with_outbound_gate(config, None, None).await
@@ -779,7 +792,10 @@ async fn start_with_cert_options(
     let mut renewed_tls = None;
     let renewal = super::server_cert::renew_if_due_with(
         &config.state_dir, &loaded, cert_now, |next| {
-            renewed_tls = Some(super::server_cert::tls_config(&config.state_dir, next)?);
+            let roots = super::server_cert::client_roots(&config.state_dir, next, cert_now)?;
+            renewed_tls = Some(super::server_cert::tls_config_with_clock(
+                &config.state_dir, next, &roots, Some(Arc::new(CertTime(cert_clock.clone()))),
+            )?);
             Ok(())
         },
     );
@@ -803,7 +819,8 @@ async fn start_with_cert_options(
         Some(tls) => (loaded.clone(), tls),
         None => select_startup_server_tls(&previous, &loaded, |candidate| {
             let roots = startup_client_roots(&config.state_dir, candidate, cert_now, &ca);
-            super::server_cert::tls_config_with_roots(&config.state_dir, candidate, &roots)
+            super::server_cert::tls_config_with_clock(&config.state_dir, candidate, &roots,
+                Some(Arc::new(CertTime(cert_clock.clone()))))
         })?,
     };
     loaded = selected;
@@ -977,9 +994,12 @@ async fn start_with_cert_options(
         return Err("server certificate check period must be positive".into());
     }
     let roots = startup_client_roots(&config.state_dir, &loaded, cert_now, &ca);
-    let tls = super::server_cert::tls_config_with_roots(&config.state_dir, &loaded, &roots)?;
+    let tls = super::server_cert::tls_config_with_clock(&config.state_dir, &loaded, &roots,
+        Some(Arc::new(CertTime(cert_clock.clone()))))?;
+    let tls_clock = cert_clock.clone();
     let acceptor = Arc::new(Acceptor::with_trust(
-        (*tls).clone(), roots.clone(), link_config.clone(), revocation.clone(), Arc::new(now),
+        (*tls).clone(), roots.clone(), link_config.clone(), revocation.clone(),
+        Arc::new(move || tls_clock().0),
     ));
     let (acceptor_tx, acceptor_rx) = watch::channel(acceptor);
     let (stop, mut shutdown) = watch::channel(false);
@@ -1121,7 +1141,7 @@ async fn start_with_cert_options(
         }
         let notice_clock = cert_clock.clone();
         tasks.spawn(server_cert_worker(
-            config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
+            config.state_dir.clone(), loaded, cert_period, cert_clock.clone(), acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
             trust.clone(), ca_gate, cert_start, roots, presented, clock_synchronized,
         ));
@@ -1511,7 +1531,7 @@ async fn start_with_cert_options(
                     }
                     std::task::Poll::Pending
                 }) => match result {
-                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor_rx.borrow().clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), trust.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
+                    Ok((tcp, _)) => { delay = next_accept_delay(delay, true); tasks.spawn(connection(tcp, acceptor_rx.borrow().clone(), shared.clone(), shutdown.clone(), gate.clone(), handoff.clone(), schedule_wake.clone(), renewal_issuer.clone(), trust.clone(), cert_clock.clone(), http_requests.clone(), #[cfg(unix)] desktop.clone(), (policy.clone(), heartbeat_send_timeout, brain_sources.clone(), turns.clone(), speech.clone(), stt_probe_delay.clone(), next_connection.fetch_add(1, std::sync::atomic::Ordering::Relaxed), config.state_dir.clone()))); },
                     Err(e) => {
                         eprintln!("accept: {e}");
                         tokio::select! { _ = shutdown.changed() => break, _ = tokio::time::sleep(delay) => {} }
@@ -1687,11 +1707,13 @@ async fn server_cert_worker(
             Ok(Err(error)) => eprintln!("CA switch failed ({}): {error}", error_kind(&error)),
             Err(error) => eprintln!("CA switch task failed (join): {error}"),
         }
+        let tls_clock = clock.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, super::init::Error> {
             let mut renewed_tls = None;
             let outcome = super::server_cert::renew_if_due_with(&dir, &previous, at, |next| {
                 let roots = super::server_cert::client_roots(&dir, next, at)?;
-                let tls = super::server_cert::tls_config_with_roots(&dir, next, &roots)?;
+                let tls = super::server_cert::tls_config_with_clock(&dir, next, &roots,
+                    Some(Arc::new(CertTime(tls_clock.clone()))))?;
                 renewed_tls = Some((tls, roots));
                 Ok(())
             })?;
@@ -1702,7 +1724,8 @@ async fn server_cert_worker(
                 }
                 super::server_cert::Outcome::ChangedOnDisk(next) => {
                     let roots = super::server_cert::client_roots(&dir, &next, at)?;
-                    let tls = super::server_cert::tls_config_with_roots(&dir, &next, &roots)?;
+                    let tls = super::server_cert::tls_config_with_clock(&dir, &next, &roots,
+                        Some(Arc::new(CertTime(tls_clock.clone()))))?;
                     Ok((Some((next, tls, true, roots)), false))
                 }
                 super::server_cert::Outcome::ClockNotCredible => Ok((None, true)),
@@ -1735,7 +1758,7 @@ async fn server_cert_worker(
                 let Ok(mut active_leaf) = presented.lock() else { continue };
                 let acceptor = Acceptor::with_trust(
                     (*tls).clone(), next_roots.clone(), link_config.clone(), revocation.clone(),
-                    Arc::new(now),
+                    { let clock = clock.clone(); Arc::new(move || clock().0) },
                 );
                 sender.send_replace(Arc::new(acceptor));
                 *active_leaf = next.der.clone();
@@ -1840,19 +1863,21 @@ async fn server_cert_worker(
         let dir = state_dir.clone();
         let current = loaded.clone();
         let old_roots = roots.clone();
+        let tls_clock = clock.clone();
         let rebuilt = tokio::task::spawn_blocking(move || {
             let next_roots = super::server_cert::client_roots(&dir, &current, at)?;
             if next_roots == old_roots {
                 return Ok(None);
             }
-            let tls = super::server_cert::tls_config_with_roots(&dir, &current, &next_roots)?;
+            let tls = super::server_cert::tls_config_with_clock(&dir, &current, &next_roots,
+                Some(Arc::new(CertTime(tls_clock))))?;
             Ok::<_, super::init::Error>(Some((tls, next_roots)))
         }).await;
         match rebuilt {
             Ok(Ok(Some((tls, next_roots)))) => {
                 let acceptor = Acceptor::with_trust(
                     (*tls).clone(), next_roots.clone(), link_config.clone(), revocation.clone(),
-                    Arc::new(now),
+                    { let clock = clock.clone(); Arc::new(move || clock().0) },
                 );
                 sender.send_replace(Arc::new(acceptor));
                 roots = next_roots;
@@ -3458,6 +3483,7 @@ async fn connection(
     schedule_wake: Arc<Notify>,
     renewal_issuer: super::cert_renew::Issuer,
     trust: Arc<Mutex<super::trust::TrustState>>,
+    cert_clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
     (policy, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, state_dir): (HelloPolicy, Duration, BrainSources, crate::services::turns::TurnHub, Arc<crate::services::speech::SpeechService>, Arc<Mutex<Duration>>, u64, PathBuf),
@@ -3478,7 +3504,7 @@ async fn connection(
     }
     let renewal_peer = super::cert_renew::Peer { id: id.clone(), role: if peer.role == nova_proto::Role::Control { storage::Role::Control } else { storage::Role::Node }, serial: peer.serial.clone().unwrap_or_default() };
     if peer.role == nova_proto::Role::Control {
-        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, trust, http_requests, #[cfg(unix)] desktop).await;
+        control_connection(session, shared, shutdown, id, heartbeat_send_timeout, brain, turns, speech, stt_probe_delay, conn, accepted_minor, caps, state_dir, schedule_wake, renewal_issuer, renewal_peer, trust, cert_clock, http_requests, #[cfg(unix)] desktop).await;
         return;
     }
     #[cfg(unix)]
@@ -3528,7 +3554,7 @@ async fn connection(
                 }
             }
         }
-        let deliver = match Runtime::new(&guard.0).node_online(&id, now()) {
+        let deliver = match Runtime::new(&guard.0).node_online(&id, cert_clock().0) {
             Ok(reconnect) => {
                 for task in reconnect.expired {
                     close_subscriber(&mut guard.2, &task.id, "task expired");
@@ -3726,7 +3752,7 @@ async fn connection(
                                 if current {
                                     if let Ok(node) = guard.0.get_node(&id) {
                                         if let Ok(state) = trust.lock() {
-                                            state.handle_result(&guard.0, &node, result, now());
+                                            state.handle_result(&guard.0, &node, result, cert_clock().0);
                                         }
                                     }
                                 }
@@ -3741,7 +3767,8 @@ async fn connection(
                         if !current { continue; }
                         if renewal.is_some() { pending.push_back(super::cert_renew::busy(accepted_minor, &e.id)); } else {
                             let request_id = e.id.clone(); let issuer = renewal_issuer.clone(); let peer = renewal_peer.clone();
-                            renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, accepted_minor, &e, now()))));
+                            let at = cert_clock().0;
+                            renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, accepted_minor, &e, at))));
                         }
                         continue;
                     }
@@ -3858,7 +3885,7 @@ async fn connection(
         if current {
             current_ended = true;
             guard.1.remove(&id);
-            match Runtime::new(&guard.0).node_offline(&id, reason, now()) {
+            match Runtime::new(&guard.0).node_offline(&id, reason, cert_clock().0) {
                 Err(e) => eprintln!("node offline: {e}"),
                 Ok(mut nodes) => {
                     if !nodes.contains(&id) {
@@ -4199,6 +4226,7 @@ async fn control_connection(
     renewal_issuer: super::cert_renew::Issuer,
     renewal_peer: super::cert_renew::Peer,
     trust: Arc<Mutex<super::trust::TrustState>>,
+    cert_clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     http_requests: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)] desktop: Arc<Mutex<super::operator::DesktopState>>,
 ) {
@@ -4242,7 +4270,7 @@ async fn control_connection(
                 }
             }
         }
-        if let Err(error) = Runtime::new(&guard.0).node_online(&id, now()) {
+        if let Err(error) = Runtime::new(&guard.0).node_online(&id, cert_clock().0) {
             eprintln!("control {id}: online: {error}");
             return;
         }
@@ -4687,7 +4715,7 @@ async fn control_connection(
                                 if current {
                                     if let Ok(node) = guard.0.get_node(&id) {
                                         if let Ok(state) = trust.lock() {
-                                            state.handle_result(&guard.0, &node, result, now());
+                                            state.handle_result(&guard.0, &node, result, cert_clock().0);
                                         }
                                     }
                                 }
@@ -4704,7 +4732,8 @@ async fn control_connection(
                             if priority_sender.try_send(super::cert_renew::busy(minor, &envelope.id)).is_err() { break "renewal reply delivery failed"; }
                         } else {
                             let request_id = envelope.id.clone(); let issuer = renewal_issuer.clone(); let peer = renewal_peer.clone();
-                            renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, minor, &envelope, now()))));
+                            let at = cert_clock().0;
+                            renewal = Some((request_id, tokio::task::spawn_blocking(move || super::cert_renew::handle(&issuer, &peer, minor, &envelope, at))));
                         }
                         continue;
                     }
@@ -5283,7 +5312,7 @@ async fn control_connection(
             .is_some_and(|entry| entry.sender.same_channel(&sender))
         {
             guard.7.remove(&id);
-            if let Err(error) = Runtime::new(&guard.0).node_offline(&id, reason, now()) {
+            if let Err(error) = Runtime::new(&guard.0).node_offline(&id, reason, cert_clock().0) {
                 eprintln!("control {id}: offline: {error}");
             }
         }
