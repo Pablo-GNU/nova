@@ -122,7 +122,8 @@ pub async fn start_with_admin_error(
     start_with_cert_options(config, listens, None, None, SUBSCRIBER_CLEANUP_INTERVAL,
         DISPATCH_SEND_TIMEOUT, HelloPolicy::default(), announcements,
         Arc::new(move || (now(), started.elapsed())),
-        Duration::from_secs(12 * 3600), admin, admin_error).await
+        Duration::from_secs(12 * 3600), Arc::new(system_clock_synchronized),
+        admin, admin_error).await
 }
 
 pub struct ServeHandle {
@@ -624,7 +625,7 @@ async fn start_with_hello_policy_and_announcements(
     start_with_cert_options(
         config, listens, gate, handoff, cleanup_interval, send_timeout, policy,
         announcements, Arc::new(move || (now(), started.elapsed())),
-        Duration::from_secs(12 * 3600), None, None,
+        Duration::from_secs(12 * 3600), Arc::new(system_clock_synchronized), None, None,
     ).await
 }
 
@@ -647,12 +648,41 @@ pub async fn start_with_server_cert_clocks(
     clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     period: Duration,
 ) -> Result<ServeHandle, Error> {
+    start_with_server_cert_clocks_and_sync(
+        config, clock, Arc::new(system_clock_synchronized), period,
+    ).await
+}
+
+/// Start with injected clocks and kernel synchronization status.
+#[doc(hidden)]
+pub async fn start_with_server_cert_clocks_and_sync(
+    config: Config,
+    clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
+    synchronized: Arc<dyn Fn() -> bool + Send + Sync>,
+    period: Duration,
+) -> Result<ServeHandle, Error> {
     let listens = vec![config.listen];
     start_with_cert_options(
         config, listens, None, None, SUBSCRIBER_CLEANUP_INTERVAL,
         DISPATCH_SEND_TIMEOUT, HelloPolicy::default(), AnnouncementConfig::default(),
-        clock, period, None, None,
+        clock, period, synchronized, None, None,
     ).await
+}
+
+#[allow(unsafe_code)]
+fn system_clock_synchronized() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut status = std::mem::MaybeUninit::<libc::timex>::zeroed();
+        // SAFETY: zeroed modes requests a read-only query into a correctly sized buffer.
+        let result = unsafe { libc::adjtimex(status.as_mut_ptr()) };
+        if result < 0 { return false; }
+        // SAFETY: a successful adjtimex call initialized the supplied timex structure.
+        let status = unsafe { status.assume_init() };
+        status.status & libc::STA_UNSYNC == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    { false }
 }
 
 async fn start_with_cert_options(
@@ -666,6 +696,7 @@ async fn start_with_cert_options(
     announcements: AnnouncementConfig,
     cert_clock: Arc<dyn Fn() -> (i64, Duration) + Send + Sync>,
     cert_period: Duration,
+    clock_synchronized: Arc<dyn Fn() -> bool + Send + Sync>,
     admin: Option<super::web::AdminConfig>,
     supplied_admin_error: Option<&'static str>,
 ) -> Result<ServeHandle, Error> {
@@ -729,7 +760,15 @@ async fn start_with_cert_options(
     let (selected, _tls) = match renewed_tls {
         Some(tls) => (loaded.clone(), tls),
         None => select_startup_server_tls(&previous, &loaded, |candidate| {
-            super::server_cert::tls_config(&config.state_dir, candidate)
+            match super::server_cert::tls_config(&config.state_dir, candidate) {
+                Ok(tls) => Ok(tls),
+                Err(error) => {
+                    eprintln!("client trust startup failed; using current CA: {error}");
+                    super::server_cert::tls_config_with_roots(
+                        &config.state_dir, candidate, std::slice::from_ref(&ca),
+                    )
+                }
+            }
         })?,
     };
     loaded = selected;
@@ -799,6 +838,7 @@ async fn start_with_cert_options(
         &config.state_dir, &trust_ca, cert_now,
     )));
     let cert_start = Arc::new(AtomicI64::new(nova_pki::cert_validity(&loaded.der)?.0));
+    let cert_notice_time = Arc::new(AtomicI64::new(cert_now));
     {
         let clock = cert_clock.clone();
         let start = cert_start.clone();
@@ -845,6 +885,12 @@ async fn start_with_cert_options(
         cert_now, cert_monotonic,
     );
     prepare_ca(&config.state_dir, cert_now, credible, may_create, &trust, &shared).await;
+    if let Err(error) = reconcile_switch_intents(&config.state_dir, &shared, cert_now, true) {
+        eprintln!("CA switch audit reconciliation: {error}");
+    }
+    if let Err(error) = reconcile_ca_attention(&config.state_dir, &shared, cert_now) {
+        eprintln!("CA rotation attention: {error}");
+    }
     if let Some(failed) = notice_state(
         loaded.not_after, credible, cert_now, startup_renewal_failed,
     ) {
@@ -877,7 +923,10 @@ async fn start_with_cert_options(
                     CertStatus::Valid
                 }
                 (Ok(_), Ok(_)) => CertStatus::Revoked,
-                _ => CertStatus::Unknown,
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("revocation identity lookup: {error}");
+                    CertStatus::Unknown
+                },
             },
             Ok(storage::CertStatus::Unknown) => CertStatus::Unknown,
             Ok(storage::CertStatus::Revoked) => CertStatus::Revoked,
@@ -984,10 +1033,12 @@ async fn start_with_cert_options(
                 state_dir: config.state_dir.clone(),
             }, shared.clone(), shutdown.clone(), admin_tx, fingerprint_tx, reason_tx));
         }
+        let notice_time = cert_notice_time.clone();
         tasks.spawn(server_cert_worker(
             config.state_dir.clone(), loaded, cert_period, cert_clock, acceptor_tx,
             shared.clone(), shutdown.clone(), ca, link_config, revocation, startup_clock_logged,
-            trust.clone(), ca_gate, cert_start, roots, presented,
+            trust.clone(), ca_gate, cert_start, roots, presented, clock_synchronized,
+            cert_notice_time,
         ));
         #[cfg(unix)]
         {
@@ -1091,6 +1142,7 @@ async fn start_with_cert_options(
             }
         });
         let cert_shared = shared.clone();
+        let cert_dir = config.state_dir.clone();
         let mut cert_shutdown = shutdown.clone();
         tasks.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
@@ -1110,6 +1162,10 @@ async fn start_with_cert_options(
                         Err(error) => eprintln!("certificate expiry check: {error}"),
                     },
                     Err(error) => eprintln!("certificate expiry check: {error}"),
+                }
+                let at = notice_time.load(Ordering::Acquire);
+                if let Err(error) = reconcile_ca_attention(&cert_dir, &cert_shared, at) {
+                    eprintln!("CA rotation attention: {error}");
                 }
             }
         });
@@ -1459,8 +1515,11 @@ async fn server_cert_worker(
     cert_start: Arc<AtomicI64>,
     mut roots: Vec<Vec<u8>>,
     presented: Arc<Mutex<Vec<u8>>>,
+    clock_synchronized: Arc<dyn Fn() -> bool + Send + Sync>,
+    notice_time: Arc<AtomicI64>,
 ) {
-    let (wall_origin, monotonic_origin) = clock();
+    let mut previous_clock = clock();
+    let switch_gate = Arc::new(Mutex::new(super::ca_switch::SwitchGate::default()));
     let mut skew_logged = false;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
@@ -1471,10 +1530,13 @@ async fn server_cert_worker(
         let dir = state_dir.clone();
         let previous = loaded.clone();
         let (at, monotonic) = clock();
-        let wall_delta = at.checked_sub(wall_origin).filter(|delta| *delta >= 0);
-        let monotonic_delta = monotonic.checked_sub(monotonic_origin);
-        let clock_consistent = matches!((wall_delta, monotonic_delta), (Some(wall), Some(elapsed))
-            if wall as u64 <= elapsed.as_secs().saturating_add(3600));
+        notice_time.store(at, Ordering::Release);
+        let wall_delta = i128::from(at) - i128::from(previous_clock.0);
+        let monotonic_delta = monotonic.checked_sub(previous_clock.1);
+        previous_clock = (at, monotonic);
+        let clock_consistent = monotonic_delta.is_some_and(|elapsed| {
+            (wall_delta - i128::from(elapsed.as_secs())).abs() <= 3600
+        });
         if !clock_consistent && !skew_logged {
             eprintln!("CA switch refused (clock): implausible clock change");
         }
@@ -1558,7 +1620,7 @@ async fn server_cert_worker(
                 failed = true;
             }
         }
-        let credible = clock_consistent && !clock_invalid && nova_pki::cert_validity(&loaded.der)
+        let credible = !clock_invalid && nova_pki::cert_validity(&loaded.der)
             .is_ok_and(|(not_before, _)| at >= not_before);
         let due = nova_pki::cert_validity(&ca).is_ok_and(|(start, expiry)| {
             super::ca_preparation::decide(
@@ -1567,16 +1629,26 @@ async fn server_cert_worker(
         });
         let may_create = ca_gate.check(due, at, monotonic);
         prepare_ca(&state_dir, at, credible, may_create, &trust, &shared).await;
+        if let Err(error) = reconcile_switch_intents(&state_dir, &shared, at, false) {
+            eprintln!("CA switch audit reconciliation: {error}");
+        }
         let dir = state_dir.clone();
         let switch_shared = shared.clone();
         let current_ca = ca.clone();
+        let gate = switch_gate.clone();
+        let synchronized = clock_synchronized();
         match tokio::task::spawn_blocking(move || {
-            execute_ca_switch(&dir, &switch_shared, &current_ca, at, credible)
+            let mut gate = gate.lock().map_err(|_| std::io::Error::other("switch gate poisoned"))?;
+            execute_ca_switch(&dir, &switch_shared, &current_ca, at, monotonic,
+                credible && clock_consistent, synchronized, &mut gate)
         }).await {
             Ok(Ok(true)) => tick.reset_at(tokio::time::Instant::now()),
             Ok(Ok(false)) => (),
             Ok(Err(error)) => eprintln!("CA switch failed ({}): {error}", error_kind(&error)),
             Err(error) => eprintln!("CA switch task failed (join): {error}"),
+        }
+        if let Err(error) = reconcile_ca_attention(&state_dir, &shared, at) {
+            eprintln!("CA rotation attention: {error}");
         }
         let dir = state_dir.clone();
         let current = loaded.clone();
@@ -1608,15 +1680,39 @@ async fn server_cert_worker(
     }
 }
 
-fn error_kind(error: &super::init::Error) -> &'static str {
+pub(crate) fn error_kind(error: &super::init::Error) -> &'static str {
     match error {
         super::init::Error::AlreadyExists(_) => "already_exists",
         super::init::Error::InsecureDirectory(_) => "insecure_directory",
         super::init::Error::RenewalBusy => "busy",
+        super::init::Error::ReloadPending => "reload_pending",
         super::init::Error::Io(_) => "io",
         super::init::Error::Pki(_) => "pki",
         super::init::Error::Store(_) => "store",
     }
+}
+
+fn device_minor(state: &SharedState, node: &storage::Node) -> storage::Result<Option<u64>> {
+    let stored_minor = state.0.peer_minor(&node.id)?;
+    let live_minor = state.1.get(&node.id).map(|session| session.minor).or_else(|| {
+        state.7.values().find(|session| session.id == node.id).map(|session| session.minor)
+    });
+    Ok(match (live_minor, stored_minor) {
+        (Some(live), Some(stored)) => Some(live.min(stored)),
+        (live, stored) => live.or(stored),
+    })
+}
+
+fn device_fact(
+    state: &SharedState, node: &storage::Node, fingerprint: &str,
+) -> storage::Result<super::ca_switch::Device> {
+    let confirmed_at = state.0.trust_confirmed_at(&node.id, fingerprint)?;
+    let minor = device_minor(state, node)?;
+    // Confirmations made before protocol tracking existed imply protocol support.
+    Ok(super::ca_switch::Device {
+        confirmed: confirmed_at.is_some(), confirmed_at, last_seen: node.last_seen,
+        protocol_supported: minor.map_or(confirmed_at.is_some(), |minor| minor >= 17),
+    })
 }
 
 fn switch_devices(
@@ -1627,46 +1723,235 @@ fn switch_devices(
         if node.status == storage::NodeStatus::Revoked { continue; }
         // Children use their parent's connection and do not have an independent CA pin.
         if node.parent_id.is_some() { continue; }
-        let confirmed_at = state.0.trust_confirmed_at(&node.id, fingerprint)?;
-        let stored_minor = state.0.peer_minor(&node.id)?;
-        let live_minor = state.1.get(&node.id).map(|session| session.minor).or_else(|| {
-            state.7.values().find(|session| session.id == node.id).map(|session| session.minor)
-        });
-        let minor = match (live_minor, stored_minor) {
-            (Some(live), Some(stored)) => Some(live.min(stored)),
-            (live, stored) => live.or(stored),
-        };
-        // Confirmations made before protocol tracking existed imply protocol support.
-        devices.push(super::ca_switch::Device {
-            confirmed: confirmed_at.is_some(), confirmed_at, last_seen: node.last_seen,
-            protocol_supported: minor.map_or(confirmed_at.is_some(), |minor| minor >= 17),
-        });
+        devices.push(device_fact(state, &node, fingerprint)?);
     }
     Ok(devices)
 }
 
+pub(super) fn rotation_status(
+    dir: &std::path::Path, state: &SharedState, at: i64,
+) -> Result<Option<serde_json::Value>, Error> {
+    let ca_dir = dir.join("ca");
+    let current = nova_pki::Ca::load(&ca_dir)?;
+    let (start, expiry) = nova_pki::cert_validity(current.cert_der())?;
+    let next = super::server_cert::load_optional_next(&ca_dir)?;
+    if next.is_none() && (at < start || at >= expiry
+        || expiry.saturating_sub(at) > 3 * 365 * 86_400)
+    {
+        return Ok(None);
+    }
+    let phase = if let Some(next) = &next {
+        let leaf = super::server_cert::load(dir)?;
+        let key = nova_pki::PkiKey::load(&dir.join("server/server.key"))?;
+        if next.server_names_verified(&leaf.der, &key, at, true).is_ok() { "switched" }
+        else { "distributing" }
+    } else { "preparing" };
+    let fingerprint = next.as_ref().map(|ca| nova_pki::sha384_hex(ca.cert_der()))
+        .unwrap_or_default();
+    let mut confirmed = 0;
+    let mut missing = Vec::new();
+    for node in state.0.list_nodes()? {
+        if node.status == storage::NodeStatus::Revoked || node.parent_id.is_some() { continue; }
+        let device = device_fact(state, &node, &fingerprint)?;
+        if super::ca_switch::ready(&device, at) { confirmed += 1; } else {
+            let reason = if !state.0.peer_protocol_unknown(&node.id)?
+                && device_minor(state, &node)?.is_some_and(|minor| minor < 17)
+            { "unsupported" } else { "pending" };
+            let name = if node.display_name.is_empty() { node.id } else { node.display_name };
+            missing.push(serde_json::json!({"name": name, "reason": reason}));
+        }
+    }
+    Ok(Some(serde_json::json!({"phase": phase, "confirmed": confirmed, "missing": missing})))
+}
+
+fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Result<(), Error> {
+    const SESSION: &str = "nova.ca.rotation.device";
+    const KIND: &str = "failed";
+    let ca_dir = dir.join("ca");
+    let current = nova_pki::Ca::load(&ca_dir)?;
+    let (_, expiry) = nova_pki::cert_validity(current.cert_der())?;
+    let next = super::server_cert::load_optional_next(&ca_dir)?;
+    let fingerprint = next.as_ref().map(|ca| nova_pki::sha384_hex(ca.cert_der()))
+        .unwrap_or_default();
+    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+    let rotation = rotation_status(dir, &guard, at)?;
+    let switched = rotation.as_ref().is_some_and(|value| value["phase"] == "switched");
+    let last_year = switched && guard.0.list_audit()?.iter().rev().find_map(|entry| {
+        if entry.action != "ca.server.switch" { return None; }
+        let params: serde_json::Value = serde_json::from_str(&entry.params_json).ok()?;
+        if params["fingerprint"].as_str().is_some_and(|value| value != fingerprint) {
+            return None;
+        }
+        Some(params["reason"] == "last_year")
+    }).unwrap_or(false);
+    let date = chrono::DateTime::from_timestamp(expiry, 0)
+        .ok_or_else(|| std::io::Error::other("invalid CA expiry"))?
+        .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y").to_string();
+    let (raised, resolved) = guard.0.transaction(|store| {
+        let mut raised = Vec::new();
+        let mut resolved = Vec::new();
+        let mut eligible = HashSet::new();
+        let history = store.list_attention(false)?;
+        for node in store.list_nodes()? {
+            if rotation.is_none() || node.status == storage::NodeStatus::Revoked
+                || node.parent_id.is_some() { continue; }
+            let fact = device_fact(&guard, &node, &fingerprint)?;
+            if super::ca_switch::ready(&fact, at) { continue; }
+            if !last_year && expiry.saturating_sub(at) > 2 * 365 * 86_400 { continue; }
+            let session = format!("{SESSION}:{}", node.fingerprint);
+            eligible.insert((node.id.clone(), session.clone()));
+            let name = if node.display_name.is_empty() { &node.id } else { &node.display_name };
+            let text = if last_year {
+                format!("{name} tendrá que vincularse otra vez.")
+            } else if !store.peer_protocol_unknown(&node.id)?
+                && device_minor(&guard, &node)?.is_some_and(|minor| minor < 17)
+            {
+                format!("{name} necesita actualizar Nova antes del {date}.")
+            } else {
+                format!("{name} aún no ha recibido el certificado principal nuevo. \
+                    Conéctalo a Nova antes del {date}.")
+            };
+            let open = store.open_attention(&node.id, &session, KIND)?;
+            if open.as_ref().is_some_and(|item| item.detail.as_deref() == Some(&text)) { continue; }
+            if open.is_none() && history.iter().find(|item| {
+                item.node == node.id && item.session == session && item.kind == KIND
+            }).is_some_and(|item| item.resolution.as_deref() == Some("dismissed")
+                && item.detail.as_deref() == Some(&text)) { continue; }
+            let item = storage::Attention {
+                id: 0, node: node.id.clone(), session, kind: KIND.into(),
+                title: text.clone(), cwd: String::new(),
+                detail: Some(text), question_id: None, options: None,
+                since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None,
+            };
+            let (item, _) = store.upsert_attention(&item)?;
+            audit_attention(store, &item, "core", "attention.create", None, at)?;
+            raised.push(item);
+        }
+        for item in store.list_attention(true)? {
+            if item.session.starts_with(SESSION) && item.kind == KIND
+                && !eligible.contains(&(item.node.clone(), item.session.clone()))
+            {
+                let item = store.resolve_attention(item.id, "cleared", at)?;
+                audit_attention(store, &item, "core", "attention.resolve", None, at)?;
+                resolved.push(item.id);
+            }
+        }
+        Ok((raised, resolved))
+    })?;
+    for item in raised {
+        crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
+    }
+    if !resolved.is_empty() {
+        crate::services::attention::broadcast_change(&guard.0, &guard.8, None, resolved);
+    }
+    Ok(())
+}
+
+fn unresolved_switch_intents(store: &Store) -> storage::Result<Vec<storage::AuditEntry>> {
+    let entries = store.list_audit()?;
+    let closed: HashSet<i64> = entries.iter().filter(|entry| {
+        matches!(entry.action.as_str(), "ca.server.switch" | "ca.server.switch.cancelled")
+    }).filter_map(|entry| serde_json::from_str::<serde_json::Value>(&entry.params_json).ok()?
+        .get("intent_seq")?.as_i64()).collect();
+    Ok(entries.into_iter().filter(|entry| {
+        entry.action == "ca.server.switch.intent" && !closed.contains(&entry.seq)
+    }).collect())
+}
+
+fn reconcile_switch_intents(
+    dir: &std::path::Path, shared: &Shared, at: i64, cancel_old: bool,
+) -> Result<(), Error> {
+    {
+        let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+        if unresolved_switch_intents(&guard.0)?.is_empty() { return Ok(()); }
+    }
+    let _lock = super::server_cert::lock(dir, false)?;
+    let leaf = super::server_cert::load(dir)?;
+    let key = nova_pki::PkiKey::load(&dir.join("server/server.key"))?;
+    let current = nova_pki::Ca::load(&dir.join("ca"))?;
+    let old = current.server_names_verified(&leaf.der, &key, at, true).is_ok();
+    let next = nova_pki::Ca::load_next(&dir.join("ca")).ok();
+    let next_issuer = next.as_ref().is_some_and(|ca| {
+        ca.server_names_verified(&leaf.der, &key, at, true).is_ok()
+    });
+    if !old && !next_issuer { return Err("unrecognized server certificate issuer".into()); }
+    let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
+    guard.0.transaction(|store| {
+        let mut completed: HashSet<String> = store.list_audit()?.iter().filter(|entry| {
+            entry.action == "ca.server.switch"
+        }).filter_map(|entry| serde_json::from_str::<serde_json::Value>(&entry.params_json).ok()?
+            .get("fingerprint")?.as_str().map(str::to_owned)).collect();
+        for intent in unresolved_switch_intents(store)?.into_iter().rev() {
+            let mut params: serde_json::Value = serde_json::from_str(&intent.params_json)
+                .map_err(|error| storage::Error::Corrupt(error.to_string()))?;
+            let fingerprint = params["fingerprint"].as_str().unwrap_or("").to_owned();
+            let matches_next = next_issuer && next.as_ref().is_some_and(|ca| {
+                nova_pki::sha384_hex(ca.cert_der()) == fingerprint
+            });
+            let finish = matches_next && !completed.contains(&fingerprint);
+            let cancel = (matches_next && !finish) || (cancel_old && old);
+            if !finish && !cancel { continue; }
+            params["intent_seq"] = serde_json::json!(intent.seq);
+            store.append_audit(&storage::NewAuditEntry {
+                ts: at, actor: "core".into(), target_node: None,
+                action: if finish { "ca.server.switch" } else { "ca.server.switch.cancelled" }
+                    .into(),
+                params_json: params.to_string(), outcome: if finish { "ok" } else { "cancelled" }
+                    .into(),
+            })?;
+            if finish { completed.insert(fingerprint); }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn execute_ca_switch(
-    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64, credible: bool,
+    dir: &std::path::Path, shared: &Shared, current_der: &[u8], at: i64,
+    monotonic: Duration, credible: bool, synchronized: bool, gate: &mut super::ca_switch::SwitchGate,
 ) -> Result<bool, super::init::Error> {
     use super::ca_switch::{self, Decision, Facts, Issuer, Reason};
-    if !credible { return Ok(false); }
+    if !credible {
+        gate.check(None, at, monotonic);
+        return Ok(false);
+    }
     let ca_dir = dir.join("ca");
-    if !ca_dir.join("next").exists() { return Ok(false); }
+    if !ca_dir.join("next").exists() {
+        gate.check(None, at, monotonic);
+        return Ok(false);
+    }
+    let current = nova_pki::Ca::load(&ca_dir)?;
     let next = nova_pki::Ca::load_next(&ca_dir)?;
     let leaf = super::server_cert::load(dir)?;
     let key = nova_pki::PkiKey::load(&dir.join("server/server.key"))?;
-    if next.server_names_verified(&leaf.der, &key, at, true).is_ok() { return Ok(false); }
+    let issuer = if current.server_names_verified(&leaf.der, &key, at, true).is_ok() {
+        Issuer::Current
+    } else if next.server_names_verified(&leaf.der, &key, at, true).is_ok() {
+        Issuer::Next
+    } else { Issuer::Other };
+    let next_ready = current.sign_offer(next.cert_der())
+        .and_then(|offer| nova_pki::verify_offer(current.cert_der(), &offer, at)).is_ok();
     let fingerprint = nova_pki::sha384_hex(next.cert_der());
     let (_, current_not_after) = nova_pki::cert_validity(current_der)?;
-    {
+    let reason = {
         let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
         let devices = switch_devices(&guard, &fingerprint)?;
         let facts = Facts {
-            next_ready: true, issuer: Issuer::Current, devices: &devices,
+            next_ready, issuer, devices: &devices,
             current_not_after, now: at, clock_credible: credible,
         };
-        if ca_switch::decide(&facts) == Decision::Stay { return Ok(false); }
+        match ca_switch::decide(&facts) {
+            Decision::Switch(Reason::LastYear) if !synchronized
+                && current_not_after.saturating_sub(at) > 90 * 86_400 => None,
+            Decision::Switch(reason) => Some(reason),
+            Decision::Stay => None,
+        }
+    };
+    if !gate.check(reason.map(|reason| (fingerprint.as_str(), reason)), at, monotonic) {
+        return Ok(false);
     }
+    let reason_before_lock = reason;
+    let fingerprint_before_lock = fingerprint;
     let lock = super::server_cert::lock(dir, false)?;
     let current = nova_pki::Ca::load(&ca_dir)?;
     let next = nova_pki::Ca::load_next(&ca_dir)?;
@@ -1691,48 +1976,69 @@ fn execute_ca_switch(
     let (_, current_not_after) = nova_pki::cert_validity(current.cert_der())?;
     let fingerprint = nova_pki::sha384_hex(next.cert_der());
     let guard = shared.lock().map_err(|_| std::io::Error::other("store lock poisoned"))?;
-    let mut switched_on_disk = false;
-    let result = guard.0.transaction(|store| {
+    let plan = guard.0.transaction(|store| {
         let devices = switch_devices(&guard, &fingerprint)?;
         let facts = Facts {
             next_ready, issuer, devices: &devices, current_not_after, now: at,
             clock_credible: credible,
         };
-        let Decision::Switch(reason) = ca_switch::decide(&facts) else { return Ok(Ok(false)) };
-        let switched = match super::server_cert::switch_server_cert_locked(dir, at, &lock) {
-            Ok(outcome) => outcome,
-            Err(error) => return Ok(Err(error)),
+        let Decision::Switch(reason) = ca_switch::decide(&facts) else {
+            gate.check(None, at, monotonic);
+            return Ok(None);
         };
-        let changed = matches!(switched, super::server_cert::Outcome::Renewed(_));
-        switched_on_disk = changed;
-        if changed {
-            let ready = devices.iter().filter(|device| ca_switch::ready(device, at)).count();
-            let reason = match reason {
-                Reason::AllConfirmed => "all_confirmed",
-                Reason::LastYear => "last_year",
-            };
+        if Some(reason) != reason_before_lock || fingerprint != fingerprint_before_lock
+            || (reason == Reason::LastYear && !synchronized
+                && current_not_after.saturating_sub(at) > 90 * 86_400)
+        {
+            gate.check(None, at, monotonic);
+            return Ok(None);
+        }
+        let ready = devices.iter().filter(|device| ca_switch::ready(device, at)).count();
+        let reason = match reason {
+            Reason::AllConfirmed => "all_confirmed",
+            Reason::LastYear => "last_year",
+        };
+        let params = serde_json::json!({
+            "reason": reason, "total": devices.len(), "confirmed": ready,
+            "missing": devices.len() - ready, "fingerprint": fingerprint,
+        });
+        let mut reusable = None;
+        for intent in unresolved_switch_intents(store)?.into_iter().rev() {
+            let mut saved: serde_json::Value = serde_json::from_str(&intent.params_json)
+                .map_err(|error| storage::Error::Corrupt(error.to_string()))?;
+            if saved["fingerprint"] == fingerprint && saved["reason"] == reason
+                && reusable.is_none()
+            {
+                reusable = Some((intent.seq, saved));
+                continue;
+            }
+            saved["intent_seq"] = serde_json::json!(intent.seq);
             store.append_audit(&storage::NewAuditEntry {
-                ts: at, actor: "core".into(), action: "ca.server.switch".into(),
-                target_node: None,
-                params_json: serde_json::json!({
-                    "reason": reason, "total": devices.len(), "confirmed": ready,
-                    "missing": devices.len() - ready,
-                }).to_string(),
-                outcome: "ok".into(),
+                ts: at, actor: "core".into(), action: "ca.server.switch.cancelled".into(),
+                target_node: None, params_json: saved.to_string(), outcome: "cancelled".into(),
             })?;
         }
-        Ok(Ok(changed))
-    });
-    match result {
-        Ok(result) => result,
-        Err(error) => {
-            if switched_on_disk {
-                let old = pem::encode(&pem::Pem::new("CERTIFICATE", leaf.der));
-                nova_pki::write_certificate(&dir.join("server/server.crt"), old.as_bytes())?;
-            }
-            Err(error.into())
-        }
+        if reusable.is_some() { return Ok(reusable); }
+        let intent = store.append_audit(&storage::NewAuditEntry {
+            ts: at, actor: "core".into(), action: "ca.server.switch.intent".into(),
+            target_node: None, params_json: params.to_string(), outcome: "pending".into(),
+        })?;
+        Ok(Some((intent.seq, params)))
+    })?;
+    let Some((intent_seq, mut params)) = plan else { return Ok(false) };
+    let switched = super::server_cert::switch_server_cert_locked(dir, at, &lock)?;
+    if !matches!(switched, super::server_cert::Outcome::Renewed(_)) { return Ok(false); }
+    params["intent_seq"] = serde_json::json!(intent_seq);
+    if let Err(error) = guard.0.append_audit(&storage::NewAuditEntry {
+        ts: at, actor: "core".into(), action: "ca.server.switch".into(),
+        target_node: None, params_json: params.to_string(), outcome: "ok".into(),
+    }) {
+        let old = pem::encode(&pem::Pem::new("CERTIFICATE", leaf.der));
+        nova_pki::write_certificate(&dir.join("server/server.crt"), old.as_bytes())?;
+        return Err(error.into());
     }
+    gate.check(None, at, monotonic);
+    Ok(true)
 }
 
 async fn prepare_ca(
@@ -2851,7 +3157,6 @@ async fn connection(
         let Ok(guard) = shared.lock() else { return };
         if let Err(error) = guard.0.record_peer_minor(&id, accepted_minor) {
             eprintln!("protocol version storage failed: {error}");
-            return;
         }
     }
     let renewal_peer = super::cert_renew::Peer { id: id.clone(), role: if peer.role == nova_proto::Role::Control { storage::Role::Control } else { storage::Role::Node }, serial: peer.serial.clone().unwrap_or_default() };
@@ -3109,6 +3414,8 @@ async fn connection(
                                     }
                                 }
                             }
+                            #[cfg(unix)]
+                            renewal_issuer.cert_expiry_wake.notify_one();
                         }
                         continue;
                     }
@@ -4068,6 +4375,8 @@ async fn control_connection(
                                     }
                                 }
                             }
+                            #[cfg(unix)]
+                            renewal_issuer.cert_expiry_wake.notify_one();
                         }
                         continue;
                     }

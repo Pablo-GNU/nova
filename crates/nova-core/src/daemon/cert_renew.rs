@@ -112,12 +112,20 @@ pub(super) fn handle(issuer: &Issuer, peer: &Peer, minor: u64, envelope: &Envelo
         let Message::CertRenew(request) = &envelope.message else { return unavailable(id) };
         let resolved = match (&issuer.state_dir, &issuer.presented) {
             (Some(dir), Some(presented)) => {
-                let Ok(leaf) = presented.lock().map(|leaf| leaf.clone()) else {
-                    return unavailable(id);
-                };
-                match super::server_cert::issuing_ca(dir, &leaf, now) {
-                    Ok(resolved) => Some(resolved),
-                    Err(_) => return unavailable(id),
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let Ok(leaf) = presented.lock().map(|leaf| leaf.clone()) else {
+                        return unavailable(id);
+                    };
+                    match super::server_cert::issuing_ca(dir, &leaf, now) {
+                        Ok(resolved) => break Some(resolved),
+                        Err(super::init::Error::RenewalBusy) => {
+                            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() { return unavailable(id); }
+                            std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+                        }
+                        Err(_) => return unavailable(id),
+                    }
                 }
             }
             _ => None,

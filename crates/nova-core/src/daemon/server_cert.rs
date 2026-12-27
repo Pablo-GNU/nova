@@ -75,6 +75,23 @@ fn load_path(path: &Path) -> Result<Loaded, Error> {
     Ok(Loaded { der, not_after })
 }
 
+/// Read a successor, distinguishing absence from invalid or inaccessible material.
+pub(crate) fn load_optional_next(dir: &Path) -> Result<Option<Ca>, Error> {
+    let next_dir = dir.join("next");
+    match fs::symlink_metadata(&next_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => (),
+    }
+    let absent = |path: &Path| matches!(
+        fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if absent(&next_dir.join("ca.crt")) && absent(&next_dir.join("ca.key")) {
+        return Ok(None);
+    }
+    Ok(Some(Ca::load_next(dir)?))
+}
+
 /// Derive the client trust anchors from the current and valid successor authorities.
 pub(crate) fn client_roots(
     state_dir: &Path, loaded: &Loaded, now: i64,
@@ -82,10 +99,7 @@ pub(crate) fn client_roots(
     let dir = state_dir.join("ca");
     let current = Ca::load(&dir)?;
     let mut roots = vec![current.cert_der().to_vec()];
-    let next = match Ca::load_next(&dir) {
-        Ok(next) => next,
-        Err(_) => return Ok(roots),
-    };
+    let Some(next) = load_optional_next(&dir)? else { return Ok(roots) };
     let (start, end) = nova_pki::cert_validity(next.cert_der())?;
     if now < start || now > end {
         return Ok(roots);
@@ -204,9 +218,7 @@ pub(crate) fn issuing_ca(
     let guard = lock(state_dir, false)?;
     let loaded = load(state_dir)?;
     if loaded.der != presented {
-        return Err(nova_pki::Error::InvalidMaterial(
-            "server certificate reload pending; retry".into(),
-        ).into());
+        return Err(Error::ReloadPending);
     }
     let key = PkiKey::load(&state_dir.join("server/server.key"))?;
     let ca = issuer(&state_dir.join("ca"), &loaded.der, &key, now, false)?;

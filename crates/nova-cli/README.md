@@ -50,7 +50,8 @@ If stdout is closed, nova stops writing and exits silently with status 141. For 
 
 When core reports a CA rotation, the approved node list also shows its phase, the number of
 confirmations, and any devices still waiting to connect or update Nova. Older cores can omit this
-data.
+data. From two years before expiry, missing devices also appear in the attention list. A dismissed
+item returns only if its message changes; confirmation, revocation, or pairing again clears it.
 
 `nova fs stat <node> <path>` shows remote file metadata (kind, size, UTC modification time, octal mode and readonly flag), sanitizing the kind. `nova fs ls <node> <path>` lists a remote directory as KIND, NAME, SIZE and MTIME (UTC `YYYY-MM-DD HH:MM:SS`); control characters in table strings are sanitized. `nova fs cat <node> <path>` writes raw file bytes to stdout without sanitizing terminal control characters; beware of escape sequences when displaying untrusted files. `nova fs put <node> <local-file> <remote-path> [--overwrite]` uploads in 32 KiB chunks, creates by default, and prints `wrote <n> bytes to <node>:<path>` after publication. The node caps transfers at 16 MiB; failed or interrupted transfers expire after 60 seconds. Local read errors identify the local file. Chunked uploads require wire minor 1. Other fs commands are not implemented yet.
 

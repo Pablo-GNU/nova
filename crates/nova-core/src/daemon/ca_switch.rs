@@ -26,6 +26,25 @@ pub(super) enum Reason { AllConfirmed, LastYear }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision { Stay, Switch(Reason) }
 
+#[derive(Default)]
+pub(super) struct SwitchGate {
+    gate: super::ca_preparation::DueGate,
+    candidate: Option<(String, Reason)>,
+}
+
+impl SwitchGate {
+    pub(super) fn check(
+        &mut self, candidate: Option<(&str, Reason)>, wall: i64, monotonic: std::time::Duration,
+    ) -> bool {
+        let candidate = candidate.map(|(fingerprint, reason)| (fingerprint.to_owned(), reason));
+        if self.candidate != candidate {
+            self.gate.check(false, wall, monotonic);
+            self.candidate = candidate;
+        }
+        self.gate.check(self.candidate.is_some(), wall, monotonic)
+    }
+}
+
 pub(super) fn ready(device: &Device, now: i64) -> bool {
     let recent = |instant: Option<i64>| {
         instant.is_some_and(|at| at <= now && at >= now.saturating_sub(90 * 86_400))

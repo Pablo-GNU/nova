@@ -54,6 +54,8 @@ pub enum PairingError {
     IssuedKeyMismatch(String),
     #[error("El certificado cambió; comienza el emparejamiento de nuevo")]
     CertificateChanged,
+    #[error("No se pudo leer el certificado")]
+    IssuerUnavailable,
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("address {addr} is unreachable: {cause}")]
@@ -452,8 +454,18 @@ impl<'a> Pairing<'a> {
         }
         let csr = c.fetch_csr().await?;
         let (guard, confirmation) = if let Some((dir, leaf)) = &self.server_guard {
-            let (guard, issuer) = crate::daemon::server_cert::issuing_ca(dir, leaf, now)
-                .map_err(|_| PairingError::CertificateChanged)?;
+            let (guard, issuer) = match crate::daemon::server_cert::issuing_ca(dir, leaf, now) {
+                Ok(value) => value,
+                Err(crate::daemon::init::Error::RenewalBusy
+                    | crate::daemon::init::Error::ReloadPending) => {
+                    return Err(PairingError::CertificateChanged);
+                }
+                Err(error) => {
+                    eprintln!("pairing issuer failed ({}): {error}",
+                        crate::daemon::serve::error_kind(&error));
+                    return Err(PairingError::IssuerUnavailable);
+                }
+            };
             if issuer.cert_der() != self.ca.cert_der() {
                 return Err(PairingError::CertificateChanged);
             }

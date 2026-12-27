@@ -148,6 +148,8 @@ pub struct Response {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<Node>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Vec<PendingNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1679,6 +1681,7 @@ pub(super) mod server {
             id,
             ok: false,
             nodes: None,
+            rotation: None,
             pending: None,
             pending_node: None,
             node: None,
@@ -1698,6 +1701,7 @@ pub(super) mod server {
                 id: id.clone(),
                 ok: true,
                 nodes: None,
+                rotation: None,
                 pending: None,
                 pending_node: None,
                 node: None,
@@ -1850,10 +1854,16 @@ pub(super) mod server {
                                 drop(guard);
                                 Some((ca, dir.clone(), leaf))
                             }
-                            Err(_) => {
+                            Err(super::super::init::Error::RenewalBusy
+                                | super::super::init::Error::ReloadPending) => {
                                 return failure(
                                     id, "busy", "El certificado está cambiando; vuelve a intentarlo",
                                 );
+                            }
+                            Err(error) => {
+                                eprintln!("pairing issuer failed ({}): {error}",
+                                    super::super::serve::error_kind(&error));
+                                return failure(id, "internal", "No se pudo leer el certificado");
                             }
                         }
                     }
@@ -1868,6 +1878,7 @@ pub(super) mod server {
                     .approve(&node_id, &fingerprint, role, now())
                     .await
                     .map(|n| {
+                        state.cert_expiry_wake.notify_one();
                         response.node = Some(ApprovedNode {
                             id: n.id,
                             role: n.role.as_str().into(),
@@ -1901,7 +1912,8 @@ pub(super) mod server {
                             eprintln!("operator {}: {e}", request.op);
                             "internal"
                         }
-                        PairingError::Pair(_) | PairingError::Pki(_) => "internal",
+                        PairingError::Pair(_) | PairingError::Pki(_)
+                        | PairingError::IssuerUnavailable => "internal",
                     };
                     failure(id, code, &e.to_string())
                 }
@@ -1968,6 +1980,7 @@ pub(super) mod server {
                         id: request.id,
                         ok: true,
                         nodes: None,
+                        rotation: None,
                         pending: None,
                         pending_node: None,
                         node: None,
@@ -2145,6 +2158,7 @@ pub(super) mod server {
                 id: request.id,
                 ok: true,
                 nodes: None,
+                rotation: None,
                 pending: None,
                 pending_node: None,
                 node: None,
@@ -2167,6 +2181,7 @@ pub(super) mod server {
             id: request.id,
             ok: true,
             nodes: None,
+            rotation: None,
             pending: None,
             pending_node: None,
             node: None,
@@ -2183,6 +2198,13 @@ pub(super) mod server {
                 }
             }
         } else {
+            if let Some(dir) = &state.state_dir {
+                response.rotation = super::super::serve::rotation_status(dir, &guard, now())
+                    .unwrap_or_else(|error| {
+                        eprintln!("rotation status: {error}");
+                        None
+                    });
+            }
             match guard.0.list_nodes() {
                 Ok(rows) => {
                     response.nodes = Some(
