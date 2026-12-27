@@ -12,10 +12,13 @@ The successor must still have signed the server certificate in either case. The 
 with the retirement audit record. When retirement is due but waiting, core logs one line beginning
 `CA retirement waits: ` with the reason.
 
-A durable marker makes an interrupted promotion resumable on the next start. The successor pair
-is staged, synced and verified in `ca/promoted/` before the old pair is moved. Its key and then
-certificate are renamed into `ca/ca.key` and `ca/ca.crt`; the old certificate is retained under
-`ca/retired/`. A foreign successor found during cleanup is preserved there instead of deleted.
+A durable marker makes retirement a decision that is resumed on the next start, even if staging
+fails. The current and successor pairs remain usable after a staging failure. Recovery locates a
+complete successor in `ca/next/`, `ca/promoted/`, `ca/`, or split between the latter two; it
+stages, syncs and verifies that pair before destroying current key material. Its key and then
+certificate are renamed into `ca/ca.key` and `ca/ca.crt`. The old certificate is retained under
+`ca/retired/` when available; its absence is logged. A foreign successor found during cleanup is
+preserved there instead of deleted.
 Core overwrites, syncs and unlinks the old private key. This is best-effort erasure: SSD wear
 leveling, copy-on-write filesystems, snapshots, backups and storage caches can retain copies.
 The audit and rotation-record cleanup happen before the marker is removed; a failed write is

@@ -1,14 +1,14 @@
 //! Crash-safe promotion of a successor certificate authority.
 //!
-//! Durable-state recovery table (each row includes a crash before its directory sync):
+//! Durable-state recovery table (including crashes before directory sync):
 //! marker absent: discard its temporary file; leave the pairs for a later retirement.
-//! marker present, old key rename done or undone: retry its same-directory rename.
-//! certificate copied partially, copied, or still present twice: retry the copy or remove the copy
-//! in the CA directory only after the archive is durable.
-//! successor staged or half promoted: use the complete next pair to restage before continuing.
-//! successor pair present: verify it before overwriting and unlinking the retired key.
-//! next partially removed or absent: use the verified current pair and finish cleanup.
-//! marker removed or still present: the current pair has already been made durable.
+//! marker present: locate a complete successor in next, promoted, current, or split across the
+//! current and promoted directories; refuse recovery if none is available.
+//! archive incomplete: copy an available old certificate, or report its absence.
+//! successor not current: stage and verify it before destroying current key material.
+//! successor current: verify it, destroy the moved-aside key, record and finish cleanup.
+//! next partially removed or absent: retain foreign entries and finish cleanup.
+//! marker removed: the successor is durable and the record has succeeded.
 //!
 //! The caller serializes retirement against all other CA writers.
 use std::{
@@ -227,12 +227,8 @@ pub(crate) fn retire(
     fs::rename(&tmp, dir.join("retire.json"))?;
     sync(dir)?;
     stop(3)?;
-    let result = recover(dir, record);
-    if result.is_err() && made_retired && marker(dir)?.is_none() {
-        fs::remove_dir(&retired)?;
-        sync(dir)?;
-    }
-    result
+    let marker = marker(dir)?.ok_or_else(|| invalid("missing retirement marker"))?;
+    finish(dir, &marker, record)
 }
 
 fn remove_promoted(dir: &Path) -> Result<(), Error> {
@@ -248,44 +244,6 @@ fn remove_promoted(dir: &Path) -> Result<(), Error> {
     sync(&promoted)?;
     fs::remove_dir(&promoted)?;
     sync(dir)
-}
-
-fn stage_promoted(dir: &Path, next: &Ca, expected: &str, old: &str) -> Result<(), Error> {
-    remove_promoted(dir)?;
-    let promoted = dir.join("promoted");
-    let result = (|| {
-        fs::DirBuilder::new().mode(0o700).create(&promoted)?;
-        sync(dir)?;
-        #[cfg(test)]
-        if STOP.with(|stop| stop.get() == 10) {
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-                .open(promoted.join("ca.key"))?;
-            file.write_all(b"partial staged key")?;
-            file.sync_all()?;
-            stop(10)?;
-        }
-        next.save(&promoted)?;
-        let archive = dir.join("retired").join(format!("{old}.crt"));
-        if !exists(&archive, false)? {
-            let cert = dir.join("ca.crt");
-            if cert_fingerprint(&cert)? != old { return Err(invalid("missing old certificate")); }
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(promoted.join("old.crt"))?;
-            file.write_all(&read(&cert)?)?;
-            file.sync_all()?;
-        }
-        sync(&promoted)?;
-        if fingerprint(&pair(&promoted)?) != expected {
-            return Err(invalid("promoted CA mismatch"));
-        }
-        if !exists(&archive, false)? && cert_fingerprint(&promoted.join("old.crt"))? != old {
-            return Err(invalid("invalid staged old certificate"));
-        }
-        Ok(())
-    })();
-    if result.is_err() { remove_promoted(dir)?; }
-    result
 }
 
 fn preserve_next_entries(next: &Path, retired: &Path, old: &str) -> Result<(), Error> {
@@ -344,6 +302,49 @@ pub(crate) fn recover(
         remove_marker_temp(dir)?;
         return Ok(Outcome::NothingToDo);
     };
+    finish(dir, &m, record)
+}
+
+/// Completes a decided retirement from any state of the files. Needs only the successor.
+fn finish(
+    dir: &Path, m: &Marker, record: &dyn Fn(&str) -> Result<(), Error>,
+) -> Result<Outcome, Error> {
+    let next = dir.join("next");
+    let promoted = dir.join("promoted");
+    let retired = dir.join("retired");
+    if !exists(&retired, true)? { return Err(invalid("missing retired directory")); }
+    let archive = retired.join(format!("{}.crt", m.old));
+    let archive_tmp = retired.join(format!("{}.crt.tmp", m.old));
+    let dying = dir.join(format!("{}.key.dying", m.old));
+    for path in [&dir.join("ca.key"), &dir.join("ca.crt"), &dying, &archive, &archive_tmp,
+        &dir.join("retire.json.tmp")] {
+        exists(path, false)?;
+    }
+    exists(&retired.join(format!("next-{}", &m.old[..16])), true)?;
+    for folder in [&next, &promoted] {
+        if exists(folder, true)? {
+            for name in ["ca.key", "ca.crt"] { exists(&folder.join(name), false)?; }
+        }
+    }
+    if exists(&promoted, true)? {
+        exists(&promoted.join("old.crt"), false)?;
+        for entry in fs::read_dir(&promoted)? {
+            let entry = entry?;
+            if !["ca.key", "ca.crt", "old.crt"].iter().any(|name| entry.file_name() == *name) {
+                return Err(invalid("unknown promoted CA entry"));
+            }
+            exists(&entry.path(), false)?;
+        }
+    }
+    if pair(&promoted).is_ok_and(|ca| {
+        let id = fingerprint(&ca);
+        id != m.old && id != m.new
+    }) {
+        return Err(invalid("foreign promoted CA pair"));
+    }
+    if cert_fingerprint(&archive).is_ok_and(|id| id != m.old) {
+        return Err(invalid("foreign archived certificate"));
+    }
     let current = pair(dir).ok();
     if current.as_ref().is_some_and(|ca| {
         let id = fingerprint(ca);
@@ -351,135 +352,112 @@ pub(crate) fn recover(
     }) {
         return Err(invalid("foreign current CA pair"));
     }
-    let has_successor = current.as_ref().is_some_and(|ca| fingerprint(ca) == m.new)
-        || [dir.join("next"), dir.join("promoted")].iter().any(|path| {
-            pair(path).is_ok_and(|ca| fingerprint(&ca) == m.new)
-        });
-    if !has_successor { return Err(invalid("successor CA pair not available")); }
-    remove_marker_temp(dir)?;
-    let retired = dir.join("retired");
-    if !exists(&retired, true)? { return Err(invalid("missing retired directory")); }
-    let key = dir.join("ca.key");
-    let cert = dir.join("ca.crt");
-    let dying = dir.join(format!("{}.key.dying", m.old));
-    let archive = retired.join(format!("{}.crt", m.old));
-    let archive_tmp = retired.join(format!("{}.crt.tmp", m.old));
-    let next_dir = dir.join("next");
-    exists(&retired.join(format!("next-{}", &m.old[..16])), true)?;
-    for path in [&key, &cert, &dying, &archive, &archive_tmp] { exists(path, false)?; }
-    if exists(&next_dir, true)? {
-        exists(&next_dir.join("ca.key"), false)?;
-        exists(&next_dir.join("ca.crt"), false)?;
-    }
-    let current = pair(dir).ok();
     let already_new = current.as_ref().is_some_and(|ca| fingerprint(ca) == m.new);
-    let promoted = dir.join("promoted");
-    let next = if already_new { None } else {
-        let staged = if exists(&promoted, true)? { pair(&promoted).ok() } else { None };
-        let staged = staged.filter(|ca| fingerprint(ca) == m.new);
-        let staged_old = promoted.join("old.crt");
-        let old_ready = exists(&archive, false)? || (exists(&staged_old, false)?
-            && cert_fingerprint(&staged_old).is_ok_and(|id| id == m.old));
-        let ready = staged.is_some() && old_ready;
-        let next = match staged {
-            Some(next) => next,
-            None => {
-                let next = pair(&next_dir)?;
-                if fingerprint(&next) != m.new { return Err(invalid("foreign retirement marker")); }
-                next
-            }
-        };
-        if !ready {
-            if let Err(error) = stage_promoted(dir, &next, &m.new, &m.old) {
-                if current.as_ref().is_some_and(|ca| fingerprint(ca) == m.old) {
-                    fs::remove_file(dir.join("retire.json"))?;
-                    sync(dir)?;
+    let mut source = None;
+    for folder in [&next, &promoted, &dir.to_path_buf()] {
+        if pair(folder).is_ok_and(|ca| fingerprint(&ca) == m.new) {
+            source = Some((read(&folder.join("ca.key"))?, read(&folder.join("ca.crt"))?));
+            break;
+        }
+    }
+    if source.is_none() {
+        for (key_dir, cert_dir) in [(dir, promoted.as_path()), (promoted.as_path(), dir)] {
+            let key = key_dir.join("ca.key");
+            let cert = cert_dir.join("ca.crt");
+            if exists(&key, false)? && exists(&cert, false)?
+                && cert_fingerprint(&cert).is_ok_and(|id| id == m.new)
+            {
+                let matches = (|| {
+                    let key = PkiKey::load(&key).ok()?;
+                    let cert = pem::parse(read(&cert).ok()?).ok()?;
+                    let (_, cert) = x509_parser::parse_x509_certificate(cert.contents()).ok()?;
+                    Some(cert.public_key().raw == key.spki_der())
+                })().unwrap_or(false);
+                if matches {
+                    source = Some((read(&key)?, read(&cert)?));
+                    break;
                 }
-                return Err(error);
             }
         }
-        Some(next)
-    };
-    if exists(&archive, false)? && cert_fingerprint(&archive)? != m.old {
-        return Err(invalid("foreign archived certificate"));
     }
-    if exists(&cert, false)? {
-        let id = cert_fingerprint(&cert);
-        let partial_new = !already_new && exists(&archive, false)?
-            && read(&promoted.join("ca.crt"))?.starts_with(&read(&cert)?);
-        if !matches!(id, Ok(ref id) if *id == m.old || *id == m.new) && !partial_new {
-            return Err(invalid("foreign current certificate"));
+    let (key_bytes, cert_bytes) = source.ok_or_else(|| invalid("successor CA pair not available"))?;
+
+    let old_cert = [&dir.join("ca.crt"), &promoted.join("old.crt")]
+        .iter().find_map(|path| {
+            (exists(path, false).ok()? && cert_fingerprint(path).ok()? == m.old)
+                .then(|| read(path).ok()).flatten()
+        });
+    if !cert_fingerprint(&archive).is_ok_and(|id| id == m.old) {
+        if exists(&archive_tmp, false)? { fs::remove_file(&archive_tmp)?; }
+        if let Some(bytes) = old_cert {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&archive_tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&archive_tmp, &archive)?;
+        } else {
+            if exists(&archive, false)? { fs::remove_file(&archive)?; }
+            eprintln!("CA retirement: old certificate unavailable");
         }
-    }
-    if exists(&archive_tmp, false)? {
-        fs::remove_file(&archive_tmp)?;
         sync(&retired)?;
     }
-    if !already_new && !exists(&archive, false)? {
-        let staged_old = promoted.join("old.crt");
-        if cert_fingerprint(&staged_old)? != m.old {
-            return Err(invalid("invalid staged old certificate"));
-        }
-        fs::rename(&staged_old, &archive)?;
-        sync(&retired)?;
-        sync(&promoted)?;
-        sync(dir)?;
-    }
-    if !already_new && !exists(&dying, false)? {
-        if !current.as_ref().is_some_and(|ca| fingerprint(ca) == m.old) {
-            return Err(invalid("old CA pair not available"));
-        }
-        fs::rename(&key, &dying)?;
-        sync(dir)?;
-    } else if !already_new && exists(&key, false)? {
-        use std::os::unix::fs::MetadataExt;
-        let same_inode = {
-            let a = fs::symlink_metadata(&key)?;
-            let b = fs::symlink_metadata(&dying)?;
-            a.dev() == b.dev() && a.ino() == b.ino()
-        };
-        if !same_inode {
-            let successor = PkiKey::load(&promoted.join("ca.key"))?;
-            let a = read(&key)?;
-            let next_bytes = read(&promoted.join("ca.key"))?;
-            let is_new = next_bytes.starts_with(&a)
-                || PkiKey::load(&key).is_ok_and(|k| k.spki_der() == successor.spki_der());
-            if !is_new {
-                let b = read(&dying)?;
-                let cert_bytes = read(&cert)?;
-                let cert_pem = pem::parse(cert_bytes).map_err(|_| invalid("invalid old CA"))?;
-                let (_, old_cert) = x509_parser::parse_x509_certificate(cert_pem.contents())
-                    .map_err(|_| invalid("invalid old CA"))?;
-                let old_key = PkiKey::load(&dying)?;
-                if nova_pki::sha384_hex(cert_pem.contents()) != m.old
-                    || old_cert.public_key().raw != old_key.spki_der()
-                    || a.len() != b.len()
-                    || !a.iter().zip(&b).all(|(a, b)| *a == 0 || a == b)
-                {
-                    return Err(invalid("unexpected current key"));
+
+    if !already_new {
+        let staged = pair(&promoted).is_ok_and(|ca| fingerprint(&ca) == m.new);
+        if !staged {
+            if !exists(&promoted, true)? {
+                fs::DirBuilder::new().mode(0o700).create(&promoted)?;
+                sync(dir)?;
+            }
+            for (name, bytes, mode) in [
+                ("ca.key", key_bytes.as_slice(), 0o600),
+                ("ca.crt", cert_bytes.as_slice(), 0o644),
+            ] {
+                let path = promoted.join(name);
+                if exists(&path, false)? {
+                    if read(&path)? == bytes { continue; }
+                    fs::remove_file(&path)?;
                 }
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(mode)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(path)?;
+                #[cfg(test)]
+                if name == "ca.key" && STOP.with(|stop| stop.get() == 10) {
+                    file.write_all(b"partial staged key")?;
+                    file.sync_all()?;
+                    stop(10)?;
+                }
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            sync(&promoted)?;
+        }
+        if fingerprint(&pair(&promoted)?) != m.new {
+            return Err(invalid("promoted CA mismatch"));
+        }
+        let key = dir.join("ca.key");
+        if exists(&key, false)? {
+            if !exists(&dying, false)? {
+                fs::rename(&key, &dying)?;
+            } else {
                 overwrite(&key)?;
+                fs::remove_file(&key)?;
             }
+            sync(dir)?;
         }
-        fs::remove_file(&key)?;
-        sync(dir)?;
-    }
-    stop(4)?;
-    if !already_new && exists(&cert, false)? {
-        fs::remove_file(&cert)?;
-        sync(dir)?;
-    }
-    if !exists(&archive, false)? { return Err(invalid("missing retired certificate")); }
-    stop(5)?;
-    if next.is_some() {
+        stop(4)?;
+        let cert = dir.join("ca.crt");
+        if exists(&cert, false)? { fs::remove_file(cert)?; sync(dir)?; }
+        stop(5)?;
         for name in ["ca.key", "ca.crt"] {
             fs::rename(promoted.join(name), dir.join(name))?;
             sync(&promoted)?;
             sync(dir)?;
         }
         if fingerprint(&pair(dir)?) != m.new { return Err(invalid("promoted CA mismatch")); }
+    } else {
+        stop(4)?;
+        stop(5)?;
     }
-    remove_promoted(dir)?;
     stop(6)?;
     if exists(&dying, false)? {
         overwrite(&dying)?;
@@ -487,25 +465,26 @@ pub(crate) fn recover(
         sync(dir)?;
     }
     stop(7)?;
-    if exists(&next_dir, true)? {
-        let next_cert = next_dir.join("ca.crt");
-        let matches = exists(&next_cert, false)?
-            && cert_fingerprint(&next_cert).is_ok_and(|fingerprint| fingerprint == m.new);
-        if matches {
-            for name in ["ca.key", "ca.crt"] {
-                let path = next_dir.join(name);
-                if exists(&path, false)? { fs::remove_file(path)?; sync(&next_dir)?; }
+    record(&m.old)?;
+    if exists(&next, true)? {
+        for (name, expected) in [("ca.key", key_bytes.as_slice()),
+            ("ca.crt", cert_bytes.as_slice())] {
+            let path = next.join(name);
+            if exists(&path, false)? && read(&path)? == expected {
+                fs::remove_file(path)?;
+                sync(&next)?;
             }
         }
-        preserve_next_entries(&next_dir, &retired, &m.old)?;
-        fs::remove_dir(&next_dir)?;
+        preserve_next_entries(&next, &retired, &m.old)?;
+        fs::remove_dir(&next)?;
         sync(dir)?;
     }
     stop(8)?;
-    record(&m.old)?;
+    remove_promoted(dir)?;
+    remove_marker_temp(dir)?;
     fs::remove_file(dir.join("retire.json"))?;
     sync(dir)?;
-    Ok(Outcome::Retired { fingerprint: m.old })
+    Ok(Outcome::Retired { fingerprint: m.old.clone() })
 }
 
 #[cfg(test)]
@@ -778,14 +757,19 @@ mod tests {
     fn staging_write_failure_keeps_both_authorities_unchanged() {
         let (temp, old, next) = setup();
         let dir = temp.path();
-        let before = snapshot(dir);
+        let current_before = (fs::read(dir.join("ca.key")).unwrap(),
+            fs::read(dir.join("ca.crt")).unwrap());
+        let next_before = snapshot(&dir.join("next"));
         STOP.with(|s| s.set(10));
         assert!(retire(dir).is_err());
         STOP.with(|s| s.set(0));
-        assert_eq!(snapshot(dir), before);
+        assert_eq!(current_before, (fs::read(dir.join("ca.key")).unwrap(),
+            fs::read(dir.join("ca.crt")).unwrap()));
+        assert_eq!(snapshot(&dir.join("next")), next_before);
+        assert!(dir.join("retire.json").exists());
         assert_eq!(pair(dir).unwrap().cert_der(), old.cert_der());
         assert_eq!(pair(&dir.join("next")).unwrap().cert_der(), next.cert_der());
-        assert!(matches!(retire(dir).unwrap(), Outcome::Retired { .. }));
+        assert!(matches!(recover(dir).unwrap(), Outcome::Retired { .. }));
     }
 
     #[tokio::test]
@@ -827,7 +811,8 @@ mod tests {
         ).await.unwrap();
         STOP.with(|stop| stop.set(0));
         assert_eq!(pair(&dir.join("ca")).unwrap().cert_der(), old.cert_der());
-        assert!(!dir.join("ca/retire.json").exists());
+        assert!(dir.join("ca/retire.json").exists());
+        assert_eq!(pair(&dir.join("ca/next")).unwrap().cert_der(), next.cert_der());
         let tls = nova_pki::client_config(next.cert_der(), vec![issued.der.into()], &key).unwrap();
         let dialer = nova_link::Dialer::new(server.local_addr.to_string(), "127.0.0.1",
             std::sync::Arc::new(tls), nova_link::Config::new("peer"));
