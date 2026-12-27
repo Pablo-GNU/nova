@@ -50,6 +50,10 @@ pub(super) fn typing_plan(text: &str) -> Vec<TypeAction> {
     actions
 }
 
+pub(super) fn reuse_allowed(last: bool, ended: bool, elapsed: std::time::Duration) -> bool {
+    last || (ended && elapsed >= std::time::Duration::from_millis(700))
+}
+
 #[cfg(any(windows, test))]
 #[derive(Clone, Debug)]
 pub(super) struct WindowInfo {
@@ -61,6 +65,7 @@ pub(super) struct WindowInfo {
 #[cfg(any(windows, test))]
 pub(super) fn choose_window(
     before: &[WindowInfo], after: &[WindowInfo], program: &str, pids: &[u32], deadline: bool,
+    reuse: bool,
 ) -> Option<usize> {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let name = if name.to_ascii_lowercase().ends_with(".exe") {
@@ -73,14 +78,13 @@ pub(super) fn choose_window(
     if let Some(window) = after.iter().find(|w| is_new(w) && matches(w)) {
         return Some(window.handle);
     }
-    if !deadline { return None; }
-    if let Some(window) = after.iter().find(|w| matches(w)) { return Some(window.handle); }
-    let mut candidates = after.iter().filter(|w| {
-        is_new(w) && !w.image.eq_ignore_ascii_case("nova-client.exe")
-            && !w.image.eq_ignore_ascii_case("nova-control.exe")
-    });
-    let first = candidates.next()?;
-    if candidates.next().is_some() { None } else { Some(first.handle) }
+    let mut candidates = after.iter().filter(|w| is_new(w)
+        && !w.image.eq_ignore_ascii_case("nova-client.exe")
+        && !w.image.eq_ignore_ascii_case("nova-control.exe"));
+    if let Some(first) = candidates.next() {
+        return if deadline && candidates.next().is_none() { Some(first.handle) } else { None };
+    }
+    if reuse { after.iter().find(|w| matches(w)).map(|window| window.handle) } else { None }
 }
 
 #[cfg(any(windows, test))]
@@ -99,18 +103,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reuse_waits_for_grace_and_exit_or_last_attempt() {
+        use std::time::Duration;
+        assert!(!reuse_allowed(false, true, Duration::from_millis(699)));
+        assert!(reuse_allowed(false, true, Duration::from_millis(700)));
+        assert!(!reuse_allowed(false, false, Duration::from_secs(5)));
+        assert!(reuse_allowed(true, false, Duration::ZERO));
+    }
+
+    #[test]
     fn new_window_prefers_child_and_ignores_existing_windows() {
         let window = |handle, pid, image: &str| WindowInfo { handle, pid, image: image.into() };
         let before = vec![window(1, 10, "notepad.exe")];
         let unrelated = vec![window(2, 20, "other.exe"), before[0].clone()];
-        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], false), None);
-        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], true), Some(1));
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], false, false), None);
+        assert_eq!(choose_window(&before, &unrelated, "notepad", &[40], true, true), Some(2));
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], true, true), Some(1));
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], false, false), None);
+        assert_eq!(choose_window(&before, &before, "notepad", &[40], false, true), Some(1));
+        let stacked = vec![window(5, 50, "NOTEPAD.EXE"), before[0].clone()];
+        assert_eq!(choose_window(&stacked, &stacked, "notepad", &[], false, true), Some(5));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[10], true, true), Some(1));
+        assert_eq!(choose_window(&stacked, &stacked, "missing", &[], true, true), None);
         let mut after = unrelated.clone();
         after.insert(0, window(3, 30, "NOTEPAD.EXE"));
-        assert_eq!(choose_window(&before, &after, "notepad.exe", &[40], false), Some(3));
+        assert_eq!(choose_window(&before, &after, "notepad.exe", &[40], false, false), Some(3));
         after.insert(0, window(4, 41, "child.exe"));
-        assert_eq!(choose_window(&before, &after, "otherapp", &[40, 41], false), Some(4));
-        assert_eq!(choose_window(&[], &after, "missing", &[], true), None);
+        assert_eq!(choose_window(&before, &after, "otherapp", &[40, 41], false, false), Some(4));
+        assert_eq!(choose_window(&[], &after, "missing", &[], true, true), None);
     }
 
     #[test]

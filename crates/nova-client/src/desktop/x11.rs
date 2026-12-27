@@ -297,6 +297,7 @@ impl X11 {
         env: super::discovery::DisplayEnv, before: Vec<u32>, program: String, pid: u32,
     ) -> Box<dyn super::LaunchWatch> {
         let (send, receive) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let result = X11::connect(&env).and_then(|mut x11| {
                 x11.bounded(std::time::Duration::from_secs(2), |x11| {
@@ -307,7 +308,7 @@ impl X11 {
                     )?;
                     let managed = value.value32().is_some_and(|mut v| v.any(|v| v == window_atom));
                     Ok(X11LaunchWatch { conn: x11.conn.clone(), root: x11.root().root,
-                        before, program, pid, pids: vec![pid], window_atom, managed })
+                        before, program, pid, pids: vec![pid], window_atom, managed, started })
                 })
             }).map_err(|error| error.error);
             let _ = send.send(result);
@@ -519,10 +520,12 @@ fn property(
 }
 
 fn client_windows(conn: &SharedConnection, root: u32) -> Result<Vec<u32>> {
-    let list = atom(conn, b"_NET_CLIENT_LIST")?;
-    let result = property(conn, root, list, AtomEnum::WINDOW.into())?;
-    if result.type_ != u32::from(AtomEnum::NONE) {
-        return Ok(result.value32().map(|values| values.collect()).unwrap_or_default());
+    for name in [b"_NET_CLIENT_LIST_STACKING".as_slice(), b"_NET_CLIENT_LIST"] {
+        let list = atom(conn, name)?;
+        let result = property(conn, root, list, AtomEnum::WINDOW.into())?;
+        if result.type_ != u32::from(AtomEnum::NONE) {
+            return Ok(result.value32().map(|values| values.collect()).unwrap_or_default());
+        }
     }
     Ok(conn.query_tree(root).map_err(connection)?.reply().map_err(reply)?.children)
 }
@@ -545,6 +548,14 @@ fn descendants(root: u32, known: &mut Vec<u32>) {
             if known.contains(&parent) && !known.contains(&pid) { known.push(pid); }
         }
         if count == known.len() { break; }
+    }
+}
+
+fn process_ended(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat.rsplit_once(')').and_then(|(_, tail)| tail.split_whitespace().next())
+            == Some("Z"),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -571,6 +582,7 @@ struct X11LaunchWatch {
     conn: SharedConnection,
     window_atom: u32,
     managed: bool,
+    started: std::time::Instant,
     root: u32,
     before: Vec<u32>,
     program: String,
@@ -584,7 +596,6 @@ impl super::LaunchWatch for X11LaunchWatch {
         let pid_atom = atom(&self.conn, b"_NET_WM_PID").map_err(|e| e.error)?;
         let mut candidates = Vec::new();
         for window in windows {
-            if self.before.contains(&window) { continue; }
             let attrs = match self.conn.get_window_attributes(window)
                 .map_err(connection).map_err(|e| e.error)?.reply() {
                 Ok(attrs) => attrs,
@@ -599,7 +610,11 @@ impl super::LaunchWatch for X11LaunchWatch {
                 .unwrap_or_default();
             candidates.push(LaunchCandidate { window, pid, class });
         }
-        Ok(choose_launch_candidate(&self.before, &candidates, &self.pids, &self.program, last)
+        let reuse = super::helpers::reuse_allowed(
+            last, process_ended(self.pid), self.started.elapsed(),
+        );
+        Ok(choose_launch_candidate_with_reuse(
+            &self.before, &candidates, &self.pids, &self.program, last, reuse)
             .map(|window| window as isize))
     }
     fn focus(&mut self, window: isize) -> super::Result<()> {
@@ -664,9 +679,9 @@ struct LaunchCandidate {
     class: String,
 }
 
-fn choose_launch_candidate(
+fn choose_launch_candidate_with_reuse(
     before: &[u32], candidates: &[LaunchCandidate], pids: &[u32], program: &str,
-    last: bool,
+    last: bool, reuse: bool,
 ) -> Option<u32> {
     let new: Vec<_> = candidates.iter().filter(|item| !before.contains(&item.window)).collect();
     if let Some(item) = new.iter().find(|item| item.pid.is_some_and(|pid| pids.contains(&pid))) {
@@ -678,7 +693,21 @@ fn choose_launch_candidate(
     }) {
         return Some(item.window);
     }
-    if last && new.len() == 1 { Some(new[0].window) } else { None }
+    if !new.is_empty() { return if last && new.len() == 1 { Some(new[0].window) } else { None }; }
+    if reuse {
+        return candidates.iter().rev().find(|item| {
+            item.pid.is_some_and(|pid| pids.contains(&pid))
+                || item.class.split('\0').any(|class| class.eq_ignore_ascii_case(name))
+        }).map(|item| item.window);
+    }
+    None
+}
+
+#[cfg(test)]
+fn choose_launch_candidate(
+    before: &[u32], candidates: &[LaunchCandidate], pids: &[u32], program: &str, last: bool,
+) -> Option<u32> {
+    choose_launch_candidate_with_reuse(before, candidates, pids, program, last, last)
 }
 
 #[cfg(test)]
@@ -730,7 +759,8 @@ mod tests {
         };
         let x11 = X11::connect(&env).unwrap();
         let mut watch = X11LaunchWatch { conn: x11.conn.clone(), root: 1, window_atom: 2,
-            managed: true, before: vec![], program: String::new(), pid: 0, pids: vec![] };
+            managed: true, before: vec![], program: String::new(), pid: 0, pids: vec![],
+            started: std::time::Instant::now() };
         let mut sessions = DesktopSessions::new(Box::new(Fake::default()));
         sessions.dispatch(Message::DesktopOpen(DesktopOpen {
             session: "old".into(), controller: "test".into(), purple_border: true,
@@ -772,6 +802,39 @@ mod tests {
         assert_eq!(choose_launch_candidate(&[1, 2], &candidates, &[8], "missing", false), None);
         assert_eq!(choose_launch_candidate(&[1, 2], &candidates, &[8], "missing", true), Some(3));
         assert_eq!(choose_launch_candidate(&[1], &candidates, &[8], "missing", true), None);
+    }
+
+    #[test]
+    fn exited_zombie_counts_as_ended() {
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !process_ended(child.id()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(process_ended(child.id()));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn launch_candidate_reuses_topmost_matching_window_only_when_allowed() {
+        let old = vec![
+            LaunchCandidate { window: 1, pid: Some(5), class: "Editor\0Editor".into() },
+            LaunchCandidate { window: 2, pid: Some(7), class: "other".into() },
+            LaunchCandidate { window: 3, pid: Some(8), class: "editor".into() },
+        ];
+        assert_eq!(choose_launch_candidate(&[1, 2, 3], &old, &[7], "editor", false), None);
+        assert_eq!(choose_launch_candidate(&[1, 2, 3], &old, &[7], "editor", true), Some(3));
+        assert_eq!(choose_launch_candidate(&[1, 2, 3], &old, &[7], "missing", true), Some(2));
+        assert_eq!(choose_launch_candidate(&[1, 2, 3], &old, &[9], "missing", true), None);
+        let mut with_new = old.clone();
+        with_new.push(LaunchCandidate { window: 4, pid: Some(9), class: "new".into() });
+        assert_eq!(choose_launch_candidate(&[1, 2, 3], &with_new, &[9], "editor", true), Some(4));
+        assert_eq!(choose_launch_candidate_with_reuse(
+            &[1, 2, 3], &old, &[7], "editor", false, false), None);
+        assert_eq!(choose_launch_candidate_with_reuse(
+            &[1, 2, 3], &old, &[7], "editor", false, true), Some(3));
+        assert_eq!(choose_launch_candidate_with_reuse(
+            &[1, 2, 3], &with_new, &[9], "editor", false, true), Some(4));
     }
 
     #[test]
@@ -826,6 +889,39 @@ mod tests {
         assert_eq!(x11.conn.get_input_focus().unwrap().reply().unwrap().focus, second);
         x11.conn.destroy_window(second).unwrap().check().unwrap();
         x11.conn.destroy_window(first).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires private Xvfb without a window manager"]
+    fn xvfb_exited_launch_reuses_existing_window() {
+        use x11rb::wrapper::ConnectionExt as _;
+        let x11 = xvfb_connection();
+        let window = xvfb_window(&x11);
+        x11.conn.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS,
+            AtomEnum::STRING, b"true\0True\0").unwrap().check().unwrap();
+        let cover = xvfb_window(&x11);
+        x11.conn.set_input_focus(InputFocus::POINTER_ROOT, cover, x11rb::CURRENT_TIME)
+            .unwrap().check().unwrap();
+        let before = x11.launch_snapshot().unwrap();
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let env = super::super::discovery::DisplayEnv {
+            display: Some(std::env::var("DISPLAY").unwrap()), ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let mut watch = X11::launch_watch(env, before, "/bin/true".into(), child.id());
+        let found = loop {
+            if let Some(window) = watch.poll(false).unwrap() { break window; }
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(start.elapsed() >= std::time::Duration::from_millis(700));
+        assert_eq!(found, window as isize);
+        watch.focus(found).unwrap();
+        assert!(watch.front(found).unwrap());
+        assert_eq!(x11.conn.get_input_focus().unwrap().reply().unwrap().focus, window);
+        child.wait().unwrap();
+        x11.conn.destroy_window(cover).unwrap().check().unwrap();
+        x11.conn.destroy_window(window).unwrap().check().unwrap();
     }
 
     #[test]

@@ -178,13 +178,17 @@ struct WindowsLaunchWatch {
     program: String,
     pid: u32,
     pids: Vec<u32>,
+    child: std::process::Child,
+    started: std::time::Instant,
 }
 impl LaunchWatch for WindowsLaunchWatch {
     fn poll(&mut self, last: bool) -> Result<Option<isize>> {
         for pid in descendant_pids(self.pid) {
             if !self.pids.contains(&pid) { self.pids.push(pid); }
         }
-        Ok(choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last)
+        let ended = self.child.try_wait().is_ok_and(|status| status.is_some());
+        let reuse = super::helpers::reuse_allowed(last, ended, self.started.elapsed());
+        Ok(choose_window(&self.before, &visible_windows(), &self.program, &self.pids, last, reuse)
             .map(|window| window as isize))
     }
     fn focus(&mut self, window: isize) -> Result<()> {
@@ -326,7 +330,8 @@ impl DesktopBackend for WindowsBackend {
         // SAFETY: The process ID comes from the child that was just spawned.
         unsafe { AllowSetForegroundWindow(pid); }
         Ok(Some(Box::new(WindowsLaunchWatch {
-            before, program: program.into(), pid, pids: vec![pid],
+            before, program: program.into(), pid, pids: vec![pid], child,
+            started: std::time::Instant::now(),
         })))
     }
     fn border(&mut self, show: bool) -> Result<()> {
