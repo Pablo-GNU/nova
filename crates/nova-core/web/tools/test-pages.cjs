@@ -20,11 +20,18 @@ test('home priority and dates', async () => {
   assert.match(homeMessage({ ...data, pending: 2 }, now).detail, /Hay 2 permisos esperando/);
   assert.equal(homeMessage({ ...data, brain: { state: 'ready', provider: false } }, now).title, 'Me falta conectar un proveedor.');
 });
+test('provider status distinguishes unknown from disconnected', async () => {
+  const { providerStatus } = await load('home.js');
+  assert.equal(providerStatus(null), 'No se sabe');
+  assert.equal(providerStatus(false), 'Proveedor no conectado');
+  assert.equal(providerStatus(true), 'Proveedor conectado');
+});
 test('brain states and bounded output', async () => {
   const { brainMessage, jobLines, shouldPoll } = await load('brain.js');
   assert.equal(shouldPoll({ state: 'running' }), true);
   assert.equal(shouldPoll({ state: 'done' }), false);
-  assert.match(brainMessage({ state: 'failed' }).detail, /La versión anterior sigue funcionando/);
+  assert.equal(brainMessage({ state: 'failed' }).detail,
+    'La versión anterior sigue ahí. Puedes ver el detalle abajo.');
   assert.match(brainMessage({ state: 'refused' }).detail, /Hay una conversación en curso/);
   assert.equal(jobLines({ lines: Array.from({ length: 205 }, (_, i) => String(i)) }).split('\n').length, 200);
 });

@@ -86,6 +86,8 @@ pub struct AdminLimits {
     pub idle: Duration,
     pub credential_poll: Duration,
     pub bind_retry: Duration,
+    pub pair_probe: Duration,
+    pub pair_confirm: Duration,
 }
 
 impl std::fmt::Debug for AdminLimits {
@@ -102,7 +104,8 @@ impl Default for AdminLimits {
         Self { clock: Arc::new(|| super::serve::now().max(0) as u64), hash_observer_for_test: None,
             handshake: Duration::from_secs(10), headers: Duration::from_secs(10),
             idle: Duration::from_secs(30), credential_poll: Duration::from_secs(2),
-            bind_retry: Duration::from_secs(5) }
+            bind_retry: Duration::from_secs(5), pair_probe: Duration::from_secs(15),
+            pair_confirm: Duration::from_secs(30) }
     }
 }
 
@@ -116,9 +119,25 @@ pub struct AdminConfig {
 pub(crate) struct WebConfig {
     pub admin: AdminConfig,
     pub state_dir: PathBuf,
+    pub started_at: i64,
+    pub brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
+    pub brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    pub brain_jobs: Option<Arc<crate::brain_jobs::BrainJobs>>,
+    pub brain_jobs_override: BrainJobsOverride,
+    pub restart: Arc<crate::restart::RestartService>,
+    pub restart_override: RestartOverride,
+    #[cfg(unix)]
+    pub pairing: Arc<super::operator::PairingState>,
+    #[cfg(unix)]
+    pub desktop: Arc<Mutex<super::operator::DesktopState>>,
 }
 
 pub(crate) type PasswordHashHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+pub(crate) type BrainJobsOverride = Arc<Mutex<Option<Arc<crate::brain_jobs::BrainJobs>>>>;
+pub(crate) type RestartOverride = Arc<Mutex<Option<Arc<crate::restart::RestartService>>>>;
+
+#[derive(Clone)]
+struct PendingRestart(Arc<Mutex<Option<crate::restart::RestartPermit>>>);
 
 #[derive(Clone)]
 pub(crate) struct AdminStatus {
@@ -228,15 +247,198 @@ fn serve_asset(request: &Request<Incoming>, file: &StaticFile) -> Response<Full<
     response
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WebOperation {
+    Login,
+    Logout,
+    Session,
+    Devices,
+    Home,
+    Activity,
+    Brain,
+    RestartState,
+    #[cfg(unix)]
+    Restart,
+    #[cfg(unix)]
+    BrainJob,
+    #[cfg(unix)]
+    Revoke,
+    #[cfg(unix)]
+    PairStart,
+    #[cfg(unix)]
+    PairConfirm,
+    #[cfg(unix)]
+    PairCancel,
+}
+
+impl WebOperation {
+    fn body_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Login => &["user", "password"],
+            #[cfg(unix)]
+            Self::Revoke => &["id", "name"],
+            #[cfg(unix)]
+            Self::PairStart => &["address"],
+            #[cfg(unix)]
+            Self::PairConfirm | Self::PairCancel => &["request"],
+            #[cfg(unix)]
+            Self::BrainJob => &["kind"],
+            #[cfg(unix)]
+            Self::Restart => &["confirm"],
+            _ => &[],
+        }
+    }
+
+    #[cfg(unix)]
+    fn audit_action(self) -> Option<&'static str> {
+        match self {
+            Self::BrainJob => Some("web.brain.job"),
+            Self::Restart => Some("web.restart"),
+            Self::Revoke => Some("web.revoke"),
+            Self::PairStart => Some("web.pair.start"),
+            Self::PairConfirm => Some("web.pair.confirm"),
+            Self::PairCancel => Some("web.pair.cancel"),
+            Self::Login | Self::Logout | Self::Session | Self::Devices | Self::Home
+                | Self::Activity | Self::Brain | Self::RestartState => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn operator_operations(self) -> &'static [super::operator::Op] {
+        use super::operator::Op;
+        match self {
+            Self::Home => &[Op::NodeList, Op::StyleGet],
+            Self::Devices => &[Op::NodeList],
+            #[cfg(unix)]
+            Self::Revoke => &[Op::NodeRevoke],
+            #[cfg(unix)]
+            Self::PairStart => &[Op::NodeAdd],
+            #[cfg(unix)]
+            Self::PairConfirm => &[Op::NodeApprove],
+            #[cfg(unix)]
+            Self::PairCancel => &[],
+            #[cfg(unix)]
+            Self::BrainJob | Self::Restart => &[],
+            Self::Login | Self::Logout | Self::Session | Self::Activity | Self::Brain
+                | Self::RestartState => &[],
+        }
+    }
+}
+
+fn parse_body(operation: WebOperation, body: &[u8]) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let fields = operation.body_fields();
+    value.as_object()?.keys().all(|key| fields.contains(&key.as_str())).then_some(value)
+}
+
+struct WebRoute {
+    method: &'static str,
+    path: &'static str,
+    operation: WebOperation,
+    writes: bool,
+}
+
+const WEB_ROUTES: &[WebRoute] = &[
+    WebRoute { method: "POST", path: "/api/login", operation: WebOperation::Login, writes: true },
+    WebRoute { method: "POST", path: "/api/logout", operation: WebOperation::Logout, writes: true },
+    WebRoute { method: "GET", path: "/api/session", operation: WebOperation::Session,
+        writes: false },
+    WebRoute { method: "GET", path: "/api/devices", operation: WebOperation::Devices,
+        writes: false },
+    WebRoute { method: "GET", path: "/api/home", operation: WebOperation::Home, writes: false },
+    WebRoute { method: "GET", path: "/api/activity", operation: WebOperation::Activity,
+        writes: false },
+    WebRoute { method: "GET", path: "/api/brain", operation: WebOperation::Brain,
+        writes: false },
+    WebRoute { method: "GET", path: "/api/restart", operation: WebOperation::RestartState,
+        writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/restart", operation: WebOperation::Restart,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/brain/job", operation: WebOperation::BrainJob,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/remove", operation: WebOperation::Revoke,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pair", operation: WebOperation::PairStart,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pair/confirm",
+        operation: WebOperation::PairConfirm, writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pair/cancel",
+        operation: WebOperation::PairCancel, writes: true },
+];
+
 struct WebState {
     auth: Arc<Mutex<crate::services::web_auth::WebAuth>>,
+    started_at: i64,
+    brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
+    brain_status: watch::Receiver<crate::brain::supervisor::BrainStatus>,
+    brain_jobs: Option<Arc<crate::brain_jobs::BrainJobs>>,
+    brain_jobs_override: BrainJobsOverride,
+    restart: Arc<crate::restart::RestartService>,
+    restart_override: RestartOverride,
+    versions: tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
+    #[cfg(unix)]
+    pairing: Arc<super::operator::PairingState>,
+    #[cfg(unix)]
+    desktop: Arc<Mutex<super::operator::DesktopState>>,
     hash_slots: Arc<Semaphore>,
     hash_observer_for_test: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     shared: super::serve::Shared,
+    shutdown: watch::Receiver<bool>,
     host: String,
     instance: &'static str,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     wait_audits: Mutex<HashMap<IpAddr, WaitAudit>>,
+    #[cfg(unix)]
+    commits: Arc<Semaphore>,
+    #[cfg(unix)]
+    pair_probe: Duration,
+    #[cfg(unix)]
+    pair_confirm: Duration,
+}
+
+#[cfg(unix)]
+struct StartGuard {
+    state: Arc<WebState>,
+    owner: [u8; 32],
+    request: String,
+    delivered: bool,
+    failed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.delivered {
+            cancel_web_pair(&self.state, self.owner, Some(&self.request),
+                if self.failed { "failed" } else { "cancelled" });
+        }
+    }
+}
+
+#[cfg(unix)]
+struct CommitGuard {
+    state: Arc<WebState>,
+    owner: [u8; 32],
+    request: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(unix)]
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.state.pairing.slot.lock() {
+            if slot.as_ref().is_some_and(|pair| pair.owner == Some(self.owner)
+                && pair.request == self.request) {
+                *slot = None;
+            }
+        }
+    }
 }
 
 struct WaitAudit {
@@ -345,7 +547,94 @@ fn authority_matches(value: &str, expected: &str) -> bool {
     value == expected || expected.strip_suffix(":443").is_some_and(|host| value == host)
 }
 
-async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
+#[cfg(unix)]
+fn pair_confirmation_error(error: &crate::pairing::PairingError) -> (StatusCode, &'static str) {
+    use crate::pairing::PairingError;
+    match error {
+        PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. }
+        | PairingError::Pair(nova_pair::PairError::Unreachable { .. }) =>
+            (StatusCode::UNPROCESSABLE_ENTITY, "unreachable"),
+        PairingError::Expired(_) | PairingError::NotFound(_) => (StatusCode::CONFLICT, "expired"),
+        PairingError::FingerprintChanged(_) => (StatusCode::CONFLICT, "changed"),
+        PairingError::Conflict(_) => (StatusCode::CONFLICT, "busy"),
+        PairingError::RoleMismatch { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    }
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum CancelPair { Cancelled, Busy, Missing }
+
+#[cfg(unix)]
+fn cancel_web_pair(state: &WebState, owner: [u8; 32], request: Option<&str>, outcome: &str)
+    -> CancelPair {
+    let pair = state.pairing.slot.lock().ok().and_then(|mut slot| {
+        if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
+            && request.is_none_or(|request| request == pair.request) && pair.committing) {
+            return Some(Err(CancelPair::Busy));
+        }
+        if slot.as_ref().is_some_and(|pair| pair.owner == Some(owner) && !pair.committing
+            && request.is_none_or(|request| request == pair.request)) {
+            if let Some(pair) = slot.as_ref() {
+                *pair.active.lock().unwrap_or_else(|error| error.into_inner()) = false;
+                pair.cancel.send_replace(true);
+                if let Some(task) = &pair.probe_task { task.abort(); }
+                if pair.created {
+                    if let Some(pending) = &pair.pending {
+                        let approving = state.pairing.approving.lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !approving.contains(&pending.id) {
+                            if let Ok(store) = state.pairing.store.lock() {
+                                let _ = store.delete_pending_if_fingerprint(
+                                    &pending.id, &pending.fingerprint);
+                            }
+                        }
+                    }
+                }
+            }
+            slot.take().map(Ok)
+        } else {
+            None
+        }
+    });
+    let pair = match pair {
+        Some(Ok(pair)) => pair,
+        Some(Err(result)) => return result,
+        None => return CancelPair::Missing,
+    };
+    if outcome != "failed" {
+        audit_web(&state.shared, "web.pair.cancel", outcome, pair.peer, Some(&pair.user), false);
+    }
+    CancelPair::Cancelled
+}
+
+#[cfg(unix)]
+fn expire_pair(state: &WebState) {
+    let pair = state.pairing.slot.lock().ok().and_then(|slot| slot.as_ref().map(|pair| {
+        (pair.owner, pair.request.clone(), pair.pending.as_ref().map(|pending| pending.expires_at))
+    }));
+    let Some((owner, request, deadline)) = pair else { return };
+    let expired = deadline.is_some_and(|deadline| deadline <= (state.clock)() as i64);
+    if let Some(owner) = owner {
+        let generation = state.shared.lock().ok().and_then(|guard|
+            crate::services::web_auth::credentials(&guard.0).ok().flatten())
+            .map(|credentials| credentials.generation);
+        let live = generation.is_some_and(|generation| state.auth.lock().ok()
+            .is_some_and(|mut auth| auth.has_session_hash(generation, &owner)));
+        if expired || !live { cancel_web_pair(state, owner, Some(&request), "expired"); }
+    }
+}
+
+fn restart_brain_running(job: bool, turn: bool) -> Vec<serde_json::Value> {
+    if job || turn {
+        vec![serde_json::json!({"kind":"agent", "name":"Una tarea del cerebro"})]
+    } else {
+        Vec::new()
+    }
+}
+
+async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
     -> Response<Full<Bytes>> {
     use crate::services::web_auth::{self, LoginError};
     let mut hosts = request.headers().get_all(hyper::header::HOST).iter();
@@ -361,13 +650,36 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     }
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let is_change = !matches!(method, Method::GET | Method::HEAD);
+    let operation = WEB_ROUTES.iter().find(|entry| entry.method == method.as_str()
+        && entry.path == path);
+    let is_change = operation.map_or(!matches!(method, Method::GET | Method::HEAD),
+        |entry| entry.writes);
+    let query = request.uri().query().map(str::to_owned);
+    #[cfg(unix)]
+    let change_action = operation.and_then(|entry| entry.operation.audit_action());
+    #[cfg(unix)]
+    let change_user = if operation.is_some_and(|entry| entry.writes
+        && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
+        state.shared.lock().ok().and_then(|guard| web_auth::credentials(&guard.0).ok().flatten())
+            .and_then(|credentials| cookie(&request).and_then(|token| state.auth.lock().ok()?
+                .check(credentials.generation, &token)))
+            .map(|session| session.user)
+    } else {
+        None
+    };
     if is_change {
         let mut origins = request.headers().get_all(hyper::header::ORIGIN).iter();
         if !origins.next().and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("https://"))
             .is_some_and(|value| authority_matches(value, &state.host))
             || origins.next().is_some() {
+            #[cfg(unix)]
+            if let Some(action) = change_action {
+                if change_user.is_some() {
+                    audit_web(&state.shared, action, "refused", peer,
+                        change_user.as_deref(), false);
+                }
+            }
             return error(StatusCode::FORBIDDEN, "forbidden");
         }
         let empty_logout = method == Method::POST && path == "/api/logout"
@@ -380,7 +692,16 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 value.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case(
                     "application/json"))
             }) && types.next().is_none();
-            if !valid { return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type"); }
+            if !valid {
+                #[cfg(unix)]
+                if let Some(action) = change_action {
+                    if change_user.is_some() {
+                        audit_web(&state.shared, action, "refused", peer,
+                            change_user.as_deref(), false);
+                    }
+                }
+                return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "content_type");
+            }
         }
     }
     let credentials = match state.shared.lock() {
@@ -398,8 +719,24 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
         match tokio::time::timeout(Duration::from_secs(10),
             Limited::new(request.into_body(), 16 * 1024).collect()).await {
             Ok(Ok(body)) => body.to_bytes(),
-            Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Ok(Err(_)) => {
+                #[cfg(unix)]
+                if let Some(action) = change_action {
+                    if change_user.is_some() {
+                        audit_web(&state.shared, action, "refused", peer,
+                            change_user.as_deref(), false);
+                    }
+                }
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+            }
             Err(_) => {
+                #[cfg(unix)]
+                if let Some(action) = change_action {
+                    if change_user.is_some() {
+                        audit_web(&state.shared, action, "refused", peer,
+                            change_user.as_deref(), false);
+                    }
+                }
                 let mut response = error(StatusCode::REQUEST_TIMEOUT, "timeout");
                 response.headers_mut().insert(hyper::header::CONNECTION,
                     hyper::header::HeaderValue::from_static("close"));
@@ -409,8 +746,616 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
     } else {
         Bytes::new()
     };
-    match (method, path.as_str()) {
-        (Method::GET, "/api/session") => {
+    #[cfg(unix)]
+    let change_input = if operation.is_some_and(|entry| entry.writes
+        && !matches!(entry.operation, WebOperation::Login | WebOperation::Logout)) {
+        let Some(user) = change_user.as_deref() else {
+            return error(StatusCode::UNAUTHORIZED, "session");
+        };
+        let Some(action) = change_action else {
+            return error(StatusCode::NOT_FOUND, "not_found");
+        };
+        let allowed = credentials.as_ref().and_then(|credentials| token.as_deref()
+            .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
+                .check_change(credentials.generation, token, csrf))).is_some();
+        if !allowed {
+            audit_web(&state.shared, action, "refused", peer, Some(user), false);
+            return error(StatusCode::FORBIDDEN, "forbidden");
+        }
+        match parse_body(operation.expect("validated route").operation, &body) {
+            Some(value) => Some(value),
+            None => {
+                audit_web(&state.shared, action, "refused", peer, Some(user), false);
+                let status = if action == "web.brain.job" { StatusCode::BAD_REQUEST }
+                    else { StatusCode::UNPROCESSABLE_ENTITY };
+                return error(status, "invalid");
+            }
+        }
+    } else {
+        None
+    };
+    match operation.map(|entry| entry.operation) {
+        Some(WebOperation::RestartState) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
+                .or_else(|| state.brain_jobs.clone());
+            let job_running = jobs.as_ref().is_some_and(|jobs| jobs.is_running());
+            let turn_running = state.brain.borrow().as_ref()
+                .is_some_and(|client| client.job_gate().try_lock().is_err());
+            let mut running = restart_brain_running(job_running, turn_running);
+            let transfers = state.shared.lock().ok().and_then(|guard| {
+                guard.0.conn.query_row("SELECT count(*) FROM file_transfers WHERE state IN \
+                    ('receiving','received','delivering')", [], |row| row.get::<_, i64>(0)).ok()
+            });
+            let Some(transfers) = transfers else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            for _ in 0..transfers {
+                running.push(serde_json::json!({"kind":"transfer", "name":"Una transferencia"}));
+            }
+            #[cfg(unix)]
+            {
+                let Ok(desktop) = state.desktop.lock() else {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                for _ in desktop.snapshot().active {
+                    running.push(serde_json::json!({
+                        "kind":"desktop", "name":"Una sesión de escritorio"
+                    }));
+                }
+            }
+            json(StatusCode::OK, serde_json::json!({"running":running}))
+        }
+        #[cfg(unix)]
+        Some(WebOperation::Restart) => {
+            let user = change_user.expect("validated change session");
+            let confirmed = change_input.as_ref().is_some_and(|input| input["confirm"] == true);
+            if !confirmed {
+                audit_web(&state.shared, "web.restart", "refused", peer, Some(&user), false);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "confirm");
+            }
+            let service = state.restart_override.lock().ok().and_then(|value| value.clone())
+                .unwrap_or_else(|| state.restart.clone());
+            // Do not await after accepting: the permit must reach the connection task intact.
+            match service.request_restart() {
+                Ok(permit) => {
+                    audit_web(&state.shared, "web.restart", "ok", peer, Some(&user), false);
+                    let mut response = json(StatusCode::ACCEPTED, serde_json::json!({}));
+                    response.headers_mut().insert(hyper::header::CONNECTION,
+                        hyper::header::HeaderValue::from_static("close"));
+                    response.extensions_mut().insert(PendingRestart(Arc::new(Mutex::new(
+                        Some(permit)))));
+                    response
+                }
+                Err(error_value) => {
+                    audit_web(&state.shared, "web.restart", "refused", peer, Some(&user), false);
+                    match error_value {
+                        crate::restart::RestartError::Busy
+                        | crate::restart::RestartError::AlreadyRequested => {
+                            error(StatusCode::CONFLICT, "busy")
+                        }
+                        crate::restart::RestartError::Unsupported(_) => {
+                            error(StatusCode::SERVICE_UNAVAILABLE, "unsupported")
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        Some(WebOperation::PairStart) => {
+            let user = change_user.expect("validated change session");
+            let address = change_input.as_ref().and_then(|input| input["address"].as_str())
+                .filter(|address| !address.is_empty());
+            let Some(address) = address else {
+                audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+            };
+            let mut random = [0u8; 16];
+            if getrandom::fill(&mut random).is_err() {
+                audit_web(&state.shared, "web.pair.start", "failed", peer, Some(&user), false);
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            }
+            let request_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let owner: [u8; 32] = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            let replace = state.pairing.slot.lock().ok().and_then(|slot| slot.as_ref()
+                .filter(|pair| pair.owner == Some(owner) && !pair.committing)
+                .map(|pair| pair.request.clone()));
+            if let Some(old) = replace {
+                cancel_web_pair(state, owner, Some(&old), "replaced");
+            }
+            let (cancel, mut cancelled) = watch::channel(false);
+            {
+                let Ok(mut slot) = state.pairing.slot.lock() else {
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                if slot.is_some() {
+                    drop(slot);
+                    audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                    return error(StatusCode::CONFLICT, "busy");
+                }
+                *slot = Some(super::operator::PairSlot {
+                    owner: Some(owner), request: request_id.clone(), pending: None,
+                    created: false, busy: true, committing: false, user: user.clone(), peer,
+                    cancel, probe_task: None, active: Arc::new(Mutex::new(true)),
+                });
+            }
+            let guard = StartGuard { state: state.clone(), owner, request: request_id.clone(),
+                delivered: false, failed: false };
+            let address = address.to_owned();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let task_request = request_id.clone();
+            let task = tokio::spawn(async move {
+                let request_id = task_request;
+                let mut guard = guard;
+                let state = &guard.state;
+                let pairing = state.pairing.pairing();
+                let probe = tokio::select! {
+                    biased;
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+                    result = tokio::time::timeout(state.pair_probe,
+                        crate::pairing::Pairing::probe(&address)) => Some(result),
+                };
+                let response = match probe {
+                    None => error(StatusCode::NOT_FOUND, "expired"),
+                    Some(Err(_)) => {
+                        audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                        error(StatusCode::UNPROCESSABLE_ENTITY, "unreachable")
+                    }
+                    Some(Ok(probe)) => {
+                        let result = match probe {
+                            Ok(hello) => {
+                                let Ok(mut slot) = state.pairing.slot.lock() else { return };
+                                let Some(pair) = slot.as_mut().filter(|pair|
+                                    pair.request == request_id && pair.owner == Some(owner)) else {
+                                    return;
+                                };
+                                let in_progress = crate::pairing::hello_id(&hello).is_some_and(|id|
+                                    state.pairing.approving.lock().unwrap_or_else(|e| e.into_inner())
+                                        .contains(&id));
+                                if in_progress {
+                                    drop(slot);
+                                    audit_web(&state.shared, "web.pair.start", "refused", peer,
+                                        Some(&user), false);
+                                    guard.failed = true;
+                                    let _ = send.send(error(StatusCode::CONFLICT, "busy"));
+                                    return;
+                                }
+                                let result = pairing.add_hello(&address, &hello, (state.clock)() as i64);
+                                if let Ok((pending, created)) = &result {
+                                    pair.pending = Some(pending.clone());
+                                    pair.created = *created;
+                                    pair.busy = false;
+                                }
+                                result
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match result {
+                            Ok((pending, _)) => {
+                                let body = serde_json::json!({"request":request_id,
+                                    "fingerprint":pending.fingerprint,"name":pending.name,
+                                    "kind":if pending.app == crate::storage::App::Control {
+                                        "control"
+                                    } else { "node" }});
+                                audit_web(&state.shared, "web.pair.start", "ok", peer, Some(&user), false);
+                                json(StatusCode::ACCEPTED, body)
+                            }
+                            Err(error_value) => {
+                                audit_web(&state.shared, "web.pair.start", "refused", peer, Some(&user), false);
+                                let reason = match error_value {
+                                    crate::pairing::PairingError::AddUnreachable { .. }
+                                    | crate::pairing::PairingError::Unreachable { .. } => "unreachable",
+                                    crate::pairing::PairingError::Pair(nova_pair::PairError::AlreadyBound)
+                                        => "already",
+                                    _ => "invalid",
+                                };
+                                error(StatusCode::UNPROCESSABLE_ENTITY, reason)
+                            }
+                        }
+                    }
+                };
+                let success = response.status() == StatusCode::ACCEPTED;
+                guard.failed = !success;
+                if send.send(response).is_ok() && success { guard.delivered = true; }
+            });
+            let registered = state.pairing.slot.lock().ok().is_some_and(|mut slot| {
+                if let Some(pair) = slot.as_mut().filter(|pair| pair.request == request_id) {
+                    pair.probe_task = Some(task.abort_handle());
+                    true
+                } else { false }
+            });
+            if !registered { task.abort(); }
+            receive.await.unwrap_or_else(|_| error(StatusCode::NOT_FOUND, "expired"))
+        }
+        #[cfg(unix)]
+        Some(WebOperation::PairConfirm | WebOperation::PairCancel) => {
+            let user = change_user.expect("validated change session");
+            let action = change_action.expect("pair action");
+            let requested = change_input.as_ref().and_then(|input| input["request"].as_str());
+            let owner: [u8; 32] = Sha256::digest(token.as_deref().unwrap().as_bytes()).into();
+            if operation.is_some_and(|entry| entry.operation == WebOperation::PairCancel) {
+                let owns = state.pairing.slot.lock().ok().is_some_and(|slot|
+                    slot.as_ref().is_some_and(|pair| pair.owner == Some(owner)
+                        && (Some(pair.request.as_str()) == requested
+                            || requested.is_none() && pair.busy && pair.pending.is_none())));
+                if !owns {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::NOT_FOUND, "expired");
+                }
+                return match cancel_web_pair(state, owner, requested, "ok") {
+                    CancelPair::Cancelled => {
+                        respond(StatusCode::NO_CONTENT, "", "application/json")
+                    }
+                    result => {
+                        audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                        if result == CancelPair::Busy {
+                            error(StatusCode::CONFLICT, "busy")
+                        } else {
+                            error(StatusCode::NOT_FOUND, "expired")
+                        }
+                    }
+                };
+            }
+            let Ok(permit) = state.commits.clone().try_acquire_owned() else {
+                audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                return error(StatusCode::CONFLICT, "busy");
+            };
+            let issuer = match state.pairing.issuer((state.clock)() as i64) {
+                Ok(issuer) => issuer,
+                Err(super::operator::server::IssuerError::Changing) => {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::CONFLICT, "busy");
+                }
+                Err(super::operator::server::IssuerError::Unreadable) => {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                }
+            };
+            let pending = {
+                let Ok(mut slot) = state.pairing.slot.lock() else {
+                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+                };
+                match slot.as_mut() {
+                    Some(pair) if pair.owner == Some(owner) && !pair.busy
+                        && Some(pair.request.as_str()) == requested => {
+                        let pending = pair.pending.clone();
+                        if let Some(pending) = &pending {
+                            let Some(approval) = state.pairing.begin_approval(&pending.id) else {
+                                audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                                return error(StatusCode::CONFLICT, "busy");
+                            };
+                            pair.busy = true;
+                            pair.committing = true;
+                            Some((pending.clone(), pair.request.clone(), approval))
+                        } else { None }
+                    }
+                    _ => None,
+                }
+            };
+            let Some((pending, request_id, approval)) = pending else {
+                audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                return error(StatusCode::NOT_FOUND, "expired");
+            };
+            let guard = CommitGuard { state: state.clone(), owner, request: request_id,
+                _permit: permit };
+            let task = tokio::spawn(async move {
+                let _approval = approval;
+                let state = &guard.state;
+                let pairing = state.pairing.pairing_with(issuer.as_ref());
+                let result = tokio::time::timeout(state.pair_confirm,
+                    pairing.approve_web(&pending.id, &pending.fingerprint,
+                        (state.clock)() as i64, &user, peer)).await;
+                match result {
+                    Ok(Ok(node)) => {
+                        state.pairing.cert_expiry_wake.notify_one();
+                        audit_web(&state.shared, action, "ok", peer, Some(&user), false);
+                        json(StatusCode::OK, serde_json::json!({"id":node.id}))
+                    }
+                    Ok(Err(error_value)) => {
+                        use crate::pairing::PairingError;
+                        let (status, reason) = pair_confirmation_error(&error_value);
+                        let kind = match &error_value {
+                            PairingError::NotFound(_) => "not_found",
+                            PairingError::Expired(_) => "expired",
+                            PairingError::RoleMismatch { .. } => "role_mismatch",
+                            PairingError::Unreachable { .. } | PairingError::AddUnreachable { .. } => "unreachable",
+                            PairingError::BoundUnrecorded => "bound_unrecorded",
+                            PairingError::FingerprintChanged(_) => "fingerprint_changed",
+                            PairingError::IssuedKeyMismatch(_) => "issued_key_mismatch",
+                            PairingError::CertificateChanged => "certificate_changed",
+                            PairingError::IssuerUnavailable => "issuer_unavailable",
+                            PairingError::Conflict(_) => "conflict",
+                            PairingError::InvalidFingerprint => "invalid_fingerprint",
+                            PairingError::Pair(_) => "pair",
+                            PairingError::Pki(_) => "pki",
+                            PairingError::Store(_) => "store",
+                        };
+                        eprintln!("admin web: pairing confirmation failed ({kind})");
+                        audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                        error(status, reason)
+                    }
+                    Err(_) => {
+                        eprintln!("admin web: pairing confirmation failed (timeout)");
+                        audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                        error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+                    }
+                }
+            });
+            match task.await {
+                Ok(response) => response,
+                Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            }
+        }
+        #[cfg(unix)]
+        Some(WebOperation::Revoke) => {
+            let user = change_user.expect("validated change session");
+            let fields = change_input.as_ref().and_then(|input| {
+                Some((input.get("id")?.as_str()?, input.get("name")?.as_str()?))
+            });
+            let Some((id, name)) = fields.filter(|(id, name)| !id.is_empty() && !name.is_empty())
+                else {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(&user), false);
+                    return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid");
+                };
+            match super::operator::revoke_device(&state.shared, &state.pairing, &state.desktop,
+                id, Some((&user, peer, name))) {
+                Ok(_) => respond(StatusCode::NO_CONTENT, "", "application/json"),
+                Err(error_value) => {
+                    audit_web(&state.shared, "web.revoke", "refused", peer, Some(&user), false);
+                    match error_value {
+                        crate::storage::Error::NotFound { .. } => error(StatusCode::NOT_FOUND,
+                            "not_found"),
+                        crate::storage::Error::InvalidState(ref message)
+                            if message == "name mismatch" => error(StatusCode::CONFLICT, "changed"),
+                        _ => error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        Some(WebOperation::BrainJob) => {
+            use crate::brain_jobs::{Kind, Start};
+            let user = change_user.expect("validated change session");
+            let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
+                .or_else(|| state.brain_jobs.clone());
+            let kind = match change_input.as_ref().and_then(|input| input["kind"].as_str()) {
+                Some("update") => Some(Kind::Update),
+                Some("upgrade") => Some(Kind::Upgrade),
+                Some("extensions") => Some(Kind::Extensions),
+                _ => None,
+            };
+            let (response, outcome) = match (jobs, kind) {
+                (None, _) => (error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "refused"),
+                (_, None) => (error(StatusCode::BAD_REQUEST, "invalid"), "refused"),
+                (Some(jobs), Some(kind)) => {
+                    *state.versions.lock().await = None;
+                    let (start, mut completion) = jobs.start_with_completion(kind);
+                    match start {
+                    Start::Started => {
+                        audit_web(&state.shared, "web.brain.job", "ok", peer, Some(&user), false);
+                        let shared = state.shared.clone();
+                        let mut shutdown = state.shutdown.clone();
+                        let actor = user.clone();
+                        tokio::spawn(async move {
+                            let result = tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|stopping| *stopping) => None,
+                                result = completion.wait_for(|status| status.is_some()) => {
+                                    result.ok().and_then(|status| status.clone())
+                                }
+                            };
+                            let outcome = match result {
+                                Some(crate::brain_jobs::Status::Ok { .. }) => "ok",
+                                Some(crate::brain_jobs::Status::Failed { .. }) => "failed",
+                                _ => return,
+                            };
+                            audit_web(&shared, "web.brain.job.end", outcome, peer,
+                                Some(&actor), false);
+                        });
+                        let snapshot = jobs.state(0);
+                        let id = match snapshot.status {
+                            crate::brain_jobs::Status::Running { started, .. }
+                            | crate::brain_jobs::Status::Ok { started, .. }
+                            | crate::brain_jobs::Status::Failed { started, .. } => started,
+                            crate::brain_jobs::Status::Idle => 0,
+                        };
+                        let body = serde_json::json!({"id": id.to_string()});
+                        return json(StatusCode::ACCEPTED, body);
+                    }
+                    Start::Busy(_) => (error(StatusCode::CONFLICT, "busy"), "refused"),
+                    Start::TurnRunning => (error(StatusCode::CONFLICT, "turn"), "refused"),
+                    Start::Unavailable =>
+                        (error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "refused"),
+                    }
+                }
+            };
+            audit_web(&state.shared, "web.brain.job", outcome, peer, Some(&user), false);
+            response
+        }
+        Some(WebOperation::Brain) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let jobs = state.brain_jobs_override.lock().ok().and_then(|jobs| jobs.clone())
+                .or_else(|| state.brain_jobs.clone());
+            let Some(jobs) = jobs else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            let versions = {
+                let mut cache = state.versions.lock().await;
+                if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5)) {
+                    let source = jobs.clone();
+                    let value = tokio::task::spawn_blocking(move || source.versions()).await
+                        .ok().and_then(Result::ok).unwrap_or_else(|| serde_json::json!({
+                            "nova": env!("CARGO_PKG_VERSION"), "brain": "no se sabe",
+                            "extensions": "no se sabe"
+                        }));
+                    *cache = Some((std::time::Instant::now(), value));
+                }
+                cache.as_ref().unwrap().1.clone()
+            };
+            let snapshot = jobs.state(0);
+            let job = match snapshot.status {
+                crate::brain_jobs::Status::Idle => serde_json::Value::Null,
+                status => {
+                    let (kind, started, job_state) = match status {
+                        crate::brain_jobs::Status::Running { kind, started } =>
+                            (kind, started, "running"),
+                        crate::brain_jobs::Status::Ok { kind, started, .. } =>
+                            (kind, started, "done"),
+                        crate::brain_jobs::Status::Failed { kind, started, .. } =>
+                            (kind, started, "failed"),
+                        crate::brain_jobs::Status::Idle => unreachable!(),
+                    };
+                    let lines: Vec<_> = snapshot.output.lines().collect();
+                    serde_json::json!({"id":started.to_string(), "kind":kind,
+                        "state":job_state, "lines":lines, "next_cursor":snapshot.next_cursor,
+                        "dropped":snapshot.dropped})
+                }
+            };
+            let brain_state = if state.brain.borrow().is_some() {
+                "ready"
+            } else if *state.brain_status.borrow()
+                == crate::brain::supervisor::BrainStatus::Starting {
+                "starting"
+            } else {
+                "down"
+            };
+            json(StatusCode::OK, serde_json::json!({"versions":versions, "state":brain_state,
+                "provider":null, "job":job}))
+        }
+        Some(WebOperation::Home) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let attention = match crate::services::attention::list(&state.shared, false) {
+                Ok(value) => value,
+                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            };
+            let theme = match super::serve::style_get(&state.shared) {
+                nova_proto::StyleAvatar::Gentleman => "gentle",
+                _ => "pablo",
+            };
+            let nodes = match state.shared.lock().ok().and_then(|guard| guard.0.list_nodes().ok()) {
+                Some(nodes) => nodes,
+                None => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            };
+            let list: Vec<_> = nodes.into_iter()
+                .filter(|node| node.status != crate::storage::NodeStatus::Revoked)
+                .map(|node| serde_json::json!({"name":node.display_name,
+                    "online":node.status == crate::storage::NodeStatus::Online}))
+                .collect();
+            let online = list.iter().filter(|node| node["online"] == true).count();
+            let client = state.brain.borrow().clone();
+            let status = *state.brain_status.borrow();
+            let brain_state = if client.is_some() {
+                "ready"
+            } else if status == crate::brain::supervisor::BrainStatus::Starting {
+                "starting"
+            } else {
+                "down"
+            };
+            let provider = if client.is_some() {
+                crate::services::brain::options(client, status).await.ok()
+                    .map(|options| options.current.is_some())
+            } else {
+                None
+            };
+            json(StatusCode::OK, serde_json::json!({
+                "version":env!("CARGO_PKG_VERSION"), "started_at":state.started_at,
+                "brain":{"state":brain_state,"provider":provider},
+                "devices":{"online":online,"total":list.len(),"list":list},
+                "pending":attention["counts"]["needs_you"], "theme":theme,
+            }))
+        }
+        Some(WebOperation::Activity) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let before = match query.as_deref() {
+                None => None,
+                Some(value) => match value.strip_prefix("before=")
+                    .and_then(|value| value.parse::<i64>().ok()).filter(|value| *value > 0) {
+                    Some(value) => Some(value),
+                    None => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+                },
+            };
+            let rows = match state.shared.lock().ok()
+                .and_then(|guard| guard.0.web_activity(before, 6).ok()) {
+                Some(rows) => rows,
+                None => return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            };
+            let mut items: Vec<_> = rows.into_iter().map(|row| {
+                    let action = match row.action.as_str() {
+                        "web.login" => "login",
+                        "web.logout" => "logout",
+                        "web.pair" | "web.pair.confirm" => "device_paired",
+                        "web.pair.start" if row.outcome == "refused" => "device_pair_start",
+                        "web.revoke" => "device_removed",
+                        "web.restart" => "restart",
+                        "web.brain.job" => "brain_update",
+                        "web.brain.job.end" => "brain_update_end",
+                        _ => "other",
+                    };
+                    let result = match row.outcome.as_str() {
+                        "ok" => "ok",
+                        "rejected" | "refused" | "denied" => "refused",
+                        _ => "failed",
+                    };
+                    let address = serde_json::from_str::<serde_json::Value>(&row.params_json).ok()
+                        .and_then(|value| value["address"].as_str()
+                            .and_then(|address| address.parse::<IpAddr>().ok()))
+                        .map(|address| address.to_string());
+                    serde_json::json!({"id":row.seq.to_string(),"action":action,"at":row.ts,
+                        "result":result,"address":address})
+                }).collect();
+            let more = items.len() > 5;
+            items.truncate(5);
+            json(StatusCode::OK, serde_json::json!({"items":items,"more":more}))
+        }
+        Some(WebOperation::Devices) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            if session.is_none() {
+                return error(StatusCode::UNAUTHORIZED, "session");
+            }
+            let Ok(guard) = state.shared.lock() else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            let Ok(nodes) = guard.0.list_nodes() else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            };
+            let devices: Vec<_> = nodes.into_iter().map(|node| {
+                let kind = if node.os.eq_ignore_ascii_case("esp32") {
+                    "terminal"
+                } else {
+                    node.role.as_str()
+                };
+                serde_json::json!({
+                    "id": node.id,
+                    "name": node.display_name,
+                    "kind": kind,
+                    "parent": node.parent_id,
+                    "online": node.status == crate::storage::NodeStatus::Online,
+                    "last_seen": node.last_seen,
+                    "approver": crate::services::approvals::may_approve(&guard.0, &node.id),
+                    "revoked": node.status == crate::storage::NodeStatus::Revoked,
+                })
+            }).collect();
+            json(StatusCode::OK, serde_json::json!({"devices": devices}))
+        }
+        Some(WebOperation::Session) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
             match session {
@@ -420,13 +1365,13 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                 None => error(StatusCode::UNAUTHORIZED, "session"),
             }
         }
-        (Method::POST, "/api/login") => {
+        Some(WebOperation::Login) => {
             let Some(credentials) = credentials else {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
             };
-            let parsed = match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(value) => value,
-                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid"),
+            let parsed = match parse_body(WebOperation::Login, &body) {
+                Some(value) => value,
+                None => return error(StatusCode::BAD_REQUEST, "invalid"),
             };
             let user = parsed.get("user").and_then(|value| value.as_str()).unwrap_or("");
             let password = parsed.get("password").and_then(|value| value.as_str())
@@ -500,12 +1445,19 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                     serde_json::json!({"error":"wait", "seconds":seconds})),
             }
         }
-        (Method::POST, "/api/logout") => {
+        Some(WebOperation::Logout) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
                 .zip(csrf.as_deref()).and_then(|(token, csrf)| state.auth.lock().ok()?
                     .check_change(credentials.generation, token, csrf)));
             let Some(session) = session else { return error(StatusCode::FORBIDDEN, "forbidden") };
-            if let (Some(token), Ok(mut auth)) = (token, state.auth.lock()) { auth.logout(&token); }
+            if !body.is_empty() && parse_body(WebOperation::Logout, &body).is_none() {
+                return error(StatusCode::BAD_REQUEST, "invalid");
+            }
+            if let Some(token) = token {
+                if let Ok(mut auth) = state.auth.lock() { auth.logout(&token); }
+                #[cfg(unix)]
+                cancel_web_pair(state, Sha256::digest(token.as_bytes()).into(), None, "logout");
+            }
             audit_web(&state.shared, "web.logout", "ok", peer, Some(&session.user), false);
             let mut response = respond(StatusCode::NO_CONTENT, "", "application/json");
             response.headers_mut().insert(hyper::header::SET_COOKIE,
@@ -513,7 +1465,7 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &WebState)
                     SameSite=Strict; Max-Age=0"));
             response
         }
-        _ => error(StatusCode::NOT_FOUND, "not_found"),
+        None => error(StatusCode::NOT_FOUND, "not_found"),
     }
 }
 
@@ -785,7 +1737,21 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         hash_slots: Arc::new(Semaphore::new(2)),
         hash_observer_for_test: cfg.admin.limits.hash_observer_for_test.clone(),
         clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
-        shared, host: local.to_string(), instance });
+        #[cfg(unix)]
+        commits: Arc::new(Semaphore::new(1)),
+        #[cfg(unix)]
+        pair_probe: cfg.admin.limits.pair_probe,
+        #[cfg(unix)]
+        pair_confirm: cfg.admin.limits.pair_confirm,
+        started_at: cfg.started_at, brain: cfg.brain.clone(), brain_status: cfg.brain_status.clone(),
+        brain_jobs: cfg.brain_jobs.clone(), brain_jobs_override: cfg.brain_jobs_override.clone(),
+        restart: cfg.restart.clone(), restart_override: cfg.restart_override.clone(),
+        versions: tokio::sync::Mutex::new(None),
+        #[cfg(unix)]
+        pairing: cfg.pairing.clone(),
+        #[cfg(unix)]
+        desktop: cfg.desktop.clone(),
+        shared, shutdown: shutdown.clone(), host: local.to_string(), instance });
     bound.send_replace(Some(local));
     let total = Arc::new(Semaphore::new(32));
     let addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>> = Mutex::new(HashMap::new());
@@ -796,7 +1762,11 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = audit_tick.tick() => flush_wait_audits(&state, false),
+            _ = audit_tick.tick() => {
+                flush_wait_audits(&state, false);
+                #[cfg(unix)]
+                expire_pair(&state);
+            },
             _ = renew.tick() => match tls_config(&cfg) {
                 Ok((next, hash)) => {
                     tls = next;
@@ -839,14 +1809,38 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
                         let stream = ResponseGuard { inner: IdleStream::new(stream, limits.idle),
                             methods: methods.clone(), head: Vec::new(), pending: Vec::new(),
                             pending_pos: 0, body_left: 0 };
+                        let pending = Arc::new(Mutex::new(None));
+                        let notify = Arc::new(tokio::sync::Notify::new());
+                        let connection_pending = pending.clone();
+                        let connection_notify = notify.clone();
                         let service = service_fn(move |request: Request<Incoming>| {
                             let state = state.clone();
+                            let pending = connection_pending.clone();
+                            let notify = connection_notify.clone();
                             methods.lock().unwrap().push_back(request.method() == Method::HEAD);
                             async move {
-                                Ok::<_, Infallible>(route(request, peer.ip(), &state).await)
+                                let mut response = route(request, peer.ip(), &state).await;
+                                if let Some(restart) = response.extensions_mut()
+                                    .remove::<PendingRestart>() {
+                                    *pending.lock().unwrap() = restart.0.lock().unwrap().take();
+                                    notify.notify_one();
+                                }
+                                Ok::<_, Infallible>(response)
                             }
                         });
-                        let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                        let connection = builder.serve_connection(TokioIo::new(stream), service);
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            _ = &mut connection => (),
+                            _ = notify.notified() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(5),
+                                    &mut connection).await;
+                            }
+                        }
+                        let permit = pending.lock().unwrap().take();
+                        if let Some(permit) = permit {
+                            permit.response_sent();
+                        }
                     });
                 }
                 Err(error) => {
@@ -859,8 +1853,25 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
     }
     bound.send_replace(None);
     reason.send_replace("servicio detenido");
+    #[cfg(unix)]
+    {
+        let owner = state.pairing.slot.lock().ok().and_then(|slot|
+            slot.as_ref().and_then(|pair| pair.owner));
+        if let Some(owner) = owner {
+            cancel_web_pair(&state, owner, None, "shutdown");
+        }
+    }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
+    #[cfg(unix)]
+    let _commit = match tokio::time::timeout(state.pair_confirm.saturating_add(Duration::from_secs(5)),
+        state.commits.acquire()).await {
+        Ok(permit) => permit.ok(),
+        Err(_) => {
+            eprintln!("admin web: shutdown gave up waiting for pairing confirmation");
+            None
+        }
+    };
     flush_wait_audits(&state, true);
     drop(listener);
 }
@@ -869,6 +1880,77 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[cfg(unix)]
+    #[test]
+    fn pairing_confirmation_error_mappings() {
+        use crate::pairing::PairingError;
+        assert_eq!(pair_confirmation_error(&PairingError::Conflict("conflict".into())),
+            (StatusCode::CONFLICT, "busy"));
+        assert_eq!(pair_confirmation_error(&PairingError::RoleMismatch {
+            app: "client", role: "control",
+        }), (StatusCode::UNPROCESSABLE_ENTITY, "invalid"));
+        assert_eq!(pair_confirmation_error(&PairingError::FingerprintChanged("id".into())),
+            (StatusCode::CONFLICT, "changed"));
+    }
+
+    #[test]
+    fn restart_reports_one_brain_entry_for_job_and_held_gate() {
+        assert_eq!(restart_brain_running(true, true).len(), 1);
+        assert_eq!(restart_brain_running(true, false).len(), 1);
+        assert_eq!(restart_brain_running(false, true).len(), 1);
+        assert!(restart_brain_running(false, false).is_empty());
+    }
+
+    #[test]
+    fn operator_operations_are_classified_against_the_routing_table() {
+        use super::super::operator::Op;
+        const FORBIDDEN: &[(Op, &str)] = &[
+            (Op::Exec, "execution is not a web operation"),
+            (Op::Fs, "filesystem access is not a web operation"),
+            (Op::Desktop, "desktop control is not a web operation"),
+            (Op::Schedule, "schedule changes are not a web operation"),
+            (Op::Approvals, "changing approvers is forbidden"),
+            (Op::QuietGet, "quiet controls are not exposed"),
+            (Op::QuietSet, "quiet controls are not exposed"),
+            (Op::QuietScheduleSave, "quiet controls are not exposed"),
+            (Op::QuietScheduleRemove, "quiet controls are not exposed"),
+            (Op::StyleSet, "style changes are not exposed"),
+            (Op::Email, "email contents are not exposed"),
+            (Op::File, "files are not exposed"),
+            (Op::Inventory, "device inventory is not exposed"),
+            (Op::Session, "session contents and answers are not exposed"),
+            (Op::Attention, "permission answers are forbidden; only counts are read"),
+            (Op::BrainAsk, "brain messages are not exposed"),
+            (Op::McpRun, "tool execution is not exposed"),
+            (Op::SecretList, "vault values and names are not exposed"),
+            (Op::SecretPropose, "secret proposals are forbidden"),
+            (Op::HttpRequest, "arbitrary network requests are not exposed"),
+            (Op::Speech, "speech is not exposed"),
+            (Op::WebStatus, "operator status is not exposed"),
+            (Op::WebPassword, "credentials are not changed through the web"),
+        ];
+        let error = serde_json::from_str::<Op>("\"not-an-operator-operation\"")
+            .unwrap_err().to_string();
+        let expected = error.split_once("expected one of ").unwrap().1;
+        let names: Vec<_> = expected.split('`').skip(1).step_by(2).collect();
+        assert!(!names.is_empty(), "operator variants missing: {error}");
+        for name in names {
+            let op: Op = serde_json::from_value(serde_json::json!(name)).unwrap();
+            let allowed = WEB_ROUTES.iter()
+                .any(|route| route.operation.operator_operations().contains(&op));
+            let forbidden: Vec<_> = FORBIDDEN.iter().filter(|(candidate, _)| *candidate == op)
+                .collect();
+            assert_ne!(allowed, !forbidden.is_empty(), "unclassified or duplicated: {name}");
+            assert!(forbidden.len() <= 1, "duplicate forbidden entry: {name}");
+            assert!(forbidden.iter().all(|(_, reason)| !reason.is_empty()));
+        }
+        for (index, route) in WEB_ROUTES.iter().enumerate() {
+            assert!(!WEB_ROUTES[..index].iter().any(|other|
+                other.method == route.method && other.path == route.path));
+            assert_eq!(route.writes, route.method == "POST");
+        }
+    }
 
     #[test]
     fn every_web_reference_is_embedded_and_tools_are_private() {
@@ -895,7 +1977,7 @@ mod tests {
                 if !import && !attribute { continue; }
                 let rest = &content[offset + quote.len_utf8()..];
                 let value = rest.split(quote).next().unwrap();
-                if value.starts_with('#') || value.is_empty() { continue; }
+                if value.starts_with('#') || value.is_empty() || value == "data:," { continue; }
                 let value = value.strip_prefix("./").unwrap_or(value);
                 let target = format!("/{}", value.trim_start_matches('/'));
                 assert!(STATIC_FILES.iter().any(|asset| asset.path == target),

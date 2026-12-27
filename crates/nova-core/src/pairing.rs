@@ -101,6 +101,20 @@ mod bundle_timeout_tests {
     async fn successful_bundle_exchange_is_preserved() {
         assert!(send_bundle_bounded(async { Ok(()) }).await.is_ok());
     }
+
+    #[test]
+    fn interrupted_web_exchange_records_web_actor_and_address() {
+        let store = Mutex::new(Store::open(":memory:").unwrap());
+        drop(WebIssuedTrace { store: &store, id: "device".into(), serial: "serial".into(),
+            fingerprint: "fingerprint".into(), now: 1, armed: true,
+            actor: "web:admin".into(), address: "127.0.0.1".parse().unwrap() });
+        let rows = store.lock().unwrap().list_audit().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor, "web:admin");
+        let params: serde_json::Value = serde_json::from_str(&rows[0].params_json).unwrap();
+        assert_eq!(params["address"], "127.0.0.1");
+        assert_eq!(rows[0].outcome, "failed: exchange interrupted");
+    }
 }
 
 pub(crate) fn pki_role(r: Role) -> nova_pki::Role {
@@ -125,6 +139,10 @@ fn app_of(a: nova_pair::App) -> App {
     }
 }
 
+pub(crate) fn hello_id(hello: &nova_pair::Hello) -> Option<String> {
+    slug(&hello.name, app_of(hello.app))
+}
+
 fn default_role(a: App) -> Role {
     match a {
         App::Client => Role::Node,
@@ -147,6 +165,29 @@ fn slug(name: &str, app: App) -> Option<String> {
         .collect();
     let s = s.trim_matches('-').chars().take(128).collect::<String>();
     (!s.is_empty()).then_some(s)
+}
+
+struct WebIssuedTrace<'a> {
+    store: &'a Mutex<Store>,
+    id: String,
+    serial: String,
+    fingerprint: String,
+    now: i64,
+    armed: bool,
+    actor: String,
+    address: std::net::IpAddr,
+}
+
+impl Drop for WebIssuedTrace<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = Pairing::audit(&store, self.now, &self.actor, "node.approve", &self.id,
+                serde_json::json!({"serial":self.serial,"fingerprint":self.fingerprint,
+                    "recovered":false,"address":self.address.to_string()}),
+                "failed: exchange interrupted");
+        }
+    }
 }
 
 pub struct Pairing<'a> {
@@ -213,36 +254,37 @@ impl<'a> Pairing<'a> {
             &a.endpoint,
             source,
             now,
-        )
+        ).map(|(pending, _)| pending)
     }
 
     /// `nova node add <address>`: contacts the pairing listener without mDNS, learns its key and
     /// announcement and creates the same pending row (source `manual`). Binds nothing.
     pub async fn add(&self, address: &str, now: i64) -> Result<PendingNode> {
-        let result = async {
-            let hello = nova_pair::connect(address, None)
-                .await
-                .map_err(|e| match e {
-                    PairError::Unreachable { addr, cause } => {
-                        PairingError::AddUnreachable { addr, cause }
-                    }
-                    e => e.into(),
-                })?
-                .hello;
-            let host = address.rsplit_once(':').map_or(address, |h| h.0);
-            self.add_pending(
-                &hello.name,
-                &hello.os,
-                &hello.user,
-                app_of(hello.app),
-                &hello.fingerprint,
-                host,
-                address,
-                PendingSource::Manual,
-                now,
-            )
-        }
-        .await;
+        self.add_with_ownership(address, now).await.map(|(pending, _)| pending)
+    }
+
+    pub(crate) async fn probe(address: &str) -> Result<nova_pair::Hello> {
+        nova_pair::connect(address, None).await.map(|contact| contact.hello).map_err(|error| {
+            match error {
+                PairError::Unreachable { addr, cause } => PairingError::AddUnreachable { addr, cause },
+                error => error.into(),
+            }
+        })
+    }
+
+    pub(crate) fn add_hello(&self, address: &str, hello: &nova_pair::Hello, now: i64)
+        -> Result<(PendingNode, bool)> {
+        let host = address.rsplit_once(':').map_or(address, |part| part.0);
+        self.add_pending(&hello.name, &hello.os, &hello.user, app_of(hello.app),
+            &hello.fingerprint, host, address, PendingSource::Manual, now)
+    }
+
+    pub(crate) async fn add_with_ownership(&self, address: &str, now: i64)
+        -> Result<(PendingNode, bool)> {
+        let result = match Self::probe(address).await {
+            Ok(hello) => self.add_hello(address, &hello, now),
+            Err(error) => Err(error),
+        };
         if let Err(e) = &result {
             let _ = Self::audit(
                 &self.db(),
@@ -269,7 +311,7 @@ impl<'a> Pairing<'a> {
         endpoint: &str,
         source: PendingSource,
         now: i64,
-    ) -> Result<PendingNode> {
+    ) -> Result<(PendingNode, bool)> {
         let id = slug(name, app)
             .ok_or_else(|| PairingError::Conflict(format!("name {name:?} gives no usable id")))?;
         let result = self.db().transaction(|s| {
@@ -283,7 +325,7 @@ impl<'a> Pairing<'a> {
                         Self::audit(s, now, "core", "pairing.pending", &old.id, serde_json::json!({"fingerprint": fp, "endpoint": endpoint}), "updated: fallback")?;
                     }
                 }
-                return Ok(old.clone());
+                return Ok((old.clone(), false));
             }
             if s.get_node(&id).is_ok() {
                 return Err(storage::Error::Constraint(format!("a node with id {id} already exists")));
@@ -306,7 +348,7 @@ impl<'a> Pairing<'a> {
                 None => "ok".to_string(),
             };
             Self::audit(s, now, "core", "pairing.pending", &id, serde_json::json!({"app": app.as_str(), "fingerprint": fp, "source": source.as_str(), "replaced_fingerprint": replaced}), &outcome)?;
-            Ok(p)
+            Ok((p, true))
         })
         .map_err(|e| match e {
             storage::Error::Constraint(m) => PairingError::Conflict(m),
@@ -338,6 +380,28 @@ impl<'a> Pairing<'a> {
         expected_fingerprint: &str,
         role: Option<Role>,
         now: i64,
+    ) -> Result<Node> {
+        self.approve_inner(id, expected_fingerprint, role, now, None).await
+    }
+
+    pub(crate) async fn approve_web(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        now: i64,
+        user: &str,
+        address: std::net::IpAddr,
+    ) -> Result<Node> {
+        self.approve_inner(id, expected_fingerprint, None, now, Some((user, address))).await
+    }
+
+    async fn approve_inner(
+        &self,
+        id: &str,
+        expected_fingerprint: &str,
+        role: Option<Role>,
+        now: i64,
+        web: Option<(&str, std::net::IpAddr)>,
     ) -> Result<Node> {
         let expected: String = expected_fingerprint
             .chars()
@@ -389,9 +453,10 @@ impl<'a> Pairing<'a> {
             self.refuse(id, now, &format!("refused: {err}"), serde_json::json!({}));
             return Err(err);
         }
-        match self.exchange(&p, role, now).await {
+        match self.exchange(&p, role, now, web).await {
             Ok((issued, recovered, _guard, confirmation)) => {
-                self.record(&p, role, &issued, recovered, confirmation.as_deref(), now)
+                self.record(&p, role, &issued, recovered, confirmation.as_deref(), now,
+                    web.is_some())
                     .inspect_err(|e| {
                         // The client is Bound but the store has no record: leave a trace with
                         // the issued serial (unknown to the store, so rejected) and fingerprint.
@@ -437,7 +502,7 @@ impl<'a> Pairing<'a> {
     }
 
     async fn exchange(
-        &self, p: &PendingNode, role: Role, now: i64,
+        &self, p: &PendingNode, role: Role, now: i64, web: Option<(&str, std::net::IpAddr)>,
     ) -> Result<(IssuedCert, bool, Option<std::fs::File>, Option<String>)> {
         let primary = nova_pair::dial(&p.pairing_endpoint, Some(&p.fingerprint)).await;
         let dial_result = if matches!(primary, Err(PairError::Unreachable { .. })) {
@@ -507,7 +572,13 @@ impl<'a> Pairing<'a> {
         };
         let issued = self.ca.issue_client(&csr, &p.id, pki_role(role), now)?;
         let bundle = signed_bundle(self.ca, &self.cfg.core_addrs, &p.id, role, &c.hello.nonce, &issued)?;
+        let mut trace = web.map(|(user, address)| WebIssuedTrace {
+            store: self.store, id: p.id.clone(), serial: issued.serial.clone(),
+            fingerprint: issued.fingerprint.clone(), now, armed: true,
+            actor: format!("web:{user}"), address,
+        });
         send_bundle_bounded(c.send_bundle(&bundle)).await?;
+        if let Some(trace) = &mut trace { trace.armed = false; }
         Ok((issued, false, guard, confirmation))
     }
 
@@ -519,6 +590,7 @@ impl<'a> Pairing<'a> {
         recovered: bool,
         confirmation: Option<&str>,
         now: i64,
+        web: bool,
     ) -> Result<Node> {
         let node = Node {
             id: p.id.clone(),
@@ -544,6 +616,9 @@ impl<'a> Pairing<'a> {
                 return Err(storage::Error::Constraint("pending fingerprint changed".into()));
             }
             s.insert_node(&node)?;
+            if web {
+                s.set_setting(&format!("approvals.device.{}", p.id), "0")?;
+            }
             s.insert_certificate(&Certificate {
                 serial: c.serial.clone(), node_id: p.id.clone(), role, fingerprint: c.fingerprint.clone(),
                 bundle_sent_at: Some(now), not_before: c.not_before, not_after: c.not_after,

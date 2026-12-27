@@ -132,6 +132,9 @@ pub struct ServeHandle {
     pub local_addrs: Vec<SocketAddr>,
     admin_addr: watch::Receiver<Option<SocketAddr>>,
     password_hash_hook: super::web::PasswordHashHook,
+    brain_jobs_override: super::web::BrainJobsOverride,
+    restart_override: super::web::RestartOverride,
+    restart_rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     shared: Shared,
@@ -163,6 +166,22 @@ impl ServeHandle {
     #[doc(hidden)]
     pub fn set_password_hash_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.password_hash_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[doc(hidden)]
+    pub fn set_brain_jobs_for_test(&self, jobs: Arc<crate::brain_jobs::BrainJobs>) {
+        *self.brain_jobs_override.lock().unwrap() = Some(jobs);
+    }
+
+    #[doc(hidden)]
+    pub fn set_restart_for_test(&self, restart: Arc<crate::restart::RestartService>) {
+        *self.restart_override.lock().unwrap() = Some(restart);
+    }
+
+    /// The binary receives the exit code and performs an orderly shutdown before exiting.
+    pub fn take_restart_receiver(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<i32> {
+        let (_, replacement) = crate::restart::shutdown_channel();
+        std::mem::replace(&mut self.restart_rx, replacement)
     }
 
     #[doc(hidden)]
@@ -700,6 +719,7 @@ async fn start_with_cert_options(
     admin: Option<super::web::AdminConfig>,
     supplied_admin_error: Option<&'static str>,
 ) -> Result<ServeHandle, Error> {
+    let started_at = now();
     let admin_error = supplied_admin_error.or_else(|| admin.as_ref().and_then(|admin| {
         if super::web::parse_listen(&admin.listen.to_string()).is_err() {
             Some("dirección de administración no válida")
@@ -848,6 +868,8 @@ async fn start_with_cert_options(
         presented: Some(presented.clone()),
         config: crate::pairing::PairingConfig::new(local_addrs.iter().map(ToString::to_string).collect()),
         cert_expiry_wake: cert_expiry_wake.clone(),
+        slot: Mutex::new(None),
+        approving: Arc::new(Mutex::new(std::collections::HashSet::new())),
     });
     #[cfg(unix)]
     let renewal_issuer = pairing.clone();
@@ -977,8 +999,29 @@ async fn start_with_cert_options(
     let resolver_baseline = crate::brain::sandbox::resolver_stamp(std::path::Path::new("/etc/resolv.conf"));
     // Keep Pi alive until started model transactions finish during shutdown.
     let (brain_stop, brain_shutdown) = watch::channel(false);
-    let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(brain_env, brain_shutdown, brain_token.clone(), proxy.clone());
+    let brain = crate::brain::supervisor::BrainSupervisor::start_with_proxy(
+        brain_env.clone(), brain_shutdown, brain_token.clone(), proxy.clone());
     let brain_watch = brain.watch();
+    let gate_watch = brain_watch.clone();
+    let version_env = brain_env.clone();
+    let nova = std::env::current_exe().ok().map(|path| path.with_file_name("nova"))
+        .unwrap_or_default();
+    let jobs = Arc::new(crate::brain_jobs::BrainJobs::new(
+        crate::brain_jobs::production_runner(brain_env.clone(), nova),
+        || false,
+        brain_env.root.parent().expect("brain root has parent").join("update.lock"),
+        now,
+    ).with_turn_gate_source(move || gate_watch.borrow().as_ref().map(|client| client.job_gate()))
+        .with_running_flag(brain.job_flag())
+        .with_versions(move || crate::brain_jobs::production_versions(&version_env)));
+    let (restart_tx, restart_rx) = crate::restart::shutdown_channel();
+    let invocation = std::env::var("INVOCATION_ID").ok();
+    let restart = Arc::new(crate::restart::RestartService::with_brain_jobs(
+        invocation.as_deref(), move |code| { let _ = restart_tx.send(code); }, jobs.clone()));
+    let restart_override: super::web::RestartOverride = Arc::new(Mutex::new(None));
+    let handle_restart_override = restart_override.clone();
+    let brain_jobs_override: super::web::BrainJobsOverride = Arc::new(Mutex::new(None));
+    let handle_brain_jobs_override = brain_jobs_override.clone();
     let brain_exit = brain_watch.clone();
     let brain_status = brain.watch_status();
     let brain_restart = brain.restarter();
@@ -1025,6 +1068,17 @@ async fn start_with_cert_options(
             tasks.spawn(super::web::run(super::web::WebConfig {
                 admin,
                 state_dir: config.state_dir.clone(),
+                started_at,
+                brain: brain_watch.clone(),
+                brain_status: brain_status.clone(),
+                brain_jobs: Some(jobs.clone()),
+                brain_jobs_override: brain_jobs_override.clone(),
+                restart: restart.clone(),
+                restart_override: restart_override.clone(),
+                #[cfg(unix)]
+                pairing: pairing.clone(),
+                #[cfg(unix)]
+                desktop: desktop.clone(),
             }, shared.clone(), shutdown.clone(), admin_tx, fingerprint_tx, reason_tx));
         }
         let notice_clock = cert_clock.clone();
@@ -1454,6 +1508,9 @@ async fn start_with_cert_options(
         local_addrs,
         admin_addr,
         password_hash_hook,
+        brain_jobs_override: handle_brain_jobs_override,
+        restart_override: handle_restart_override,
+        restart_rx,
         stop,
         task,
         shared: handle_shared,

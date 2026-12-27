@@ -43,12 +43,14 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
     back() { if (!busy) show('list'); },
     async confirmRemove() {
       if (busy || state !== 'confirm-remove') return;
-      await run(() => api.removeDevice(selected.id, csrf()), result => {
+      await run(() => api.removeDevice(selected.id, selected.name, csrf()), result => {
         if (result.status === 204) {
           devices = devices.filter(device => device.id !== selected.id);
           show('list');
         } else if (result.status === 409 && result.data?.error === 'children') {
           show('confirm-remove', problem('Primero quita los equipos que dependen de este.'));
+        } else if (result.status === 409 && result.data?.error === 'changed') {
+          show('confirm-remove', problem('El nombre ha cambiado. Vuelve a cargar los equipos.'));
         } else if (result.status === 404) {
           show('confirm-remove', problem('Ese equipo ya no está aquí.'));
         } else offline(start);
@@ -84,9 +86,17 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
         if (result.status === 200) show('pair-done', { title: 'Equipo vinculado.',
           detail: 'Ya puede conectarse.' });
         else if (result.status === 409) {
-          const detail = result.data?.error === 'changed' ? 'La huella ha cambiado.' :
-            'La solicitud ha caducado.';
-          show('error', problem(detail)); retryAction = start;
+          const message = result.data?.error === 'changed' ? {
+            title: 'Ese no es el mismo equipo.',
+            detail: 'La huella ha cambiado y no lo he registrado. ' +
+              'Si ese equipo dice que está vinculado, reinicia su vinculación.'
+          } : result.data?.error === 'busy' ? {
+            title: 'Ahora no puedo vincularlo.',
+            detail: 'Hay otra vinculación en marcha con ese equipo. Prueba en un momento.'
+          } : problem('La solicitud ha caducado.');
+          show('error', message); retryAction = start;
+        } else if (result.status === 422 && result.data?.error === 'unreachable') {
+          show('error', problem('No puedo conectar con ese equipo.')); retryAction = start;
         } else offline(start);
       });
     },
@@ -102,6 +112,9 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
 }
 
 export function deviceMessage(devices) {
+  if (!devices.some(device => !device.revoked)) return {
+    title: 'Todavía no hay equipos.', detail: 'Vincula el primero cuando quieras.'
+  };
   const count = devices.filter(device => !device.revoked && device.online).length;
   const missing = devices.filter(device => !device.revoked && !device.online)
     .map(device => device.name);

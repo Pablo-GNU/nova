@@ -46,6 +46,11 @@ on the internet or use a Tailscale address. As the core user:
    warn about the self-signed certificate. Compare its SHA-256 fingerprint with the full
    fingerprint printed by `nova web status` before accepting it.
 
+A web-requested restart shuts core down with exit code 75. The systemd unit must use
+`Restart=on-failure` or `Restart=always` to start it again. The supplied
+`deploy/linux/nova-core.service` uses `Restart=on-failure` and `RestartSec=5s`;
+exit code 75 is treated as a failure and triggers that restart.
+
 ## Server certificate renewal
 
 Core automatically renews its server certificate 30 days before expiry without interrupting
@@ -110,6 +115,8 @@ Inspect logs with `journalctl --user -u nova-whisper.service -b` and `journalctl
    Substitute the displayed ID and compared fingerprint. Client status reports the pinned core fingerprint; compare it to the core fingerprint printed by init (save it securely). The current `nova` CLI has no `core status` command. The service reconnects automatically. The client currently uses manual TCP pairing even on the same host; mDNS and same-host client Unix transport are not implemented.
 
 ## Upgrade and uninstall
+
+Brain update rollback behavior is provided by the external launcher, not guaranteed by core.
 
 Rebuild and rerun the corresponding installer with the new `--bin-dir`; unchanged files are not recopied, env files are preserved, and an existing `core.db` prevents reinitialization. Reload the user manager if units changed and restart the corresponding unit with `systemctl --user restart nova-core.service` or `nova-client.service`. Restart is manual unless explicitly using `--enable`. Back up state securely before upgrades.
 

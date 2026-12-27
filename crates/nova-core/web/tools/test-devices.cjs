@@ -8,8 +8,8 @@ async function load() {
 }
 test('device summary and plain kinds', async () => {
   const { deviceMessage, deviceKind } = await load();
-  assert.deepEqual(deviceMessage([]), { title: 'Tengo 0 equipos conectados.',
-    detail: 'Todos están aquí.' });
+  assert.deepEqual(deviceMessage([]), { title: 'Todavía no hay equipos.',
+    detail: 'Vincula el primero cuando quieras.' });
   assert.deepEqual(deviceMessage([{ name: 'Móvil', online: true },
     { name: 'Placa', online: false }]), { title: 'Tengo 1 equipo conectado.',
     detail: 'Falta por conectar: Placa.' });

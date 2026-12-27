@@ -1672,6 +1672,19 @@ impl Store {
         )
     }
 
+    /// Read a bounded page of web audit entries, newest first.
+    pub(crate) fn web_activity(&self, before: Option<i64>, limit: i64)
+        -> Result<Vec<AuditEntry>> {
+        collect(
+            &self.conn,
+            "SELECT * FROM audit_log WHERE actor GLOB 'web:*' \
+             AND action NOT IN ('node.revoke', 'node.approve') \
+             AND seq <= ?1 ORDER BY seq DESC LIMIT ?2",
+            params![before.map_or(i64::MAX, |seq| seq.saturating_sub(1)), limit],
+            audit_row,
+        )
+    }
+
     /// Recomputes the whole chain, streaming one row at a time. Reports the first bad
     /// seq: a gap (reported at the missing seq), a row that cannot be decoded
     /// ([`BrokenReason::UndecodableRow`]), a hash that does not match the row content
@@ -1856,6 +1869,24 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditEntry> {
 #[cfg(test)]
 mod ca_switch_audit_tests {
     use super::*;
+
+    #[test]
+    fn web_activity_filters_and_pages_exclusively_newest_first() {
+        let store = Store::open(":memory:").unwrap();
+        for actor in ["web:one", "operator", "web:two", "web", "web:one", "web:two"] {
+            store.append_audit(&NewAuditEntry {
+                ts: 1, actor: actor.into(), action: "test".into(), target_node: None,
+                params_json: "{}".into(), outcome: "ok".into(),
+            }).unwrap();
+        }
+        let first = store.web_activity(None, 2).unwrap();
+        assert_eq!(first.iter().map(|row| row.seq).collect::<Vec<_>>(), [6, 5]);
+        let second = store.web_activity(Some(first.last().unwrap().seq), 2).unwrap();
+        assert_eq!(second.iter().map(|row| row.seq).collect::<Vec<_>>(), [3, 1]);
+        assert!(first.iter().chain(&second).all(|row| row.actor.starts_with("web:")));
+        assert!(store.web_activity(Some(second.last().unwrap().seq), 2).unwrap().is_empty());
+        assert_eq!(store.web_activity(None, 1).unwrap()[0].seq, 6);
+    }
 
     #[test]
     fn switch_query_returns_only_exact_actions_in_sequence() {

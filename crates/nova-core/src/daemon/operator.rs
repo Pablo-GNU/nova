@@ -202,7 +202,85 @@ pub(super) mod server {
         pub presented: Option<Arc<Mutex<Vec<u8>>>>,
         pub config: PairingConfig,
         pub cert_expiry_wake: Arc<tokio::sync::Notify>,
+        pub slot: Mutex<Option<PairSlot>>,
+        pub approving: Arc<Mutex<std::collections::HashSet<String>>>,
     }
+
+    pub(crate) struct ApprovalGuard {
+        approving: Arc<Mutex<std::collections::HashSet<String>>>,
+        id: String,
+    }
+
+    impl Drop for ApprovalGuard {
+        fn drop(&mut self) {
+            self.approving.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+
+    pub(crate) struct PairSlot {
+        pub owner: Option<[u8; 32]>,
+        pub request: String,
+        pub pending: Option<storage::PendingNode>,
+        pub created: bool,
+        pub busy: bool,
+        pub committing: bool,
+        pub user: String,
+        pub peer: std::net::IpAddr,
+        pub cancel: tokio::sync::watch::Sender<bool>,
+        pub probe_task: Option<tokio::task::AbortHandle>,
+        pub active: Arc<Mutex<bool>>,
+    }
+
+    pub(crate) enum IssuerError { Changing, Unreadable }
+    pub(crate) struct Issuer {
+        ca: nova_pki::Ca,
+        dir: std::path::PathBuf,
+        leaf: Vec<u8>,
+    }
+
+    impl PairingState {
+        pub(crate) fn begin_approval(&self, id: &str) -> Option<ApprovalGuard> {
+            let mut approving = self.approving.lock().unwrap_or_else(|e| e.into_inner());
+            if !approving.insert(id.to_owned()) { return None; }
+            Some(ApprovalGuard { approving: self.approving.clone(), id: id.to_owned() })
+        }
+
+        /// The CA that signs a pairing approved now: the one that core presents.
+        pub(crate) fn issuer(&self, at: i64) -> Result<Option<Issuer>, IssuerError> {
+            let (Some(dir), Some(presented)) = (&self.state_dir, &self.presented) else {
+                return Ok(None);
+            };
+            let leaf = presented.lock().map_err(|_| IssuerError::Unreadable)?.clone();
+            match super::super::server_cert::issuing_ca(dir, &leaf, at) {
+                Ok((guard, ca)) => {
+                    drop(guard);
+                    Ok(Some(Issuer { ca, dir: dir.clone(), leaf }))
+                }
+                Err(super::super::init::Error::RenewalBusy
+                    | super::super::init::Error::ReloadPending) => Err(IssuerError::Changing),
+                Err(error) => {
+                    eprintln!("pairing issuer failed ({}): {error}",
+                        super::super::serve::error_kind(&error));
+                    Err(IssuerError::Unreadable)
+                }
+            }
+        }
+
+        /// Pairing bound to that issuer, or to the current CA when there is none (tests).
+        pub(crate) fn pairing_with<'a>(&'a self, issuer: Option<&'a Issuer>) -> Pairing<'a> {
+            let ca = issuer.map_or(&self.ca, |issuer| &issuer.ca);
+            let mut pairing = Pairing::new(&self.store, ca, self.config.clone());
+            if let Some(issuer) = issuer {
+                pairing = pairing.with_server_guard(issuer.dir.clone(), issuer.leaf.clone());
+            }
+            pairing
+        }
+
+        pub(crate) fn pairing(&self) -> Pairing<'_> {
+            Pairing::new(&self.store, &self.ca, self.config.clone())
+        }
+    }
+
     use std::{
         io,
         os::unix::{
@@ -1071,6 +1149,8 @@ pub(super) mod server {
             presented: None,
             config: PairingConfig::new(Vec::new()),
             cert_expiry_wake: Arc::new(tokio::sync::Notify::new()),
+            slot: Mutex::new(None),
+            approving: Arc::new(Mutex::new(std::collections::HashSet::new())),
         };
         let request = serde_json::from_value(serde_json::json!({"id":1,"op":"node.revoke",
             "node_id":"phone"})).unwrap();
@@ -1693,6 +1773,83 @@ pub(super) mod server {
             }),
         }
     }
+    pub(crate) fn revoke_device(
+        shared: &Shared,
+        state: &PairingState,
+        desktop: &Arc<Mutex<DesktopState>>,
+        node_id: &str,
+        web: Option<(&str, std::net::IpAddr, &str)>,
+    ) -> storage::Result<bool> {
+        let mut desktop_guard = desktop.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = shared.lock().map_err(|_| {
+            storage::Error::InvalidState("store unavailable".into())
+        })?;
+        let result = guard.0.transaction(|store| {
+            let node = store.get_node(node_id)?;
+            if let Some((_, _, name)) = web {
+                if node.display_name != name {
+                    return Err(storage::Error::InvalidState("name mismatch".into()));
+                }
+                if node.status == NodeStatus::Revoked {
+                    return Ok(None);
+                }
+            }
+            let mut failed = Vec::new();
+            let at = now();
+            let mut ids = vec![node_id.to_owned()];
+            ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
+                (node.parent_id.as_deref() == Some(node_id)).then_some(node.id)
+            }));
+            for id in &ids {
+                for cert in store.list_certificates(id)? {
+                    if cert.revoked_at.is_none() {
+                        store.revoke_certificate(&cert.serial, at, "operator")?;
+                    }
+                }
+                store.set_node_status(id, NodeStatus::Revoked)?;
+                if store.get_node(id)?.parent_id.is_some() {
+                    let tasks = store.running_interactive_task_ids(id)?;
+                    crate::runtime::Runtime::new(store).requeue_undelivered(id, &tasks, at)?;
+                    failed.extend(tasks);
+                }
+                if web.is_none() || id != node_id {
+                    let actor = web.map_or_else(|| "operator".to_owned(),
+                        |(user, _, _)| format!("web:{user}"));
+                    store.append_audit(&storage::NewAuditEntry {
+                        ts: at, actor, action: "node.revoke".into(),
+                        target_node: Some(id.clone()), params_json: "{}".into(),
+                        outcome: "ok".into(),
+                    })?;
+                }
+            }
+            if let Some((user, peer, _)) = web {
+                store.append_audit(&storage::NewAuditEntry {
+                    ts: at, actor: format!("web:{user}"), action: "web.revoke".into(),
+                    target_node: Some(node_id.to_owned()),
+                    params_json: serde_json::json!({"address":peer.to_string()}).to_string(),
+                    outcome: "ok".into(),
+                })?;
+            }
+            Ok(Some((failed, ids)))
+        })?;
+        let Some((failed, ids)) = result else { return Ok(false) };
+        state.cert_expiry_wake.notify_one();
+        for task in failed {
+            crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
+        }
+        if let Some(session) = guard.1.get(node_id) {
+            session.revoked.notify_one();
+        }
+        if let Some(control) = guard.7.get(node_id) {
+            control.revoked.notify_one();
+        }
+        drop(guard);
+        for id in ids {
+            desktop_guard.revoke_device_permissions(&id);
+        }
+        Ok(true)
+    }
+
     async fn respond(request: Request, shared: &Shared, state: &PairingState, desktop: &Arc<Mutex<DesktopState>>) -> Response {
         let op = serde_json::from_value::<Op>(Value::String(request.op.clone())).ok();
         if matches!(op, Some(Op::NodeAdd | Op::NodeApprove)) {
@@ -1713,7 +1870,7 @@ pub(super) mod server {
                 let Some(address) = request.address else {
                     return failure(id, "invalid", "missing address");
                 };
-                let pairing = Pairing::new(&state.store, &state.ca, state.config.clone());
+                let pairing = state.pairing();
                 pairing.add(&address, now()).await.map(|p| {
                     response.pending_node = Some(pending_node(p));
                 })
@@ -1841,49 +1998,28 @@ pub(super) mod server {
                         Err(_) => return failure(id, "invalid", "invalid role"),
                     },
                 };
-                let issuer = match (&state.state_dir, &state.presented) {
-                    (Some(dir), Some(presented)) => {
-                        let leaf = match presented.lock() {
-                            Ok(leaf) => leaf.clone(),
-                            Err(_) => {
-                                return failure(id, "internal", "No se pudo leer el certificado");
-                            }
-                        };
-                        match super::super::server_cert::issuing_ca(dir, &leaf, now()) {
-                            Ok((guard, ca)) => {
-                                drop(guard);
-                                Some((ca, dir.clone(), leaf))
-                            }
-                            Err(super::super::init::Error::RenewalBusy
-                                | super::super::init::Error::ReloadPending) => {
-                                return failure(
-                                    id, "busy", "El certificado está cambiando; vuelve a intentarlo",
-                                );
-                            }
-                            Err(error) => {
-                                eprintln!("pairing issuer failed ({}): {error}",
-                                    super::super::serve::error_kind(&error));
-                                return failure(id, "internal", "No se pudo leer el certificado");
-                            }
-                        }
+                let issuer = match state.issuer(now()) {
+                    Ok(issuer) => issuer,
+                    Err(IssuerError::Changing) => {
+                        return failure(
+                            id, "busy", "El certificado está cambiando; vuelve a intentarlo",
+                        );
                     }
-                    _ => None,
+                    Err(IssuerError::Unreadable) => {
+                        return failure(id, "internal", "No se pudo leer el certificado");
+                    }
                 };
-                let ca = issuer.as_ref().map_or(&state.ca, |(ca, _, _)| ca);
-                let mut pairing = Pairing::new(&state.store, ca, state.config.clone());
-                if let Some((_, dir, leaf)) = &issuer {
-                    pairing = pairing.with_server_guard(dir.clone(), leaf.clone());
-                }
-                pairing
-                    .approve(&node_id, &fingerprint, role, now())
-                    .await
-                    .map(|n| {
-                        state.cert_expiry_wake.notify_one();
-                        response.node = Some(ApprovedNode {
-                            id: n.id,
-                            role: n.role.as_str().into(),
-                        });
-                    })
+                let Some(_approval) = state.begin_approval(&node_id) else {
+                    return failure(id, "conflict", "pairing already in progress");
+                };
+                let pairing = state.pairing_with(issuer.as_ref());
+                pairing.approve(&node_id, &fingerprint, role, now()).await.map(|n| {
+                    state.cert_expiry_wake.notify_one();
+                    response.node = Some(ApprovedNode {
+                        id: n.id,
+                        role: n.role.as_str().into(),
+                    });
+                })
             };
             return match result {
                 Ok(()) => response,
@@ -1923,59 +2059,8 @@ pub(super) mod server {
             let Some(node_id) = request.node_id else {
                 return failure(request.id, "invalid", "missing node_id");
             };
-            let mut desktop_guard = desktop.lock().unwrap_or_else(|error| error.into_inner());
-            let mut guard = match shared.lock() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    eprintln!("operator {} lock: {e}", request.op);
-                    return failure(request.id, "internal", "store unavailable");
-                }
-            };
-            let result = guard.0.transaction(|store| {
-                store.get_node(&node_id)?;
-                let mut failed = Vec::new();
-                let at = now();
-                let mut ids = vec![node_id.clone()];
-                ids.extend(store.list_nodes()?.into_iter().filter_map(|node| {
-                    (node.parent_id.as_deref() == Some(node_id.as_str())).then_some(node.id)
-                }));
-                for id in &ids {
-                    for cert in store.list_certificates(id)? {
-                        if cert.revoked_at.is_none() {
-                            store.revoke_certificate(&cert.serial, at, "operator")?;
-                        }
-                    }
-                    store.set_node_status(id, NodeStatus::Revoked)?;
-                    if store.get_node(id)?.parent_id.is_some() {
-                        let tasks = store.running_interactive_task_ids(id)?;
-                        crate::runtime::Runtime::new(store).requeue_undelivered(id, &tasks, at)?;
-                        failed.extend(tasks);
-                    }
-                    store.append_audit(&storage::NewAuditEntry {
-                        ts: at,
-                        actor: "operator".into(),
-                        action: "node.revoke".into(),
-                        target_node: Some(id.clone()),
-                        params_json: "{}".into(),
-                        outcome: "ok".into(),
-                    })?;
-                }
-                Ok((failed, ids))
-            });
-            match result {
-                Ok((failed, ids)) => {
-                    state.cert_expiry_wake.notify_one();
-                    for task in failed {
-                        crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");
-                    }
-                    if let Some(session) = guard.1.get(&node_id) {
-                        session.revoked.notify_one();
-                    }
-                    if let Some(control) = guard.7.get(&node_id) {
-                        control.revoked.notify_one();
-                    }
-                    drop(guard);
-                    for id in ids { desktop_guard.revoke_device_permissions(&id); }
+            match revoke_device(shared, state, desktop, &node_id, None) {
+                Ok(_) => {
                     return Response {
                         id: request.id,
                         ok: true,
@@ -2245,6 +2330,6 @@ pub(super) mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, Access, PairingState};
+pub(super) use server::{bind, connection, revoke_device, Access, PairingState, PairSlot};
 #[cfg(unix)]
 pub(super) use super::desktop_ops::{desktop_answer, desktop_attention_answer, desktop_expiry_worker, desktop_stop, DesktopState};

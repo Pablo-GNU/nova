@@ -20,9 +20,9 @@ export function createApi(fetchRequest = fetch) {
     activity: before => request(`/api/activity${before == null ? '' :
       `?before=${encodeURIComponent(before)}`}`),
     restartStatus: () => request('/api/restart'),
-    restart: csrf => post('/api/restart', {}, csrf),
+    restart: csrf => post('/api/restart', { confirm: true }, csrf),
     devices: () => request('/api/devices'),
-    removeDevice: (id, csrf) => post('/api/devices/remove', { id }, csrf),
+    removeDevice: (id, name, csrf) => post('/api/devices/remove', { id, name }, csrf),
     pair: (address, csrf) => post('/api/devices/pair', { address }, csrf),
     pairConfirm: (id, csrf) => post('/api/devices/pair/confirm', { request: id }, csrf),
     pairCancel: (id, csrf) => post('/api/devices/pair/cancel', { request: id }, csrf),

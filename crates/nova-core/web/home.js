@@ -1,3 +1,7 @@
+export function providerStatus(connected) {
+  if (connected == null) return 'No se sabe';
+  return connected ? 'Proveedor conectado' : 'Proveedor no conectado';
+}
 export function startedAt(timestamp, now = new Date()) {
   const start = new Date(timestamp * 1000);
   if (start.toDateString() === now.toDateString()) {
