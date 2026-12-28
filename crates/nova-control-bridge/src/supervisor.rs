@@ -22,6 +22,11 @@ pub async fn run_connected(
     session: Arc<OwnedSession>, mut connection: watch::Receiver<ConnState>,
     sync: Arc<dyn ConnectionSync>, _subscriptions: SubscriptionHandle,
 ) {
+    if session.host.kind() == crate::host::HostKind::Browser {
+        if let Err(error) = crate::browser_files::initialize(&session) {
+            eprintln!("No se pudieron inicializar las cargas: {error}");
+        }
+    }
     loop {
         let current = connection.borrow().clone();
         let connected = matches!(current, ConnState::Connected);
@@ -105,6 +110,37 @@ mod tests {
             host: host.clone(), runtime: tokio::runtime::Handle::current() });
         let sync = Arc::new(FakeSync { host: host.clone(), block: AtomicBool::new(false) });
         (session, host, sync)
+    }
+    #[tokio::test]
+    async fn startup_cleans_stale_browser_uploads_before_connection_events() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+        }
+        struct DirectoryHost(std::path::PathBuf);
+        impl Host for DirectoryHost {
+            fn files_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.clone()) }
+            fn state_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.join("state")) }
+            fn emit(&self, _: &str, _: Value) {}
+            fn emit_to(&self, _: &str, _: &str, _: Value) {}
+        }
+        let path = std::env::temp_dir().join(format!("nova-startup-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        std::fs::create_dir(&path).unwrap();
+        let root = Scratch(path);
+        let stale = root.0.join(format!(".nova-upload-{}", "a".repeat(32)));
+        std::fs::create_dir(&stale).unwrap();
+        let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+            host: Arc::new(DirectoryHost(root.0.clone())),
+            runtime: tokio::runtime::Handle::current() });
+        let fake = Arc::new(FakeSync { host: Arc::new(FakeHost::default()),
+            block: AtomicBool::new(false) });
+        let (tx, rx) = watch::channel(ConnState::Connecting);
+        drop(tx);
+        let subscriptions = start_all_subscribers(session.clone(), vec![]);
+        run_connected(session, rx, fake, subscriptions).await;
+        assert!(!stale.exists());
     }
     #[tokio::test]
     async fn state_and_resync_order_survive_disconnect_and_reconnect() {
