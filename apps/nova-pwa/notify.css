@@ -1,0 +1,5 @@
+.nova-notify { margin-block: 1rem; padding: 1rem; border: 2px solid currentColor; border-radius: 12px; }
+.nova-notify h3 { margin-top: 0; }
+.nova-notify-button, .nova-notify-card button { min-height: 48px; min-width: 48px; }
+.nova-notify-card { position: fixed; z-index: 1000; bottom: 1rem; left: 1rem; right: 1rem; max-width: 28rem; margin-inline: auto; padding: 1rem; border: 2px solid currentColor; border-radius: 12px; background: #fff9e9; color: #24201c; box-shadow: 4px 4px 0 #24201c; }
+.nova-notify-card button { margin: 0 .5rem .5rem 0; }
