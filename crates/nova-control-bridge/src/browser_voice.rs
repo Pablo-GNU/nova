@@ -32,7 +32,7 @@ pub fn encode(frame: &BrowserAudio) -> Vec<u8> {
     result
 }
 pub fn decode_capture(frame: &[u8]) -> Option<(u32, &[u8])> {
-    if frame.len() < 7 || frame.len() > 64 * 1024 || frame[0] != 1 ||
+    if frame.len() < 7 || frame.len() > 5 + 32 * 1024 || frame[0] != 1 ||
         (frame.len() - 5) % 2 != 0 { return None; }
     let id = u32::from_le_bytes(frame[1..5].try_into().ok()?);
     Some((id, &frame[5..]))
@@ -125,6 +125,9 @@ pub struct BrowserVoice {
     playing: std::sync::Mutex<Option<Playing>>,
 }
 impl BrowserVoice {
+    pub fn is_current(&self, stream: u32) -> bool {
+        self.capture.lock().unwrap().active.as_ref().is_some_and(|active| active.stream == stream)
+    }
     pub fn attach(&self, host: std::sync::Arc<dyn crate::host::Host>) {
         *self.host.lock().unwrap() = Some(host);
     }
@@ -343,21 +346,22 @@ impl BrowserVoice {
             std::time::Duration::from_secs_f64(playing.samples as f64 / playing.rate as f64 + 2.0)
         };
         session.host.audio(BrowserAudio::End { id, cancelled: false });
-        let client = client.timer_client().or_else(|| session.state.client.lock().unwrap().clone()
-            .map(|client| client as std::sync::Arc<dyn VoiceClient>));
-        if let Some(client) = client {
-            let weak = std::sync::Arc::downgrade(session);
-            let timer = session.runtime.spawn(async move {
-                tokio::time::sleep(duration).await;
-                if let Some(session) = weak.upgrade() {
+        let timer_client = client.timer_client();
+        let weak = std::sync::Arc::downgrade(session);
+        let timer = session.runtime.spawn(async move {
+            tokio::time::sleep(duration).await;
+            if let Some(session) = weak.upgrade() {
+                let client = timer_client.or_else(|| session.state.client.lock().unwrap().clone()
+                    .map(|client| client as std::sync::Arc<dyn VoiceClient>));
+                if let Some(client) = client {
                     session.state.browser_voice.complete(&*client, id, true).await;
                 }
-            });
-            let mut slot = self.playing.lock().unwrap();
-            if let Some(playing) = slot.as_mut().filter(|p| p.id == id) {
-                playing.timer = Some(timer.abort_handle());
-            } else { timer.abort(); }
-        }
+            }
+        });
+        let mut slot = self.playing.lock().unwrap();
+        if let Some(playing) = slot.as_mut().filter(|p| p.id == id) {
+            playing.timer = Some(timer.abort_handle());
+        } else { timer.abort(); }
     }
     pub async fn play_done(&self, client: &dyn VoiceClient, id: u32) {
         self.complete(client, id, false).await;
@@ -425,10 +429,9 @@ mod tests {
             Some((0x01020304, &[0x34, 0x12][..])));
         for bytes in [&[][..], &[2, 0, 0, 0, 0, 1, 0], &[1, 0, 0, 0, 0],
             &[1, 0, 0, 0, 0, 1]] { assert_eq!(decode_capture(bytes), None); }
-        let mut max = vec![0; 65536]; max[0] = 1;
-        assert!(decode_capture(&max).is_none()); // odd sample byte count
-        max.push(0); assert!(decode_capture(&max).is_none());
-        max.pop(); max.pop(); assert!(decode_capture(&max).is_some());
+        let mut max = vec![0; 5 + 32768]; max[0] = 1;
+        assert!(decode_capture(&max).is_some());
+        max.extend_from_slice(&[0, 0]); assert!(decode_capture(&max).is_none());
     }
     #[derive(Default)]
     struct Fake(Mutex<Vec<(u32, u32, Vec<i16>, bool)>>);

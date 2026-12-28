@@ -50,6 +50,10 @@ impl Host for BrowserHost {
         if target == "main" { self.emit(event, payload); }
     }
     fn kind(&self) -> HostKind { HostKind::Browser }
+    fn audio(&self, frame: nova_control_bridge::browser_voice::BrowserAudio) {
+        let bytes = nova_control_bridge::browser_voice::encode(&frame);
+        if self.out.try_send(Frame::Binary(bytes.into())).is_err() { self.full.send_replace(true); }
+    }
     fn state_dir(&self) -> Result<PathBuf, String> { Ok(self.state_dir.clone()) }
     fn files_dir(&self) -> Result<PathBuf, String> { Ok(self.files_dir.clone()) }
     fn random(&self) -> Result<[u8; 16], String> {
@@ -160,9 +164,10 @@ impl Gateway {
             let session = browser_session::run(Arc::new(client), host, incoming, answer);
             tokio::pin!(session);
             let mut check = tokio::time::interval(Duration::from_millis(500));
-            loop {
+            let mut finished = false;
+            let revoked = loop {
                 tokio::select! {
-                    _ = &mut session => break false,
+                    _ = &mut session => { finished = true; break false; },
                     _ = wait_true(&mut stopped) => break *closed_tx.borrow(),
                     _ = wait_true(&mut is_full) => break false,
                     frame = from_page.recv() => match frame {
@@ -171,7 +176,10 @@ impl Gateway {
                                 break false;
                             }
                         }
-                        Some(Frame::Binary(_)) => (),
+                        Some(Frame::Binary(bytes)) => {
+                            if commands.send(browser_session::Incoming::Binary(bytes.to_vec()))
+                                .await.is_err() { break false; }
+                        },
                         None => break false,
                     },
                     _ = check.tick() => {
@@ -187,7 +195,10 @@ impl Gateway {
                         }
                     }
                 }
-            }
+            };
+            drop(commands);
+            if !finished { let _ = tokio::time::timeout(Duration::from_secs(2), &mut session).await; }
+            revoked
           };
           if revoked { cleanup(devices, node_id.clone()).await; }
           let mut sessions = sessions.lock().await;
@@ -350,6 +361,23 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             while gateway.live.lock().await.contains_key(node) { tokio::task::yield_now().await; }
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_audio_uses_binary_encoding_and_signals_full() {
+        use nova_control_bridge::browser_voice::{encode, BrowserAudio};
+        let (out, mut rx) = mpsc::channel(1);
+        let (full, flag) = watch::channel(false);
+        let host = BrowserHost { state_dir: PathBuf::new(), files_dir: PathBuf::new(), out, full };
+        let frame = BrowserAudio::Start { id: 42, rate: 16000 };
+        host.audio(frame.clone());
+        match rx.try_recv().expect("missing audio") {
+            Frame::Binary(bytes) => assert_eq!(bytes.as_ref(), encode(&frame)),
+            _ => panic!("expected binary audio"),
+        }
+        host.audio(frame.clone());
+        host.audio(frame);
+        assert!(*flag.borrow());
     }
 
     #[tokio::test]

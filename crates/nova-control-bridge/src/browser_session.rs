@@ -2,11 +2,73 @@ use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::mpsc;
 
-pub enum Incoming { Text(String) }
+pub enum Incoming { Text(String), Binary(Vec<u8>) }
 
 type Answer = Arc<dyn Fn(String) + Send + Sync>;
 type DispatchFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 type Dispatch = Arc<dyn Fn(String, Value) -> DispatchFuture + Send + Sync>;
+type CaptureFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+trait Capture: Send + Sync {
+    fn feed(&self, frame: Vec<u8>) -> CaptureFuture;
+    fn desync(&self) -> CaptureFuture;
+}
+
+enum VoiceStep {
+    Audio(Vec<u8>),
+    Command { id: u64, cmd: String, args: Value },
+}
+struct VoiceTask(tokio::task::JoinHandle<()>);
+impl Drop for VoiceTask { fn drop(&mut self) { self.0.abort(); } }
+
+async fn voice_loop(mut rx: mpsc::Receiver<VoiceStep>, answer: Answer, dispatch: Dispatch,
+    capture: Arc<dyn Capture>, desync: Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    let mut discard = false;
+    while let Some(step) = rx.recv().await {
+        if desync.load(Ordering::SeqCst) && !discard {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2),
+                capture.desync()).await;
+            discard = true;
+        }
+        match step {
+            VoiceStep::Audio(frame) => {
+                if !discard && !cancel.load(Ordering::SeqCst) &&
+                    tokio::time::timeout(std::time::Duration::from_secs(5),
+                        capture.feed(frame)).await.is_err() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2),
+                        capture.desync()).await;
+                    discard = true;
+                }
+            }
+            VoiceStep::Command { id, cmd, args } => {
+                let result = dispatch(cmd.clone(), args).await;
+                if cmd == "voice_listen_cancel" { cancel.store(false, Ordering::SeqCst); }
+                if cmd == "voice_listen_start" && result.is_ok() {
+                    discard = false;
+                    desync.store(false, Ordering::SeqCst);
+                }
+                let value = match result {
+                    Ok(value) => serde_json::json!({"id":id,"ok":value}),
+                    Err(error) => serde_json::json!({"id":id,"err":error}),
+                };
+                answer(value.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+struct NoCapture;
+#[cfg(test)]
+impl Capture for NoCapture {
+    fn feed(&self, _: Vec<u8>) -> CaptureFuture { Box::pin(async {}) }
+    fn desync(&self) -> CaptureFuture { Box::pin(async {}) }
+}
+#[cfg(test)]
+async fn command_loop(commands: mpsc::Receiver<Incoming>, answer: Answer, dispatch: Dispatch) {
+    command_loop_with_voice(commands, answer, dispatch, Arc::new(NoCapture)).await;
+}
 
 #[derive(serde::Deserialize)]
 struct Command {
@@ -21,18 +83,48 @@ async fn send_ready(answer: &Answer, dispatch: &Dispatch) -> Result<(), String> 
     Ok(())
 }
 
-async fn command_loop(mut commands: mpsc::Receiver<Incoming>, answer: Answer, dispatch: Dispatch) {
-    use std::collections::HashMap;
+async fn command_loop_with_voice(mut commands: mpsc::Receiver<Incoming>, answer: Answer,
+    dispatch: Dispatch, capture: Arc<dyn Capture>) {
+    use std::{collections::HashMap, sync::atomic::{AtomicBool, Ordering}};
     use tokio::{sync::Semaphore, task::JoinSet};
     let permits = Arc::new(Semaphore::new(32));
     let mut tasks = JoinSet::new();
     let mut ids = HashMap::new();
+    let (voice, voice_rx) = mpsc::channel(256);
+    let desync = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _worker = VoiceTask(tokio::spawn(voice_loop(voice_rx, answer.clone(), dispatch.clone(),
+        capture, desync.clone(), cancel.clone())));
     loop {
         tokio::select! {
             message = commands.recv() => {
-                let Some(Incoming::Text(text)) = message else { break; };
+                let text = match message {
+                    Some(Incoming::Binary(frame)) => {
+                        if voice.try_send(VoiceStep::Audio(frame)).is_err() {
+                            desync.store(true, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                    Some(Incoming::Text(text)) => text,
+                    None => break,
+                };
                 let Ok(command) = serde_json::from_str::<Command>(&text) else { break; };
                 if command.cmd.len() > 64 { break; }
+                if matches!(command.cmd.as_str(), "voice_listen_start" | "voice_listen_stop" |
+                    "voice_listen_cancel") {
+                    let cancelling = command.cmd == "voice_listen_cancel";
+                    if cancelling { cancel.store(true, Ordering::SeqCst); }
+                    let id = command.id;
+                    let step = VoiceStep::Command { id, cmd: command.cmd,
+                        args: Value::Object(command.args) };
+                    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),
+                        voice.send(step)).await, Ok(Ok(()))) {
+                        if cancelling { cancel.store(false, Ordering::SeqCst); }
+                        answer(serde_json::json!({"id":id,
+                            "err":"Demasiadas órdenes a la vez"}).to_string());
+                    }
+                    continue;
+                }
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     answer(serde_json::json!({"id":command.id,
                         "err":"Demasiadas órdenes a la vez"}).to_string());
@@ -61,6 +153,31 @@ async fn command_loop(mut commands: mpsc::Receiver<Incoming>, answer: Answer, di
                 }
             }
         }
+    }
+}
+
+async fn feed_frame(voice: &crate::browser_voice::BrowserVoice,
+    client: &dyn crate::browser_voice::VoiceClient, frame: &[u8]) {
+    let Some((id, bytes)) = crate::browser_voice::decode_capture(frame) else { return };
+    if voice.is_current(id) { let _ = voice.feed(client, bytes).await; }
+}
+
+struct VoiceCapture {
+    session: Arc<crate::conversations::OwnedSession>,
+    client: Arc<nova_control_core::ControlClient>,
+}
+impl Capture for VoiceCapture {
+    fn feed(&self, frame: Vec<u8>) -> CaptureFuture {
+        let session = self.session.clone();
+        let client = self.client.clone();
+        Box::pin(async move {
+            feed_frame(&session.state.browser_voice, &*client, &frame).await;
+        })
+    }
+    fn desync(&self) -> CaptureFuture {
+        let session = self.session.clone();
+        let client = self.client.clone();
+        Box::pin(async move { session.state.browser_voice.desync(&*client).await; })
     }
 }
 
@@ -165,6 +282,14 @@ impl crate::supervisor::ConnectionSync for ConnectionAdapter {
     }
 }
 
+// If run is externally dropped, core clears its capture when the control connection ends.
+async fn shutdown_voice(session: &crate::conversations::OwnedSession,
+    client: &dyn crate::browser_voice::VoiceClient) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(session.state.browser_voice.cancel(client),
+            session.state.browser_voice.stop_playback(client));
+    }).await;
+}
 struct SessionClose(Arc<crate::conversations::OwnedSession>);
 impl Drop for SessionClose {
     fn drop(&mut self) { self.0.close(); }
@@ -230,10 +355,12 @@ pub async fn run(
     ];
     let subscriptions = subscribe::start_all_subscribers(session.clone(), starters);
     let sync = Arc::new(ConnectionAdapter(source));
+    let capture = Arc::new(VoiceCapture { session: session.clone(), client: client.clone() });
     tokio::select! {
-        _ = crate::supervisor::run_connected(session, connection, sync, subscriptions) => (),
-        _ = command_loop(commands, answer, dispatch) => (),
+        _ = crate::supervisor::run_connected(session.clone(), connection, sync, subscriptions) => (),
+        _ = command_loop_with_voice(commands, answer, dispatch, capture) => (),
     }
+    shutdown_voice(&session, &*client).await;
 }
 
 #[cfg(test)]
@@ -246,6 +373,225 @@ mod tests {
     fn answers() -> (Answer, mpsc::UnboundedReceiver<Value>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Arc::new(move |text| { tx.send(serde_json::from_str(&text).unwrap()).unwrap(); }), rx)
+    }
+
+    #[tokio::test]
+    async fn frames_then_stop_are_ordered_in_fifty_bursts() {
+        use crate::browser_voice::{BrowserVoice, VoiceClient, BoxFuture};
+        struct Client(Arc<Mutex<Vec<(u32, Vec<i16>, bool)>>>);
+        impl VoiceClient for Client {
+            fn listen_start(&self) -> BoxFuture<'_, Result<u32, String>> {
+                Box::pin(async { Ok(7) })
+            }
+            fn send(&self, _: u32, seq: u32, pcm: Vec<i16>, last: bool)
+                -> BoxFuture<'_, Result<u32, String>> {
+                let events = self.0.clone();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    events.lock().unwrap().push((seq, pcm, last));
+                    Ok(seq + 1)
+                })
+            }
+            fn listen_cancel(&self, _: u32) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct Slow(Arc<BrowserVoice>, Arc<Client>);
+        impl Capture for Slow {
+            fn feed(&self, frame: Vec<u8>) -> CaptureFuture {
+                let voice = self.0.clone();
+                let client = self.1.clone();
+                Box::pin(async move {
+                    if let Some((id, pcm)) = crate::browser_voice::decode_capture(&frame) {
+                        if voice.is_current(id) { voice.feed(&*client, pcm).await.unwrap(); }
+                    }
+                })
+            }
+            fn desync(&self) -> CaptureFuture { Box::pin(async {}) }
+        }
+        for _ in 0..50 {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let client = Arc::new(Client(events.clone()));
+            let voice = Arc::new(BrowserVoice::default());
+            assert_eq!(voice.start(&*client).await.unwrap(), 7);
+            let (tx, rx) = mpsc::channel(256);
+            let (answer, mut replies) = answers();
+            let dispatch: Dispatch = {
+                let voice = voice.clone(); let client = client.clone();
+                Arc::new(move |_, _| {
+                    let voice = voice.clone(); let client = client.clone();
+                    Box::pin(async move { voice.stop(&*client).await?; Ok(Value::Null) })
+                })
+            };
+            let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch,
+                Arc::new(Slow(voice, client))));
+            for i in 0..200 {
+                let mut frame = vec![1, 7, 0, 0, 0];
+                for _ in 0..320 { frame.extend_from_slice(&(i as i16).to_le_bytes()); }
+                tx.send(Incoming::Binary(frame)).await.unwrap();
+            }
+            tx.send(Incoming::Text(json!({"id":1,"cmd":"voice_listen_stop","args":{}})
+                .to_string())).await.unwrap();
+            assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+                json!({"id":1,"ok":null}));
+            let actual = events.lock().unwrap();
+            assert_eq!(actual.len(), 201);
+            for i in 0..200 { assert_eq!(actual[i], (i as u32, vec![i as i16; 320], false)); }
+            assert_eq!(actual[200], (200, vec![], true));
+            drop(actual);
+            drop(tx);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn full_voice_queue_desyncs_once_without_blocking_other_commands() {
+        struct Slow { entered: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>,
+            desyncs: Arc<AtomicUsize> }
+        impl Capture for Slow {
+            fn feed(&self, _: Vec<u8>) -> CaptureFuture {
+                let entered = self.entered.clone(); let release = self.release.clone();
+                Box::pin(async move { entered.notify_one(); release.notified().await; })
+            }
+            fn desync(&self) -> CaptureFuture {
+                self.desyncs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let desyncs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel(512);
+        let (answer, mut replies) = answers();
+        let dispatch: Dispatch = Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
+        let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch, Arc::new(Slow {
+            entered: entered.clone(), release: release.clone(), desyncs: desyncs.clone(),
+        })));
+        tx.send(Incoming::Binary(vec![1])).await.unwrap();
+        timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+        for _ in 0..300 { tx.send(Incoming::Binary(vec![1])).await.unwrap(); }
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"echo","args":{}}).to_string()))
+            .await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":1,"ok":null}));
+        release.notify_one();
+        tx.send(Incoming::Text(json!({"id":2,"cmd":"voice_listen_start","args":{}})
+            .to_string())).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":2,"ok":null}));
+        assert_eq!(desyncs.load(Ordering::SeqCst), 1);
+        drop(tx); task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_skips_queued_audio() {
+        struct Slow { entered: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>,
+            feeds: Arc<AtomicUsize> }
+        impl Capture for Slow {
+            fn feed(&self, _: Vec<u8>) -> CaptureFuture {
+                let entered = self.entered.clone(); let release = self.release.clone();
+                self.feeds.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { entered.notify_one(); release.notified().await; })
+            }
+            fn desync(&self) -> CaptureFuture { Box::pin(async {}) }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let feeds = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel(256); let (answer, mut replies) = answers();
+        let dispatch: Dispatch = Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
+        let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch, Arc::new(Slow {
+            entered: entered.clone(), release: release.clone(), feeds: feeds.clone(),
+        })));
+        tx.send(Incoming::Binary(vec![1])).await.unwrap();
+        timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+        for _ in 0..100 { tx.send(Incoming::Binary(vec![1])).await.unwrap(); }
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"voice_listen_cancel","args":{}})
+            .to_string())).await.unwrap();
+        tx.send(Incoming::Text(json!({"id":2,"cmd":"echo","args":{}}).to_string()))
+            .await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":2,"ok":null}));
+        release.notify_one();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":1,"ok":null}));
+        assert_eq!(feeds.load(Ordering::SeqCst), 1);
+        drop(tx); task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_and_malformed_capture_frames_are_ignored() {
+        use crate::browser_voice::{BrowserVoice, VoiceClient, BoxFuture};
+        #[derive(Default)]
+        struct Client(Mutex<Vec<Vec<i16>>>);
+        impl VoiceClient for Client {
+            fn listen_start(&self) -> BoxFuture<'_, Result<u32, String>> {
+                Box::pin(async { Ok(7) })
+            }
+            fn send(&self, _: u32, seq: u32, pcm: Vec<i16>, _: bool)
+                -> BoxFuture<'_, Result<u32, String>> {
+                self.0.lock().unwrap().push(pcm); Box::pin(async move { Ok(seq + 1) })
+            }
+            fn listen_cancel(&self, _: u32) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let client = Client::default(); let voice = BrowserVoice::default();
+        voice.start(&client).await.unwrap();
+        let mut frame = vec![1, 6, 0, 0, 0]; frame.extend_from_slice(&[1, 0]);
+        feed_frame(&voice, &client, &frame).await;
+        feed_frame(&voice, &client, &[1, 7, 0, 0, 0, 1]).await;
+        let mut too_large = vec![1, 7, 0, 0, 0]; too_large.extend(vec![0; 32770]);
+        feed_frame(&voice, &client, &too_large).await;
+        frame[1] = 7; feed_frame(&voice, &client, &frame).await;
+        voice.stop(&client).await.unwrap();
+        assert_eq!(*client.0.lock().unwrap(), vec![vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn session_shutdown_cancels_capture_and_playback_once() {
+        use crate::browser_voice::{VoiceClient, BoxFuture};
+        struct Host(std::path::PathBuf);
+        impl crate::host::Host for Host {
+            fn emit(&self, _: &str, _: Value) {}
+            fn emit_to(&self, _: &str, _: &str, _: Value) {}
+            fn state_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.clone()) }
+        }
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        #[derive(Default)]
+        struct Client(Mutex<Vec<(&'static str, u32)>>);
+        impl VoiceClient for Client {
+            fn listen_start(&self) -> BoxFuture<'_, Result<u32, String>> {
+                Box::pin(async { Ok(7) })
+            }
+            fn send(&self, _: u32, _: u32, _: Vec<i16>, _: bool)
+                -> BoxFuture<'_, Result<u32, String>> { unreachable!() }
+            fn listen_cancel(&self, id: u32) -> BoxFuture<'_, Result<(), String>> {
+                self.0.lock().unwrap().push(("listen", id)); Box::pin(async { Ok(()) })
+            }
+            fn speak_cancel(&self, id: u32) -> BoxFuture<'_, Result<(), String>> {
+                self.0.lock().unwrap().push(("speak", id)); Box::pin(async { Ok(()) })
+            }
+        }
+        let path = std::env::temp_dir().join(format!("nova-voice-shutdown-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&path).unwrap(); let _scratch = Scratch(path.clone());
+        crate::settings::set_voice(&path, true).unwrap();
+        let session = Arc::new(crate::conversations::OwnedSession {
+            state: Arc::new(crate::host::Bridge::default()), host: Arc::new(Host(path)),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let client = Client::default();
+        session.state.browser_voice.start(&client).await.unwrap();
+        session.state.browser_voice.voice_event(&session, &client,
+            nova_control_core::VoiceEvent::SpeakStart { turn_id: 1, stream_id: 8,
+                sample_rate: 16000, text: String::new() }).await;
+        shutdown_voice(&session, &client).await;
+        shutdown_voice(&session, &client).await;
+        let mut calls = client.0.lock().unwrap().clone(); calls.sort();
+        assert_eq!(calls, vec![("listen", 7), ("speak", 8)]);
     }
 
     #[tokio::test]

@@ -328,12 +328,12 @@ pub async fn call_session(
             let id = session.state.browser_voice.start(&*client).await?;
             let state = Arc::downgrade(&session.state);
             let timer_state = state.clone();
-            let timer_client = client.clone();
+            let timer_client = Arc::downgrade(&client);
             session.runtime.spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(
                     u64::from(nova_control_core::VOICE_MAX_SECONDS) * 1000 + 500)).await;
-                if let Some(state) = timer_state.upgrade() {
-                    state.browser_voice.stop_stream(&*timer_client, id).await;
+                if let (Some(state), Some(client)) = (timer_state.upgrade(), timer_client.upgrade()) {
+                    state.browser_voice.stop_stream(&*client, id).await;
                 }
             });
             Ok(json!(id))
