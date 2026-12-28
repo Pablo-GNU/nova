@@ -1,0 +1,25 @@
+#nova-pwa-pairing {
+  --ink: #160f20; --accent: #bcf66a; --panel: #26183d; --paper: #fff9e8; --hot: #ff9c36;
+  position: fixed; inset: 0; z-index: 2147483647; box-sizing: border-box; overflow: auto;
+  border: 6px solid var(--ink); color: var(--paper);
+  background: radial-gradient(#583b77 1px, transparent 1.5px) 0 0 / 12px 12px, var(--panel);
+  padding: max(18px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  font: 700 16px/1.4 system-ui, sans-serif;
+  scrollbar-width: thin; scrollbar-color: var(--accent) var(--ink);
+}
+#nova-pwa-pairing *, #nova-pwa-pairing *::before, #nova-pwa-pairing *::after { box-sizing: border-box; }
+#nova-pwa-pairing .nova-pair-content { max-width: 640px; margin: 0 auto; }
+#nova-pwa-pairing img { display: block; width: 96px; height: 96px; object-fit: contain; }
+#nova-pwa-pairing h2 { display: table; max-width: 100%; margin: 12px 0 18px; padding: 8px 12px; color: var(--ink); background: var(--accent); border: 4px solid var(--ink); box-shadow: 5px 5px 0 var(--hot); font-size: 24px; }
+#nova-pwa-pairing p, #nova-pwa-pairing ol { margin: 12px 0; padding: 10px 12px; color: var(--ink); background: var(--paper); border: 3px solid var(--ink); box-shadow: 4px 4px 0 var(--hot); }
+#nova-pwa-pairing ol { padding-left: 38px; }
+#nova-pwa-pairing li + li { margin-top: 8px; }
+#nova-pwa-pairing label { display: block; margin: 16px 0 4px; }
+#nova-pwa-pairing input, #nova-pwa-pairing button { min-height: 48px; max-width: 100%; border: 3px solid var(--ink); border-radius: 0; font: inherit; font-size: 16px; }
+#nova-pwa-pairing input { display: block; width: 100%; padding: 8px 10px; color: var(--ink); background: var(--paper); user-select: text; -webkit-user-select: text; cursor: text; }
+#nova-pwa-pairing button { margin: 12px 4px 8px 0; padding: 8px 14px; color: var(--ink); background: var(--accent); box-shadow: 4px 4px 0 var(--hot); cursor: pointer; }
+#nova-pwa-pairing button.nova-pair-secondary { background: var(--paper); }
+#nova-pwa-pairing button:disabled { opacity: .6; cursor: default; }
+#nova-pwa-pairing :focus-visible { outline: 3px solid var(--hot); outline-offset: 3px; }
+#nova-pwa-pairing [role="alert"]:empty { display: none; }
+@media (prefers-reduced-motion: reduce) { #nova-pwa-pairing *, #nova-pwa-pairing *::before, #nova-pwa-pairing *::after { animation: none; transition: none; scroll-behavior: auto; } }
