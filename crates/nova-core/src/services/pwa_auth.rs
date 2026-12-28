@@ -40,11 +40,11 @@ impl fmt::Display for Code {
 pub enum CodeError { NoCode, Expired, Wrong, TooMany }
 
 impl Codes {
-    pub fn create(&self, now: Instant) -> Code {
+    pub fn create(&self, now: Instant) -> Result<Code, getrandom::Error> {
         let mut plain = Vec::with_capacity(10);
         while plain.len() < 10 {
             let mut random = [0u8; 16];
-            getrandom::fill(&mut random).expect("operating system randomness unavailable");
+            getrandom::fill(&mut random)?;
             for byte in random {
                 if (byte as usize) < 256 / ALPHABET.len() * ALPHABET.len() {
                     plain.push(ALPHABET[byte as usize % ALPHABET.len()]);
@@ -56,7 +56,7 @@ impl Codes {
         let mut live = self.0.lock().unwrap();
         *live = Some(LiveCode { hash, created: now, failures: 0 });
         plain.insert(5, b'-');
-        Code(String::from_utf8(plain).expect("code is ASCII"))
+        Ok(Code(String::from_utf8(plain).expect("code is ASCII")))
     }
 
     pub fn take(&self, typed: &str, now: Instant) -> Result<(), CodeError> {
@@ -131,7 +131,8 @@ pub fn resolve(store: &crate::storage::Store, presented: &str, now: i64)
         return Ok(None);
     }
     let hash: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-    store.transaction(|store| {
+    let mut touch_failed = false;
+    let result = store.transaction(|store| {
         let Some((node_id, last_used)) = store.find_pwa_session(&hash)? else {
             return Ok(None);
         };
@@ -140,10 +141,24 @@ pub fn resolve(store: &crate::storage::Store, presented: &str, now: i64)
             store.delete_pwa_session_hash(&hash)?;
             return Ok(None);
         }
-        let renewed = elapsed >= 86_400;
-        if renewed { store.touch_pwa_session(&hash, now)?; }
+        let renewed = if elapsed >= 86_400 {
+            match store.touch_pwa_session(&hash, now) {
+                Ok(touched) => touched,
+                Err(error) => { touch_failed = true; return Err(error); }
+            }
+        } else {
+            false
+        };
         Ok(Some(PwaSession { node_id, renewed }))
-    })
+    });
+    if touch_failed {
+        eprintln!("pwa session: failed to update last_used");
+        return Ok(store.find_pwa_session(&hash)?.and_then(|(node_id, last_used)| {
+            (now.saturating_sub(last_used) < 90 * 86_400)
+                .then_some(PwaSession { node_id, renewed: false })
+        }));
+    }
+    result
 }
 
 pub fn end(store: &crate::storage::Store, node_id: &str) -> crate::storage::Result<bool> {
@@ -183,6 +198,56 @@ mod tests {
         assert!(end(&store, "a").unwrap());
         assert!(!end(&store, "a").unwrap());
         assert!(resolve(&store, &second, 101).unwrap().is_none());
+    }
+
+    #[test]
+    fn pwa_auth_session_touch_failure_preserves_authentication() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        node(&store, "a", "control");
+        let token = create(&store, "a", 100).unwrap().to_string();
+        store.conn.execute_batch("CREATE TRIGGER fail_pwa_touch BEFORE UPDATE ON pwa_sessions
+            BEGIN SELECT RAISE(FAIL, 'injected'); END;").unwrap();
+        let session = resolve(&store, &token, 100 + 86_400).unwrap().unwrap();
+        assert_eq!(session.node_id, "a");
+        assert!(!session.renewed);
+        assert_eq!(store.conn.query_row("SELECT last_used FROM pwa_sessions", [],
+            |r| r.get::<_, i64>(0)).unwrap(), 100);
+    }
+
+    #[test]
+    fn pwa_auth_session_rollback_on_touch_preserves_authentication() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        node(&store, "a", "control");
+        let token = create(&store, "a", 100).unwrap().to_string();
+        store.conn.execute_batch("CREATE TRIGGER fail_pwa_touch BEFORE UPDATE ON pwa_sessions
+            BEGIN SELECT RAISE(ROLLBACK, 'injected'); END;").unwrap();
+        let session = resolve(&store, &token, 100 + 86_400).unwrap().unwrap();
+        assert_eq!(session.node_id, "a");
+        assert!(!session.renewed);
+    }
+
+    #[test]
+    fn pwa_auth_session_read_only_database_remains_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let store = crate::storage::Store::open(&path).unwrap();
+        node(&store, "a", "control");
+        let token = create(&store, "a", 100).unwrap().to_string();
+        drop(store);
+        let store = crate::storage::Store::open_read_only(&path).unwrap();
+        let session = resolve(&store, &token, 100 + 86_400).unwrap().unwrap();
+        assert_eq!(session.node_id, "a");
+        assert!(!session.renewed);
+    }
+
+    #[test]
+    fn pwa_auth_session_just_before_expiry() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        node(&store, "a", "control");
+        let token = create(&store, "a", 100).unwrap().to_string();
+        let session = resolve(&store, &token, 100 + 90 * 86_400 - 1).unwrap().unwrap();
+        assert_eq!(session.node_id, "a");
+        assert!(session.renewed);
     }
 
     #[test]
@@ -227,9 +292,11 @@ mod tests {
         let store = crate::storage::Store::open(&path).unwrap();
         node(&store, "a", "control");
         let token = create(&store, "a", 1).unwrap().to_string();
-        let code = Codes::default().create(Instant::now()).to_string();
+        let code = Codes::default().create(Instant::now()).unwrap().to_string();
         drop(store);
         let bytes = std::fs::read(path).unwrap();
+        let hash = Sha256::digest(token.as_bytes());
+        assert!(bytes.windows(hash.len()).any(|window| window == hash.as_slice()));
         assert!(!bytes.windows(token.len()).any(|window| window == token.as_bytes()));
         assert!(!bytes.windows(code.len()).any(|window| window == code.as_bytes()));
     }
@@ -238,7 +305,7 @@ mod tests {
     fn pwa_auth_status_discards_expired_code() {
         let codes = Codes::default();
         let now = Instant::now();
-        let code = codes.create(now).to_string();
+        let code = codes.create(now).unwrap().to_string();
         assert_eq!(codes.status(now + Duration::from_secs(600)), None);
         assert_eq!(codes.take(&code, now), Err(CodeError::NoCode));
     }
@@ -247,7 +314,7 @@ mod tests {
     fn pwa_auth_codes_shape_replacement_and_debug() {
         let codes = Codes::default();
         let now = Instant::now();
-        let first = codes.create(now);
+        let first: Code = codes.create(now).unwrap();
         let text = first.to_string();
         assert_eq!(text.len(), 11);
         assert_eq!(&text[5..6], "-");
@@ -255,7 +322,7 @@ mod tests {
             .all(|b| b"23456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)));
         assert!(!format!("{first:?}").contains(&text));
         assert!(!format!("{codes:?}").contains(&text));
-        let second = codes.create(now);
+        let second = codes.create(now).unwrap();
         assert_ne!(text, second.to_string());
         assert_eq!(codes.take(&text, now), Err(CodeError::Wrong));
         assert_eq!(codes.take(&second.to_string(), now), Ok(()));
@@ -266,15 +333,15 @@ mod tests {
     fn pwa_auth_codes_expiry_cancel_and_typing() {
         let codes = Codes::default();
         let now = Instant::now();
-        let code = codes.create(now).to_string();
+        let code = codes.create(now).unwrap().to_string();
         assert_eq!(codes.status(now), Some(Duration::from_secs(600)));
         assert_eq!(codes.status(now + Duration::from_secs(600)), None);
         assert_eq!(codes.take(&code, now + Duration::from_secs(600)), Err(CodeError::NoCode));
-        let code = codes.create(now).to_string();
+        let code = codes.create(now).unwrap().to_string();
         assert_eq!(codes.take(&code, now + Duration::from_secs(600)), Err(CodeError::Expired));
-        let code = codes.create(now).to_string().to_lowercase().replace('-', " - ");
+        let code = codes.create(now).unwrap().to_string().to_lowercase().replace('-', " - ");
         assert_eq!(codes.take(&code, now), Ok(()));
-        codes.create(now);
+        codes.create(now).unwrap();
         codes.cancel();
         assert_eq!(codes.status(now), None);
     }
@@ -283,12 +350,12 @@ mod tests {
     fn pwa_auth_codes_wrong_attempts() {
         let codes = Codes::default();
         let now = Instant::now();
-        let code = codes.create(now).to_string();
+        let code = codes.create(now).unwrap().to_string();
         for wrong in ["", "!", "23456789AB0", "23456789A"] {
             assert_eq!(codes.take(wrong, now), Err(CodeError::Wrong));
         }
         assert_eq!(codes.take(&code, now), Ok(()));
-        let code = codes.create(now).to_string();
+        let code = codes.create(now).unwrap().to_string();
         for _ in 0..4 {
             assert_eq!(codes.take("!", now), Err(CodeError::Wrong));
         }
@@ -300,7 +367,7 @@ mod tests {
     fn pwa_auth_codes_concurrent_take() {
         let codes = Arc::new(Codes::default());
         let now = Instant::now();
-        let code = codes.create(now).to_string();
+        let code = codes.create(now).unwrap().to_string();
         let barrier = Arc::new(Barrier::new(2));
         let threads: Vec<_> = (0..2).map(|_| {
             let codes = Arc::clone(&codes);
