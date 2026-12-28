@@ -21,6 +21,7 @@ pub trait Host: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
     fn emit_to(&self, target: &str, event: &str, payload: Value);
     fn kind(&self) -> HostKind { HostKind::Browser }
+    fn audio(&self, _frame: crate::browser_voice::BrowserAudio) {}
     fn state_dir(&self) -> Result<std::path::PathBuf, String> {
         Err("Directorio de sesión no disponible".into())
     }

@@ -216,7 +216,7 @@ pub const SESSION_COMMANDS: &[&str] = &[
     "presence", "persona_get", "settings_get", "settings_set_voice", "schedule_list",
     "files_received", "files_outgoing", "file_delete", "attachment_preview", "file_send",
     "begin_upload", "append_upload", "finish_upload",
-    "voice_listen_start", "voice_listen_stop", "voice_listen_cancel",
+    "voice_listen_start", "voice_listen_stop", "voice_listen_cancel", "voice_play_done",
 ];
 
 fn client(session: &OwnedSession) -> Result<Arc<ControlClient>, String> {
@@ -325,7 +325,6 @@ pub async fn call_session(
             }
             let client = client(&session)?;
             session.state.browser_voice.attach(session.host.clone());
-            let mut events = client.subscribe_voice();
             let id = session.state.browser_voice.start(&*client).await?;
             let state = Arc::downgrade(&session.state);
             let timer_state = state.clone();
@@ -337,36 +336,15 @@ pub async fn call_session(
                     state.browser_voice.stop_stream(&*timer_client, id).await;
                 }
             });
-            let voice_client = client.clone();
-            session.runtime.spawn(async move {
-                loop {
-                    match events.recv().await {
-                        Ok(nova_control_core::VoiceEvent::ListenEnded { stream_id, reason })
-                            if stream_id == id => {
-                            if let Some(state) = state.upgrade() {
-                                state.browser_voice.core_ended_reason(stream_id, &reason);
-                            }
-                            if reason != "limit" { break; }
-                        }
-                        Ok(nova_control_core::VoiceEvent::Transcript { stream_id, .. })
-                            if stream_id == id => {
-                            if let Some(state) = state.upgrade() {
-                                state.browser_voice.core_ended(stream_id);
-                            }
-                            break;
-                        }
-                        Ok(_) => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Some(state) = state.upgrade() {
-                                state.browser_voice.desync(&*voice_client).await;
-                            }
-                            break;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
             Ok(json!(id))
+        }
+        "voice_play_done" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            let id = arg(args, "id")?;
+            session.state.browser_voice.play_done(&*client(&session)?, id).await;
+            Ok(serde_json::Value::Null)
         }
         "voice_listen_stop" => {
             if session.host.kind() != crate::host::HostKind::Browser {

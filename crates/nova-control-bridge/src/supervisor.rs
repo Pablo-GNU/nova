@@ -22,11 +22,35 @@ pub async fn run_connected(
     session: Arc<OwnedSession>, mut connection: watch::Receiver<ConnState>,
     sync: Arc<dyn ConnectionSync>, _subscriptions: SubscriptionHandle,
 ) {
+    let mut voice_subscription = None;
     if session.host.kind() == crate::host::HostKind::Browser {
+        let client = session.state.client.lock().unwrap().clone();
+        if let Some(client) = client {
+            let mut events = client.subscribe_voice();
+            let weak = Arc::downgrade(&session);
+            let task = session.runtime.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(event) => {
+                            let Some(session) = weak.upgrade() else { break };
+                            session.state.browser_voice.voice_event(&session, &*client, event).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(session) = weak.upgrade() {
+                                session.state.browser_voice.desync(&*client).await;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            voice_subscription = Some(SubscriptionHandle::from_abort_handle(task.abort_handle()));
+        }
         if let Err(error) = crate::browser_files::initialize(&session) {
             eprintln!("No se pudieron inicializar las cargas: {error}");
         }
     }
+    let _voice_subscription = voice_subscription;
     loop {
         let current = connection.borrow().clone();
         let connected = matches!(current, ConnState::Connected);
