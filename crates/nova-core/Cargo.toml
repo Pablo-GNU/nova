@@ -11,6 +11,9 @@ name = "nova-core"
 path = "src/main.rs"
 
 [dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = [
+    "aws-lc-sys", "alloc", "ring-io", "ring-sig-verify",
+] }
 base64 = "=0.22.1"
 getrandom = "=0.4.4"
 clap = { version = "=4.5.60", features = ["derive"] }
