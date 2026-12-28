@@ -40,7 +40,14 @@ pub trait Host: Send + Sync + 'static {
     fn show_main(&self) {}
 }
 
+#[derive(Default)]
+pub(crate) struct Background {
+    pub(crate) closed: bool,
+    pub(crate) tasks: Vec<tokio::task::AbortHandle>,
+}
+
 pub struct Bridge {
+    pub(crate) background: Mutex<Background>,
     pub snapshot: Mutex<Value>,
     pub client: Mutex<Option<Arc<ControlClient>>>,
     pub chats: Mutex<Chats>,
@@ -55,6 +62,7 @@ pub struct Bridge {
 impl Default for Bridge {
     fn default() -> Self {
         Self {
+            background: Mutex::new(Background::default()),
             snapshot: Mutex::new(json!({"screen":"loading", "connection":"Conectando"})),
             client: Mutex::new(None),
             chats: Mutex::new(Chats::default()),

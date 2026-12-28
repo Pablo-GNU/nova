@@ -14,6 +14,22 @@ impl OwnedSession {
     pub fn view(&self) -> crate::host::Session<'_> {
         crate::host::Session { state: &self.state, host: &*self.host }
     }
+
+    pub(crate) fn spawn_background(&self, future: impl Future<Output = ()> + Send + 'static) {
+        let mut background = self.state.background.lock().unwrap_or_else(|e| e.into_inner());
+        if background.closed { return; }
+        background.tasks.retain(|task| !task.is_finished());
+        background.tasks.push(self.runtime.spawn(future).abort_handle());
+    }
+
+    /// Cancel detached session work and release the bridge's client reference.
+    pub fn close(&self) {
+        let mut background = self.state.background.lock().unwrap_or_else(|e| e.into_inner());
+        background.closed = true;
+        for task in background.tasks.drain(..) { task.abort(); }
+        drop(background);
+        self.state.client.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 pub type ConversationFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -127,7 +143,9 @@ impl Drop for MutationGuard {
         }
         let session = self.session.clone();
         let client = self.client.clone();
-        self.session.runtime.spawn(async move { resync_conversation(&session, &*client).await; });
+        self.session.spawn_background(async move {
+            resync_conversation(&session, &*client).await;
+        });
     }
 }
 

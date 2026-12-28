@@ -1,4 +1,5 @@
 pub mod browser_files;
+pub mod browser_session;
 pub mod chats;
 pub mod commands;
 pub mod conversations;

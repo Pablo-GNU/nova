@@ -68,7 +68,7 @@ pub async fn chat_send(
         id
     };
     let task_id = id.clone();
-    session.runtime.spawn({
+    session.spawn_background({
         let session = session.clone();
         async move {
             let mut next = first.and_then(|reply| match reply {

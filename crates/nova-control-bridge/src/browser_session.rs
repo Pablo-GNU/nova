@@ -1,0 +1,483 @@
+use serde_json::Value;
+use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::sync::mpsc;
+
+pub enum Incoming { Text(String) }
+
+type Answer = Arc<dyn Fn(String) + Send + Sync>;
+type DispatchFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+type Dispatch = Arc<dyn Fn(String, Value) -> DispatchFuture + Send + Sync>;
+
+#[derive(serde::Deserialize)]
+struct Command {
+    id: u64,
+    cmd: String,
+    args: serde_json::Map<String, Value>,
+}
+
+async fn send_ready(answer: &Answer, dispatch: &Dispatch) -> Result<(), String> {
+    let snapshot = dispatch("bridge_snapshot".into(), serde_json::json!({})).await?;
+    answer(serde_json::json!({"event":"ready","payload":snapshot}).to_string());
+    Ok(())
+}
+
+async fn command_loop(mut commands: mpsc::Receiver<Incoming>, answer: Answer, dispatch: Dispatch) {
+    use std::collections::HashMap;
+    use tokio::{sync::Semaphore, task::JoinSet};
+    let permits = Arc::new(Semaphore::new(32));
+    let mut tasks = JoinSet::new();
+    let mut ids = HashMap::new();
+    loop {
+        tokio::select! {
+            message = commands.recv() => {
+                let Some(Incoming::Text(text)) = message else { break; };
+                let Ok(command) = serde_json::from_str::<Command>(&text) else { break; };
+                if command.cmd.len() > 64 { break; }
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    answer(serde_json::json!({"id":command.id,
+                        "err":"Demasiadas órdenes a la vez"}).to_string());
+                    continue;
+                };
+                let dispatch = dispatch.clone();
+                let task = tasks.spawn(async move {
+                    let _permit = permit;
+                    dispatch(command.cmd, Value::Object(command.args)).await
+                });
+                ids.insert(task.id(), command.id);
+            }
+            result = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                if let Some(result) = result {
+                    let (task_id, result) = match result {
+                        Ok((id, result)) => (id, result),
+                        Err(error) => (error.id(), Err("Error interno".to_owned())),
+                    };
+                    if let Some(id) = ids.remove(&task_id) {
+                        let value = match result {
+                            Ok(value) => serde_json::json!({"id":id,"ok":value}),
+                            Err(error) => serde_json::json!({"id":id,"err":error}),
+                        };
+                        answer(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Source {
+    session: std::sync::Weak<crate::conversations::OwnedSession>,
+    client: Arc<nova_control_core::ControlClient>,
+}
+
+impl crate::subscribe::AuxiliarySource for Source {
+    fn received_snapshot(&self) -> Result<Value, String> {
+        let session = self.session.upgrade().ok_or("Sesión cerrada")?;
+        crate::browser_files::files_received(&session)
+    }
+
+    fn persona(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.settings_get().await.map(|value| serde_json::json!(value))
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn style(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.style_get().await.map(|value| serde_json::json!(value))
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+impl crate::subscribe::NoticeSource for Source {
+    fn attention_count(&self) -> crate::subscribe::CountFuture<'_> {
+        Box::pin(async move {
+            self.client.attention_list(false).await.map(|list| list.counts.attention)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn quiet_snapshot(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.quiet_get().await.map(|value| serde_json::json!(value))
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+struct ConnectionAdapter(Arc<Source>);
+
+impl crate::supervisor::ConnectionSync for ConnectionAdapter {
+    fn offline(&self) -> crate::supervisor::SyncFuture<'_> { Box::pin(async {}) }
+
+    fn voice(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                if let Ok(enabled) = session.host.state_dir()
+                    .and_then(|dir| crate::settings::voice(&dir)) {
+                    let _ = crate::settings::sync_result(self.0.client.set_voice(enabled).await);
+                }
+            }
+        })
+    }
+
+    fn conversation(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                crate::conversations::resync_conversation(&session, &*self.0.client).await;
+            }
+        })
+    }
+
+    fn persona(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                crate::subscribe::resync_persona(&session, &*self.0).await;
+            }
+        })
+    }
+
+    fn style(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                crate::subscribe::resync_style(&session, &*self.0).await;
+            }
+        })
+    }
+
+    fn quiet(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                crate::subscribe::resync_quiet(&session, &*self.0).await;
+            }
+        })
+    }
+
+    fn brain(&self) {
+        if let Some(session) = self.0.session.upgrade() {
+            crate::subscribe::notify_brain_refetch(&session);
+        }
+    }
+
+    fn attention(&self) -> crate::subscribe::CountFuture<'_> {
+        crate::subscribe::NoticeSource::attention_count(&*self.0)
+    }
+}
+
+struct SessionClose(Arc<crate::conversations::OwnedSession>);
+impl Drop for SessionClose {
+    fn drop(&mut self) { self.0.close(); }
+}
+
+fn outgoing_value(items: &Vec<nova_control_core::OutgoingFile>) -> Value {
+    serde_json::json!(items.iter().map(|item| item.as_json()).collect::<Vec<_>>())
+}
+
+/// Runs one browser's bridge. Dropping this future cancels its tasks and releases its client.
+pub async fn run(
+    client: Arc<nova_control_core::ControlClient>, host: Arc<dyn crate::host::Host>,
+    commands: mpsc::Receiver<Incoming>, answer: impl Fn(String) + Send + Sync + 'static,
+) {
+    use crate::{conversations::OwnedSession, subscribe::{self, SubscriptionStarter}};
+    let state = Arc::new(crate::host::Bridge::default());
+    *state.client.lock().unwrap_or_else(|error| error.into_inner()) = Some(client.clone());
+    let session = Arc::new(OwnedSession {
+        state, host, runtime: tokio::runtime::Handle::current(),
+    });
+    let _close = SessionClose(session.clone());
+    let answer: Answer = Arc::new(answer);
+    let dispatch: Dispatch = {
+        let session = session.clone();
+        Arc::new(move |command, args| {
+            let session = session.clone();
+            Box::pin(async move { crate::commands::dispatch(session, &command, &args).await })
+        })
+    };
+    if send_ready(&answer, &dispatch).await.is_err() { return; }
+
+    let changes = client.subscribe_attention();
+    let desktop = client.subscribe_desktop();
+    let schedule = client.subscribe_schedule();
+    let email = client.subscribe_email();
+    let mcp = client.subscribe_mcp();
+    let secrets = client.subscribe_secrets();
+    let received = client.subscribe_received_files();
+    let outgoing = client.subscribe_outgoing();
+    let pushes = client.subscribe_chat_push();
+    let turns = client.subscribe_turns();
+    let conversations = client.subscribe_conversation();
+    let settings = client.subscribe_settings();
+    let styles = client.subscribe_style();
+    let quiets = client.subscribe_quiet();
+    let brain_models = client.subscribe_brain_model();
+    let connection = client.connection_state();
+    let source = Arc::new(Source { session: Arc::downgrade(&session), client: client.clone() });
+    let conversation_client = client.clone();
+    let auxiliary_source = source.clone();
+    let notice_source = source.clone();
+    let starters: Vec<SubscriptionStarter> = vec![
+        Box::new(move |session| subscribe::start_snapshot_subscribers(session,
+            subscribe::SnapshotChannels { email, mcp, schedule, secrets })),
+        Box::new(move |session| subscribe::start_conversation_subscribers(session,
+            conversation_client,
+            subscribe::ConversationChannels { push: pushes, turns, conversations })),
+        Box::new(move |session| subscribe::start_auxiliary_subscribers(session, auxiliary_source,
+            subscribe::AuxiliaryChannels { received, outgoing, settings, styles, brain_models },
+            outgoing_value)),
+        Box::new(move |session| subscribe::start_notice_subscribers(session, notice_source,
+            subscribe::NoticeChannels { desktop, attention: changes, quiet: quiets })),
+    ];
+    let subscriptions = subscribe::start_all_subscribers(session.clone(), starters);
+    let sync = Arc::new(ConnectionAdapter(source));
+    tokio::select! {
+        _ = crate::supervisor::run_connected(session, connection, sync, subscriptions) => (),
+        _ = command_loop(commands, answer, dispatch) => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
+    use tokio::time::{timeout, Duration};
+
+    fn answers() -> (Answer, mpsc::UnboundedReceiver<Value>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Arc::new(move |text| { tx.send(serde_json::from_str(&text).unwrap()).unwrap(); }), rx)
+    }
+
+    #[tokio::test]
+    async fn ready_precedes_commands() {
+        let (tx, rx) = mpsc::channel(1);
+        let (answer, mut replies) = answers();
+        let dispatch: Dispatch = Arc::new(|command, _| Box::pin(async move {
+            Ok(json!(command))
+        }));
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"later","args":{}}).to_string()))
+            .await.unwrap();
+        send_ready(&answer, &dispatch).await.unwrap();
+        let task = tokio::spawn(command_loop(rx, answer, dispatch));
+        assert_eq!(replies.recv().await.unwrap(),
+            json!({"event":"ready","payload":"bridge_snapshot"}));
+        assert_eq!(replies.recv().await.unwrap(), json!({"id":1,"ok":"later"}));
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn commands_answer_and_ignore_unknown_fields() {
+        let (tx, rx) = mpsc::channel(8);
+        let (answer, mut replies) = answers();
+        let dispatch: Dispatch = Arc::new(|cmd, args| Box::pin(async move {
+            if cmd == "echo" { Ok(args) } else { Err("unknown".into()) }
+        }));
+        let task = tokio::spawn(command_loop(rx, answer, dispatch));
+        tx.send(Incoming::Text(r#"{"id":1,"cmd":"echo","args":{"v":2},"extra":true}"#.into()))
+            .await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":1,"ok":{"v":2}}));
+        tx.send(Incoming::Text(r#"{"id":2,"cmd":"bad","args":{}}"#.into())).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":2,"err":"unknown"}));
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_messages_end_the_session() {
+        for text in ["no", r#"{"id":-1,"cmd":"a","args":{}}"#,
+            r#"{"id":1,"cmd":"a","args":[]}"#, r#"{"id":1,"cmd":"a"}"#] {
+            let (tx, rx) = mpsc::channel(2);
+            let (answer, _replies) = answers();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let dispatch: Dispatch = Arc::new(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Value::Null) })
+            });
+            let task = tokio::spawn(command_loop(rx, answer, dispatch));
+            tx.send(Incoming::Text(text.into())).await.unwrap();
+            timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        let (tx, rx) = mpsc::channel(1);
+        let (answer, _replies) = answers();
+        let dispatch: Dispatch = Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
+        let task = tokio::spawn(command_loop(rx, answer, dispatch));
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"x".repeat(65),"args":{}}).to_string()))
+            .await.unwrap();
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn overload_is_refused_and_closing_cancels_running_tasks() {
+        struct Guard(Arc<AtomicUsize>);
+        impl Drop for Guard { fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); } }
+        let (tx, rx) = mpsc::channel(64);
+        let (answer, mut replies) = answers();
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dispatch: Dispatch = {
+            let started = started.clone(); let dropped = dropped.clone();
+            Arc::new(move |_, _| {
+                let started = started.clone(); let dropped = dropped.clone();
+                Box::pin(async move {
+                    let _guard = Guard(dropped);
+                    started.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<Result<Value, String>>().await
+                })
+            })
+        };
+        let task = tokio::spawn(command_loop(rx, answer, dispatch));
+        for id in 0..32 {
+            tx.send(Incoming::Text(json!({"id":id,"cmd":"wait","args":{}}).to_string()))
+                .await.unwrap();
+        }
+        timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) != 32 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        tx.send(Incoming::Text(json!({"id":32,"cmd":"wait","args":{}}).to_string()))
+            .await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":32,"err":"Demasiadas órdenes a la vez"}));
+        drop(tx);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), async {
+            while dropped.load(Ordering::SeqCst) != 32 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn panic_is_answered_and_later_commands_continue() {
+        let (tx, rx) = mpsc::channel(4);
+        let (answer, mut replies) = answers();
+        let dispatch: Dispatch = Arc::new(|cmd, _| Box::pin(async move {
+            if cmd == "panic" { panic!("private panic"); }
+            Ok(json!("ok"))
+        }));
+        let task = tokio::spawn(command_loop(rx, answer, dispatch));
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"panic","args":{}}).to_string()))
+            .await.unwrap();
+        let reply = timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap();
+        assert_eq!(reply["id"], 1);
+        assert!(reply["err"].is_string());
+        assert!(!reply.to_string().contains("private panic"));
+        tx.send(Incoming::Text(json!({"id":2,"cmd":"ok","args":{}}).to_string()))
+            .await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), replies.recv()).await.unwrap().unwrap(),
+            json!({"id":2,"ok":"ok"}));
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_during_mutation_releases_session() {
+        use crate::conversations::{ConversationClient, ConversationFuture, OwnedSession};
+        struct Host;
+        impl crate::host::Host for Host {
+            fn emit(&self, _: &str, _: Value) {}
+            fn emit_to(&self, _: &str, _: &str, _: Value) {}
+        }
+        struct Client {
+            started: Arc<tokio::sync::Notify>,
+            resync: Arc<tokio::sync::Notify>,
+        }
+        impl ConversationClient for Client {
+            fn change(&self, _: Option<String>) -> ConversationFuture<'_> {
+                Box::pin(async move {
+                    self.started.notify_one();
+                    std::future::pending().await
+                })
+            }
+            fn history(&self) -> ConversationFuture<'_> {
+                Box::pin(async move {
+                    self.resync.notify_one();
+                    std::future::pending().await
+                })
+            }
+        }
+        let state = Arc::new(crate::host::Bridge::default());
+        let session = Arc::new(OwnedSession {
+            state: state.clone(), host: Arc::new(Host), runtime: tokio::runtime::Handle::current(),
+        });
+        let weak = Arc::downgrade(&session);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resync = Arc::new(tokio::sync::Notify::new());
+        let client = Arc::new(Client { started: started.clone(), resync: resync.clone() });
+        let close = SessionClose(session.clone());
+        let dispatch: Dispatch = Arc::new(move |_, _| {
+            let session = session.clone();
+            let client = client.clone();
+            Box::pin(async move {
+                crate::conversations::conversation_mutation(session, client, None).await
+            })
+        });
+        let (tx, rx) = mpsc::channel(1);
+        let (answer, _replies) = answers();
+        let task = tokio::spawn(command_loop(rx, answer, dispatch));
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"new","args":{}}).to_string()))
+            .await.unwrap();
+        timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        drop(tx);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), resync.notified()).await.unwrap();
+        drop(close);
+        timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+        }).await.expect("resync task retains the closed session");
+        assert!(state.client.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_aborts_chat_and_rejects_late_background_work() {
+        use crate::conversations::OwnedSession;
+        use crate::session_commands::{ChatClient, ChatFuture, CancelFuture};
+        use nova_control_core::{ChatEvent, ChatReply};
+        struct Host;
+        impl crate::host::Host for Host {
+            fn emit(&self, _: &str, _: Value) {}
+            fn emit_to(&self, _: &str, _: &str, _: Value) {}
+        }
+        struct Client(Mutex<Option<mpsc::UnboundedReceiver<ChatReply>>>);
+        impl ChatClient for Client {
+            fn ask(&self, _: String, _: Vec<String>) -> ChatFuture<'_> {
+                let rx = self.0.lock().unwrap().take().unwrap();
+                Box::pin(async move { rx })
+            }
+            fn cancel(&self, _: u64) -> CancelFuture<'_> { Box::pin(async {}) }
+        }
+        let state = Arc::new(crate::host::Bridge::default());
+        let session = Arc::new(OwnedSession {
+            state: state.clone(), host: Arc::new(Host), runtime: tokio::runtime::Handle::current(),
+        });
+        let weak = Arc::downgrade(&session);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(ChatReply { turn_id: None, event: ChatEvent::Delta { text: "a".into() } })
+            .unwrap();
+        let client = Arc::new(Client(Mutex::new(Some(rx))));
+        crate::session_commands::chat_send(session.clone(), client, "hi".into(), None)
+            .await.unwrap();
+        let close = SessionClose(session.clone());
+        drop(close);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let flag = ran.clone();
+        session.spawn_background(async move { flag.fetch_add(1, Ordering::SeqCst); });
+        drop(session);
+        timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+        }).await.expect("chat task retains the closed session");
+        assert!(state.client.lock().unwrap().is_none());
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn closure_types_are_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<Dispatch>();
+        check::<Answer>();
+        let _: Mutex<()> = Mutex::new(());
+    }
+}
