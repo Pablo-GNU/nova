@@ -6,7 +6,8 @@ pub mod attachment_retention;
 pub mod attention;
 pub mod attention_voice;
 pub(crate) mod notice_engine;
-pub(crate) mod ntfy;
+#[cfg(test)]
+mod notice_tests;
 pub(crate) mod terminal_notices;
 pub mod brain;
 pub mod brain_jobs;

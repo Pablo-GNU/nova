@@ -76,7 +76,10 @@ Control session on protocol minor 13 or later must approve it; voice, nodes and
 the brain cannot approve. Proposals expire after 24 hours, survive restarts, and
 are cancelled by dismissal or resolution. Expired proposals do not count toward
 the three-open-proposal limit even if cleanup has failed. Control shows the full proposed URL,
-headers (each labelled `Cabecera NAME: value`), newly approved destinations and purpose; ntfy publishes only the title. The brain's `secret_list` and `secret_propose` MCP tools require a non-empty `NOVA_BRAIN_TOKEN`; proposals must only be made at the user's request. Secret values must be entered in Control under Ajustes > Secretos, never in conversation, and a proposal remains pending until approved.
+headers (each labelled `Cabecera NAME: value`), newly approved destinations and purpose.
+The brain's `secret_list` and `secret_propose` MCP tools require a non-empty `NOVA_BRAIN_TOKEN`;
+proposals must only be made at the user's request. Secret values must be entered in Control under
+Ajustes > Secretos, never in conversation, and a proposal remains pending until approved.
 
 MCP header and environment values may contain `${secret:NAME}` references, either
 alone or embedded (for example `Bearer ${secret:HOME_ASSISTANT_TOKEN}`). Other
@@ -473,4 +476,3 @@ unknown to the store (`cert_status` = `Unknown`, rejected), a best-effort `node.
 
 Direct mutating `Store` methods now also refuse (`InvalidState`) when called inside `transaction` after SQLite
 ended it (`RAISE(ROLLBACK)`), instead of autocommitting.
-

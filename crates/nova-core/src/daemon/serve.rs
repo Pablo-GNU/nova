@@ -20,6 +20,25 @@ use tokio::{
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+fn ignored_ntfy_warning<'a>(keys: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    keys.into_iter().any(|key| key.starts_with("NOVA_NTFY_"))
+        .then_some("ntfy is no longer used; NOVA_NTFY_* is ignored")
+}
+
+#[cfg(test)]
+mod ignored_ntfy_tests {
+    #[test]
+    fn detects_ignored_ntfy_environment_without_values() {
+        use super::ignored_ntfy_warning;
+        let warning = "ntfy is no longer used; NOVA_NTFY_* is ignored";
+        assert_eq!(ignored_ntfy_warning([]), None);
+        assert_eq!(ignored_ntfy_warning(["OTHER"]), None);
+        assert_eq!(ignored_ntfy_warning(["NOVA_NTFY_URL"]), Some(warning));
+        assert_eq!(ignored_ntfy_warning(["NOVA_NTFY_TOKEN", "NOVA_NTFY_TOPIC"]),
+            Some(warning));
+    }
+}
+
 fn random_token() -> Result<String, Error> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("token generation failed: {e}"))?;
@@ -935,6 +954,11 @@ async fn start_with_cert_options(
     admin: Option<super::web::AdminConfig>,
     supplied_admin_error: Option<&'static str>,
 ) -> Result<ServeHandle, Error> {
+    let names: Vec<_> = std::env::vars_os().map(|(key, _)| key.to_string_lossy().into_owned())
+        .collect();
+    if let Some(warning) = ignored_ntfy_warning(names.iter().map(String::as_str)) {
+        eprintln!("{warning}");
+    }
     let started_at = now();
     let admin_error = supplied_admin_error.or_else(|| admin.as_ref().and_then(|admin| {
         if super::web::parse_listen(&admin.listen.to_string()).is_err() {
@@ -1597,7 +1621,6 @@ async fn start_with_cert_options(
             stop_rx,
         ));
         tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
-        tasks.spawn(crate::services::ntfy::run(shared.clone(), shutdown.clone()));
         tasks.spawn(crate::services::terminal_notices::run(shared.clone(), shutdown.clone()));
         let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]

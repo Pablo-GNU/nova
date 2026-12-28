@@ -1,4 +1,59 @@
-use nova_core::{daemon::{init, serve::{self, Config}}, storage::{Attention, Store}};
+use super::notice_engine::{self, Destination, Notice, Sent};
+use std::sync::Arc;
+use tokio::{net::{TcpListener, TcpStream}, sync::watch, task::JoinHandle};
+
+/// Test output for exercising the shared notice engine.
+struct TestOutput { host: String }
+impl Destination for TestOutput {
+    fn prefix(&self) -> &str { "ntfy" }
+    fn quiet(&self, store: &Store, now: chrono::DateTime<chrono_tz::Tz>) -> bool {
+        crate::daemon::quiet_ops::is_quiet(store, "phone", now)
+    }
+    async fn send(&self, notice: Notice) -> Sent {
+        let title: String = notice.node.chars()
+            .map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let (priority, tags) = if notice.kind == "needs_you" { ("high", "question") }
+            else if notice.kind == "failed" { ("default", "x") }
+            else { ("default", "white_check_mark") };
+        let priority = if notice.silent { "min" } else { priority };
+        let tags = if notice.silent { String::new() } else { format!("Tags: {tags}\r\n") };
+        let request = format!(
+            concat!("POST /nova-private HTTP/1.1\r\nHost: {}\r\nTitle: Nova · {}\r\n",
+                "Priority: {}\r\n{}Click: nova://notifications\r\n",
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{}"),
+            self.host, title, priority, tags, notice.body.len(), notice.body,
+        );
+        let result = async {
+            let mut stream = TcpStream::connect(&self.host).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut response = Vec::new();
+            loop {
+                let mut byte = [0; 1];
+                if stream.read(&mut byte).await? == 0 { break; }
+                response.push(byte[0]);
+                if response.ends_with(b"\r\n") || response.len() >= 1024 { break; }
+            }
+            let status = std::str::from_utf8(&response).ok()
+                .and_then(|s| s.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok());
+            if status.is_some_and(|s| (200..300).contains(&s)) { Ok(()) }
+            else { Err(std::io::Error::other("unsuccessful response")) }
+        }.await;
+        if result.is_ok() { Sent::Done } else { Sent::Failed }
+    }
+}
+struct Output { stop: watch::Sender<bool>, task: JoinHandle<()> }
+fn start_output(server: &serve::ServeHandle, listener: &TcpListener) -> Output {
+    let (stop, rx) = watch::channel(false);
+    let output = Arc::new(TestOutput { host: listener.local_addr().unwrap().to_string() });
+    let task = tokio::spawn(notice_engine::run(server.shared.clone(), output, rx));
+    Output { stop, task }
+}
+impl Output {
+    async fn stop(self) { let _ = self.stop.send(true); self.task.await.unwrap(); }
+}
+
+use crate::{daemon::{init, serve::{self, Config}}, storage::{Attention, Store}};
 use std::{process::Command, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -75,20 +130,8 @@ fn item(kind: &str, session: &str, detail: &str) -> Attention {
 
 #[tokio::test(start_paused = true)]
 async fn quiet_held_notices() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_HELD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_held_notices", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -109,6 +152,7 @@ async fn quiet_held_notices() {
     let (one, _) = store.upsert_attention(&item("finished", "one", "one detail")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
         .await.unwrap();
+    let output = start_output(&server, &listener);
     let notices = store.list_attention(true).unwrap();
     assert!(!notices.iter().any(|item| item.session == "nova.server.cert"), "{notices:?}");
     assert_no_request(&listener, Duration::from_secs(1), "quiet notice escaped").await;
@@ -148,25 +192,13 @@ async fn quiet_held_notices() {
         .unwrap().is_none());
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_no_request(&listener, Duration::from_secs(1), "duplicate notice").await;
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn quiet_reminder_and_interrupted_retry() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_QUIET_RETRY";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_reminder_and_interrupted_retry", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -183,6 +215,7 @@ async fn quiet_reminder_and_interrupted_retry() {
     let ordinary = store.upsert_attention(&item("finished", "ordinary", "ordinary detail")).unwrap().0;
     let reminder = store.upsert_attention(&item("finished", "nova.schedule:42", "reminder detail")).unwrap().0;
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
     let request = read_request(&mut socket).await;
     assert!(request.contains("reminder detail") && request.contains("priority: default"));
@@ -190,26 +223,14 @@ async fn quiet_reminder_and_interrupted_retry() {
     wait_for_marker(&store, &format!("ntfy.sent.{}.finished.s{}", reminder.id, reminder.since)).await;
     assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err());
     assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", ordinary.id, ordinary.since)).unwrap().is_none());
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn quiet_manual_wakes_held_notice() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_MANUAL_WAKE";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_manual_wakes_held_notice", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -227,6 +248,7 @@ async fn quiet_manual_wakes_held_notice() {
     let server = serve::start(Config {
         state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap(),
     }).await.unwrap();
+    let output = start_output(&server, &listener);
     wait_for_marker(&store, &format!("ntfy.held.{}.finished.s{}", row.id, row.since)).await;
     set_quiet(&dir, false).await;
     let accept = tokio::time::timeout(Duration::from_millis(500), listener.accept());
@@ -237,25 +259,13 @@ async fn quiet_manual_wakes_held_notice() {
     assert!(read_request(&mut socket).await.contains("wake detail"));
     respond(&mut socket, b"HTTP/1.1 200 OK\r\n\r\n").await;
     wait_for_marker(&store, &format!("ntfy.sent.{}.finished.s{}", row.id, row.since)).await;
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn quiet_interrupts_retry() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_INTERRUPT";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_interrupts_retry", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -274,6 +284,7 @@ async fn quiet_interrupts_retry() {
     let server = serve::start(Config {
         state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap(),
     }).await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
     assert!(read_request(&mut socket).await.contains("retry detail"));
     store.set_setting("quiet.config", &config(true)).unwrap();
@@ -288,25 +299,13 @@ async fn quiet_interrupts_retry() {
     respond(&mut socket, b"HTTP/1.1 200 OK\r\n\r\n").await;
     wait_for_marker(&store, &key).await;
     assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err());
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn quiet_interrupts_summary() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_SUMMARY_INTERRUPT";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_interrupts_summary", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -326,6 +325,7 @@ async fn quiet_interrupts_summary() {
     let server = serve::start(Config {
         state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap(),
     }).await.unwrap();
+    let output = start_output(&server, &listener);
     for row in &rows {
         wait_for_marker(&store, &format!("ntfy.held.{}.finished.s{}", row.id, row.since)).await;
     }
@@ -345,25 +345,13 @@ async fn quiet_interrupts_summary() {
     for row in &rows {
         wait_for_marker(&store, &format!("ntfy.sent.{}.finished.s{}", row.id, row.since)).await;
     }
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn quiet_held_survives_restart() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_HELD_RESTART";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_held_survives_restart", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     for (count, resolve) in [(2, false), (1, false), (2, true)] {
         let dir = tmp.path().join(format!("{count}-{resolve}"));
@@ -393,13 +381,15 @@ async fn quiet_held_survives_restart() {
             state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap(),
         });
         let server = start().await.unwrap();
+    let output = start_output(&server, &listener);
         assert!(tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err());
-        server.shutdown().await;
+        output.stop().await; server.shutdown().await;
         if resolve {
             store.resolve_attention(rows[1].id, "resolved", rows[1].since + 1).unwrap();
         }
         store.set_setting("quiet.config", &config(false)).unwrap();
         let server = start().await.unwrap();
+    let output = start_output(&server, &listener);
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await.expect("held notice lost after restart").unwrap();
         let request = read_request(&mut socket).await;
@@ -415,35 +405,30 @@ async fn quiet_held_survives_restart() {
         if resolve {
             assert!(store.get_setting(&key(&rows[1])).unwrap().is_none());
         }
-        server.shutdown().await;
+        output.stop().await; server.shutdown().await;
         let server = start().await.unwrap();
+    let output = start_output(&server, &listener);
         assert!(tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err());
-        server.shutdown().await;
+        output.stop().await; server.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn quiet_held_fail_open() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_HELD_OPEN";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_held_fail_open", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     for case in ["no_phone", "mixed", "corrupt"] {
         let dir = tmp.path().join(case);
         init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
         let store = Store::open(dir.join("core.db")).unwrap();
         if case != "no_phone" {
+            store.insert_node(&Node {
+                id: "phone".into(), display_name: "phone".into(), parent_id: None,
+                os: "ios".into(), user: "user".into(), host: "host".into(),
+                fingerprint: "phone".into(), role: Role::Control, status: NodeStatus::Online,
+                bound_at: 0, last_seen: None, client_version: None, inventory_json: None,
+            }).unwrap();
             for id in if case == "mixed" { vec!["one", "two"] } else { vec!["one"] } {
                 store.insert_node(&Node {
                     id: id.into(), display_name: id.into(), parent_id: None, os: "ios".into(),
@@ -464,6 +449,7 @@ async fn quiet_held_fail_open() {
         let (row, _) = store.upsert_attention(&item("finished", case, case)).unwrap();
         let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
             .await.unwrap();
+        let output = start_output(&server, &listener);
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await.unwrap().unwrap();
         let request = read_request(&mut socket).await;
@@ -471,26 +457,14 @@ async fn quiet_held_fail_open() {
         assert!(request.contains("priority: default"));
         respond(&mut socket, b"HTTP/1.1 200 OK\r\n\r\n").await;
         wait_for_marker(&store, &format!("ntfy.sent.{}.finished.s{}", row.id, row.since)).await;
-        server.shutdown().await;
+        output.stop().await; server.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn quiet_permission_is_silent() {
-    use nova_core::storage::{Node, NodeStatus, Role};
-    const CHILD: &str = "NOVA_TEST_NTFY_QUIET_PERMISSION";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "quiet_permission_is_silent", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+    use crate::storage::{Node, NodeStatus, Role};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -510,47 +484,37 @@ async fn quiet_permission_is_silent() {
     store.upsert_attention(&item("needs_you", "nova.desktop:42", "allow?")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
         .await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await.unwrap().unwrap();
     let request = read_request(&mut socket).await;
     assert!(request.contains("priority: min"), "{request}");
     assert!(!request.contains("tags:"), "{request}");
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn secret_proposal_publishes_title_without_private_url() {
-    if std::env::var_os("NOVA_TEST_NTFY_SECRET_CHILD").is_none() {
-        let output=Command::new(std::env::current_exe().unwrap()).args(["--exact","secret_proposal_publishes_title_without_private_url","--nocapture"]).env("NOVA_TEST_NTFY_SECRET_CHILD","1").output().unwrap();
-        assert!(output.status.success(),"{}\n{}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr)); return;
-    }
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL",format!("http://{}",listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC","nova-private"); std::env::set_var("NOVA_NTFY_TOKEN","test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store=Store::open(dir.join("core.db")).unwrap();
     let mut proposal=item("needs_you","nova.secret.confirm:0123456789abcdef0123456789abcdef","URL: https://private.example/path"); proposal.title="Solicitud de secreto".into(); store.upsert_attention(&proposal).unwrap();
     let server=serve::start(Config{state_dir:dir,listen:"127.0.0.1:0".parse().unwrap()}).await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket,_)=tokio::time::timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap();
     let request=read_request(&mut socket).await; let body=request.split_once("\r\n\r\n").unwrap().1;
     assert_eq!(body,"solicitud de secreto"); assert!(!request.contains("private.example"));
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap(); server.shutdown().await;
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    output.stop().await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn publishes_visible_pending_once_across_restart() {
-    if std::env::var_os("NOVA_TEST_NTFY_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "publishes_visible_pending_once_across_restart", "--nocapture"]).env("NOVA_TEST_NTFY_CHILD", "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
@@ -559,30 +523,29 @@ async fn publishes_visible_pending_once_across_restart() {
     store.upsert_attention(&item("notice", "b", "Hidden")).unwrap();
     let start = || serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() });
     let server = start().await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.expect("expected ntfy request").unwrap();
     let request = read_request(&mut socket).await;
-    for value in ["post /nova-private http/1.1", "authorization: bearer test-token", "title: nova · homelab", "priority: high", "tags:", "click: nova://notifications", "what now?"] { assert!(request.contains(value), "missing {value}: {request}"); }
+    for value in ["post /nova-private http/1.1", "title: nova · homelab", "priority: high",
+        "tags:", "click: nova://notifications", "what now?"] {
+        assert!(request.contains(value), "missing {value}: {request}");
+    }
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while store.get_setting(&format!("ntfy.sent.1.needs_you.s{}", store.get_attention(1).unwrap().since)).unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("delivery marker");
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
     let server = start().await.unwrap();
+    let output = start_output(&server, &listener);
     assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err(), "duplicate or hidden notification");
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn legacy_sent_marker_prevents_republication() {
-    if std::env::var_os("NOVA_TEST_NTFY_LEGACY_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "legacy_sent_marker_prevents_republication", "--nocapture"]).env("NOVA_TEST_NTFY_LEGACY_CHILD", "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
@@ -590,6 +553,7 @@ async fn legacy_sent_marker_prevents_republication() {
     let (row, _) = store.upsert_attention(&question).unwrap();
     store.set_setting(&format!("ntfy.sent.{}", row.id), "1").unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     assert_no_request(&listener, Duration::from_millis(500), "legacy sent item was published again").await;
     question.question_id = Some("new-question".into()); question.detail = Some("new question".into());
     store.upsert_attention(&question).unwrap();
@@ -597,45 +561,43 @@ async fn legacy_sent_marker_prevents_republication() {
     let (mut socket, _) = listener.accept().await.unwrap();
     assert!(read_request(&mut socket).await.contains("new question"));
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn old_pending_is_not_published() {
-    if std::env::var_os("NOVA_TEST_NTFY_OLD_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "old_pending_is_not_published", "--nocapture"]).env("NOVA_TEST_NTFY_OLD_CHILD", "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let mut old = item("needs_you", "old", "old question"); old.created_at -= 601;
     store.upsert_attention(&old).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err(), "old item was published");
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn final_failure_defers_retry_and_publishes_other_items() {
     if std::env::var_os("NOVA_TEST_NTFY_DEFER_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "final_failure_defers_retry_and_publishes_other_items", "--nocapture"]).env("NOVA_TEST_NTFY_DEFER_CHILD", "1").output().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap()).args([
+            "--exact",
+            "services::notice_tests::final_failure_defers_retry_and_publishes_other_items",
+            "--nocapture",
+        ]).env("NOVA_TEST_NTFY_DEFER_CHILD", "1").output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
         assert!(stderr.contains("ntfy publish: attention 1 failed after 7 attempts"), "missing final failure log: {stderr}");
         return;
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let (row, _) = store.upsert_attention(&item("failed", "first", "first failure")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     for attempt in 0..7 {
         let (mut socket, _) = listener.accept().await.unwrap();
         assert!(read_request(&mut socket).await.contains("first failure"));
@@ -660,27 +622,18 @@ async fn final_failure_defers_retry_and_publishes_other_items() {
     respond(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
     wait_for_marker(&store, &format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).await;
     assert!(store.get_setting(&format!("ntfy.sent.{}.failed.s{}", row.id, row.since)).unwrap().is_some());
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn failed_publish_retries_without_blocking_and_logs() {
-    if std::env::var_os("NOVA_TEST_NTFY_RETRY_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "failed_publish_retries_without_blocking_and_logs", "--nocapture"]).env("NOVA_TEST_NTFY_RETRY_CHILD", "1").output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
-        assert!(!stderr.contains("private-test-token"));
-        return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "private-test-token");
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let (row, _) = store.upsert_attention(&item("failed", "a", "failed summary")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     for _ in 0..3 {
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
         let request = read_request(&mut socket).await;
@@ -689,23 +642,18 @@ async fn failed_publish_retries_without_blocking_and_logs() {
         assert!(store.get_attention(row.id).unwrap().resolved_at.is_none());
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn resolved_item_is_not_retried() {
-    if std::env::var_os("NOVA_TEST_NTFY_RESOLVED_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "resolved_item_is_not_retried", "--nocapture"]).env("NOVA_TEST_NTFY_RESOLVED_CHILD", "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap(); let (row, _) = store.upsert_attention(&item("finished", "a", "summary")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
     let request = read_request(&mut socket).await;
     assert!(request.contains("priority: default") && request.contains("summary"));
@@ -714,24 +662,19 @@ async fn resolved_item_is_not_retried() {
     tokio::time::advance(Duration::from_secs(2)).await;
     assert_no_request(&listener, Duration::from_millis(100), "resolved item was retried").await;
     assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", row.id, row.since)).unwrap().is_none());
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn events_publish_once_in_sequence() {
-    if std::env::var_os("NOVA_TEST_NTFY_EVENTS_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "events_publish_once_in_sequence", "--nocapture"]).env("NOVA_TEST_NTFY_EVENTS_CHILD", "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let (question, _) = store.upsert_attention(&item("needs_you", "session", "first question")).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("first question"));
     store.resolve_attention(question.id, "answered", question.since + 1).unwrap();
     let (terminal, _) = store.upsert_attention(&item("finished", "session", "terminal summary")).unwrap();
@@ -744,24 +687,19 @@ async fn events_publish_once_in_sequence() {
     assert!(store.get_setting(&format!("ntfy.sent.{}.finished.s{}", terminal.id, terminal.since)).unwrap().is_some());
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_no_request(&listener, Duration::from_millis(100), "duplicate event").await;
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn enrichment_waits_then_uses_summary_or_fallback() {
-    if std::env::var_os("NOVA_TEST_NTFY_ENRICH_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "enrichment_waits_then_uses_summary_or_fallback", "--nocapture"]).env("NOVA_TEST_NTFY_ENRICH_CHILD", "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)); return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private"); std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
     let store = Store::open(dir.join("core.db")).unwrap();
     let mut pending = item("finished", "one", "Session terminó"); store.upsert_attention(&pending).unwrap();
     let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let output = start_output(&server, &listener);
     for _ in 0..20 { tokio::task::yield_now().await; }
     tokio::time::advance(Duration::from_secs(7)).await;
     pending.detail = Some("enriched summary".into()); store.upsert_attention(&pending).unwrap();
@@ -775,24 +713,12 @@ async fn enrichment_waits_then_uses_summary_or_fallback() {
     tokio::time::advance(Duration::from_secs(9)).await;
     let (mut socket, _) = listener.accept().await.unwrap(); assert!(read_request(&mut socket).await.contains("session falló"));
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-    server.shutdown().await;
+    output.stop().await; server.shutdown().await;
 }
 
 #[tokio::test]
 async fn exact_notice_wire_format_for_question_failure_and_completion() {
-    const CHILD: &str = "NOVA_TEST_NTFY_WIRE_FORMAT";
-    if std::env::var_os(CHILD).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "exact_notice_wire_format_for_question_failure_and_completion"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
-        return;
-    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
-    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
-    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
     let tmp = tempfile::tempdir().unwrap();
     for (kind, priority, tags) in [("needs_you", "high", "question"),
         ("failed", "default", "x"), ("finished", "default", "white_check_mark")] {
@@ -803,6 +729,7 @@ async fn exact_notice_wire_format_for_question_failure_and_completion() {
         store.upsert_attention(&item(kind, kind, &detail)).unwrap();
         let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
             .await.unwrap();
+        let output = start_output(&server, &listener);
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await.unwrap().unwrap();
         let request = read_request(&mut socket).await;
@@ -812,22 +739,6 @@ async fn exact_notice_wire_format_for_question_failure_and_completion() {
         assert!(headers.lines().any(|line| line == format!("tags: {tags}")));
         assert_eq!(body, "á".repeat(300));
         respond(&mut socket, b"HTTP/1.1 200 OK\r\n\r\n").await;
-        server.shutdown().await;
+        output.stop().await; server.shutdown().await;
     }
-}
-
-#[tokio::test]
-async fn unconfigured_does_not_publish() {
-    if std::env::var_os("NOVA_TEST_NTFY_OFF_CHILD").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "unconfigured_does_not_publish", "--nocapture"]).env("NOVA_TEST_NTFY_OFF_CHILD", "1").env_remove("NOVA_NTFY_URL").env_remove("NOVA_NTFY_TOPIC").env_remove("NOVA_NTFY_TOKEN").output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("ntfy")); return;
-    }
-    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
-    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
-    let store = Store::open(dir.join("core.db")).unwrap(); store.upsert_attention(&item("needs_you", "a", "question")).unwrap();
-    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(store.get_setting(&format!("ntfy.sent.1.needs_you.s{}", store.get_attention(1).unwrap().since)).unwrap().is_none());
-    server.shutdown().await;
 }

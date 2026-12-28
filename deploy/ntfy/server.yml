@@ -1,7 +1,0 @@
-base-url: "http://100.64.0.1:2586"
-listen-http: "0.0.0.0:2586"
-cache-file: "/var/cache/ntfy/cache.db"
-auth-file: "/var/lib/ntfy/auth.db"
-auth-default-access: "deny-all"
-upstream-base-url: "https://ntfy.sh"
-behind-proxy: false
