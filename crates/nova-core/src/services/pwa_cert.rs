@@ -7,6 +7,13 @@ use x509_parser::extensions::GeneralName;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Revision {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    inode: u64,
+}
+
 pub struct Store {
     dir: PathBuf,
     name: String,
@@ -60,6 +67,18 @@ impl Store {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
         Ok(Self { dir, name: name.to_owned() })
+    }
+
+    pub(crate) fn revision(&self) -> std::io::Result<Revision> {
+        let metadata = fs::symlink_metadata(self.dir.join("pwa.pem"))?;
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+        Ok(Revision { modified: metadata.modified().ok(), size: metadata.len(), inode })
     }
 
     pub fn load(&self, now: i64) -> Result<Loaded, Error> {

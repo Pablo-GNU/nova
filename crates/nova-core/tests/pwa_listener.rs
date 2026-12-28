@@ -1,5 +1,5 @@
-use nova_core::daemon::pwa::{parse_listen, PwaConfig, serve};
-use std::{sync::Arc, time::Duration};
+use nova_core::daemon::pwa::{parse_listen, run, PwaCertStore, PwaConfig, serve};
+use std::{sync::{Arc, atomic::{AtomicI64, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, sync::watch};
 use tokio_rustls::{rustls, TlsConnector};
 
@@ -33,6 +33,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_idle(Duration::from_secs(60)).await
+    }
+
+    async fn with_idle(idle: Duration) -> Self {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap()
             .self_signed(&key).unwrap();
@@ -50,7 +54,7 @@ impl Fixture {
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(serve(listener, Arc::new(server),
-            PwaConfig::for_tests(addr, NAME), rx));
+            PwaConfig::for_tests(addr, NAME).with_idle_for_tests(idle), rx));
         Self { addr, client: Arc::new(client), stop, task }
     }
 
@@ -85,8 +89,9 @@ fn security_headers(head: &str) {
         ("content-security-policy", CSP), ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"), ("cross-origin-opener-policy", "same-origin"),
         ("permissions-policy", "microphone=(self), camera=(), geolocation=()"),
-        ("strict-transport-security", "max-age=31536000"),
     ] { assert_eq!(header(head, key), value); }
+    assert!(!head.lines().any(|line| line.to_ascii_lowercase()
+        .starts_with("strict-transport-security:")));
 }
 
 #[tokio::test]
@@ -126,6 +131,145 @@ async fn files_and_errors() {
         assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
         security_headers(&head);
     }
+    fixture.stop.send(true).unwrap();
+    fixture.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn per_peer_handshake_limit_and_release() {
+    let fixture = Fixture::new().await;
+    let mut sockets = Vec::new();
+    for _ in 0..16 {
+        sockets.push(tokio::net::TcpStream::connect(fixture.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut rejected = tokio::net::TcpStream::connect(fixture.addr).await.unwrap();
+    let mut byte = [0; 1];
+    let result = tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut byte)).await;
+    assert!(matches!(result, Ok(Ok(0)) | Ok(Err(_))), "connection was not rejected");
+    drop(sockets.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let connection = tokio::time::timeout(Duration::from_secs(1), fixture.connect()).await;
+    assert!(connection.is_ok(), "a released slot was not available");
+    fixture.stop.send(true).unwrap();
+    fixture.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn certificate_appears_rotates_and_survives_damage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cert");
+    let store = PwaCertStore::new(dir.clone(), NAME).unwrap();
+    let writer = PwaCertStore::new(dir.clone(), NAME).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let (stop, rx) = watch::channel(false);
+    let read_clock = clock.clone();
+    let task = tokio::spawn(run(PwaConfig::for_tests(addr, NAME), store,
+        Arc::new(move || read_clock.load(Ordering::SeqCst)), Duration::from_millis(40), rx));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+
+    let make = || {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap()
+            .self_signed(&key).unwrap();
+        (format!("{}{}", cert.pem(), key.serialize_pem()).into_bytes(), cert.der().clone())
+    };
+    let (first, der1) = make();
+    let (second, der2) = make();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der1.clone()).unwrap();
+    roots.add(der2.clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = Arc::new(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots)
+        .with_no_client_auth());
+    writer.replace(&first, now).unwrap();
+    async fn connect(addr: std::net::SocketAddr, client: Arc<rustls::ClientConfig>)
+        -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(tcp) = tokio::net::TcpStream::connect(addr).await {
+                    if let Ok(tls) = TlsConnector::from(client.clone())
+                        .connect(NAME.try_into().unwrap(), tcp).await { break tls; }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap()
+    }
+    let mut old = connect(addr, client.clone()).await;
+    assert_eq!(old.get_ref().1.peer_certificates().unwrap()[0], der1);
+    writer.replace(&second, now).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let new = connect(addr, client.clone()).await;
+            if new.get_ref().1.peer_certificates().unwrap()[0] == der2 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    old.write_all(format!("GET / HTTP/1.1\r\nHost: {NAME}:{}\r\n\
+        Connection: close\r\n\r\n", addr.port()).as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    old.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 200"));
+    std::fs::write(dir.join("pwa.pem"), b"damaged").unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let new = connect(addr, client.clone()).await;
+    assert_eq!(new.get_ref().1.peer_certificates().unwrap()[0], der2);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn bind_retry_and_expired_certificate_stop_accepts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = PwaCertStore::new(tmp.path().join("cert"), NAME).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap();
+    params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 100).unwrap();
+    params.not_after = time::OffsetDateTime::from_unix_timestamp(now + 100).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    store.replace(format!("{}{}", cert.pem(), key.serialize_pem()).as_bytes(), now).unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let clock = Arc::new(AtomicI64::new(now));
+    let clock_copy = clock.clone();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(run(PwaConfig::for_tests(addr, NAME), store,
+        Arc::new(move || clock_copy.load(Ordering::SeqCst)), Duration::from_millis(40), rx));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!task.is_finished());
+    drop(occupied);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    clock.store(now + 101, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tokio::net::TcpStream::connect(addr).await.is_err() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(!task.is_finished());
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_connection_is_closed() {
+    let fixture = Fixture::with_idle(Duration::from_millis(100)).await;
+    let mut stream = fixture.connect().await;
+    let mut byte = [0; 1];
+    let result = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await;
+    assert!(matches!(result, Ok(Ok(0)) | Ok(Err(_))));
     fixture.stop.send(true).unwrap();
     fixture.task.await.unwrap();
 }

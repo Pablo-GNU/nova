@@ -1,11 +1,16 @@
-use std::{convert::Infallible, net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
+use std::{collections::HashMap, convert::Infallible, future::Future, io,
+    net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Weak}, task::{Context, Poll},
+    time::{Duration, Instant}};
 
 use http_body_util::Full;
 use hyper::{body::{Bytes, Incoming}, service::service_fn, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sha2::{Digest, Sha256};
-use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::TcpListener,
+    sync::{watch, Semaphore}, task::JoinSet};
 use tokio_rustls::{rustls, TlsAcceptor};
+
+pub use crate::services::pwa_cert::Store as PwaCertStore;
 
 /// Parse a listener address restricted to the Tailscale IPv4 range.
 pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
@@ -17,10 +22,12 @@ pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
     }
 }
 
+#[derive(Clone)]
 pub struct PwaConfig {
     listen: SocketAddr,
     host: String,
     loopback: bool,
+    idle: Duration,
 }
 
 impl PwaConfig {
@@ -33,13 +40,22 @@ impl PwaConfig {
         }) {
             return Err("invalid PWA host name".into());
         }
-        Ok(Self { listen, host: format!("{name}:{}", listen.port()), loopback: false })
+        Ok(Self { listen, host: format!("{name}:{}", listen.port()), loopback: false,
+            idle: Duration::from_secs(60) })
     }
 
     #[doc(hidden)]
     pub fn for_tests(listen: SocketAddr, name: &str) -> Self {
         assert_eq!(listen.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        Self { listen, host: format!("{name}:{}", listen.port()), loopback: true }
+        Self { listen, host: format!("{name}:{}", listen.port()), loopback: true,
+            idle: Duration::from_secs(60) }
+    }
+
+    #[doc(hidden)]
+    pub fn with_idle_for_tests(mut self, idle: Duration) -> Self {
+        assert!(self.loopback);
+        self.idle = idle;
+        self
     }
 }
 
@@ -88,7 +104,7 @@ fn response(status: StatusCode, body: Bytes, kind: &'static str) -> Response<Ful
         .header("referrer-policy", "no-referrer")
         .header("cross-origin-opener-policy", "same-origin")
         .header("permissions-policy", "microphone=(self), camera=(), geolocation=()")
-        .header("strict-transport-security", "max-age=31536000")
+        // HSTS applies to the host across ports, including unrelated services.
         .header("cache-control", "no-store")
         .body(Full::new(body)).unwrap()
 }
@@ -132,11 +148,121 @@ fn respond(request: &Request<Incoming>, host: &str) -> Response<Full<Bytes>> {
     result
 }
 
+struct IdleStream<T> {
+    inner: T,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    idle: Duration,
+}
+
+impl<T> IdleStream<T> {
+    fn new(inner: T, idle: Duration) -> Self {
+        Self { inner, deadline: Box::pin(tokio::time::sleep(idle)), idle }
+    }
+
+    fn reset(&mut self) {
+        self.deadline.as_mut().reset(tokio::time::Instant::now() + self.idle);
+    }
+
+    fn timeout(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut,
+                "pwa connection idle"))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleStream<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>)
+        -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(result) => {
+                if result.is_ok() && buf.filled().len() > before { self.reset(); }
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.timeout(cx),
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleStream<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8])
+        -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                if result.as_ref().is_ok_and(|n| *n > 0) { self.reset(); }
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.timeout(cx) {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => self.timeout(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => self.timeout(cx),
+        }
+    }
+}
+
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() { return; }
+        if stop.changed().await.is_err() { return; }
+    }
+}
+
+struct ConnectionLimits {
+    total: Arc<Semaphore>,
+    peers: HashMap<IpAddr, Weak<Semaphore>>,
+}
+
+impl ConnectionLimits {
+    fn new() -> Self {
+        Self { total: Arc::new(Semaphore::new(64)), peers: HashMap::new() }
+    }
+
+    fn acquire(&mut self, peer: IpAddr)
+        -> Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)> {
+        let total = self.total.clone().try_acquire_owned().ok()?;
+        let peer = match peer {
+            IpAddr::V6(ip) => ip.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
+            ip => ip,
+        };
+        self.peers.retain(|_, entry| entry.strong_count() > 0);
+        let slots = self.peers.get(&peer).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new(16));
+            self.peers.insert(peer, Arc::downgrade(&slots));
+            slots
+        });
+        let peer = slots.try_acquire_owned().ok()?;
+        Some((total, peer))
+    }
+}
+
 pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config: PwaConfig,
-    mut stop: watch::Receiver<bool>) {
+    stop: watch::Receiver<bool>) {
+    let (_sender, receiver) = watch::channel(tls);
+    serve_with_tls(listener, receiver, config, stop).await;
+}
+
+async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::ServerConfig>>,
+    config: PwaConfig, mut stop: watch::Receiver<bool>) {
     if listener.local_addr().ok() != Some(config.listen) { return; }
-    let acceptor = TlsAcceptor::from(tls);
     let mut connections = JoinSet::new();
+    let mut limits = ConnectionLimits::new();
+    let mut last_accept_log: Option<Instant> = None;
     loop {
         if *stop.borrow() { break; }
         tokio::select! {
@@ -146,14 +272,31 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => (),
             accepted = listener.accept() => {
-                let Ok((socket, peer)) = accepted else { break };
+                let (socket, peer) = match accepted {
+                    Ok(result) => result,
+                    Err(_) => {
+                        if last_accept_log.is_none_or(|at|
+                            at.elapsed() >= Duration::from_secs(60)) {
+                            eprintln!("pwa: accept failed; retrying");
+                            last_accept_log = Some(Instant::now());
+                        }
+                        tokio::select! {
+                            _ = stop.changed() => (),
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+                        }
+                        continue;
+                    }
+                };
                 if !peer_allowed(peer.ip(), config.loopback) { continue; }
-                let acceptor = acceptor.clone();
+                let Some(permits) = limits.acquire(peer.ip()) else { continue };
+                let acceptor = TlsAcceptor::from(tls.borrow().clone());
                 let host = config.host.clone();
+                let idle = config.idle;
                 let mut connection_stop = stop.clone();
                 connections.spawn(async move {
+                    let _permits = permits;
                     let stream = tokio::select! {
-                        _ = connection_stop.changed() => return,
+                        _ = wait_for_stop(&mut connection_stop) => return,
                         result = tokio::time::timeout(Duration::from_secs(10),
                             acceptor.accept(socket)) => match result {
                                 Ok(Ok(stream)) => stream,
@@ -166,16 +309,12 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config
                         let result = respond(&request, &host);
                         async move { Ok::<_, Infallible>(result) }
                     });
-                    let connection = builder.serve_connection(TokioIo::new(stream), service);
+                    let connection = builder.serve_connection(
+                        TokioIo::new(IdleStream::new(stream, idle)), service);
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => (),
-                        _ = async {
-                            loop {
-                                if *connection_stop.borrow() { break; }
-                                if connection_stop.changed().await.is_err() { break; }
-                            }
-                        } => {
+                        _ = wait_for_stop(&mut connection_stop) => {
                             connection.as_mut().graceful_shutdown();
                             let _ = connection.await;
                         }
@@ -193,9 +332,124 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, config
     }
 }
 
+/// Run the PWA listener, retrying certificate and bind failures until stopped.
+pub async fn run(config: PwaConfig, store: PwaCertStore,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>, every: Duration, mut stop: watch::Receiver<bool>) {
+    assert!(!every.is_zero());
+    let store = Arc::new(store);
+    let mut revision = None;
+    let mut attempted = false;
+    let mut active: Option<(i64, Arc<rustls::ServerConfig>)> = None;
+    let mut listener_task: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
+    let mut tls_sender: Option<watch::Sender<Arc<rustls::ServerConfig>>> = None;
+    let mut reason: Option<&str> = None;
+    let mut bad_revision = None;
+    loop {
+        if *stop.borrow() { break; }
+        let now = clock();
+        if active.as_ref().is_some_and(|(expiry, _)| now > *expiry) {
+            active = None;
+            if let Some((sender, task)) = listener_task.take() {
+                sender.send_replace(true);
+                let _ = task.await;
+            }
+            tls_sender = None;
+        }
+        let store = store.clone();
+        let old_revision = revision.clone();
+        let need_valid = active.is_none();
+        let load = tokio::task::spawn_blocking(move || {
+            let current = store.revision().ok();
+            let changed = !attempted || current != old_revision;
+            let loaded = if current.is_some() && (changed || need_valid) {
+                Some(store.load(now).and_then(|loaded| {
+                    Ok((loaded.not_after, Arc::new(loaded.server_config()?)))
+                }))
+            } else { None };
+            let stable = store.revision().ok() == current;
+            (current, changed, loaded, stable)
+        });
+        let outcome = tokio::select! {
+            _ = wait_for_stop(&mut stop) => break,
+            outcome = load => outcome,
+        };
+        if let Ok((current, changed, loaded, true)) = outcome {
+            attempted = true;
+            revision = current.clone();
+            match loaded {
+                Some(Ok((expiry, next))) => {
+                    active = Some((expiry, next.clone()));
+                    if let Some(sender) = &tls_sender { sender.send_replace(next); }
+                    bad_revision = None;
+                    reason = None;
+                }
+                Some(Err(_)) => {
+                    if changed || bad_revision != current {
+                        eprintln!("pwa: certificate invalid; retaining last valid certificate");
+                        bad_revision = current;
+                    }
+                }
+                None => (),
+            }
+        }
+        if active.is_none() {
+            if reason != Some("certificate") {
+                eprintln!("pwa: no valid certificate; retrying");
+                reason = Some("certificate");
+            }
+        } else if listener_task.is_none() {
+            match TcpListener::bind(config.listen).await {
+                Ok(listener) => {
+                    let (_, tls) = active.as_ref().unwrap();
+                    let (sender, receiver) = watch::channel(tls.clone());
+                    let (shutdown, rx) = watch::channel(false);
+                    let task = tokio::spawn(serve_with_tls(listener, receiver, config.clone(), rx));
+                    tls_sender = Some(sender);
+                    listener_task = Some((shutdown, task));
+                    reason = None;
+                }
+                Err(_) => {
+                    if reason != Some("bind") {
+                        eprintln!("pwa: listen address unavailable; retrying");
+                        reason = Some("bind");
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            _ = wait_for_stop(&mut stop) => break,
+            _ = tokio::time::sleep(every) => (),
+        }
+    }
+    if let Some((sender, task)) = listener_task {
+        sender.send_replace(true);
+        let _ = task.await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_limit_guards_release_both_counters() {
+        let mut limits = ConnectionLimits::new();
+        let mut guards = Vec::new();
+        for last in 1..=4 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, last));
+            for _ in 0..16 { guards.push(limits.acquire(ip).unwrap()); }
+            assert!(limits.acquire(ip).is_none());
+        }
+        let other = "100.64.0.5".parse().unwrap();
+        assert!(limits.acquire(other).is_none());
+        drop(guards.pop());
+        assert!(limits.acquire(other).is_some());
+        let peer = "100.64.0.1".parse().unwrap();
+        let mapped = "::ffff:100.64.0.1".parse().unwrap();
+        drop(guards.pop());
+        assert!(limits.acquire(peer).is_none());
+        assert!(limits.acquire(mapped).is_none());
+    }
 
     #[test]
     fn peer_boundaries_and_mapped_addresses() {
