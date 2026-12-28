@@ -60,7 +60,7 @@ pub async fn deliver(store: &super::PushStore<'_>, vapid: &super::Vapid, subject
     };
     let Some(row) = rows.into_iter().find(|row| row.node_id == node_id) else {
         store.local_success();
-        return super::Outcome::Rejected;
+        return super::Outcome::Gone;
     };
     let outcome = if row.vapid.as_deref() != Some(vapid.public_key.as_str()) {
         super::Outcome::Gone
@@ -259,6 +259,29 @@ mod tests {
         assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
             Urgency::High, 1, &connector).await, webpush::Outcome::Local);
         assert_eq!(store.local_logs.get(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoked_subscription_is_gone_without_a_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','x','x','x','a','offline',1)", []).unwrap();
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = json!({"endpoint":"https://web.push.apple.com/abc?x=1", "keys": {
+            "p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+            "auth": B64.encode([7;16]) }});
+        let store = super::super::PushStore::new(&db, dir.path());
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        store.set("a", &data, &vapid.public_key, 1).unwrap();
+        db.set_node_status("a", crate::storage::NodeStatus::Revoked).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connector = Connector::new().unwrap();
+        connector.address = Some(listener.local_addr().unwrap());
+        assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"new notice", 42,
+            Urgency::High, 1, &connector).await, webpush::Outcome::Gone);
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
     }
 
     #[cfg(unix)]
