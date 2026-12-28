@@ -215,10 +215,39 @@ pub const SESSION_COMMANDS: &[&str] = &[
     "conversation_switch", "chat_send", "chat_cancel", "answer_ask", "resolve_ask",
     "presence", "persona_get", "settings_get", "settings_set_voice", "schedule_list",
     "files_received", "files_outgoing", "file_delete", "attachment_preview", "file_send",
+    "begin_upload", "append_upload", "finish_upload",
+    "voice_listen_start", "voice_listen_stop", "voice_listen_cancel",
 ];
 
 fn client(session: &OwnedSession) -> Result<Arc<ControlClient>, String> {
     session.state.client.lock().unwrap().clone().ok_or_else(|| "Sin conexión".into())
+}
+
+fn decode_upload(data: &str) -> Result<Vec<u8>, String> {
+    const LIMIT: usize = 256 * 1024;
+    let bad = || "Datos de carga inválidos".to_string();
+    let bytes = data.as_bytes();
+    if bytes.len() > (LIMIT + 2) / 3 * 4 || bytes.len() % 4 != 0 { return Err(bad()); }
+    let digit = |b| match b {
+        b'A'..=b'Z' => Some(b - b'A'), b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52), b'+' => Some(62), b'/' => Some(63),
+        _ => None,
+    };
+    let mut result = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+        let a = digit(chunk[0]).ok_or_else(bad)?;
+        let b = digit(chunk[1]).ok_or_else(bad)?;
+        let c = if chunk[2] == b'=' { 0 } else { digit(chunk[2]).ok_or_else(bad)? };
+        let d = if chunk[3] == b'=' { 0 } else { digit(chunk[3]).ok_or_else(bad)? };
+        if (chunk[2] == b'=' && (chunk[3] != b'=' || b & 15 != 0)) ||
+            (chunk[3] == b'=' && chunk[2] != b'=' && c & 3 != 0) ||
+            (chunk[3] == b'=' && index + 1 != bytes.len() / 4) { return Err(bad()); }
+        result.push(a << 2 | b >> 4);
+        if chunk[2] != b'=' { result.push(b << 4 | c >> 2); }
+        if chunk[3] != b'=' { result.push(c << 6 | d); }
+    }
+    if result.len() > LIMIT { return Err(bad()); }
+    Ok(result)
 }
 
 /// Dispatch commands that require session state or host services.
@@ -289,6 +318,87 @@ pub async fn call_session(
                 }
             }
             Ok(result)
+        }
+        "voice_listen_start" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            let client = client(&session)?;
+            session.state.browser_voice.attach(session.host.clone());
+            let mut events = client.subscribe_voice();
+            let id = session.state.browser_voice.start(&*client).await?;
+            let state = Arc::downgrade(&session.state);
+            let timer_state = state.clone();
+            let timer_client = client.clone();
+            session.runtime.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    u64::from(nova_control_core::VOICE_MAX_SECONDS) * 1000 + 500)).await;
+                if let Some(state) = timer_state.upgrade() {
+                    state.browser_voice.stop_stream(&*timer_client, id).await;
+                }
+            });
+            session.runtime.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(nova_control_core::VoiceEvent::ListenEnded { stream_id, reason })
+                            if stream_id == id => {
+                            if let Some(state) = state.upgrade() {
+                                state.browser_voice.core_ended_reason(stream_id, &reason);
+                            }
+                            if reason != "limit" { break; }
+                        }
+                        Ok(nova_control_core::VoiceEvent::Transcript { stream_id, .. })
+                            if stream_id == id => {
+                            if let Some(state) = state.upgrade() {
+                                state.browser_voice.core_ended(stream_id);
+                            }
+                            break;
+                        }
+                        Ok(_) => {},
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(json!(id))
+        }
+        "voice_listen_stop" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            session.state.browser_voice.stop(&*client(&session)?).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "voice_listen_cancel" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            session.state.browser_voice.cancel(&*client(&session)?).await;
+            Ok(serde_json::Value::Null)
+        }
+        "begin_upload" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            let name: String = arg(args, "name")?;
+            let size = arg(args, "size")?;
+            Ok(json!({"token":crate::browser_files::begin_upload(&session, &name, size)?}))
+        }
+        "append_upload" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            let token: String = arg(args, "token")?;
+            let offset = arg(args, "offset")?;
+            let data: String = arg(args, "data")?;
+            crate::browser_files::append_upload(&session, &token, offset, &decode_upload(&data)?)?;
+            Ok(serde_json::Value::Null)
+        }
+        "finish_upload" => {
+            if session.host.kind() != crate::host::HostKind::Browser {
+                return Err("orden desconocida".into());
+            }
+            let token: String = arg(args, "token")?;
+            crate::browser_files::finish_upload_info(&session, &token)
         }
         "files_received" => crate::browser_files::files_received(&session),
         "files_outgoing" => crate::browser_files::files_outgoing(&session),
@@ -409,6 +519,34 @@ mod tests {
             Box::pin(async {})
         }
     }
+    #[tokio::test]
+    async fn browser_upload_commands_round_trip_and_reject_bad_data() {
+        let root = Scratch::new();
+        struct UploadHost(std::path::PathBuf, std::sync::atomic::AtomicU64);
+        impl Host for UploadHost {
+            fn emit(&self, _: &str, _: Value) {}
+            fn emit_to(&self, _: &str, _: &str, _: Value) {}
+            fn files_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.clone()) }
+            fn state_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.join("state")) }
+            fn random(&self) -> Result<[u8; 16], String> {
+                Ok((self.1.fetch_add(1, Ordering::Relaxed) as u128).to_be_bytes())
+            }
+        }
+        let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+            host: Arc::new(UploadHost(root.0.clone(), std::sync::atomic::AtomicU64::new(1))),
+            runtime: tokio::runtime::Handle::current() });
+        let begin = crate::commands::dispatch(session.clone(), "begin_upload",
+            &json!({"name":"test.txt", "size":3})).await.unwrap();
+        let token = begin["token"].as_str().unwrap();
+        assert!(crate::commands::dispatch(session.clone(), "append_upload",
+            &json!({"token":token,"offset":0,"data":"!!!!"})).await.is_err());
+        assert_eq!(crate::commands::dispatch(session.clone(), "append_upload",
+            &json!({"token":token,"offset":0,"data":"YWJj"})).await.unwrap(), Value::Null);
+        assert_eq!(crate::commands::dispatch(session, "finish_upload",
+            &json!({"token":token})).await.unwrap(),
+            json!({"token":token,"name":"test.txt","size":3}));
+    }
+
     #[tokio::test]
     async fn dispatch_snapshot_and_unknown_work_without_client() {
         let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),

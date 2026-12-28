@@ -30,11 +30,13 @@ const other = {
   voice_test_microphone: ['device', 'audio input'],
   settings_set_voice_input: ['device', 'audio input selection'],
   settings_set_voice_output: ['device', 'audio output selection'],
-  voice_listen_start: ['session', 'voice state and audio'],
-  voice_listen_stop: ['session', 'voice state and audio'],
-  voice_listen_cancel: ['session', 'voice state and audio'],
   avatar_resize: ['device', 'native window'],
   avatar_open_main: ['device', 'native window'],
+};
+const browser = {
+  begin_upload: ['browser', 'browser upload initialization'],
+  append_upload: ['browser', 'browser upload data'],
+  finish_upload: ['browser', 'browser upload completion'],
 };
 const distinct = list => [...new Set(list)].sort();
 assert.equal(distinct(handlers).length, handlers.length, 'duplicate handler');
@@ -48,7 +50,14 @@ for (const [name, [kind, reason]] of Object.entries(other)) {
   assert(reason, name);
   assert(!commands.includes(name) && !sessions.includes(name), `duplicate classification: ${name}`);
 }
-assert.deepEqual(distinct([...commands, ...sessions, ...Object.keys(other)]), distinct(handlers));
+for (const [name, [kind, reason]] of Object.entries(browser)) {
+  assert.equal(kind, 'browser');
+  assert(reason, name);
+  assert(sessions.includes(name), `browser command is not dispatched: ${name}`);
+  assert(!handlers.includes(name), `browser command registered natively: ${name}`);
+}
+assert.deepEqual(distinct([...commands, ...sessions.filter(name => !browser[name]),
+  ...Object.keys(other)]), distinct(handlers));
 const dist = path.join(root, 'apps/nova-control/dist');
 const js = fs.readdirSync(dist).filter(f => f.endsWith('.js'))
   .map(f => fs.readFileSync(path.join(dist, f), 'utf8')).join('\n');

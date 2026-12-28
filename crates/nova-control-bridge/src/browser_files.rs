@@ -533,6 +533,16 @@ fn append_upload_at(
 pub fn finish_upload(session: &OwnedSession, token: &str) -> Result<(), String> {
     finish_upload_at(session, token, Instant::now())
 }
+pub fn finish_upload_info(session: &OwnedSession, token: &str) -> Result<Value, String> {
+    let (name, size) = {
+        let state = session.state.browser_files.lock().unwrap();
+        let upload = state.uploads.get(token).ok_or(UNAVAILABLE)?;
+        (upload.path.file_name().and_then(|name| name.to_str()).ok_or(UNAVAILABLE)?.to_owned(),
+            upload.size)
+    };
+    finish_upload(session, token)?;
+    Ok(json!({"token":token,"name":name,"size":size}))
+}
 fn finish_upload_at(session: &OwnedSession, token: &str, now: Instant) -> Result<(), String> {
     entropy(session)?;
     let mut state = session.state.browser_files.lock().unwrap();
