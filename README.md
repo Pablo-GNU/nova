@@ -7,6 +7,7 @@ nova is `nova-server`: a Rust control plane for my own machines. One **core** (h
 - [Voice approvals](docs/voice-approvals.md)
 - [ESP32 voice terminal](docs/esp-terminal.md)
 - [Quiet mode](docs/quiet-mode.md)
+- [iPhone PWA](docs/pwa.md)
 - Phase 1 design: [docs/design/phase-1.md](docs/design/phase-1.md)
 
 Build: `cargo build` / `cargo test`.

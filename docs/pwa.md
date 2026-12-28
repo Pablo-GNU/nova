@@ -2,8 +2,7 @@
 
 The PWA is Nova's browser-based control, installed on the iPhone's Home Screen. It connects
 through Tailscale to the core running on your server; it does not need a separate container.
-Installation and the complete flow have not yet been tested on an iPhone.
-Keep the existing iPhone app until you have confirmed the PWA works for you.
+The native iPhone app was removed after the PWA was confirmed.
 
 ## Before you start
 
@@ -77,5 +76,4 @@ identity and files. Pair again with a new code to use that device again.
 - **«Sin conexión»:** check Tailscale on both devices, that core is running, and the configured
   address, name and port. Reopen the installed app after the connection returns.
 
-Only one window per device can be active: opening another replaces the first. The real-iPhone
-installation and test remain open; the existing app is not removed.
+Only one window per device can be active: opening another replaces the first.

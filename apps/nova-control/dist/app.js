@@ -167,19 +167,6 @@ function pairing(value) {
       fingerprint.append(line);
     }
     document.getElementById('endpoint').textContent = value.endpoint || '';
-    const ios = document.getElementById('pairing-ios');
-    const desktop = document.getElementById('pairing-desktop');
-    if (ios && desktop) {
-      ios.hidden = !value.ios; desktop.hidden = !!value.ios;
-      if (value.ios) {
-        const address = value.phone_endpoint || '<ip>:<puerto>';
-        document.getElementById('phone-endpoint').textContent = address;
-        document.getElementById('tailscale-line').hidden = !value.tailscale_endpoint;
-        document.getElementById('tailscale-endpoint').textContent = value.tailscale_endpoint || '';
-        document.getElementById('pairing-add').textContent = `nova node add ${address}`;
-        document.getElementById('pairing-approve').textContent = `nova node approve <id> --fingerprint ${value.fingerprint || '<fp>'} --role control`;
-      }
-    }
   } else {
     Comic.relayout();
   }

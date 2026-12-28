@@ -29,22 +29,12 @@ pub fn attention_decision(
     kind: crate::host::HostKind, previous: u64, count: u64, focused: bool, _widget: bool,
     item: Option<(&str, &str, bool)>, quiet: &mut crate::quiet::QuietNow, now: u64,
 ) -> NoticeDecision {
-    use crate::{host::HostKind, quiet::Plan};
-    let mut decision = NoticeDecision {
+    use crate::host::HostKind;
+    let _ = (previous, focused, item, quiet, now);
+    NoticeDecision {
         show_main: false, count: (kind != HostKind::Browser).then_some(count),
         unseen: false, notify: None, summary: None,
-    };
-    if kind == HostKind::Mobile && count > previous && !focused {
-        if let Some((session, title, false)) = item {
-            decision.summary = quiet.take_summary(now);
-            decision.notify = match quiet.plan(session, now) {
-                Plan::Show => Some((title.to_owned(), false)),
-                Plan::ShowSilent => Some((title.to_owned(), true)),
-                Plan::Hold => None,
-            };
-        }
     }
-    decision
 }
 
 pub type CountFuture<'a> = std::pin::Pin<
@@ -65,11 +55,7 @@ pub fn publish_quiet(session: &OwnedSession, snapshot: serde_json::Value) {
     let mut quiet = session.state.quiet.lock().unwrap();
     quiet.update(snapshot["state"]["active"].as_bool().unwrap_or(false),
         snapshot["state"]["until_ms"].as_u64());
-    let summary = if session.host.kind() == crate::host::HostKind::Mobile {
-        quiet.take_summary(now_ms())
-    } else { None };
     drop(quiet);
-    if let Some(summary) = summary { session.host.notify(&summary, false); }
     publish(session, "quiet-changed", json!({"snapshot":snapshot}));
 }
 
@@ -130,9 +116,6 @@ where
                 Ok(change) => {
                     let change = json!(change);
                     let kind = attention_session.host.kind();
-                    let previous = if kind == HostKind::Mobile {
-                        attention_session.host.attention_count()
-                    } else { 0 };
                     let count = change["counts"]["attention"].as_u64().unwrap_or_default();
                     let item = change.get("item").filter(|item| !item.is_null());
                     if let Some(item) = item {
@@ -143,24 +126,6 @@ where
                         }
                     }
                     if kind != HostKind::Browser { attention_session.host.set_attention_count(count); }
-                    if kind == HostKind::Mobile && count > previous {
-                        if let Some(item) = item.filter(|item| item["resolved_at"].is_null()) {
-                            if !attention_session.host.focused() {
-                                let mut quiet = attention_session.state.quiet.lock().unwrap();
-                                let decision = attention_decision(kind, previous, count, false, false,
-                                    Some((item["session"].as_str().unwrap_or_default(),
-                                        item["title"].as_str().unwrap_or_default(), false)),
-                                    &mut quiet, now_ms());
-                                drop(quiet);
-                                if let Some(summary) = decision.summary {
-                                    attention_session.host.notify(&summary, false);
-                                }
-                                if let Some((body, silent)) = decision.notify {
-                                    attention_session.host.notify(&body, silent);
-                                }
-                            }
-                        }
-                    }
                     publish(&attention_session, "attention-changed", change);
                 }
                 Err(RecvError::Lagged(_)) => {

@@ -299,9 +299,6 @@ pub async fn call_session(
             }
             let list = client.attention_list(false).await.map_err(|error| error.to_string())?;
             match session.host.kind() {
-                crate::host::HostKind::Mobile => {
-                    session.host.set_attention_count(list.counts.attention);
-                }
                 crate::host::HostKind::Browser => session.view().emit("badge", json!({
                     "count": list.counts.attention
                 })),

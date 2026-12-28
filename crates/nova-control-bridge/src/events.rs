@@ -107,14 +107,14 @@ pub fn push_decision(
 ) -> PushDecision {
     let (avatar, eligible) = match kind {
         HostKind::Desktop => proactive_delivery(window.visible, window.minimized, widget),
-        HostKind::Mobile | HostKind::Browser => (false, false),
+        HostKind::Browser => (false, false),
     };
     let notify = kind == HostKind::Desktop && eligible && final_event;
     PushDecision {
         main: true,
         avatar,
         notify: notify.then_some(false),
-        unseen: notify || (kind == HostKind::Mobile && final_event),
+        unseen: notify,
     }
 }
 

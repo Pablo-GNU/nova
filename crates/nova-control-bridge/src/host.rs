@@ -7,7 +7,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostKind { Desktop, Mobile, Browser }
+pub enum HostKind { Desktop, Browser }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PushRequest { Key, Subscribe(Value), Unsubscribe }

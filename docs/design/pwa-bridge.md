@@ -1,3 +1,5 @@
+The native iPhone app was removed on 2026-12-28 after the PWA was confirmed.
+
 # T3 plan: bridge logic moved to a shared crate
 
 This is the historical plan, not the current interface. The shared bridge and browser sessions now exist; the gateway runs with core. The comparison found all 66 current commands present, not 68. Push commands and files still need gateway wiring. Browser audio uses the implemented binary protocol, not the proposed `AudioIo` trait below; its last-flag layout was corrected in bd68bcc6. iOS chooses audio devices, and only one window per device is active.

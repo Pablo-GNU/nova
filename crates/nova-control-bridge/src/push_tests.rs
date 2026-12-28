@@ -31,9 +31,6 @@ fn delivery_table_matches_current_platforms() {
                     unseen: eligible && final_event };
                 assert_eq!(push_decision(HostKind::Desktop, window, widget, final_event, quiet),
                     expected, "desktop {visible:?} {minimized} {widget} {final_event} {quiet}");
-                // bridge.rs:1146-1151: mobile emits main; only a final marks unseen.
-                assert_eq!(push_decision(HostKind::Mobile, window, widget, final_event, quiet),
-                    PushDecision { main: true, avatar: false, notify: None, unseen: final_event });
                 // Browser is specified by this slice: main only, independent of all inputs.
                 assert_eq!(push_decision(HostKind::Browser, window, widget, final_event, quiet),
                     PushDecision { main: true, avatar: false, notify: None, unseen: false });

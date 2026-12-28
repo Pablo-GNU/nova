@@ -7,8 +7,6 @@ fn desktop_requests_follow_current_device_and_quiet_rules() {
     for (kind, quiet, show, notify) in [
         (HostKind::Desktop, false, true, Some(false)), // bridge.rs:533-542
         (HostKind::Desktop, true, true, None),        // bridge.rs:533-536
-        (HostKind::Mobile, false, false, None),       // bridge.rs:532
-        (HostKind::Mobile, true, false, None),        // bridge.rs:532
         (HostKind::Browser, false, false, None),      // browser: event only
         (HostKind::Browser, true, false, None),       // browser: event only
     ] {
@@ -20,9 +18,9 @@ fn desktop_requests_follow_current_device_and_quiet_rules() {
 }
 
 #[test]
-fn attention_table_and_summary_follow_current_mobile_rules() {
-    // bridge.rs:636-664: counts always update on device; only mobile can notify.
-    for kind in [HostKind::Desktop, HostKind::Mobile, HostKind::Browser] {
+fn attention_table_preserves_desktop_and_browser_rules() {
+    // Desktop updates the count; browser receives events without device notifications.
+    for kind in [HostKind::Desktop, HostKind::Browser] {
         for (previous, count) in [(0, 1), (1, 1), (2, 1)] { // bridge.rs:638
             for focused in [false, true] { // bridge.rs:640
                 for widget in [false, true] { // widget is not consulted in bridge.rs:636-664
@@ -31,7 +29,7 @@ fn attention_table_and_summary_follow_current_mobile_rules() {
                             let mut quiet = QuietNow::default(); quiet.update(active, None);
                             let d = attention_decision(kind, previous, count, focused, widget,
                                 Some((session, "title", false)), &mut quiet, 0);
-                            let eligible = kind == HostKind::Mobile && count > previous && !focused;
+                            let eligible = false;
                             let notify = if !eligible || (active && !permission) { None }
                                 else { Some(("title".into(), active && permission)) };
                             assert_eq!(d, NoticeDecision { show_main:false,
@@ -44,22 +42,7 @@ fn attention_table_and_summary_follow_current_mobile_rules() {
             }
         }
     }
-    // bridge.rs:639-640: absent or resolved items cannot produce a notification.
-    for item in [None, Some(("other", "title", true))] {
-        let mut quiet = QuietNow::default();
-        let d = attention_decision(HostKind::Mobile, 0, 1, false, false, item, &mut quiet, 0);
-        assert_eq!(d.notify, None);
-    }
-    // bridge.rs:642-649: a held notice is summarized when quiet has ended.
-    let mut quiet = QuietNow::default(); quiet.update(true, None);
-    let held = attention_decision(HostKind::Mobile, 0, 1, false, false,
-        Some(("other", "held", false)), &mut quiet, 0);
-    assert_eq!(held.notify, None);
-    quiet.update(false, None);
-    let next = attention_decision(HostKind::Mobile, 1, 2, false, false,
-        Some(("other", "next", false)), &mut quiet, 1);
-    assert_eq!(next.summary.as_deref(), Some("Mientras estabas en no molestar ha llegado 1 aviso."));
-    assert_eq!(next.notify, Some(("next".into(), false)));
+
 }
 
 
@@ -117,31 +100,6 @@ fn session(kind: HostKind) -> (Arc<OwnedSession>, Arc<FakeHost>) {
         runtime:tokio::runtime::Handle::current() }), host)
 }
 #[tokio::test]
-async fn mobile_attention_quiet_summary_and_permission() {
-    let (session, host) = session(HostKind::Mobile);
-    session.state.quiet.lock().unwrap().update(true, None);
-    let (_desktop_tx, desktop) = watch::channel(json!({"pending":[]}));
-    let (attention_tx, attention) = broadcast::channel::<Value>(4);
-    let (quiet_tx, quiet) = broadcast::channel::<Value>(4);
-    let handle = start_notice_subscribers(session.clone(), Arc::new(FakeSource),
-        NoticeChannels { desktop, attention, quiet });
-    attention_tx.send(json!({"counts":{"attention":1},
-        "item":{"id":1,"session":"other","title":"held"}})).unwrap();
-    wait(&host, "attention-changed", json!({"counts":{"attention":1},
-        "item":{"id":1,"session":"other","title":"held"}})).await;
-    assert!(!host.calls.lock().unwrap().iter().any(|(e, _)| e == "notify"));
-    quiet_tx.send(json!({"snapshot":{"state":{"active":false}}})).unwrap();
-    wait(&host, "notify", json!(["Mientras estabas en no molestar ha llegado 1 aviso.",false])).await;
-    wait(&host, "quiet-changed", json!({"snapshot":{"state":{"active":false}}})).await;
-    quiet_tx.send(json!({"snapshot":{"state":{"active":true}}})).unwrap();
-    wait(&host, "quiet-changed", json!({"snapshot":{"state":{"active":true}}})).await;
-    attention_tx.send(json!({"counts":{"attention":2},
-        "item":{"id":2,"session":"nova.desktop:1","title":"permission"}})).unwrap();
-    wait(&host, "notify", json!(["permission",true])).await;
-    assert_eq!(host.count.load(Ordering::SeqCst), 2);
-    drop(handle);
-}
-#[tokio::test]
 async fn browser_gets_events_but_no_device_calls() {
     let (session, host) = session(HostKind::Browser);
     let (desktop_tx, desktop) = watch::channel(json!({"pending":[]}));
@@ -171,7 +129,7 @@ fn outgoing(value: &Vec<Value>) -> Value { json!(value) }
 
 #[tokio::test]
 async fn lagged_notices_refresh_and_closed_end() {
-    let (session, host) = session(HostKind::Mobile);
+    let (session, host) = session(HostKind::Browser);
     let weak = Arc::downgrade(&session);
     let (desktop_tx, desktop) = watch::channel(json!({"pending":[]}));
     let (attention_tx, attention) = broadcast::channel::<Value>(1);
@@ -183,7 +141,6 @@ async fn lagged_notices_refresh_and_closed_end() {
     let handle = start_notice_subscribers(session.clone(), Arc::new(FakeSource),
         NoticeChannels { desktop, attention, quiet });
     wait(&host, "attention-refresh", json!({})).await;
-    wait(&host, "count", json!(7)).await;
     wait(&host, "quiet-changed", json!({"snapshot":{"state":{"active":false}}})).await;
     drop(session); drop(desktop_tx); drop(attention_tx); drop(quiet_tx);
     timeout(Duration::from_secs(2), async {
