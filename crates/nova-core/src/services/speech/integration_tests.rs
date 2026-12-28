@@ -314,7 +314,7 @@ async fn empty_normalized_text_skips_provider() {
 
 #[tokio::test]
 async fn error_bounds_and_refusal() {
-    let (listener, endpoint) = listener().await; drop(listener);
+    let endpoint = "tcp://127.0.0.1:1".to_string();
     let stt = Stt::Wyoming(WyomingStt::new(endpoint.clone()));
     let pcm = Pcm { rate: 16000, samples: vec![] };
     assert_eq!(stt.transcribe(&pcm, None).await.unwrap_err().code, "unavailable");

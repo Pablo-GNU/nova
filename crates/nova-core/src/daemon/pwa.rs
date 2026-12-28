@@ -52,6 +52,10 @@ impl PwaConfig {
         self.host.split(':').next().unwrap_or("")
     }
 
+    pub(crate) fn origin(&self) -> String {
+        format!("https://{}:{}", self.name(), self.listen.port())
+    }
+
     #[doc(hidden)]
     pub fn for_tests(listen: SocketAddr, name: &str) -> Self {
         assert_eq!(listen.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -598,6 +602,14 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn push_subject_is_pwa_origin_including_port() {
+        for port in [443, 8443] {
+            let config = super::PwaConfig::for_tests(
+                format!("127.0.0.1:{port}").parse().unwrap(), "nova.example.ts.net");
+            assert_eq!(config.origin(), format!("https://nova.example.ts.net:{port}"));
+        }
+    }
     use super::*;
 
     #[test]

@@ -63,8 +63,21 @@ fn cleanup(store: &Store, node_id: &str) -> crate::storage::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+struct TestHook {
+    panic_once: Mutex<HashSet<String>>,
+    started: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
 pub(crate) async fn run(shared: Shared, state_dir: PathBuf, subject: String, bell: Bell,
-    connector: Arc<Connector>, mut shutdown: watch::Receiver<bool>) {
+    connector: Arc<Connector>, shutdown: watch::Receiver<bool>) {
+    run_inner(shared, state_dir, subject, bell, connector, shutdown, Duration::from_secs(60),
+        #[cfg(test)] None).await;
+}
+
+async fn run_inner(shared: Shared, state_dir: PathBuf, subject: String, bell: Bell,
+    connector: Arc<Connector>, mut shutdown: watch::Receiver<bool>, restart_delay: Duration,
+    #[cfg(test)] hook: Option<Arc<TestHook>>) {
     let mut engines: HashMap<String, Engine> = HashMap::new();
     let mut key: Option<Arc<Vapid>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -119,7 +132,7 @@ pub(crate) async fn run(shared: Shared, state_dir: PathBuf, subject: String, bel
                     engine.hash = hash;
                     if !engine.task.is_finished() { continue; }
                     let restart = *engine.restart.get_or_insert_with(|| {
-                        Instant::now() + Duration::from_secs(60)
+                        Instant::now() + restart_delay
                     });
                     if Instant::now() < restart { continue; }
                     engines.remove(&id);
@@ -131,7 +144,17 @@ pub(crate) async fn run(shared: Shared, state_dir: PathBuf, subject: String, bel
                 let destination = Arc::new(PushDestination::new(id.clone(), state_dir.clone(),
                     vapid, subject.clone(), shared.clone(), connector.clone()));
                 let (stop, receiver) = watch::channel(false);
-                let inner = tokio::spawn(notice_engine::run(shared.clone(), destination, receiver));
+                #[cfg(test)]
+                let panic_now = hook.as_ref().is_some_and(|hook| {
+                    let _ = hook.started.send(id.clone());
+                    hook.panic_once.lock().unwrap().remove(&id)
+                });
+                let engine_shared = shared.clone();
+                let inner = tokio::spawn(async move {
+                    #[cfg(test)]
+                    if panic_now { panic!("injected push engine panic"); }
+                    notice_engine::run(engine_shared, destination, receiver).await;
+                });
                 let notify = bell.clone();
                 let task = tokio::spawn(async move {
                     let _ = inner.await;
@@ -220,7 +243,10 @@ mod tests {
             address: Some(listener.local_addr().unwrap()), timeout: Duration::from_secs(5),
             error: None });
         let statuses = Arc::new(Mutex::new(HashMap::from([("/a".to_string(), 503u16),
-            ("/b".to_string(), 201u16)])));
+            ("/b".to_string(), 201u16), ("/old".to_string(), 410u16),
+            ("/new".to_string(), 201u16)])));
+        let (old_tx, old_rx) = tokio::sync::oneshot::channel();
+        let old_gate = Arc::new(Mutex::new(Some(old_rx)));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let responses = statuses.clone();
         let server = tokio::spawn(async move {
@@ -228,15 +254,19 @@ mod tests {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let tls = tls.clone(); let tx = tx.clone(); let statuses = responses.clone();
+                let old_gate = old_gate.clone();
                 tokio::spawn(async move {
                     let socket = TlsAcceptor::from(tls).accept(socket).await.unwrap();
                     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                         let path = request.uri().path().to_owned();
                         let status = statuses.lock().unwrap()[&path];
+                        let gate = if path == "/old" { old_gate.lock().unwrap().take() }
+                            else { None };
                         let tx = tx.clone();
                         async move {
                             let _ = request.into_body().collect().await.unwrap();
                             tx.send(path).unwrap();
+                            if let Some(gate) = gate { gate.await.unwrap(); }
                             Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(status)
                                 .body(Full::new(Bytes::new())).unwrap())
                         }
@@ -248,8 +278,12 @@ mod tests {
         });
         let bell = Bell::for_dir(dir.path());
         let (stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(run(shared.clone(), dir.path().to_owned(), "mailto:a@b".into(),
-            bell.clone(), connector.clone(), receiver));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let hook = Arc::new(TestHook { panic_once: Mutex::new(HashSet::from(["a".into()])),
+            started: started_tx });
+        let task = tokio::spawn(run_inner(shared.clone(), dir.path().to_owned(),
+            "mailto:a@b".into(), bell.clone(), connector.clone(), receiver,
+            Duration::from_secs(3), Some(hook)));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!dir.path().join("pwa").exists());
         assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
@@ -287,12 +321,19 @@ mod tests {
             crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![]);
             row
         };
-        let mut received = HashSet::new();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await.unwrap().unwrap();
+        assert_eq!(first, "/b", "healthy engine did not continue while a was restarting");
+        let mut received = HashSet::from([first]);
         while received.len() < 2 {
-            received.insert(tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            received.insert(tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await.unwrap().unwrap());
         }
         assert_eq!(received, HashSet::from(["/a".to_string(), "/b".to_string()]));
+        let mut starts = Vec::new();
+        while let Ok(id) = started_rx.try_recv() { starts.push(id); }
+        assert_eq!(starts.iter().filter(|id| id.as_str() == "a").count(), 2);
+        assert_eq!(starts.iter().filter(|id| id.as_str() == "b").count(), 1);
         let b_marker = format!("webpush.b.sent.{}.finished.s{}", row.id, row.since);
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -335,6 +376,37 @@ mod tests {
             }
         }).await.unwrap();
         while rx.try_recv().is_ok() {}
+        let subscription = |path: &str| serde_json::json!({"endpoint": format!(
+            "https://web.push.apple.com/{path}"), "keys": {
+                "p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+                "auth": B64.encode([7;16])}});
+        let notice = {
+            let guard = shared.lock().unwrap();
+            PushStore::new(&guard.0, dir.path()).set("b", &subscription("old"), &key, now).unwrap();
+            let mut item = item("replacement"); item.since = now; item.created_at = now;
+            let row = guard.0.upsert_attention(&item).unwrap().0;
+            crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![]);
+            row
+        };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap(),
+            "/old");
+        let sealed = {
+            let guard = shared.lock().unwrap();
+            let old = guard.0.push_subscriptions().unwrap()[0].1.clone();
+            PushStore::new(&guard.0, dir.path()).set("b", &subscription("new"), &key, now).unwrap();
+            let new = guard.0.push_subscriptions().unwrap()[0].1.clone();
+            assert_ne!(old, new);
+            new
+        };
+        old_tx.send(()).unwrap();
+        let notice_key = format!("webpush.b.sent.{}.finished.s{}", notice.id, notice.since);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if shared.lock().unwrap().0.get_setting(&notice_key).unwrap().is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(shared.lock().unwrap().0.push_subscriptions().unwrap()[0].1, sealed);
         {
             let guard = shared.lock().unwrap();
             guard.0.set_node_status("b", crate::storage::NodeStatus::Revoked).unwrap();

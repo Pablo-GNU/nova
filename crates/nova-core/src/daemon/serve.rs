@@ -142,6 +142,16 @@ pub async fn start_with_pwa(
         Err(_) => eprintln!("pwa: invalid listen address or Tailscale name; disabled"),
         Ok(None) => (),
         Ok(Some(pwa)) => {
+            match crate::services::webpush::Connector::new() {
+                Ok(connector) => {
+                    let bell = crate::services::webpush::supervisor::Bell::for_dir(&state_dir);
+                    handle.webpush_task = Some(tokio::spawn(
+                        crate::services::webpush::supervisor::run(handle.shared.clone(),
+                            state_dir.clone(), pwa.origin(), bell, Arc::new(connector),
+                            handle.stop.subscribe())));
+                }
+                Err(_) => eprintln!("web push: connector unavailable"),
+            }
             let stop = handle.stop.subscribe();
             handle.pwa_task = Some(tokio::spawn(async move {
                 let root = state_dir.join("pwa");
@@ -180,6 +190,7 @@ pub struct ServeHandle {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     pwa_task: Option<JoinHandle<()>>,
+    webpush_task: Option<JoinHandle<()>>,
     shared: Shared,
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
@@ -380,8 +391,9 @@ impl ServeHandle {
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let pwa = async { if let Some(task) = self.pwa_task { let _ = task.await; } };
+        let webpush = async { if let Some(task) = self.webpush_task { let _ = task.await; } };
         let core = async { let _ = self.task.await; };
-        tokio::join!(core, pwa);
+        tokio::join!(core, pwa, webpush);
     }
 }
 pub(crate) async fn dispatch(
@@ -1448,15 +1460,6 @@ async fn start_with_cert_options(
         ));
         tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
         tasks.spawn(crate::services::ntfy::run(shared.clone(), shutdown.clone()));
-        match crate::services::webpush::Connector::new() {
-            Ok(connector) => {
-                let dir = config.state_dir.clone();
-                let bell = crate::services::webpush::supervisor::Bell::for_dir(&dir);
-                tasks.spawn(crate::services::webpush::supervisor::run(shared.clone(), dir,
-                    "https://nova.invalid".into(), bell, Arc::new(connector), shutdown.clone()));
-            }
-            Err(_) => eprintln!("web push: connector unavailable"),
-        }
         tasks.spawn(crate::services::terminal_notices::run(shared.clone(), shutdown.clone()));
         let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]
@@ -1632,6 +1635,7 @@ async fn start_with_cert_options(
         stop,
         task,
         pwa_task: None,
+        webpush_task: None,
         shared: handle_shared,
         brain,
         brain_override: handle_brain_override,
@@ -6366,6 +6370,24 @@ async fn forward_unwritten(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn no_pwa_configuration_does_not_start_push_or_create_key() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        super::super::init::init(&dir, &["127.0.0.1".into()], now()).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        store.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,role,status,bound_at)
+            VALUES('p','p','ios','u','h','f','control','offline',1)", []).unwrap();
+        store.set_push_subscription("p", b"sealed", now()).unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let server = start_with_pwa(Config { state_dir: dir.clone(), listen: address },
+            vec![address], None, AnnouncementConfig::default(), None, Ok(None)).await.unwrap();
+        assert!(server.webpush_task.is_none());
+        assert!(!dir.join("pwa").exists());
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn damaged_next_clears_live_offer() {
         use super::*;
