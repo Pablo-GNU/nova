@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = 22;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -110,6 +110,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER push_subscription_revoke AFTER UPDATE OF status ON nodes
     WHEN NEW.status = 'revoked'
     BEGIN DELETE FROM push_subscriptions WHERE node_id = NEW.id; END;",
+    "CREATE TABLE pwa_sessions (
+        node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+        token_hash BLOB NOT NULL UNIQUE CHECK(length(token_hash)=32),
+        created_at INTEGER NOT NULL, last_used INTEGER NOT NULL
+    );
+    CREATE TRIGGER pwa_session_revoke AFTER UPDATE OF status ON nodes
+    WHEN NEW.status = 'revoked'
+    BEGIN DELETE FROM pwa_sessions WHERE node_id = NEW.id; END;",
 ];
 
 const MIGRATION_1: &str = "
@@ -1116,6 +1124,45 @@ impl Store {
         self.guard_write()?;
         let n = self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
         expect_one(n, "node", id)
+    }
+
+    /// Replaces the session of an active control node.
+    pub fn put_pwa_session(&self, node_id: &str, hash: &[u8; 32], at: i64) -> Result<()> {
+        self.guard_write()?;
+        let n = self.conn.execute(
+            "INSERT INTO pwa_sessions(node_id,token_hash,created_at,last_used)
+             SELECT id,?2,?3,?3 FROM nodes
+             WHERE id=?1 AND role='control' AND status <> 'revoked'
+             ON CONFLICT(node_id) DO UPDATE SET token_hash=excluded.token_hash,
+                 created_at=excluded.created_at,last_used=excluded.last_used",
+            params![node_id, hash.as_slice(), at],
+        )?;
+        expect_one(n, "node", node_id)
+    }
+
+    pub fn find_pwa_session(&self, hash: &[u8; 32]) -> Result<Option<(String, i64)>> {
+        Ok(self.conn.query_row(
+            "SELECT p.node_id,p.last_used FROM pwa_sessions p JOIN nodes n ON n.id=p.node_id
+             WHERE p.token_hash=?1 AND n.role='control' AND n.status <> 'revoked'",
+            [hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
+    }
+
+    pub fn touch_pwa_session(&self, hash: &[u8; 32], at: i64) -> Result<bool> {
+        self.guard_write()?;
+        Ok(self.conn.execute("UPDATE pwa_sessions SET last_used=?2 WHERE token_hash=?1",
+            params![hash.as_slice(), at])? == 1)
+    }
+
+    pub fn delete_pwa_session_hash(&self, hash: &[u8; 32]) -> Result<bool> {
+        self.guard_write()?;
+        Ok(self.conn.execute("DELETE FROM pwa_sessions WHERE token_hash=?1",
+            [hash.as_slice()])? == 1)
+    }
+
+    pub fn delete_pwa_session(&self, node_id: &str) -> Result<bool> {
+        self.guard_write()?;
+        Ok(self.conn.execute("DELETE FROM pwa_sessions WHERE node_id=?1", [node_id])? == 1)
     }
 
     /// Replaces the subscription of a non-revoked node.
