@@ -130,10 +130,9 @@ async fn next_json(socket: &mut Socket) -> serde_json::Value {
 }
 
 async fn next_ready(socket: &mut Socket) -> serde_json::Value {
-    let pairing = next_json(socket).await;
-    assert_eq!(pairing["event"], "pairing");
-    assert_eq!(pairing["payload"]["active"], false);
-    next_json(socket).await
+    let ready = next_json(socket).await;
+    assert_eq!(ready["event"], "ready");
+    ready
 }
 
 async fn command(socket: &mut Socket, id: u64, name: &str, args: serde_json::Value)
