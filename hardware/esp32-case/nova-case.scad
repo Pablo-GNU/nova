@@ -1,8 +1,15 @@
 // Assembly coordinates: x right, y up, z to the rear.
 $fn=48;
 part="assembly";
-speaker=[40,28,10]; plug=[13,7.8,24]; battery=[50,60,8];
+speaker=[40,28,10];
+// Fixed design limits: plug body up to 13 x 7.8 mm; battery bay 60 x 50 x 8 mm.
 clearance=0.4; stem_start=9.1; lean=15; opening=29; hinge_z=22.9;
+assert(speaker[0]>=38 && speaker[0]<=40, "speaker length must be 38..40 mm");
+assert(speaker[1]>=26 && speaker[1]<=28, "speaker width must be 26..28 mm");
+assert(speaker[2]>=8 && speaker[2]<=14, "speaker thickness must be 8..14 mm");
+assert(clearance>=0.3 && clearance<=0.5, "clearance must be 0.3..0.5 mm");
+chin_front=1.4-speaker[2]-1.3; // speaker front minus floor and face thickness
+
 module cyl(x,y,z,d,h){translate([x,y,z]) cylinder(d=d,h=h);}
 module rr(w,h,r){offset(r=r) square([w-2*r,h-2*r],center=true);}
 module above_desk(){translate([0,-39.5,0]) rotate([-lean,0,0]) translate([-100,0,-100]) cube([200,250,200]);}
@@ -11,13 +18,13 @@ module outline_at(z,r=10){hull() for(x=[-26,26], y=[95,-29.5+z*tan(lean)]) trans
 module slab(z,r){translate([0,0,z]) linear_extrude(0.01) outline_at(z,r);}
 module tapered(z1,r1,z2,r2){hull(){slab(z1,r1);slab(z2-0.01,r2);}}
 module shape(z,h){tapered(z,10,z+h,10);}
-module chin_outline(extra=0){translate([0,-12]) rr(47.6+extra*2,32.8+extra*2,9+extra);}
+module chin_outline(extra=0){translate([0,-12]) rr(speaker[0]+7.6+extra*2,speaker[1]+4.8+extra*2,9+extra);}
 module chin_slab(z,inset){translate([0,0,z]) linear_extrude(0.01) offset(delta=-inset) chin_outline();}
 module chin_taper(z1,i1,z2,i2){hull(){chin_slab(z1,i1);chin_slab(z2-0.01,i2);}}
 module pocket(){translate([0,-12]) rr(speaker[0]+2*clearance,speaker[1]+2*clearance,7.4);}
 module window(){translate([0,53.38]) square([50.56,75.04],center=true);}
 module exit_cut(z,h){translate([0,0,z]) linear_extrude(h) hull(){translate([-5,-60]) circle(r=2.5);translate([5,-60]) circle(r=2.5);translate([-5,-22.5]) circle(r=2.5);translate([5,-22.5]) circle(r=2.5);}}
-module grooves(z,h){for(x=[-1,1]) translate([x<0?-22.4:20.3,-15,z]) cube([2.1,6,h]);}
+module grooves(z,h){for(x=[-1,1]) translate([x<0?-speaker[0]/2-2.4:speaker[0]/2+0.3,-15,z]) cube([2.1,6,h]);}
 module front(){difference(){union(){
  difference(){union(){tapered(-2.5,8.4,-2,9.1); tapered(-2,9.1,-1.3,9.65); tapered(-1.3,9.65,-0.3,10); shape(-0.3,20.8);}
   tapered(-0.3,7.5,20.51,7.5);}
@@ -36,10 +43,10 @@ module front(){difference(){union(){
  for(x=[-1,1]) translate([x<0?-36:32.4,19.8,19.9]) cube([3.6,6.2,0.61]);
 }}
 module speaker_chin(){difference(){union(){
- chin_taper(-9.9,2.2,-9.3,1.3); chin_taper(-9.3,1.3,-8.5,0.6); chin_taper(-8.5,0.6,-7.5,0.15); chin_taper(-7.5,0.15,-6.7,0); translate([0,0,-6.7]) linear_extrude(8.7) chin_outline(); translate([0,0,-0.3]) linear_extrude(1.5) chin_outline(2.5);
+ chin_taper(chin_front,2.2,chin_front+0.6,1.3); chin_taper(chin_front+0.6,1.3,chin_front+1.4,0.6); chin_taper(chin_front+1.4,0.6,chin_front+2.4,0.15); chin_taper(chin_front+2.4,0.15,chin_front+3.2,0); translate([0,0,chin_front+3.2]) linear_extrude(2-(chin_front+3.2)) chin_outline(); translate([0,0,-0.3]) linear_extrude(1.5) chin_outline(2.5);
  }
- translate([0,0,-8.3]) linear_extrude(10.31) pocket();
- for(x=[-13.6:3.4:13.6]) translate([x,-12,-9.91]) linear_extrude(1.62) hull(){translate([0,-9.5]) circle(d=1.8);translate([0,9.5]) circle(d=1.8);}
+ translate([0,0,chin_front+1.6]) linear_extrude(2.01-(chin_front+1.6)) pocket();
+ for(x=[-13.6:3.4:13.6]) translate([x,-12,chin_front-0.01]) linear_extrude(1.62) hull(){translate([0,-9.5]) circle(d=1.8);translate([0,9.5]) circle(d=1.8);}
  grooves(-5,7.01);
  for(x=[-23.95,23.95],y=[3.5,98]) cyl(x,y,-0.31,7.4,1.52);
 }}
@@ -78,7 +85,7 @@ module fit_test(){difference(){union(){translate([0,31,-1.2]) linear_extrude(1.2
  grooves(-0.01,3.02);translate([0,50.75,-0.4]) linear_extrude(0.41) difference(){rr(54.5,101.5,3.5);offset(delta=-0.4) rr(54.5,101.5,3.5);}
 }}
 module print_front(){mirror([1,0,0]) translate([0,0,2.5]) front();}
-module print_chin(){mirror([1,0,0]) translate([0,0,9.9]) speaker_chin();}
+module print_chin(){mirror([1,0,0]) translate([0,0,-chin_front]) speaker_chin();}
 module print_back(){translate([0,0,26.1]) mirror([0,0,1]) back();}
 module print_leg(){translate([0,0,26.1]) mirror([0,0,1]) leg();}
 module print_button(){mirror([1,0,0]) translate([0,0,-stem_start]) boot_button();}

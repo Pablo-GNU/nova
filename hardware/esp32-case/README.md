@@ -40,7 +40,9 @@ The straight USB plug's rigid body can be up to 24.5 mm long on the desk, or 35 
 
 ## Adjust and regenerate
 
-In `nova-case.scad`, adjust `speaker` for your speaker, `clearance` for your printer and `stem_start` for the BOOT button. The switch height is undocumented: verify that the button does not press it at rest and adjust the stem as needed.
+In `nova-case.scad`, `speaker=[length,width,thickness]` changes the chin and matching front opening. Supported dimensions are 38–40 mm long, 26–28 mm wide and 8–14 mm thick; these conservative limits leave room for the fixed bosses, posts and grille. `clearance` adjusts the pocket (0.3–0.5 mm per side), and `stem_start` adjusts the BOOT button. The switch height is undocumented: verify that the button does not press it at rest and adjust the stem as needed.
+
+The plug body limit of 13 × 7.8 mm and battery bay of 60 × 50 × 8 mm are fixed design limits, not parameters. `check.py` checks the default sizes only; its mock is deliberately independent of the SCAD parameters. Print the fit test and verify any adjusted design physically.
 
 The committed STLs are binary; OpenSCAD 2021.01 writes ASCII STL, which is equally printable.
 
