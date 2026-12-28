@@ -230,8 +230,12 @@ impl LaunchWatch for WindowsLaunchWatch {
         let reuse = super::reuse_allowed(last, status.is_some_and(|s| s.success()),
             self.started.elapsed());
         let after = visible_windows();
+        // SAFETY: GetForegroundWindow has no preconditions.
+        let front = unsafe { GetForegroundWindow() };
+        let front = (!front.is_null()).then_some(front as usize);
         let found = super::choose_stable_window(&self.before, &after, &self.program, &self.pids,
-            last, reuse, self.started.elapsed(), &mut self.candidate);
+            last, reuse, self.started.elapsed(), &mut self.candidate,
+            status.is_some_and(|s| s.success()), front);
         let found = found.filter(|w| status.is_none_or(|s| s.success())
             || !self.before.iter().any(|old| old.handle == *w));
         if found.is_none() {

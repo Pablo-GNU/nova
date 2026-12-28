@@ -63,11 +63,13 @@ fn choose_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo], 
 #[cfg(any(windows, test))]
 fn choose_stable_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo],
     program: &str, pids: &[u32], last: bool, reuse: bool,
-    elapsed: std::time::Duration, candidate: &mut foreground::Candidate) -> Option<usize> {
+    elapsed: std::time::Duration, candidate: &mut foreground::Candidate,
+    exited_successfully: bool, front: Option<usize>) -> Option<usize> {
     let matched = choose_window(before, after, program, pids, false, reuse);
     let sole = choose_window(before, after, program, pids, true, false)
         .filter(|handle| !before.iter().any(|old| old.handle == *handle));
-    let stable = candidate.observe(elapsed, sole);
+    let stable = candidate.observe(elapsed, sole)
+        .filter(|handle| exited_successfully && Some(*handle) == front);
     matched.or(stable).or_else(|| choose_window(before, after, program, pids, last, reuse))
 }
 
@@ -86,7 +88,7 @@ mod launch_reuse_tests {
         let mut candidate = foreground::Candidate::default();
         let pick = |candidate: &mut foreground::Candidate, after: &[helpers::WindowInfo], ms| {
             choose_stable_window(&before, after, "app.exe", &[], false, false,
-                Duration::from_millis(ms), candidate)
+                Duration::from_millis(ms), candidate, true, Some(2))
         };
         assert_eq!(pick(&mut candidate, &sole, 0), None);
         assert_eq!(pick(&mut candidate, &sole, 999), None);
@@ -100,6 +102,31 @@ mod launch_reuse_tests {
         assert_eq!(pick(&mut candidate, &many, 0), None);
         assert_eq!(pick(&mut candidate, &many, 2000), None);
         assert_eq!(pick(&mut candidate, &before, 3000), None);
+    }
+
+    #[test]
+    fn unmatched_early_requires_exited_stub_and_foreground() {
+        let window = |handle, image: &str| helpers::WindowInfo {
+            handle, pid: handle as u32, image: image.into(),
+        };
+        let sole = vec![window(2, "popup.exe")];
+        let matching = vec![window(2, "popup.exe"), window(3, "app.exe")];
+        let pick = |candidate: &mut foreground::Candidate, after: &[helpers::WindowInfo],
+                    ms, exited, front| {
+            choose_stable_window(&[], after, "app.exe", &[], false, false,
+                Duration::from_millis(ms), candidate, exited, front)
+        };
+        let mut candidate = foreground::Candidate::default();
+        assert_eq!(pick(&mut candidate, &sole, 0, false, Some(2)), None);
+        assert_eq!(pick(&mut candidate, &sole, 2000, false, Some(2)), None);
+        let mut candidate = foreground::Candidate::default();
+        assert_eq!(pick(&mut candidate, &sole, 0, true, Some(2)), None);
+        assert_eq!(pick(&mut candidate, &sole, 999, true, Some(2)), None);
+        assert_eq!(pick(&mut candidate, &sole, 1000, true, Some(2)), Some(2));
+        let mut candidate = foreground::Candidate::default();
+        assert_eq!(pick(&mut candidate, &sole, 0, true, Some(1)), None);
+        assert_eq!(pick(&mut candidate, &sole, 2000, true, Some(1)), None);
+        assert_eq!(pick(&mut candidate, &matching, 2100, false, Some(2)), Some(3));
     }
 
     #[test]
