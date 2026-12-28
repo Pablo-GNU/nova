@@ -1,0 +1,95 @@
+use crate::{chats::Chats, picked::PickedFiles, quiet};
+use nova_control_core::ControlClient;
+use serde_json::{json, Value};
+use std::{
+    sync::{atomic::AtomicU64, Arc, Mutex},
+    time::Instant,
+};
+
+/// Device event delivery. Implementations must not block or call back into the bridge.
+/// Events can be emitted while a bridge mutex is held.
+pub trait Host: Send + Sync + 'static {
+    fn emit(&self, event: &str, payload: Value);
+    fn emit_to(&self, target: &str, event: &str, payload: Value);
+}
+
+pub struct Bridge {
+    pub snapshot: Mutex<Value>,
+    pub client: Mutex<Option<Arc<ControlClient>>>,
+    pub chats: Mutex<Chats>,
+    pub next_chat: AtomicU64,
+    pub next_file: AtomicU64,
+    pub picked_files: Mutex<PickedFiles>,
+    pub quiet: Mutex<quiet::QuietNow>,
+    pub presence: Mutex<(Instant, Option<u64>)>,
+    pub pairing_foreground: tokio::sync::Notify,
+}
+impl Default for Bridge {
+    fn default() -> Self {
+        Self {
+            snapshot: Mutex::new(json!({"screen":"loading", "connection":"Conectando"})),
+            client: Mutex::new(None),
+            chats: Mutex::new(Chats::default()),
+            next_chat: AtomicU64::new(1),
+            next_file: AtomicU64::new(1),
+            picked_files: Mutex::new(PickedFiles::default()),
+            quiet: Mutex::new(quiet::QuietNow::default()),
+            presence: Mutex::new((Instant::now(), None)),
+            pairing_foreground: tokio::sync::Notify::new(),
+        }
+    }
+}
+/// A borrowed session keeps the existing managed Bridge as the single state owner.
+pub struct Session<'a> {
+    pub state: &'a Bridge,
+    pub host: &'a dyn Host,
+}
+impl Session<'_> {
+    pub fn publish(&self, event: &str, value: Value) {
+        self.state.snapshot.lock().unwrap()[event] = value.clone();
+        self.host.emit(event, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex, Weak};
+
+    struct FakeHost {
+        state: Weak<Bridge>,
+        events: Mutex<Vec<(String, Value, Value)>>,
+    }
+    impl Host for FakeHost {
+        fn emit(&self, event: &str, payload: Value) {
+            let state = self.state.upgrade().unwrap();
+            let snapshot = state.snapshot.lock().unwrap().clone();
+            self.events.lock().unwrap().push((event.into(), payload, snapshot));
+        }
+        fn emit_to(&self, _: &str, _: &str, _: Value) {}
+    }
+
+    #[test]
+    fn publish_stores_before_emit_replaces_and_preserves_order() {
+        let state = Arc::new(Bridge::default());
+        let host = FakeHost { state: Arc::downgrade(&state), events: Mutex::new(Vec::new()) };
+        let session = Session { state: &state, host: &host };
+        assert_eq!(*state.snapshot.lock().unwrap(),
+            json!({"screen":"loading", "connection":"Conectando"}));
+        session.publish("first", json!({"value": 1}));
+        session.publish("second", json!(2));
+        session.publish("first", json!({"value": 3}));
+        let events = host.events.lock().unwrap();
+        assert_eq!(events.iter().map(|event| event.0.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "first"]);
+        assert_eq!(events[0].1, json!({"value":1}));
+        assert_eq!(events[0].2, json!({"screen":"loading", "connection":"Conectando",
+            "first":{"value":1}}));
+        assert_eq!(events[1].2, json!({"screen":"loading", "connection":"Conectando",
+            "first":{"value":1}, "second":2}));
+        assert_eq!(events[2].2, json!({"screen":"loading", "connection":"Conectando",
+            "first":{"value":3}, "second":2}));
+        assert_eq!(*state.snapshot.lock().unwrap(), events[2].2);
+    }
+}

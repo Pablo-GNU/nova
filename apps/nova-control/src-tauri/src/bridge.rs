@@ -1,8 +1,8 @@
 use futures_util::StreamExt;
 use nova_control_bridge::{
-    chats::{Chats, UNCERTAIN_REASON},
+    chats::UNCERTAIN_REASON,
+    host::{Host, Session},
     files::{contained_file, copy_sent_image, is_partial_name, prune_previews},
-    picked::PickedFiles,
     quiet,
 };
 use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform};
@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Instant,
 };
@@ -321,36 +321,21 @@ pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<
     Ok(())
 }
 
-pub struct Bridge {
-    snapshot: Mutex<Value>,
-    client: Mutex<Option<Arc<ControlClient>>>,
-    chats: Mutex<Chats>,
-    next_chat: AtomicU64,
-    next_file: AtomicU64,
-    picked_files: Mutex<PickedFiles>,
-    quiet: Mutex<quiet::QuietNow>,
-    presence: Mutex<(Instant, Option<u64>)>,
-    pairing_foreground: tokio::sync::Notify,
-}
-impl Default for Bridge {
-    fn default() -> Self {
-        Self {
-            snapshot: Mutex::new(json!({"screen":"loading", "connection":"Conectando"})),
-            client: Mutex::new(None),
-            chats: Mutex::new(Chats::default()),
-            next_chat: AtomicU64::new(1),
-            next_file: AtomicU64::new(1),
-            picked_files: Mutex::new(PickedFiles::default()),
-            quiet: Mutex::new(quiet::QuietNow::default()),
-            presence: Mutex::new((Instant::now(), None)),
-            pairing_foreground: tokio::sync::Notify::new(),
-        }
+pub use nova_control_bridge::host::Bridge;
+
+struct TauriHost(tauri::AppHandle);
+impl Host for TauriHost {
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.0.emit(event, payload);
+    }
+    fn emit_to(&self, target: &str, event: &str, payload: Value) {
+        let _ = self.0.emit_to(target, event, payload);
     }
 }
 fn publish(app: &tauri::AppHandle, event: &str, value: Value) {
     let state = app.state::<Bridge>();
-    state.snapshot.lock().unwrap()[event] = value.clone();
-    let _ = app.emit(event, value);
+    let host = TauriHost(app.clone());
+    Session { state: &state, host: &host }.publish(event, value);
 }
 #[cfg(mobile)]
 static MOBILE_STATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -1048,7 +1033,7 @@ fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent)
     let mut value = json!({"kind":kind, "chat_id":id, "version":chats.version, "text":event.text, "tool":event.tool, "aborted":event.aborted, "code":event.code, "message":event.message, "position":event.position});
     chats.add_event_messages(&mut value);
     if event.kind == Kind::Cancelled { value["code"] = json!("cancelled"); value["message"] = json!("cancelled"); }
-    let _ = app.emit("chat-event", value);
+    TauriHost(app.clone()).emit("chat-event", value);
 }
 
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
@@ -1075,7 +1060,7 @@ fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     value["version"] = json!(chats.version);
     value["chat_id"] = json!(id);
     chats.add_event_messages(&mut value);
-    let _ = app.emit("chat-event", value);
+    TauriHost(app.clone()).emit("chat-event", value);
     done
 }
 
@@ -1105,7 +1090,7 @@ fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
         chats.version += 1;
         let mut value = json!({"kind":kind,"chat_id":id.to_string(),"version":chats.version,"text":text,"tool":tool,"aborted":aborted,"code":code,"message":message});
         chats.add_event_messages(&mut value);
-        let _ = app.emit("chat-event", value);
+        TauriHost(app.clone()).emit("chat-event", value);
     }
     done
 }
@@ -1222,8 +1207,8 @@ fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
         main_visible, main_minimized, super::WIDGET_ENABLED.load(Ordering::SeqCst));
     #[cfg(mobile)]
     let (emit_avatar, notify) = (false, false);
-    let _ = app.emit_to("main", "nova-push", value.clone());
-    if emit_avatar { let _ = app.emit_to("avatar", "nova-push", value); }
+    TauriHost(app.clone()).emit_to("main", "nova-push", value.clone());
+    if emit_avatar { TauriHost(app.clone()).emit_to("avatar", "nova-push", value); }
     drop(chats);
     #[cfg(mobile)]
     if final_text.is_some() { super::set_unseen(app); }
