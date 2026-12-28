@@ -4410,7 +4410,7 @@ fn notice_still_due(shared: &Shared, id: &str, keys: &[String]) -> Due {
     let Ok(guard) = shared.lock() else { return Due::Unavailable };
     let Ok(items) = guard.0.list_attention(true) else { return Due::Unavailable };
     let pending = items.iter().any(|item| item.kind == "needs_you"
-        && keys.contains(&crate::services::ntfy::event_key(item)));
+        && keys.contains(&crate::services::notice_engine::event_key(item)));
     if !pending { return Due::Gone; }
     let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
     if super::quiet_ops::is_quiet(&guard.0, id, now) { Due::Quiet } else { Due::Speak }
@@ -4664,7 +4664,7 @@ async fn control_connection(
                         chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid));
                     guard.0.list_attention(true).ok().map(|items| {
                         let keys: Vec<_> = items.iter().filter(|item| item.kind == "needs_you")
-                            .map(crate::services::ntfy::event_key)
+                            .map(crate::services::notice_engine::event_key)
                             .filter(|key| ids.contains(key)).collect();
                         (quiet, keys)
                     })

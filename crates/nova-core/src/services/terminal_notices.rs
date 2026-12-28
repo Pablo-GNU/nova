@@ -84,7 +84,7 @@ fn initial_terminal(
     let announced = marker.unwrap_or_else(|| {
         let mut keys: Vec<_> = items.iter()
             .filter(|item| item.updated_at < chrono::Utc::now().timestamp() - 600)
-            .map(super::ntfy::event_key).collect();
+            .map(super::notice_engine::event_key).collect();
         keys.sort();
         keys.truncate(200);
         keys.into_iter().collect()
@@ -112,7 +112,7 @@ pub(crate) fn persist_started(shared: &Shared, id: &str, keys: &[Key]) {
     let Ok(guard) = shared.lock() else { return };
     let Ok(items) = guard.0.list_attention(true) else { return };
     let open = items.iter().filter(|item| item.kind == "needs_you")
-        .map(super::ntfy::event_key).collect();
+        .map(super::notice_engine::event_key).collect();
     let mut terminal = initial_terminal(&guard.0, id, &items, 0);
     terminal.announced.extend(keys.iter().cloned());
     terminal.persisted = false;
@@ -149,7 +149,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                 Ok(items) => {
                     let items: Vec<_> = items.into_iter().filter(|item| item.kind == "needs_you"
                         && super::attention::visible(&item.kind)).collect();
-                    let keys: Vec<Key> = items.iter().map(super::ntfy::event_key).collect();
+                    let keys: Vec<Key> = items.iter().map(super::notice_engine::event_key).collect();
                     let open: HashSet<_> = keys.iter().cloned().collect();
                     first_seen.retain(|key, _| open.contains(key));
                     let instant = Instant::now();
@@ -247,7 +247,7 @@ mod tests {
         store: &crate::storage::Store, id: &str, items: &[Attention],
     ) -> crate::storage::Result<HashSet<Key>> {
         let mut terminal = initial_terminal(store, id, items, 0);
-        let open = items.iter().map(super::super::ntfy::event_key).collect();
+        let open = items.iter().map(super::super::notice_engine::event_key).collect();
         persist_marker(store, id, &mut terminal, &open)?;
         Ok(terminal.announced)
     }
@@ -267,12 +267,12 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let items = vec![item(1, now - 601, "old"), item(2, now, "recent")];
         let first = load_announced(&store, "board", &items).unwrap();
-        assert_eq!(first, HashSet::from([super::super::ntfy::event_key(&items[0])]));
-        let old = vec![super::super::ntfy::event_key(&items[0])];
+        assert_eq!(first, HashSet::from([super::super::notice_engine::event_key(&items[0])]));
+        let old = vec![super::super::notice_engine::event_key(&items[0])];
         let seen = HashMap::from([(old[0].clone(), Instant::now() - Duration::from_secs(4))]);
         assert!(plan(&old, &first, &HashSet::new(), &seen, false, true,
             Instant::now()).0.is_empty());
-        let key = super::super::ntfy::event_key(&items[1]);
+        let key = super::super::notice_engine::event_key(&items[1]);
         store.set_setting("terminal.notices.board", &serde_json::to_string(&vec![&key]).unwrap())
             .unwrap();
         assert_eq!(load_announced(&store, "board", &items).unwrap(), HashSet::from([key]));
@@ -289,7 +289,7 @@ mod tests {
         let items = vec![item(1, now - 601, "held")];
         assert!(load_announced(&store, "fresh", &items).unwrap().is_empty());
         assert!(load_announced(&store, "fresh", &items).unwrap().is_empty());
-        let keys = vec![super::super::ntfy::event_key(&items[0])];
+        let keys = vec![super::super::notice_engine::event_key(&items[0])];
         let seen = HashMap::from([(keys[0].clone(), Instant::now() - Duration::from_secs(4))]);
         let announced = load_announced(&store, "fresh", &items).unwrap();
         assert_eq!(plan(&keys, &announced, &HashSet::new(), &seen, false, true,
@@ -303,7 +303,7 @@ mod tests {
         let mut items = vec![item(1, now - 601, "old"), item(2, now, "held")];
         store.set_setting("terminal.notices.bad", "broken").unwrap();
         let first = load_announced(&store, "bad", &items).unwrap();
-        assert_eq!(first, HashSet::from([super::super::ntfy::event_key(&items[0])]));
+        assert_eq!(first, HashSet::from([super::super::notice_engine::event_key(&items[0])]));
         let marker = store.get_setting("terminal.notices.bad").unwrap().unwrap();
         assert_eq!(serde_json::from_str::<HashSet<String>>(&marker).unwrap(), first);
         items[1].updated_at = now - 601;
@@ -317,7 +317,7 @@ mod tests {
         let mut items = vec![item(1, now - 601, "baseline"), item(2, now, "fresh")];
         store.conn.pragma_update(None, "query_only", true).unwrap();
         let mut terminal = initial_terminal(&store, "readonly", &items, 1);
-        let keys: Vec<_> = items.iter().map(super::super::ntfy::event_key).collect();
+        let keys: Vec<_> = items.iter().map(super::super::notice_engine::event_key).collect();
         let open: HashSet<_> = keys.iter().cloned().collect();
         let seen = keys.iter().map(|key| (key.clone(), Instant::now() - Duration::from_secs(4)))
             .collect();
@@ -352,8 +352,8 @@ mod tests {
             let mut fresh = item(0, now, "fresh");
             fresh.session = "fresh".into();
             fresh = store.upsert_attention(&fresh).unwrap().0;
-            let old_key = super::super::ntfy::event_key(&old);
-            let fresh_key = super::super::ntfy::event_key(&fresh);
+            let old_key = super::super::notice_engine::event_key(&old);
+            let fresh_key = super::super::notice_engine::event_key(&fresh);
             store.conn.pragma_update(None, "query_only", true).unwrap();
             let (voice, mut received) = tokio::sync::mpsc::channel(8);
             let (entry, _control) = crate::daemon::serve::terminal_notice_test_entry(voice.clone());
