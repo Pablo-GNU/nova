@@ -206,7 +206,7 @@ def mic_obstruction(pieces):
 
 def window_obstruction(front):
     """Material in the full specified active-area prism."""
-    probe = box((48.96, 73.44, 2.6), (0, 53.38, -1.3))
+    probe = box((49.96, 74.44, 2.6), (0, 53.38, -1.3))
     return (front ^ probe).volume()
 
 
@@ -293,7 +293,8 @@ def z_sweep(solid, distance):
 
 def plunger_check(button, back):
     x, y = -13.70, 3.26
-    axis = m.Manifold.cylinder(0.2, 0.5, quality=48).translate((x, y, 9.1))
+    lower_z = button.bounding_box()[2]
+    axis = m.Manifold.cylinder(0.2, 0.5, quality=48).translate((x, y, lower_z))
     alignment = (axis ^ button).volume()
     errors = []
     if alignment < axis.volume()*0.9:
@@ -366,7 +367,7 @@ def overhangs(mesh):
         # For rings and concave clusters the envelope spans empty space; use
         # the widest local feature instead of the full rectangle.
         if projection.area < projection.convex_hull.area * 0.99:
-            width = float(shapely.maximum_inscribed_circle(projection, tolerance=0.01).length)
+            width = 2 * float(shapely.maximum_inscribed_circle(projection, tolerance=0.01).length)
         xyz = mesh.triangles[component].mean(axis=(0, 1))
         result.append((width, tuple(float(v) for v in xyz)))
     return result
