@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
 import { inflateSync, deflateSync } from 'node:zlib';
 
 // Paths are relative to the repository root.
-const assets = 'design/nova-control-avatar/assets/';
+const assets = 'assets/avatars/';
 const icons = 'apps/nova-control/src-tauri/icons/';
 const distAssets = 'apps/nova-control/dist/assets/';
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
