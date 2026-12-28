@@ -1,6 +1,6 @@
 use std::{sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
 use futures_util::{future::BoxFuture, SinkExt, StreamExt};
-use nova_core::daemon::pwa::{serve, Backend, Channel, DoorTimeouts, Frame, PwaConfig,
+use nova_core::daemon::pwa::{serve, Backend, Channel, DoorTimeouts, FileBody, Frame, PwaConfig,
     PairRefusal, Session};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, sync::watch};
 use tokio_rustls::{rustls, TlsConnector};
@@ -10,7 +10,20 @@ const COOKIE: &str = "__Host-nova-pwa";
 
 struct Fake { closed: watch::Sender<bool>, gate: watch::Sender<bool>, opens: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>, peak: Arc<AtomicUsize>, drops: Arc<AtomicUsize>,
-    flood: Arc<AtomicBool>, flooded: Arc<AtomicUsize> }
+    flood: Arc<AtomicBool>, flooded: Arc<AtomicUsize>, voice: Arc<AtomicBool>,
+    received: Arc<AtomicUsize>, held: Arc<std::sync::Mutex<Vec<tokio::io::DuplexStream>>>,
+    read_max: Arc<AtomicUsize>, closed_mode: Arc<AtomicUsize> }
+struct TrackingReader { remaining: usize, maximum: Arc<AtomicUsize> }
+impl tokio::io::AsyncRead for TrackingReader {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        self.maximum.fetch_max(buf.remaining(), Ordering::SeqCst);
+        let count = self.remaining.min(buf.remaining());
+        buf.put_slice(&vec![b'a'; count]);
+        self.remaining -= count;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
 struct DropSignal(Arc<AtomicUsize>);
 impl Drop for DropSignal {
     fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
@@ -19,6 +32,7 @@ impl Backend for Fake {
     fn pair<'a>(&'a self, code: &'a str, _: &'a str)
         -> BoxFuture<'a, Result<String, PairRefusal>> {
         Box::pin(async move {
+            if code == "hang" { return futures_util::future::pending().await; }
             if code == "concurrent" {
                 let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(active, Ordering::SeqCst);
@@ -33,9 +47,12 @@ impl Backend for Fake {
         } })
     }
     fn resolve<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Session>> {
-        Box::pin(async move { (token == "token_123").then(|| Session {
-            node_id: "node".into(), renewed: true,
-        }) })
+        Box::pin(async move {
+            if token == "hang" { return futures_util::future::pending().await; }
+            let node_id = match token { "token_123" => "node", "token_456" => "other",
+                _ => return None };
+            Some(Session { node_id: node_id.into(), renewed: true })
+        })
     }
     fn open<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Channel, ()>> {
         Box::pin(async move {
@@ -43,13 +60,39 @@ impl Backend for Fake {
             let mut gate = self.gate.subscribe();
             while !*gate.borrow_and_update() { gate.changed().await.map_err(|_| ())?; }
             let (to_gateway, mut incoming) = tokio::sync::mpsc::channel(8);
-            let (outgoing, from_gateway) = tokio::sync::mpsc::channel(8);
+            let voice = self.voice.load(Ordering::SeqCst);
+            let (outgoing, from_gateway) = tokio::sync::mpsc::channel(if voice { 4096 } else { 8 });
+            let mode = self.closed_mode.load(Ordering::SeqCst);
+            let closed = if mode == 0 { self.closed.subscribe() } else {
+                let (sender, receiver) = watch::channel(false);
+                if mode == 2 { sender.send_replace(true); }
+                drop(sender);
+                receiver
+            };
+            if mode == 2 || mode == 3 {
+                drop(incoming);
+                drop(outgoing);
+                return Ok(Channel { to_gateway, from_gateway, closed });
+            }
+            if voice {
+                let bytes = hyper::body::Bytes::from(vec![b'x'; 4096]);
+                for _ in 0..4096 { outgoing.try_send(Frame::Binary(bytes.clone())).unwrap(); }
+            }
             let dropped = self.drops.clone();
             let flood = self.flood.load(Ordering::SeqCst);
+            let received = self.received.clone();
             let flooded = self.flooded.clone();
             tokio::spawn(async move {
                 let _signal = DropSignal(dropped);
-                if flood {
+                if voice {
+                    tokio::spawn(async move {
+                        while incoming.recv().await.is_some() {
+                            received.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                    let bytes = hyper::body::Bytes::from(vec![b'x'; 4096]);
+                    while outgoing.send(Frame::Binary(bytes.clone())).await.is_ok() {}
+                } else if flood {
                     let bytes = hyper::body::Bytes::from(vec![b'x'; 1024 * 1024]);
                     while outgoing.send(Frame::Binary(bytes.clone())).await.is_ok() {
                         flooded.fetch_add(1, Ordering::SeqCst);
@@ -60,10 +103,30 @@ impl Backend for Fake {
                     }
                 }
             });
-            Ok(Channel { to_gateway, from_gateway, closed: self.closed.subscribe() })
+            Ok(Channel { to_gateway, from_gateway, closed })
         })
     }
     fn leave<'a>(&'a self, _: &'a str) -> BoxFuture<'a, ()> { Box::pin(async {}) }
+    fn file<'a>(&'a self, _: &'a str, id: &'a str) -> BoxFuture<'a, Option<FileBody>> {
+        Box::pin(async move {
+            let mime = match id {
+                "image" => "image/png", "text" => "text/plain", "html" => "text/html",
+                "svg" => "image/svg+xml", "pdf" => "application/pdf", "held" => "audio/ogg",
+                "large" => "text/plain",
+                _ if id.len() == 64 => "text/plain",
+                _ => return None,
+            };
+            let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> = if id == "held" {
+                let (reader, writer) = tokio::io::duplex(16);
+                self.held.lock().unwrap().push(writer);
+                Box::new(reader)
+            } else if id == "large" {
+                Box::new(TrackingReader { remaining: 150_000, maximum: self.read_max.clone() })
+            } else { Box::new(&b"example"[..]) };
+            Some(FileBody { name: "../unsafe \"name\".txt".into(), mime: mime.into(),
+                length: if id == "large" { 150_000 } else { 7 }, reader })
+        })
+    }
 }
 
 struct Fixture {
@@ -77,6 +140,11 @@ struct Fixture {
     drops: Arc<AtomicUsize>,
     flood: Arc<AtomicBool>,
     flooded: Arc<AtomicUsize>,
+    voice: Arc<AtomicBool>,
+    received: Arc<AtomicUsize>,
+    held: Arc<std::sync::Mutex<Vec<tokio::io::DuplexStream>>>,
+    read_max: Arc<AtomicUsize>,
+    closed_mode: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Fixture {
@@ -107,15 +175,22 @@ impl Fixture {
         let drops = Arc::new(AtomicUsize::new(0));
         let flood = Arc::new(AtomicBool::new(false));
         let flooded = Arc::new(AtomicUsize::new(0));
+        let voice = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let read_max = Arc::new(AtomicUsize::new(0));
+        let closed_mode = Arc::new(AtomicUsize::new(0));
         let mut config = PwaConfig::for_tests(addr, NAME).with_timeouts_for_tests(timeouts);
         if enabled {
             config = config.with_backend(Arc::new(Fake { closed: closed.clone(), gate: gate.clone(),
                 opens: opens.clone(), active: Arc::new(AtomicUsize::new(0)), peak: peak.clone(),
-                drops: drops.clone(), flood: flood.clone(), flooded: flooded.clone() }));
+                drops: drops.clone(), flood: flood.clone(), flooded: flooded.clone(),
+                voice: voice.clone(), received: received.clone(), held: held.clone(),
+                read_max: read_max.clone(), closed_mode: closed_mode.clone() }));
         }
         let task = tokio::spawn(serve(listener, Arc::new(server), config, rx));
         Self { addr, client: Arc::new(client), stop, closed, gate, opens, peak, drops, flood,
-            flooded, task }
+            flooded, voice, received, held, read_max, closed_mode, task }
     }
     fn origin(&self) -> String { format!("https://{NAME}:{}", self.addr.port()) }
     async fn request(&self, method: &str, path: &str, headers: &str, body: &str) -> String {
@@ -130,6 +205,27 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut bytes))
             .await.unwrap().unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+    async fn hold_file(&self) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        self.hold_file_for("token_123").await
+    }
+    async fn hold_file_for(&self, token: &str)
+        -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let mut tls = TlsConnector::from(self.client.clone())
+            .connect(NAME.try_into().unwrap(), tcp).await.unwrap();
+        tls.write_all(format!("GET /api/file/held HTTP/1.1\r\nHost: {NAME}:{}\r\n\
+            Cookie: {COOKIE}={token}\r\n\r\n", self.addr.port()).as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0; 1];
+                assert_eq!(tls.read(&mut byte).await.unwrap(), 1);
+                head.push(byte[0]);
+            }
+        }).await.unwrap();
+        status(&String::from_utf8(head).unwrap(), 200);
+        tls
     }
     async fn request_head(&self, headers: &str, body: &str) -> String {
         let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap();
@@ -223,6 +319,105 @@ async fn pair_session_leave_and_refusals() {
         "__Host-nova-pwa=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")));
     status(&fixture.request("GET", "/api/unknown", "", "").await, 404);
     status(&fixture.request("GET", "/api/pair", "", "").await, 405);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn files_require_session_and_sanitize_types_and_names() {
+    let fixture = Fixture::new(true).await;
+    status(&fixture.request("GET", "/api/file/image", "", "").await, 401);
+    let cookie = format!("Cookie: {COOKIE}=token_123\r\n");
+    for (id, mime, disposition) in [("image", "image/png", "inline"),
+        ("text", "text/plain", "attachment"), ("pdf", "application/pdf", "attachment"),
+        ("html", "application/octet-stream", "attachment"),
+        ("svg", "application/octet-stream", "attachment")] {
+        let result = fixture.request("GET", &format!("/api/file/{id}"), &cookie, "").await;
+        status(&result, 200);
+        assert_eq!(header(&result, "content-type"), Some(mime));
+        assert_eq!(header(&result, "content-length"), Some("7"));
+        assert_eq!(header(&result, "cache-control"), Some("private, max-age=3600"));
+        assert_eq!(header(&result, "x-content-type-options"), Some("nosniff"));
+        let name = header(&result, "content-disposition").unwrap();
+        assert!(name.starts_with(disposition), "{name}");
+        assert!(name.contains("filename*=UTF-8''"), "{name}");
+        assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+        assert!(result.ends_with("example"));
+    }
+    let downloaded = fixture.request("GET", "/api/file/image?download=1", &cookie, "").await;
+    assert!(header(&downloaded, "content-disposition").unwrap().starts_with("attachment"));
+    status(&fixture.request("GET", "/api/file/missing", &cookie, "").await, 404);
+    status(&fixture.request("GET", "/api/file/a.b", &cookie, "").await, 404);
+    status(&fixture.request("GET", &format!("/api/file/{}", "a".repeat(64)), &cookie, "")
+        .await, 200);
+    status(&fixture.request("GET", &format!("/api/file/{}", "a".repeat(65)), &cookie, "")
+        .await, 404);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn file_stream_is_bounded_and_limits_four_per_node() {
+    let fixture = Fixture::new(true).await;
+    let cookie = format!("Cookie: {COOKIE}=token_123\r\n");
+    let large = fixture.request("GET", "/api/file/large", &cookie, "").await;
+    status(&large, 200);
+    assert_eq!(header(&large, "content-length"), Some("150000"));
+    assert_eq!(large.split_once("\r\n\r\n").unwrap().1.len(), 150_000);
+    assert_eq!(fixture.read_max.load(Ordering::SeqCst), 64 * 1024);
+    let mut streams = Vec::new();
+    for _ in 0..4 { streams.push(fixture.hold_file().await); }
+    status(&fixture.request("GET", "/api/file/held", &cookie, "").await, 404);
+    let other_node = fixture.hold_file_for("token_456").await;
+    let mut writer = fixture.held.lock().unwrap().remove(0);
+    writer.write_all(b"example").await.unwrap();
+    let mut body = [0; 7];
+    tokio::time::timeout(Duration::from_secs(3), streams[0].read_exact(&mut body))
+        .await.unwrap().unwrap();
+    assert_eq!(&body, b"example");
+    let fifth = fixture.hold_file().await;
+    drop(fifth);
+    drop(other_node);
+    drop(streams);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn backend_timeouts_are_busy_and_release_pair_slot() {
+    let fixture = Fixture::with_timeouts(true, DoorTimeouts::for_tests()).await;
+    let headers = format!("Origin: {}\r\nContent-Type: application/json\r\n", fixture.origin());
+    let result = tokio::time::timeout(Duration::from_secs(3), fixture.request("POST", "/api/pair",
+        &headers, r#"{"code":"hang","name":"phone"}"#)).await.unwrap();
+    status(&result, 503);
+    assert!(result.ends_with("{\"error\":\"busy\"}"));
+    status(&fixture.request("POST", "/api/pair", &headers,
+        r#"{"code":"ok","name":"phone"}"#).await, 200);
+    let result = tokio::time::timeout(Duration::from_secs(3), fixture.request("GET", "/api/session",
+        &format!("Cookie: {COOKIE}=hang\r\n"), "")).await.unwrap();
+    status(&result, 503);
+    fixture.gate.send_replace(false);
+    let basic = format!("Origin: {}\r\nCookie: {COOKIE}=token_123\r\n\
+        Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+        Sec-WebSocket-Protocol: nova.pwa.1\r\n", fixture.origin());
+    let result = tokio::time::timeout(Duration::from_secs(3), fixture.request_head(&basic, ""))
+        .await.unwrap();
+    status(&result, 503);
+    fixture.gate.send_replace(true);
+    let _socket = fixture.websocket().await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn malformed_chunked_body_is_bad_request() {
+    let fixture = Fixture::new(true).await;
+    let tcp = tokio::net::TcpStream::connect(fixture.addr).await.unwrap();
+    let mut tls = TlsConnector::from(fixture.client.clone())
+        .connect(NAME.try_into().unwrap(), tcp).await.unwrap();
+    tls.write_all(format!("POST /api/pair HTTP/1.1\r\nHost: {NAME}:{}\r\nOrigin: {}\r\n\
+        Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\
+        \r\nZ\r\ninvalid\r\n", fixture.addr.port(), fixture.origin()).as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut reply)).await.unwrap();
+    status(&String::from_utf8(reply).unwrap(), 400);
     fixture.finish().await;
 }
 
@@ -421,27 +616,29 @@ async fn closed_before_or_during_open_drops_channels() {
 
 #[tokio::test]
 async fn slow_reader_drops_channel_and_releases_connection_slot() {
-    let timeouts = DoorTimeouts::for_tests().with_silence_for_tests(Duration::from_secs(8));
+    let timeouts = DoorTimeouts::for_tests().with_silence_for_tests(Duration::from_secs(10))
+        .with_slow_for_tests(Duration::from_secs(4));
     let fixture = Fixture::with_timeouts(true, timeouts).await;
     fixture.flood.store(true, Ordering::SeqCst);
     let _slow = fixture.websocket().await;
     fixture.flood.store(false, Ordering::SeqCst);
     let mut held = Vec::new();
     for _ in 0..14 { held.push(tokio::net::TcpStream::connect(fixture.addr).await.unwrap()); }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(fixture.drops.load(Ordering::SeqCst), 0);
     let page = fixture.request("GET", "/", "", "").await;
     status(&page, 200);
     assert_eq!(fixture.drops.load(Ordering::SeqCst), 0);
     let started = tokio::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         while fixture.drops.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("slow reader retained its backend channel");
-    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    tokio::time::sleep(Duration::from_secs(1)).await;
     held.push(tokio::net::TcpStream::connect(fixture.addr).await.unwrap());
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     status(&fixture.request("GET", "/", "", "").await, 200);
     drop(held);
     fixture.finish().await;
@@ -450,7 +647,8 @@ async fn slow_reader_drops_channel_and_releases_connection_slot() {
 #[tokio::test]
 async fn replacement_interrupts_a_blocked_writer() {
     use tokio_tungstenite::tungstenite::Message;
-    let timeouts = DoorTimeouts::for_tests().with_silence_for_tests(Duration::from_secs(8));
+    let timeouts = DoorTimeouts::for_tests().with_silence_for_tests(Duration::from_secs(10))
+        .with_slow_for_tests(Duration::from_secs(4));
     let fixture = Fixture::with_timeouts(true, timeouts).await;
     fixture.flood.store(true, Ordering::SeqCst);
     let _old = fixture.websocket().await;
@@ -460,13 +658,11 @@ async fn replacement_interrupts_a_blocked_writer() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
-    tokio::time::timeout(Duration::from_millis(150), async {
-        loop {
-            let count = fixture.flooded.load(Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            if fixture.flooded.load(Ordering::SeqCst) == count { break; }
-        }
-    }).await.expect("old writer did not reach backpressure");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let count = fixture.flooded.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fixture.flooded.load(Ordering::SeqCst), count,
+        "old writer did not reach backpressure");
     assert_eq!(fixture.drops.load(Ordering::SeqCst), 0);
     let mut new = fixture.websocket().await;
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -520,6 +716,84 @@ async fn concurrent_replacements_leave_one_and_drop_other_channels() {
         }
     }
     assert_eq!(alive, 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn continuous_gateway_output_does_not_starve_client_messages() {
+    use tokio_tungstenite::tungstenite::Message;
+    let fixture = Fixture::with_timeouts(true, DoorTimeouts::for_tests()).await;
+    fixture.voice.store(true, Ordering::SeqCst);
+    let mut socket = fixture.websocket().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut index = 0;
+    while tokio::time::Instant::now() < deadline {
+        index += 1;
+        socket.send(Message::Text("voice".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if fixture.received.load(Ordering::SeqCst) >= index { break; }
+                match socket.next().await {
+                    Some(Ok(Message::Ping(payload))) => {
+                        socket.send(Message::Pong(payload)).await.unwrap();
+                    }
+                    Some(Ok(Message::Binary(_))) => (),
+                    other => panic!("socket closed: {other:?}"),
+                }
+            }
+        }).await.expect("client message was starved");
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn client_close_receives_clean_handshake() {
+    use tokio_tungstenite::tungstenite::Message;
+    let fixture = Fixture::new(true).await;
+    let mut socket = fixture.websocket().await;
+    socket.send(Message::Close(None)).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), socket.next()).await.unwrap();
+    assert!(matches!(reply, Some(Ok(Message::Close(_)))), "{reply:?}");
+    let end = tokio::time::timeout(Duration::from_secs(2), socket.next()).await.unwrap();
+    assert!(end.is_none(), "close handshake did not finish cleanly: {end:?}");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn dropped_revocation_sender_is_not_revocation() {
+    use tokio_tungstenite::tungstenite::Message;
+    let fixture = Fixture::new(true).await;
+    fixture.closed_mode.store(1, Ordering::SeqCst);
+    let mut socket = fixture.websocket().await;
+    socket.send(Message::Text("still paired".into())).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), socket.next()).await.unwrap();
+    assert!(matches!(result, Some(Ok(Message::Text(text))) if text == "still paired"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn dropped_sender_and_gateway_end_are_not_revocation() {
+    use tokio_tungstenite::tungstenite::Message;
+    let fixture = Fixture::new(true).await;
+    fixture.closed_mode.store(3, Ordering::SeqCst);
+    let mut socket = fixture.websocket().await;
+    let result = tokio::time::timeout(Duration::from_secs(2), socket.next()).await.unwrap();
+    assert!(matches!(result, Some(Ok(Message::Close(Some(ref frame))))
+        if u16::from(frame.code) == 1001), "{result:?}");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn true_revocation_wins_when_all_channels_close() {
+    use tokio_tungstenite::tungstenite::Message;
+    let fixture = Fixture::new(true).await;
+    fixture.closed_mode.store(2, Ordering::SeqCst);
+    for _ in 0..50 {
+        let mut socket = fixture.websocket().await;
+        let result = tokio::time::timeout(Duration::from_secs(2), socket.next()).await.unwrap();
+        assert!(matches!(result, Some(Ok(Message::Close(Some(ref frame))))
+            if u16::from(frame.code) == 4001), "{result:?}");
+    }
     fixture.finish().await;
 }
 

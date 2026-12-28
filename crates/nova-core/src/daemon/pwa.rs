@@ -3,7 +3,7 @@ use std::{collections::HashMap, convert::Infallible, future::Future, io,
     task::{Context, Poll},
     time::{Duration, Instant}};
 
-use http_body_util::Full;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use hyper::{body::{Bytes, Incoming}, service::service_fn, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use tokio_rustls::{rustls, TlsAcceptor};
 pub use crate::services::pwa_cert::Store as PwaCertStore;
 pub use crate::services::pwa_issue::{IssueError, Issuer};
 mod door;
-pub use door::{Backend, Channel, DoorTimeouts, Frame, PairRefusal, Session};
+pub use door::{Backend, Channel, DoorTimeouts, FileBody, Frame, PairRefusal, Session};
 
 /// Parse a listener address restricted to the Tailscale IPv4 range.
 pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
@@ -128,8 +128,10 @@ const FILES: &[StaticFile] = &[
         bytes: include_bytes!("../../pwa/apple-touch-icon.png") },
 ];
 
+type PwaBody = UnsyncBoxBody<Bytes, io::Error>;
+
 fn response(status: StatusCode, body: Bytes, kind: &'static str, host: &str)
-    -> Response<Full<Bytes>> {
+    -> Response<PwaBody> {
     let csp = format!(concat!("default-src 'none'; script-src 'self'; style-src 'self'; ",
         "img-src 'self' blob: data:; connect-src 'self' wss://{host}; manifest-src 'self'; ",
         "worker-src 'self'; media-src 'self' blob:; form-action 'none'; ",
@@ -142,7 +144,7 @@ fn response(status: StatusCode, body: Bytes, kind: &'static str, host: &str)
         .header("permissions-policy", "microphone=(self), camera=(), geolocation=()")
         // HSTS applies to the host across ports, including unrelated services.
         .header("cache-control", "no-store")
-        .body(Full::new(body)).unwrap()
+        .body(Full::new(body).map_err(|never| match never {}).boxed_unsync()).unwrap()
 }
 
 fn host_matches(actual: &str, expected: &str) -> bool {
@@ -156,7 +158,7 @@ fn valid_host(request: &Request<Incoming>, host: &str) -> bool {
         && hosts.next().is_none()
 }
 
-fn respond(request: &Request<Incoming>, host: &str) -> Response<Full<Bytes>> {
+fn respond(request: &Request<Incoming>, host: &str) -> Response<PwaBody> {
     if !valid_host(request, host) {
         return response(StatusCode::MISDIRECTED_REQUEST, Bytes::new(), "text/plain", host);
     }

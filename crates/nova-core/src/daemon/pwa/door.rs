@@ -1,11 +1,13 @@
-use std::{collections::HashMap, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
+use std::{collections::HashMap, io, sync::{Arc, Weak, atomic::{AtomicU64, Ordering}},
+    time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{future::BoxFuture, SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::{body::{Bytes, Incoming}, header, Method, Request, Response, StatusCode};
 use serde::Deserialize;
-use tokio::{sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore}, task::JoinSet};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::{mpsc, watch, Mutex, OwnedSemaphorePermit,
+    Semaphore}, task::JoinSet};
 use tokio_tungstenite::{tungstenite::{handshake::derive_accept_key,
     protocol::{frame::coding::CloseCode, CloseFrame, Message, Role, WebSocketConfig}},
     WebSocketStream};
@@ -16,6 +18,16 @@ pub trait Backend: Send + Sync + 'static {
     fn resolve<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Session>>;
     fn open<'a>(&'a self, node_id: &'a str) -> BoxFuture<'a, Result<Channel, ()>>;
     fn leave<'a>(&'a self, node_id: &'a str) -> BoxFuture<'a, ()>;
+    fn file<'a>(&'a self, _node_id: &'a str, _id: &'a str) -> BoxFuture<'a, Option<FileBody>> {
+        Box::pin(async { None })
+    }
+}
+
+pub struct FileBody {
+    pub name: String,
+    pub mime: String,
+    pub length: u64,
+    pub reader: Box<dyn AsyncRead + Send + Unpin>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +47,15 @@ pub struct DoorTimeouts {
     silence: Duration,
     slow: Duration,
     body: Duration,
+    pair: Duration,
+    backend: Duration,
     pub(super) stop: Duration,
 }
 impl Default for DoorTimeouts {
     fn default() -> Self {
         Self { ping: Duration::from_secs(20), silence: Duration::from_secs(60),
             slow: Duration::from_secs(10), body: Duration::from_secs(10),
+            pair: Duration::from_secs(30), backend: Duration::from_secs(10),
             stop: Duration::from_millis(1900) }
     }
 }
@@ -49,11 +64,17 @@ impl DoorTimeouts {
     pub fn for_tests() -> Self {
         Self { ping: Duration::from_millis(50), silence: Duration::from_millis(250),
             slow: Duration::from_millis(200), body: Duration::from_millis(200),
+            pair: Duration::from_millis(1100), backend: Duration::from_millis(1100),
             stop: Duration::from_millis(1500) }
     }
     #[doc(hidden)]
     pub fn with_silence_for_tests(mut self, silence: Duration) -> Self {
         self.silence = silence;
+        self
+    }
+    #[doc(hidden)]
+    pub fn with_slow_for_tests(mut self, slow: Duration) -> Self {
+        self.slow = slow;
         self
     }
 }
@@ -66,12 +87,32 @@ pub(super) struct Hub {
     next: AtomicU64,
     tasks: Mutex<JoinSet<()>>,
     pairing: Semaphore,
+    open_log: std::sync::Mutex<Option<std::time::Instant>>,
+    files: Mutex<HashMap<String, Weak<Semaphore>>>,
     timeouts: DoorTimeouts,
 }
 impl Hub {
     pub(super) fn new(timeouts: DoorTimeouts) -> Self {
         Self { current: Mutex::new(HashMap::new()), next: AtomicU64::new(0),
-            tasks: Mutex::new(JoinSet::new()), pairing: Semaphore::new(1), timeouts }
+            tasks: Mutex::new(JoinSet::new()), pairing: Semaphore::new(1),
+            open_log: std::sync::Mutex::new(None), files: Mutex::new(HashMap::new()), timeouts }
+    }
+    async fn file_permit(&self, node: &str) -> Option<OwnedSemaphorePermit> {
+        let mut files = self.files.lock().await;
+        files.retain(|_, entry| entry.strong_count() > 0);
+        let slots = files.get(node).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new(4));
+            files.insert(node.to_owned(), Arc::downgrade(&slots));
+            slots
+        });
+        slots.try_acquire_owned().ok()
+    }
+    fn log_open_failure(&self) {
+        let mut last = self.open_log.lock().unwrap_or_else(|error| error.into_inner());
+        if last.is_none_or(|instant| instant.elapsed() >= Duration::from_secs(60)) {
+            eprintln!("pwa: backend open failed");
+            *last = Some(std::time::Instant::now());
+        }
     }
     pub(super) async fn finish(&self) {
         let mut tasks = self.tasks.lock().await;
@@ -86,7 +127,7 @@ const COOKIE: &str = "__Host-nova-pwa";
 const ATTRS: &str = "; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000";
 const CLEAR: &str = "__Host-nova-pwa=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 
-fn json(status: StatusCode, body: &'static str, host: &str) -> Response<Full<Bytes>> {
+fn json(status: StatusCode, body: &'static str, host: &str) -> Response<super::PwaBody> {
     super::response(status, Bytes::from_static(body.as_bytes()), "application/json", host)
 }
 
@@ -111,85 +152,166 @@ fn cookie(request: &Request<Incoming>) -> Result<Option<&str>, ()> {
     Ok(token)
 }
 
+async fn resolve(backend: &dyn Backend, token: &str, timeouts: DoorTimeouts)
+    -> Result<Option<Session>, ()> {
+    match tokio::time::timeout(timeouts.backend, backend.resolve(token)).await {
+        Ok(result) => Ok(result),
+        Err(_) => { eprintln!("pwa: backend resolve timed out"); Err(()) }
+    }
+}
+
 fn valid_token(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && value.bytes()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-fn set_cookie(response: &mut Response<Full<Bytes>>, token: &str) -> Result<(), ()> {
+fn set_cookie(response: &mut Response<super::PwaBody>, token: &str) -> Result<(), ()> {
     if !valid_token(token) { return Err(()); }
     let value = format!("{COOKIE}={token}{ATTRS}").parse().map_err(|_| ())?;
     response.headers_mut().insert(header::SET_COOKIE, value);
     Ok(())
 }
 
-async fn send(socket: &mut Socket, message: Message, stop: &mut watch::Receiver<bool>,
-    replaced: &mut watch::Receiver<bool>, closed: &mut watch::Receiver<bool>,
-    timeouts: DoorTimeouts) -> Option<u16> {
-    tokio::select! {
-        biased;
-        _ = super::wait_for_stop(stop) => Some(1001),
-        _ = super::wait_for_stop(replaced) => Some(4000),
-        _ = super::wait_for_stop(closed) => Some(4001),
-        result = tokio::time::timeout(timeouts.slow, socket.send(message)) => {
-            if matches!(result, Ok(Ok(()))) { None } else { Some(1001) }
+enum ReadEnd { Closed, Failed }
+
+async fn read_socket(stream: &mut futures_util::stream::SplitStream<Socket>,
+    to_gateway: mpsc::Sender<Frame>, control: mpsc::Sender<Message>, timeouts: DoorTimeouts)
+    -> ReadEnd {
+    loop {
+        let message = match tokio::time::timeout(timeouts.silence, stream.next()).await {
+            Ok(Some(Ok(message))) => message,
+            _ => return ReadEnd::Failed,
+        };
+        let frame = match message {
+            Message::Text(text) => Some(Frame::Text(text.to_string())),
+            Message::Binary(bytes) => Some(Frame::Binary(bytes)),
+            Message::Ping(bytes) => {
+                if !matches!(tokio::time::timeout(timeouts.slow,
+                    control.send(Message::Pong(bytes))).await, Ok(Ok(()))) {
+                    return ReadEnd::Failed;
+                }
+                None
+            }
+            Message::Pong(_) => None,
+            Message::Close(_) => return ReadEnd::Closed,
+            _ => return ReadEnd::Failed,
+        };
+        if let Some(frame) = frame {
+            if !matches!(tokio::time::timeout(timeouts.slow, to_gateway.send(frame)).await,
+                Ok(Ok(()))) { return ReadEnd::Failed; }
         }
     }
 }
 
-async fn socket_loop(mut socket: Socket, mut channel: Channel, mut stop: watch::Receiver<bool>,
-    mut replaced: watch::Receiver<bool>, timeouts: DoorTimeouts) {
-    let mut deadline = tokio::time::Instant::now() + timeouts.silence;
+async fn write_socket(sink: &mut futures_util::stream::SplitSink<Socket, Message>,
+    mut from_gateway: mpsc::Receiver<Frame>, mut control: mpsc::Receiver<Message>,
+    timeouts: DoorTimeouts) {
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + timeouts.ping,
         timeouts.ping);
-    let reason = loop {
-        let outgoing = tokio::select! {
+    loop {
+        let message = tokio::select! {
             biased;
-            _ = super::wait_for_stop(&mut stop) => break 1001,
-            _ = super::wait_for_stop(&mut replaced) => break 4000,
-            _ = super::wait_for_stop(&mut channel.closed) => break 4001,
-            _ = tokio::time::sleep_until(deadline) => break 1001,
-            _ = ping.tick() => Some(Message::Ping(Bytes::new())),
-            value = channel.from_gateway.recv() => match value {
-                Some(Frame::Text(text)) if text.len() <= 1024 * 1024 => Some(Message::Text(text.into())),
-                Some(Frame::Binary(bytes)) if bytes.len() <= 1024 * 1024 => Some(Message::Binary(bytes)),
-                _ => break 1001,
+            Some(message) = control.recv() => message,
+            _ = ping.tick() => Message::Ping(Bytes::new()),
+            value = from_gateway.recv() => match value {
+                Some(Frame::Text(text)) if text.len() <= 1024 * 1024 => Message::Text(text.into()),
+                Some(Frame::Binary(bytes)) if bytes.len() <= 1024 * 1024 => Message::Binary(bytes),
+                _ => return,
             },
-            value = socket.next() => {
-                deadline = tokio::time::Instant::now() + timeouts.silence;
-                let frame = match value {
-                    Some(Ok(Message::Text(text))) => Some(Frame::Text(text.to_string())),
-                    Some(Ok(Message::Binary(bytes))) => Some(Frame::Binary(bytes)),
-                    Some(Ok(Message::Ping(bytes))) => {
-                        if let Some(reason) = send(&mut socket, Message::Pong(bytes), &mut stop,
-                            &mut replaced, &mut channel.closed, timeouts).await { break reason; }
-                        None
-                    }
-                    Some(Ok(Message::Pong(_))) => None,
-                    _ => break 1001,
-                };
-                if let Some(frame) = frame {
-                    let result = tokio::select! {
-                        biased;
-                        _ = super::wait_for_stop(&mut stop) => break 1001,
-                        _ = super::wait_for_stop(&mut replaced) => break 4000,
-                        _ = super::wait_for_stop(&mut channel.closed) => break 4001,
-                        result = tokio::time::timeout(timeouts.slow,
-                            channel.to_gateway.send(frame)) => result,
-                    };
-                    if !matches!(result, Ok(Ok(()))) { break 1001; }
-                }
-                None
-            }
         };
-        if let Some(message) = outgoing {
-            if let Some(reason) = send(&mut socket, message, &mut stop, &mut replaced,
-                &mut channel.closed, timeouts).await { break reason; }
+        if !matches!(tokio::time::timeout(timeouts.slow, sink.send(message)).await, Ok(Ok(()))) {
+            return;
         }
+    }
+}
+
+async fn wait_revoked(closed: &mut watch::Receiver<bool>) {
+    loop {
+        if *closed.borrow_and_update() { return; }
+        if closed.changed().await.is_err() {
+            if *closed.borrow() { return; }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn socket_loop(socket: Socket, mut channel: Channel, mut stop: watch::Receiver<bool>,
+    mut replaced: watch::Receiver<bool>, timeouts: DoorTimeouts) {
+    let (mut sink, mut stream) = socket.split();
+    let (control, controls) = mpsc::channel(8);
+    let reason = tokio::select! {
+        biased;
+        _ = super::wait_for_stop(&mut stop) => Some(1001),
+        _ = super::wait_for_stop(&mut replaced) => Some(4000),
+        _ = wait_revoked(&mut channel.closed) => Some(4001),
+        result = read_socket(&mut stream, channel.to_gateway, control, timeouts) => match result {
+            ReadEnd::Closed => None,
+            ReadEnd::Failed => Some(1001),
+        },
+        _ = write_socket(&mut sink, channel.from_gateway, controls, timeouts) => Some(1001),
     };
-    let close = Message::Close(Some(CloseFrame { code: CloseCode::from(reason), reason: "".into() }));
-    let _ = tokio::time::timeout(timeouts.stop.min(Duration::from_millis(500)),
-        socket.send(close)).await;
+    let reason = if reason == Some(1001) && *channel.closed.borrow() {
+        Some(4001)
+    } else { reason };
+    let limit = timeouts.stop.min(Duration::from_millis(500));
+    if let Some(reason) = reason {
+        let close = Message::Close(Some(CloseFrame {
+            code: CloseCode::from(reason), reason: "".into(),
+        }));
+        let _ = tokio::time::timeout(limit, sink.send(close)).await;
+    } else {
+        // Tungstenite queues the reply when the peer's close frame is read.
+        let _ = tokio::time::timeout(limit, async {
+            let _ = sink.flush().await;
+            if let Ok(mut socket) = sink.reunite(stream) {
+                let _ = socket.get_mut().shutdown().await;
+            }
+        }).await;
+    }
+}
+
+fn file_type(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "image/png", "image/jpeg" => "image/jpeg", "image/gif" => "image/gif",
+        "image/webp" => "image/webp", "audio/ogg" => "audio/ogg", "audio/mpeg" => "audio/mpeg",
+        "audio/wav" => "audio/wav", "audio/webm" => "audio/webm", "audio/mp4" => "audio/mp4",
+        "application/pdf" => "application/pdf", "text/plain" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+fn file_name(name: &str) -> String {
+    let clean: String = name.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        .take(120).collect();
+    let clean = clean.trim_start_matches(['.', ' ']);
+    let clean = if clean.is_empty() { "download" } else { clean };
+    let mut encoded = String::new();
+    for byte in clean.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            write!(&mut encoded, "%{byte:02X}").unwrap();
+        }
+    }
+    encoded
+}
+
+fn file_stream(file: FileBody, permit: OwnedSemaphorePermit) -> super::PwaBody {
+    let stream = futures_util::stream::try_unfold((file.reader, file.length, permit),
+        |(mut reader, remaining, permit)| async move {
+            if remaining == 0 { return Ok::<_, io::Error>(None); }
+            let mut chunk = vec![0u8; remaining.min(64 * 1024) as usize];
+            let count = reader.read(&mut chunk).await?;
+            if count == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short file"));
+            }
+            chunk.truncate(count);
+            let frame = hyper::body::Frame::data(Bytes::from(chunk));
+            Ok(Some((frame, (reader, remaining - count as u64, permit))))
+        });
+    StreamBody::new(stream).boxed_unsync()
 }
 
 #[derive(Deserialize)]
@@ -198,7 +320,7 @@ struct Pair { code: String, name: String }
 
 pub(super) async fn route(mut request: Request<Incoming>, host: &str,
     backend: Option<Arc<dyn Backend>>, hub: Arc<Hub>, stop: watch::Receiver<bool>,
-    permits: Permits) -> Response<Full<Bytes>> {
+    permits: Permits) -> Response<super::PwaBody> {
     if !super::valid_host(&request, host) {
         return json(StatusCode::MISDIRECTED_REQUEST, "{}", host);
     }
@@ -218,7 +340,10 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 Limited::new(request.into_body(), 1024).collect()).await;
             let bytes = match body {
                 Ok(Ok(body)) => body.to_bytes(),
-                Ok(Err(_)) => return json(StatusCode::PAYLOAD_TOO_LARGE, "{}", host),
+                Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                    return json(StatusCode::PAYLOAD_TOO_LARGE, "{}", host);
+                }
+                Ok(Err(_)) => return json(StatusCode::BAD_REQUEST, "{}", host),
                 Err(_) => return json(StatusCode::REQUEST_TIMEOUT, "{}", host),
             };
             let Ok(pair) = serde_json::from_slice::<Pair>(&bytes) else {
@@ -231,8 +356,8 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
             let Ok(_permit) = hub.pairing.try_acquire() else {
                 return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host);
             };
-            match backend.pair(&pair.code, &pair.name).await {
-                Ok(token) => {
+            match tokio::time::timeout(hub.timeouts.pair, backend.pair(&pair.code, &pair.name)).await {
+                Ok(Ok(token)) => {
                     let mut result = json(StatusCode::OK, "{}", host);
                     if set_cookie(&mut result, &token).is_err() {
                         eprintln!("pwa: pairing failed");
@@ -241,7 +366,11 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                     eprintln!("pwa: pairing succeeded");
                     result
                 }
-                Err(refusal) => {
+                Err(_) => {
+                    eprintln!("pwa: backend pair timed out");
+                    json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host)
+                }
+                Ok(Err(refusal)) => {
                     eprintln!("pwa: pairing refused");
                     let (status, body) = match refusal {
                         PairRefusal::WrongCode => (StatusCode::FORBIDDEN, "{\"error\":\"wrong_code\"}"),
@@ -259,7 +388,13 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 Ok(token) => token,
                 Err(()) => return json(StatusCode::BAD_REQUEST, "{}", host),
             };
-            let session = match token { Some(token) => backend.resolve(token).await, None => None };
+            let session = match token {
+                Some(token) => match resolve(backend.as_ref(), token, hub.timeouts).await {
+                    Ok(session) => session,
+                    Err(()) => return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host),
+                },
+                None => None,
+            };
             let mut result = json(StatusCode::OK,
                 if session.is_some() { "{\"paired\":true}" } else { "{\"paired\":false}" }, host);
             if session.is_some_and(|session| session.renewed) {
@@ -274,13 +409,57 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
                 Err(()) => return json(StatusCode::BAD_REQUEST, "{}", host),
             };
-            let Some(session) = backend.resolve(token).await else {
-                return json(StatusCode::UNAUTHORIZED, "{}", host);
+            let session = match resolve(backend.as_ref(), token, hub.timeouts).await {
+                Ok(Some(session)) => session,
+                Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
+                Err(()) => return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host),
             };
             backend.leave(&session.node_id).await;
             let mut result = json(StatusCode::OK, "{}", host);
             result.headers_mut().insert(header::SET_COOKIE, header::HeaderValue::from_static(CLEAR));
             result
+        }
+        (&Method::GET, path) if path.starts_with("/api/file/") => {
+            let id = &path["/api/file/".len()..];
+            if id.is_empty() || id.len() > 64 || !id.bytes().all(|c|
+                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+                return json(StatusCode::NOT_FOUND, "{}", host);
+            }
+            let token = match cookie(&request) {
+                Ok(Some(token)) => token,
+                Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
+                Err(()) => return json(StatusCode::BAD_REQUEST, "{}", host),
+            };
+            let session = match resolve(backend.as_ref(), token, hub.timeouts).await {
+                Ok(Some(session)) => session,
+                Ok(None) => return json(StatusCode::NOT_FOUND, "{}", host),
+                Err(()) => return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host),
+            };
+            let Some(permit) = hub.file_permit(&session.node_id).await else {
+                return json(StatusCode::NOT_FOUND, "{}", host);
+            };
+            let Some(file) = backend.file(&session.node_id, id).await else {
+                return json(StatusCode::NOT_FOUND, "{}", host);
+            };
+            let mime = file_type(&file.mime);
+            let force_download = request.uri().query().is_some_and(|query|
+                query.split('&').any(|item| item == "download=1"));
+            let disposition = if mime.starts_with("image/") && !force_download {
+                "inline"
+            } else { "attachment" };
+            let name = file_name(&file.name);
+            let length = file.length;
+            let mut result = super::response(StatusCode::OK, Bytes::new(), mime, host);
+            result.headers_mut().insert(header::CONTENT_LENGTH, length.to_string().parse().unwrap());
+            result.headers_mut().insert(header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, max-age=3600"));
+            result.headers_mut().insert(header::CONTENT_DISPOSITION,
+                format!("{disposition}; filename*=UTF-8''{name}").parse().unwrap());
+            *result.body_mut() = file_stream(file, permit);
+            result
+        }
+        (_, path) if path.starts_with("/api/file/") => {
+            json(StatusCode::METHOD_NOT_ALLOWED, "{}", host)
         }
         (&Method::GET, "/api/socket") => {
             if !origin(&request, host) { return json(StatusCode::FORBIDDEN, "{}", host); }
@@ -295,8 +474,10 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
                 Err(()) => return json(StatusCode::BAD_REQUEST, "{}", host),
             };
-            let Some(session) = backend.resolve(token).await else {
-                return json(StatusCode::UNAUTHORIZED, "{}", host);
+            let session = match resolve(backend.as_ref(), token, hub.timeouts).await {
+                Ok(Some(session)) => session,
+                Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
+                Err(()) => return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host),
             };
             let contains = |header_name| request.headers().get_all(header_name).iter()
                 .filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','))
@@ -314,8 +495,13 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 return json(StatusCode::BAD_REQUEST, "{}", host);
             }
             let accept = derive_accept_key(key.unwrap().as_bytes());
-            let Ok(channel) = backend.open(&session.node_id).await else {
-                return json(StatusCode::SERVICE_UNAVAILABLE, "{}", host);
+            let channel = match tokio::time::timeout(hub.timeouts.backend,
+                backend.open(&session.node_id)).await {
+                Ok(Ok(channel)) => channel,
+                _ => {
+                    hub.log_open_failure();
+                    return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host);
+                }
             };
             let upgrade = hyper::upgrade::on(&mut request);
             let id = hub.next.fetch_add(1, Ordering::Relaxed);
@@ -355,5 +541,22 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
             json(StatusCode::METHOD_NOT_ALLOWED, "{}", host)
         }
         _ => json(StatusCode::NOT_FOUND, "{}", host),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_failures_are_logged_at_most_once_a_minute() {
+        let hub = Hub::new(DoorTimeouts::default());
+        hub.log_open_failure();
+        let first = *hub.open_log.lock().unwrap();
+        hub.log_open_failure();
+        assert_eq!(*hub.open_log.lock().unwrap(), first);
+        *hub.open_log.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_secs(60));
+        hub.log_open_failure();
+        assert!(hub.open_log.lock().unwrap().unwrap().elapsed() < Duration::from_secs(1));
     }
 }
