@@ -1,50 +1,19 @@
-use crate::{host::HostKind, quiet::QuietNow,
-    subscribe::{attention_decision, desktop_decision, NoticeDecision}};
+use crate::{host::HostKind, subscribe::{desktop_decision, NoticeDecision}};
 
 #[test]
 fn desktop_requests_follow_current_device_and_quiet_rules() {
     // bridge.rs:533-542: desktop always opens the window; quiet suppresses notification.
-    for (kind, quiet, show, notify) in [
-        (HostKind::Desktop, false, true, Some(false)), // bridge.rs:533-542
-        (HostKind::Desktop, true, true, None),        // bridge.rs:533-536
-        (HostKind::Browser, false, false, None),      // browser: event only
-        (HostKind::Browser, true, false, None),       // browser: event only
+    for (kind, quiet, notify) in [
+        (HostKind::Desktop, false, Some(false)),
+        (HostKind::Desktop, true, None),
+        (HostKind::Browser, false, None),
+        (HostKind::Browser, true, None),
     ] {
         let d = desktop_decision(kind, quiet, "controller", "node");
-        assert_eq!(d, NoticeDecision { show_main: show, count: None, unseen: false,
-            notify: notify.map(|silent| ("controller quiere controlar node".into(), silent)),
-            summary: None });
+        assert_eq!(d, NoticeDecision {
+            notify: notify.map(|silent| ("controller quiere controlar node".into(), silent)) });
     }
 }
-
-#[test]
-fn attention_table_preserves_desktop_and_browser_rules() {
-    // Desktop updates the count; browser receives events without device notifications.
-    for kind in [HostKind::Desktop, HostKind::Browser] {
-        for (previous, count) in [(0, 1), (1, 1), (2, 1)] { // bridge.rs:638
-            for focused in [false, true] { // bridge.rs:640
-                for widget in [false, true] { // widget is not consulted in bridge.rs:636-664
-                    for active in [false, true] {
-                        for (session, permission) in [("other", false), ("nova.desktop:1", true)] {
-                            let mut quiet = QuietNow::default(); quiet.update(active, None);
-                            let d = attention_decision(kind, previous, count, focused, widget,
-                                Some((session, "title", false)), &mut quiet, 0);
-                            let eligible = false;
-                            let notify = if !eligible || (active && !permission) { None }
-                                else { Some(("title".into(), active && permission)) };
-                            assert_eq!(d, NoticeDecision { show_main:false,
-                                count: (kind != HostKind::Browser).then_some(count),
-                                unseen:false, notify, summary:None },
-                                "{kind:?} {previous} {count} {focused} {widget} {active} {session}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-}
-
 
 use crate::{conversations::{ConversationFuture, OwnedSession}, host::{Bridge, Host},
     subscribe::{start_notice_subscribers, NoticeChannels, NoticeSource}};
@@ -67,12 +36,10 @@ impl Host for FakeHost {
     fn emit(&self, event: &str, value: Value) { self.calls.lock().unwrap().push((event.into(), value)); }
     fn emit_to(&self, _: &str, _: &str, _: Value) { panic!("unexpected targeted emit") }
     fn kind(&self) -> HostKind { self.kind }
-    fn attention_count(&self) -> u64 { self.count.load(Ordering::SeqCst) }
     fn set_attention_count(&self, count: u64) {
         self.count.store(count, Ordering::SeqCst);
         self.calls.lock().unwrap().push(("count".into(), json!(count)));
     }
-    fn focused(&self) -> bool { false }
     fn show_main(&self) { self.calls.lock().unwrap().push(("show".into(), Value::Null)); }
     fn notify(&self, body: &str, silent: bool) {
         self.calls.lock().unwrap().push(("notify".into(), json!([body,silent])));
@@ -99,6 +66,22 @@ fn session(kind: HostKind) -> (Arc<OwnedSession>, Arc<FakeHost>) {
     (Arc::new(OwnedSession { state: Arc::new(Bridge::default()), host:host.clone(),
         runtime:tokio::runtime::Handle::current() }), host)
 }
+#[tokio::test]
+async fn desktop_attention_updates_count_and_publishes_change() {
+    let (session, host) = session(HostKind::Desktop);
+    let (_desktop_tx, desktop) = watch::channel(json!({"pending":[]}));
+    let (attention_tx, attention) = broadcast::channel::<Value>(4);
+    let (_quiet_tx, quiet) = broadcast::channel::<Value>(4);
+    let handle = start_notice_subscribers(session, Arc::new(FakeSource),
+        NoticeChannels { desktop, attention, quiet });
+    let change = json!({"counts":{"attention":2}});
+    attention_tx.send(change.clone()).unwrap();
+    wait(&host, "attention-changed", change).await;
+    assert_eq!(host.count.load(Ordering::SeqCst), 2);
+    assert!(!host.calls.lock().unwrap().iter().any(|(event, _)| event == "notify"));
+    drop(handle);
+}
+
 #[tokio::test]
 async fn browser_gets_events_but_no_device_calls() {
     let (session, host) = session(HostKind::Browser);

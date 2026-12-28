@@ -7,11 +7,7 @@ use tokio::{sync::watch, task::AbortHandle};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoticeDecision {
-    pub show_main: bool,
-    pub count: Option<u64>,
-    pub unseen: bool,
     pub notify: Option<(String, bool)>,
-    pub summary: Option<String>,
 }
 
 pub fn desktop_decision(
@@ -19,21 +15,7 @@ pub fn desktop_decision(
 ) -> NoticeDecision {
     let desktop = kind == crate::host::HostKind::Desktop;
     NoticeDecision {
-        show_main: desktop, count: None, unseen: false,
         notify: (desktop && !quiet).then(|| (format!("{controller} quiere controlar {node}"), false)),
-        summary: None,
-    }
-}
-
-pub fn attention_decision(
-    kind: crate::host::HostKind, previous: u64, count: u64, focused: bool, _widget: bool,
-    item: Option<(&str, &str, bool)>, quiet: &mut crate::quiet::QuietNow, now: u64,
-) -> NoticeDecision {
-    use crate::host::HostKind;
-    let _ = (previous, focused, item, quiet, now);
-    NoticeDecision {
-        show_main: false, count: (kind != HostKind::Browser).then_some(count),
-        unseen: false, notify: None, summary: None,
     }
 }
 

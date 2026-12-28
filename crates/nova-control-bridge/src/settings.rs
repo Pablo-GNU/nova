@@ -26,7 +26,6 @@ fn parse_voice(json: &str) -> VoiceSettings {
 fn load_voice_settings_in(dir: &std::path::Path) -> VoiceSettings {
     std::fs::read_to_string(dir.join("voice.json")).map(|s| parse_voice(&s)).unwrap_or_default()
 }
-fn load_voice_in(dir: &std::path::Path) -> bool { load_voice_settings_in(dir).speak }
 fn save_voice_settings_in(dir: &std::path::Path, settings: &VoiceSettings) -> std::io::Result<()> {
     nova_control_core::save_json_in(dir, "voice.json", &json!({"speak": settings.speak, "input_device": settings.input_device, "output_device": settings.output_device}).to_string())
 }
@@ -116,15 +115,15 @@ mod tests {
     fn voice_persistence_defaults_off_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("nova-voice-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!load_voice_in(&dir));
+        assert!(!load_voice_settings_in(&dir).speak);
         std::fs::write(dir.join("voice.json"), "not json").unwrap();
-        assert!(!load_voice_in(&dir));
+        assert!(!load_voice_settings_in(&dir).speak);
         std::fs::write(dir.join("voice.json"), r#"{"speak":"true"}"#).unwrap();
-        assert!(!load_voice_in(&dir));
+        assert!(!load_voice_settings_in(&dir).speak);
         save_voice_in(&dir, true).unwrap();
-        assert!(load_voice_in(&dir));
+        assert!(load_voice_settings_in(&dir).speak);
         save_voice_in(&dir, false).unwrap();
-        assert!(!load_voice_in(&dir));
+        assert!(!load_voice_settings_in(&dir).speak);
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -140,9 +139,9 @@ mod tests {
         assert_eq!(saved["input_device"], "mic");
         assert_eq!(saved["output_device"], "speaker");
         std::fs::write(dir.join("voice.json"), r#"{"speak":true}"#).unwrap();
-        assert!(load_voice_in(&dir));
+        assert!(load_voice_settings_in(&dir).speak);
         save_voice_in(&dir, false).unwrap();
-        assert!(!load_voice_in(&dir));
+        assert!(!load_voice_settings_in(&dir).speak);
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -189,7 +188,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_voice_in(&dir, true).unwrap();
         assert_eq!(rejection_notice(|| save_voice_in(&dir, false).map_err(|e| e.to_string())), "Tu Nova no puede hablar en este equipo.");
-        assert!(!load_voice_in(&dir));
+        assert!(!load_voice_settings_in(&dir).speak);
         assert_eq!(rejection_notice(|| Err("fallo".into())), "Tu Nova no puede hablar en este equipo. No se pudo guardar el ajuste: fallo");
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
@@ -201,7 +200,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_voice_in(&dir, true).unwrap();
         assert_eq!(sync_result(Err("local failure")), Err("No se pudo aplicar ahora; se aplicará al reconectar.".into()));
-        assert!(load_voice_in(&dir));
+        assert!(load_voice_settings_in(&dir).speak);
         assert_eq!(sync_result::<&str>(Ok(())), Ok(()));
         std::fs::remove_file(dir.join("voice.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();

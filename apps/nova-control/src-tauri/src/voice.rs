@@ -253,7 +253,7 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         Ok(Ok(value)) => value,
         error => {
             voice_log("input_ready", &error, &device.lock().unwrap());
-            let message = match error { Ok(Err(InputError::Format)) => FORMAT_ERROR, Ok(Err(InputError::PermissionDenied)) => "Nova no tiene permiso para usar el micrófono. Actívalo en Ajustes › Privacidad › Micrófono.", _ => MIC_ERROR }.to_string();
+            let message = match error { Ok(Err(InputError::Format)) => FORMAT_ERROR, _ => MIC_ERROR }.to_string();
             action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
             let owned = slot.gate.is_starting(token);
             if owned { slot.gate.cancel(); slot.starting_action = None; }
@@ -307,7 +307,7 @@ pub async fn voice_listen_stop(app: tauri::AppHandle) -> Result<(), String> { fi
 pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { finish_capture(app, CaptureAction::Cancel).await }
 
 #[derive(Debug)]
-enum InputError { Format, PermissionDenied, Unavailable }
+enum InputError { Format, Unavailable }
 
 #[cfg(windows)]
 fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), InputError>>) {

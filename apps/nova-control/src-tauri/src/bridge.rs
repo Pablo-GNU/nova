@@ -412,15 +412,7 @@ impl Host for TauriHost {
         if let Err(error) = result { eprintln!("No se pudo mostrar la notificación: {error}"); }
     }
     fn set_unseen(&self) { super::set_unseen(&self.0); }
-    fn attention_count(&self) -> u64 {
-        #[cfg(desktop)]
-        { 0 }
-    }
     fn set_attention_count(&self, count: u64) { update_tray(&self.0, count); }
-    fn focused(&self) -> bool {
-        #[cfg(desktop)]
-        { true }
-    }
     fn show_main(&self) {
         #[cfg(desktop)]
         super::show_main(&self.0);
