@@ -213,7 +213,7 @@ pub async fn presence(
 pub const SESSION_COMMANDS: &[&str] = &[
     "bridge_snapshot", "attention_list", "desktop_snapshot", "conversation_new",
     "conversation_switch", "chat_send", "chat_cancel", "answer_ask", "resolve_ask",
-    "presence", "persona_get",
+    "presence", "persona_get", "settings_get", "settings_set_voice", "schedule_list",
 ];
 
 fn client(session: &OwnedSession) -> Result<Arc<ControlClient>, String> {
@@ -252,6 +252,42 @@ pub async fn call_session(
                 crate::host::HostKind::Desktop => {},
             }
             Ok(json!(list))
+        }
+        "settings_get" => {
+            let dir = session.host.state_dir()
+                .map_err(|_| "Directorio de sesión no disponible".to_string())?;
+            let mut value = crate::settings::get(Ok(&dir), false,
+                Err("El inicio automático solo está disponible en Windows.".into()), true);
+            value["core_alternative"] = serde_json::Value::Null;
+            value["alternative_error"] = serde_json::Value::Null;
+            Ok(value)
+        }
+        "settings_set_voice" => {
+            let enabled = arg(args, "enabled")?;
+            let dir = session.host.state_dir()
+                .map_err(|_| "Directorio de sesión no disponible".to_string())?;
+            crate::settings::set_voice(&dir, enabled)
+                .map_err(|_| "No se pudo guardar el ajuste de voz".to_string())?;
+            if let Ok(client) = client(&session) {
+                if matches!(
+                    *client.connection_state().borrow(), nova_control_core::ConnState::Connected
+                ) {
+                    crate::settings::sync_result(client.set_voice(enabled).await)?;
+                }
+            }
+            Ok(serde_json::Value::Null)
+        }
+        "schedule_list" => {
+            let client = client(&session)?;
+            let mut result = json!(client.schedule_list().await
+                .map_err(|error| error.to_string())?);
+            if let Ok(dir) = session.host.state_dir() {
+                if let Ok(nova_control_core::Status::Paired { id, .. }) =
+                    nova_control_core::status(&dir) {
+                    result["control_id"] = json!(id);
+                }
+            }
+            Ok(result)
         }
         "desktop_snapshot" => Ok(json!(client(&session)?.desktop_snapshot())),
         "persona_get" => client(&session)?.settings_get().await.map(|value| json!(value))
@@ -348,6 +384,53 @@ mod tests {
         assert_eq!(snapshot["messages"], json!([]));
         assert_eq!(snapshot["transcript_version"], 0);
         assert_eq!(crate::commands::dispatch(session, "not-a-command", &json!({})).await,
+            Err("orden desconocida".into()));
+    }
+    struct SettingsHost(std::path::PathBuf);
+    impl Host for SettingsHost {
+        fn emit(&self, _: &str, _: Value) {}
+        fn emit_to(&self, _: &str, _: &str, _: Value) {}
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.clone()) }
+    }
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("nova-browser-settings-{}-{}",
+                std::process::id(), std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); }
+    }
+    #[tokio::test]
+    async fn browser_voice_settings_are_session_scoped_and_never_expose_paths() {
+        let first = Scratch::new();
+        let second = Scratch::new();
+        let session = |dir: &Scratch| Arc::new(OwnedSession {
+            state: Arc::new(Bridge::default()), host: Arc::new(SettingsHost(dir.0.clone())),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let a = session(&first);
+        let b = session(&second);
+        let get = crate::commands::dispatch(a.clone(), "settings_get", &json!({})).await.unwrap();
+        assert_eq!(get["platform"], "mobile");
+        assert_eq!(get["voice"], false);
+        assert_eq!(crate::commands::dispatch(a.clone(), "settings_set_voice",
+            &json!({"enabled":true})).await.unwrap(), Value::Null);
+        let result = crate::commands::dispatch(a.clone(), "settings_get", &json!({}))
+            .await.unwrap();
+        assert_eq!(result["voice"], true);
+        assert_eq!(crate::commands::dispatch(a.clone(), "settings_set_voice",
+            &json!({"enabled":"bad"})).await.unwrap_err(), "falta o no es válido: enabled");
+        assert_eq!(crate::commands::dispatch(a.clone(), "settings_get", &json!({}))
+            .await.unwrap()["voice"], true);
+        assert_eq!(crate::commands::dispatch(b, "settings_get", &json!({})).await.unwrap()["voice"],
+            false);
+        assert!(!result.to_string().contains(&first.0.to_string_lossy().to_string()));
+        assert_eq!(crate::commands::dispatch(a, "settings_set_core_alternative", &json!({})).await,
             Err("orden desconocida".into()));
     }
     #[derive(Default)]

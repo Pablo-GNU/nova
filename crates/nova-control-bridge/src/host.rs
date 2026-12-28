@@ -21,6 +21,9 @@ pub trait Host: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
     fn emit_to(&self, target: &str, event: &str, payload: Value);
     fn kind(&self) -> HostKind { HostKind::Browser }
+    fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+        Err("Directorio de sesión no disponible".into())
+    }
     fn window_state(&self) -> WindowState { WindowState::default() }
     fn widget_enabled(&self) -> bool { false }
     fn notify(&self, _body: &str, _silent: bool) {}
