@@ -11,7 +11,7 @@ mod received;
 pub use received::ReceivedFile;
 pub use client::{
     Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ChatReply, ClientError, ConnState,
-    ClientConfig, ControlClient, OutgoingFile, SecretSnapshot, VoiceCommandKind, VoiceEvent, ordered_core_addresses,
+    ClientConfig, ControlClient, DeviceInfo, OutgoingFile, SecretSnapshot, VoiceCommandKind, VoiceEvent, ordered_core_addresses,
 };
 
 use nova_pair::{Announcement, Announcer, App, ClientInfo, PairError, PairingClient, State};

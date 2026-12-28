@@ -340,12 +340,30 @@ struct Request {
     reply: Reply,
 }
 
+/// Device facts reported by a control client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub os: String,
+    pub user: String,
+}
+
 /// Options for connecting a control client.
 #[derive(Debug, Clone, Default)]
 pub struct ClientConfig {
     pub alternative: Option<String>,
     /// When absent, incoming file offers are rejected.
     pub files_dir: Option<std::path::PathBuf>,
+    /// Override process device facts for this connection.
+    pub device: Option<DeviceInfo>,
+}
+
+impl ClientConfig {
+    fn device_info(&self) -> DeviceInfo {
+        self.device.clone().unwrap_or_else(|| {
+            let info = crate::info("");
+            DeviceInfo { os: info.os, user: info.user }
+        })
+    }
 }
 
 /// An outgoing transfer and the metadata supplied at upload time.
@@ -450,7 +468,9 @@ impl ControlClient {
 
     /// Load the paired identity with an optional locally configured fallback endpoint.
     pub async fn connect_with_alternative(dir: &Path, alternative: Option<&str>) -> Result<Self, ClientError> {
-        Self::connect_with_config(dir, ClientConfig { alternative: alternative.map(str::to_owned), files_dir: None }).await
+        Self::connect_with_config(dir, ClientConfig {
+            alternative: alternative.map(str::to_owned), ..Default::default()
+        }).await
     }
 
     /// Connect with optional endpoint and incoming-file storage configuration.
@@ -480,11 +500,15 @@ impl ControlClient {
             return Err(ClientError::Offline);
         };
         let identity_dir = dir.to_owned();
+        let device = config.device_info();
+        let mut info = crate::info(&id);
+        info.os = device.os.clone();
+        info.user = device.user;
         let identity = tokio::task::spawn_blocking(move || match clock {
             Some(clock) => PairingClient::open_with_trust_clock(
-                &identity_dir, App::Control, crate::info(&id), clock,
+                &identity_dir, App::Control, info, clock,
             ),
-            None => PairingClient::open(&identity_dir, App::Control, crate::info(&id)),
+            None => PairingClient::open(&identity_dir, App::Control, info),
         }).await.map_err(|e| ClientError::Protocol(e.to_string()))?
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let creds = identity
@@ -498,7 +522,7 @@ impl ControlClient {
             client_version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: PROTOCOL_VERSION,
             protocol_minor,
-            os: std::env::consts::OS.into(),
+            os: device.os,
             child_nodes: vec![],
             app: Some("control".into()),
             capabilities: Some(Capabilities {
@@ -2296,6 +2320,20 @@ async fn run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn device_config_preserves_defaults_and_accepts_override() {
+        let default = ClientConfig::default().device_info();
+        assert_eq!(default.os, std::env::consts::OS);
+        assert_eq!(default.user, std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME")).unwrap_or_default());
+        let configured = ClientConfig {
+            device: Some(DeviceInfo { os: "ios".into(), user: "browser".into() }),
+            ..Default::default()
+        }.device_info();
+        assert_eq!(configured.os, "ios");
+        assert_eq!(configured.user, "browser");
+    }
+
     #[tokio::test]
     async fn secret_commands_are_gated_on_minor_twelve() {
         use nova_link::{Acceptor, CertStatus, Config, HelloPolicy};
@@ -2322,7 +2360,7 @@ mod tests {
             let bundle = Bundle { node_id: "control".into(), role: "control".into(), nonce: contact.hello.nonce.clone(), core_addrs: vec![addr.to_string()], ca_cert: hex(ca.cert_der()), client_cert: hex(&cert.der) };
             contact.send_bundle(&bundle.sign(&ca).unwrap()).await.unwrap();
             pairing.await.unwrap();
-            let client = ControlClient::connect_with_minor(tmp.path(), ClientConfig { alternative: None, files_dir: None }, 12).await.unwrap();
+            let client = ControlClient::connect_with_minor(tmp.path(), ClientConfig::default(), 12).await.unwrap();
             let (tcp, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(tcp).await.unwrap();
             session.serve_hello(&HelloPolicy::default()).await.unwrap();

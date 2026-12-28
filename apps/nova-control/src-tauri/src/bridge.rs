@@ -558,7 +558,9 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     publish(&app, "pairing", json!({"active":false}));
     let (alternative, _) = alternative_or_warning();
     let client = Arc::new(
-        ControlClient::connect_with_config(&dir, nova_control_core::ClientConfig { alternative, files_dir: Some(files_dir(&app)?) })
+        ControlClient::connect_with_config(&dir, nova_control_core::ClientConfig {
+            alternative, files_dir: Some(files_dir(&app)?), ..Default::default()
+        })
             .await
             .map_err(|e| e.to_string())?,
     );
