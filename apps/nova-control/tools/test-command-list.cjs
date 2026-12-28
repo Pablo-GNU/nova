@@ -38,6 +38,9 @@ const browser = {
   append_upload: ['browser', 'browser upload data'],
   finish_upload: ['browser', 'browser upload completion'],
   voice_play_done: ['browser', 'browser playback completion'],
+  push_key: ['browser', 'browser push key'],
+  push_subscribe: ['browser', 'browser push subscription'],
+  push_unsubscribe: ['browser', 'browser push removal'],
 };
 const distinct = list => [...new Set(list)].sort();
 assert.equal(distinct(handlers).length, handlers.length, 'duplicate handler');

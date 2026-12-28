@@ -217,6 +217,7 @@ pub const SESSION_COMMANDS: &[&str] = &[
     "files_received", "files_outgoing", "file_delete", "attachment_preview", "file_send",
     "begin_upload", "append_upload", "finish_upload",
     "voice_listen_start", "voice_listen_stop", "voice_listen_cancel", "voice_play_done",
+    "push_key", "push_subscribe", "push_unsubscribe",
 ];
 
 fn client(session: &OwnedSession) -> Result<Arc<ControlClient>, String> {
@@ -250,6 +251,28 @@ fn decode_upload(data: &str) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
+async fn push(session: &OwnedSession, name: &str, args: &serde_json::Value)
+    -> Result<serde_json::Value, String> {
+    use crate::host::{HostKind, PushRequest};
+    if session.host.kind() != HostKind::Browser { return Err("orden desconocida".into()); }
+    let object = args.as_object().ok_or("Datos no válidos.")?;
+    if serde_json::to_vec(args).map_err(|_| "Datos no válidos.")?.len() > 4096 {
+        return Err("Datos no válidos.".into());
+    }
+    let request = match name {
+        "push_key" if object.is_empty() => PushRequest::Key,
+        "push_unsubscribe" if object.is_empty() => PushRequest::Unsubscribe,
+        "push_subscribe" if object.len() == 1 => {
+            let value = object.get("subscription").filter(|value| value.is_object())
+                .ok_or("Datos no válidos.")?;
+            PushRequest::Subscribe(value.clone())
+        }
+        _ => return Err("Datos no válidos.".into()),
+    };
+    let result = session.host.push(request).await?;
+    if name == "push_key" { Ok(result) } else { Ok(serde_json::Value::Null) }
+}
+
 /// Dispatch commands that require session state or host services.
 pub async fn call_session(
     session: Arc<OwnedSession>, name: &str, args: &serde_json::Value,
@@ -257,6 +280,9 @@ pub async fn call_session(
     use crate::commands::{arg, optional};
     use serde_json::json;
     match name {
+        "push_key" => push(&session, name, args).await,
+        "push_subscribe" => push(&session, name, args).await,
+        "push_unsubscribe" => push(&session, name, args).await,
         "bridge_snapshot" => {
             let mut snapshot = session.state.snapshot.lock().unwrap().clone();
             let chats = session.state.chats.lock().unwrap();
@@ -473,6 +499,56 @@ mod tests {
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn push_commands_validate_and_reach_browser_host() {
+        use crate::host::{BoxFuture, HostKind, PushRequest};
+        struct PushHost { requests: Mutex<Vec<PushRequest>>, kind: HostKind }
+        impl Host for PushHost {
+            fn emit(&self, _: &str, _: Value) {}
+            fn emit_to(&self, _: &str, _: &str, _: Value) {}
+            fn kind(&self) -> HostKind { self.kind }
+            fn files_dir(&self) -> Result<std::path::PathBuf, String> { Ok("/files".into()) }
+            fn state_dir(&self) -> Result<std::path::PathBuf, String> { Ok("/state".into()) }
+            fn push(&self, request: PushRequest) -> BoxFuture<'static, Result<Value, String>> {
+                let result = if request == PushRequest::Key { json!("key") } else { Value::Null };
+                self.requests.lock().unwrap().push(request);
+                Box::pin(async move { Ok(result) })
+            }
+        }
+        let host = Arc::new(PushHost { requests: Mutex::new(vec![]), kind: HostKind::Browser });
+        let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+            host: host.clone(), runtime: tokio::runtime::Handle::current() });
+        for (command, args, expected) in [("push_key", json!({}), json!("key")),
+            ("push_subscribe", json!({"subscription":{"endpoint":"x"}}), Value::Null),
+            ("push_unsubscribe", json!({}), Value::Null)] {
+            assert_eq!(crate::commands::dispatch(session.clone(), command, &args).await,
+                Ok(expected));
+        }
+        assert_eq!(*host.requests.lock().unwrap(), vec![PushRequest::Key,
+            PushRequest::Subscribe(json!({"endpoint":"x"})), PushRequest::Unsubscribe]);
+        for (command, args) in [("push_key", json!({"extra":1})),
+            ("push_unsubscribe", json!(null)), ("push_subscribe", json!({})),
+            ("push_subscribe", json!({"subscription":[]})),
+            ("push_subscribe", json!({"subscription":{},"extra":1})),
+            ("push_subscribe", json!({"subscription":{"x":"x".repeat(4096)}}))] {
+            assert_eq!(crate::commands::dispatch(session.clone(), command, &args).await,
+                Err("Datos no válidos.".into()));
+        }
+        assert_eq!(host.requests.lock().unwrap().len(), 3);
+        let desktop = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+            host: Arc::new(PushHost { requests: Mutex::new(vec![]), kind: HostKind::Desktop }),
+            runtime: tokio::runtime::Handle::current() });
+        for (command, args) in [("push_key", json!({})),
+            ("push_subscribe", json!({"subscription":{}})), ("push_unsubscribe", json!({}))] {
+            assert_eq!(crate::commands::dispatch(desktop.clone(), command, &args).await,
+                Err("orden desconocida".into()));
+            let default = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+                host: Arc::new(FakeHost::default()), runtime: tokio::runtime::Handle::current() });
+            assert_eq!(crate::commands::dispatch(default, command, &args).await,
+                Err("orden desconocida".into()));
+        }
+    }
 
     #[derive(Default)]
     struct FakeHost(Mutex<Vec<(String, Value)>>);

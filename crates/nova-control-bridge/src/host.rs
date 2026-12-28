@@ -9,6 +9,11 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostKind { Desktop, Mobile, Browser }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum PushRequest { Key, Subscribe(Value), Unsubscribe }
+
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowState {
     pub visible: Option<bool>,
@@ -22,6 +27,9 @@ pub trait Host: Send + Sync + 'static {
     fn emit_to(&self, target: &str, event: &str, payload: Value);
     fn kind(&self) -> HostKind { HostKind::Browser }
     fn audio(&self, _frame: crate::browser_voice::BrowserAudio) {}
+    fn push(&self, _request: PushRequest) -> BoxFuture<'static, Result<Value, String>> {
+        Box::pin(async { Err("orden desconocida".into()) })
+    }
     fn state_dir(&self) -> Result<std::path::PathBuf, String> {
         Err("Directorio de sesión no disponible".into())
     }

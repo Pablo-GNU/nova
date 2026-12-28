@@ -4,13 +4,14 @@ use std::{collections::HashMap, fs::File, io::Write, path::PathBuf, time::{Durat
 
 const UNAVAILABLE: &str = "Archivo no disponible";
 
-fn path_id(session: &crate::host::Session<'_>, path: &std::path::Path) -> Option<String> {
-    let root = session.host.files_dir().ok()?;
-    let relative = path.strip_prefix(&root).ok()?;
+pub struct OpenedFile { pub name: String, pub mime: String, pub length: u64, pub file: File }
+
+fn check_components(session: &crate::host::Session<'_>, root: &std::path::Path,
+    relative: &std::path::Path) -> Option<()> {
     if relative.as_os_str().is_empty() || relative.components().any(|part| {
         !matches!(part, std::path::Component::Normal(_))
     }) { return None; }
-    let mut current = root.clone();
+    let mut current = root.to_path_buf();
     for component in relative.components() {
         current.push(component);
         let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
@@ -18,6 +19,13 @@ fn path_id(session: &crate::host::Session<'_>, path: &std::path::Path) -> Option
         }).ok()?;
         if metadata.file_type().is_symlink() { return None; }
     }
+    Some(())
+}
+
+fn path_id(session: &crate::host::Session<'_>, path: &std::path::Path) -> Option<String> {
+    let root = session.host.files_dir().ok()?;
+    let relative = path.strip_prefix(&root).ok()?;
+    check_components(session, &root, relative)?;
     files::contained_file(&root, path).map_err(|error| {
         log_view_io(session, "No se pudo comprobar el archivo", path, &error);
     }).ok()?;
@@ -29,6 +37,7 @@ fn path_id(session: &crate::host::Session<'_>, path: &std::path::Path) -> Option
     use std::os::unix::fs::MetadataExt;
     let identity = FileIdentity {
         name: relative.to_str()?.to_owned(),
+        mime: None,
         #[cfg(target_os = "linux")]
         device: metadata.dev(),
         #[cfg(target_os = "linux")]
@@ -109,6 +118,7 @@ pub struct BrowserFiles {
 #[derive(Clone)]
 struct FileIdentity {
     name: String,
+    mime: Option<String>,
     #[cfg(target_os = "linux")]
     device: u64,
     #[cfg(target_os = "linux")]
@@ -269,18 +279,20 @@ fn remove_upload(session: &OwnedSession, path: &std::path::Path) {
     }
 }
 
-fn checked_path(session: &OwnedSession, id: &str) -> Result<(FileIdentity, PathBuf), String> {
+fn checked_path(session: &crate::host::Session<'_>, id: &str)
+    -> Result<(FileIdentity, PathBuf), String> {
     let identity = session.state.browser_files.lock().unwrap().ids.get(id).cloned()
         .ok_or(UNAVAILABLE)?;
-    let root = root(session)?;
+    let root = session.host.files_dir().map_err(|_| UNAVAILABLE.to_string())?;
+    check_components(session, &root, std::path::Path::new(&identity.name)).ok_or(UNAVAILABLE)?;
     let path = root.join(&identity.name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-        log_io(session, "No se pudo leer el archivo", &path, &error);
+        log_view_io(session, "No se pudo leer el archivo", &path, &error);
         UNAVAILABLE.to_string()
     })?;
     if !metadata.file_type().is_file() { return Err(UNAVAILABLE.into()); }
     files::contained_file(&root, &path).map_err(|error| {
-        log_io(session, "No se pudo comprobar el archivo", &path, &error);
+        log_view_io(session, "No se pudo comprobar el archivo", &path, &error);
         UNAVAILABLE.to_string()
     })?;
     Ok((identity, path))
@@ -318,6 +330,7 @@ pub fn files_received(session: &OwnedSession) -> Result<Value, String> {
         use std::os::unix::fs::MetadataExt;
         let identity = FileIdentity {
             name: name.clone(),
+            mime: entry["mime"].as_str().map(str::to_owned),
             #[cfg(target_os = "linux")]
             device: metadata.dev(),
             #[cfg(target_os = "linux")]
@@ -327,7 +340,10 @@ pub fn files_received(session: &OwnedSession) -> Result<Value, String> {
             value.name == name && same_identity(value, &metadata)
         }).map(|(id, _)| id.clone());
         let id = match existing {
-            Some(id) => id,
+            Some(id) => {
+                table.ids.get_mut(&id).unwrap().mime = identity.mime.clone();
+                id
+            }
             None => {
                 let mut candidate = None;
                 for _ in 0..32 {
@@ -363,32 +379,28 @@ const O_NOFOLLOW: i32 = 0o400000;
 compile_error!("browser file opening requires O_NOFOLLOW for this Linux architecture");
 
 #[cfg(target_os = "linux")]
-pub fn open_file(session: &OwnedSession, id: &str) -> Result<(String, String, u64, File), String> {
+pub fn open_file(state: &crate::host::Bridge, host: &dyn crate::host::Host, id: &str)
+    -> Option<OpenedFile> {
     use std::os::unix::fs::OpenOptionsExt;
-    entropy(session)?;
-    let (identity, path) = checked_path(session, id)?;
+    let session = crate::host::Session { state, host };
+    let (identity, path) = checked_path(&session, id).ok()?;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(&path)
-        .map_err(|error| {
-            log_io(session, "No se pudo abrir el archivo", &path, &error);
-            UNAVAILABLE.to_string()
-        })?;
+        .map_err(|error| log_view_io(&session, "No se pudo abrir el archivo", &path, &error)).ok()?;
     let metadata = file.metadata().map_err(|error| {
-        log_io(session, "No se pudo leer el archivo abierto", &path, &error);
-        UNAVAILABLE.to_string()
-    })?;
-    if !same_identity(&identity, &metadata) { return Err(UNAVAILABLE.into()); }
-    let name = std::path::Path::new(&identity.name).file_name().and_then(|s| s.to_str())
-        .ok_or(UNAVAILABLE)?.to_owned();
-    Ok((name, files::file_mime(&path).into(), metadata.len(), file))
+        log_view_io(&session, "No se pudo leer el archivo abierto", &path, &error);
+    }).ok()?;
+    if !same_identity(&identity, &metadata) { return None; }
+    let name = std::path::Path::new(&identity.name).file_name()?.to_str()?.to_owned();
+    let mime = identity.mime.unwrap_or_else(|| files::file_mime(&path).into());
+    Some(OpenedFile { name, mime, length: metadata.len(), file })
 }
 #[cfg(not(target_os = "linux"))]
-pub fn open_file(session: &OwnedSession, _: &str) -> Result<(String, String, u64, File), String> {
-    entropy(session)?;
-    Err(UNAVAILABLE.into())
-}
+pub fn open_file(_: &crate::host::Bridge, _: &dyn crate::host::Host, _: &str)
+    -> Option<OpenedFile> { None }
 
 pub fn attachment_preview(session: &OwnedSession, id: &str) -> Result<Value, String> {
-    let _ = open_file(session, id)?;
+    entropy(session)?;
+    open_file(&session.state, &*session.host, id).ok_or(UNAVAILABLE)?;
     Ok(json!(id))
 }
 
@@ -426,7 +438,7 @@ pub async fn remote_attachment_preview(
 
 pub fn file_delete(session: &OwnedSession, id: &str) -> Result<(), String> {
     entropy(session)?;
-    let (identity, _) = checked_path(session, id)?;
+    let (identity, _) = checked_path(&session.view(), id)?;
     let path = root(session)?.join(&identity.name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
         log_io(session, "No se pudo leer el archivo", &path, &error);
@@ -447,14 +459,22 @@ pub fn file_delete(session: &OwnedSession, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn outgoing_value(session: &crate::host::Session<'_>, mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        let path = object.remove("path");
+        if let Some(id) = path.as_ref().and_then(Value::as_str)
+            .and_then(|path| path_id(session, std::path::Path::new(path))) {
+            object.insert("path".into(), json!(id));
+        }
+    }
+    value
+}
+
 pub fn files_outgoing(session: &OwnedSession) -> Result<Value, String> {
     entropy(session)?;
     let client = session.state.client.lock().unwrap().clone().ok_or("Sin conexión")?;
-    let items = client.outgoing_snapshot().iter().map(|item| {
-        let mut value = item.as_json();
-        if let Some(object) = value.as_object_mut() { object.remove("path"); }
-        value
-    }).collect::<Vec<_>>();
+    let items = client.outgoing_snapshot().iter()
+        .map(|item| outgoing_value(&session.view(), item.as_json())).collect::<Vec<_>>();
     Ok(json!(items))
 }
 
@@ -705,7 +725,7 @@ mod tests {
         let id = remote_attachment_preview(&session, &FakeAttachment(file),
             "attachments/chat/image.png").await.unwrap();
         assert_eq!(id.len(), 16);
-        assert!(open_file(&session, &id).is_ok());
+        assert!(open_file(&session.state, &*session.host, &id).is_some());
         assert!(remote_attachment_preview(&session, &FakeAttachment(root.0.clone()),
             "../secret.png").await.is_err());
     }
@@ -814,21 +834,54 @@ mod tests {
         assert_ne!(id, b[0]["path"].as_str().unwrap());
         assert!(!a.to_string().contains(&root.0.to_string_lossy().to_string()));
         for bad in ["../photo.png", "unknown", b[0]["path"].as_str().unwrap()] {
-            assert!(open_file(&first, bad).is_err());
+            assert!(open_file(&first.state, &*first.host, bad).is_none());
             assert!(attachment_preview(&first, bad).is_err());
             assert!(file_delete(&first, bad).is_err());
         }
-        let (name, mime, size, mut file) = open_file(&first, id).unwrap();
-        assert_eq!((name.as_str(), mime.as_str(), size), ("photo.png", "image/png", 7));
-        let mut bytes = vec![]; file.read_to_end(&mut bytes).unwrap();
+        let mut opened = open_file(&first.state, &*first.host, id).unwrap();
+        assert_eq!((opened.name.as_str(), opened.mime.as_str(), opened.length),
+            ("photo.png", "image/png", 7));
+        let mut bytes = vec![]; opened.file.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"content");
         assert_eq!(crate::commands::dispatch(first.clone(), "attachment_preview", &json!({
             "path": id
         })).await.unwrap(), json!(id));
         crate::commands::dispatch(first.clone(), "file_delete", &json!({"path":id}))
             .await.unwrap();
-        assert!(open_file(&first, id).is_err());
+        assert!(open_file(&first.state, &*first.host, id).is_none());
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn opaque_id_opens_the_same_session_file_and_rejects_paths() {
+        let root = Scratch::new();
+        let first = make_session(root.0.clone(), Arc::new(AtomicU64::new(1)));
+        let second = make_session(root.0.clone(), Arc::new(AtomicU64::new(100)));
+        std::fs::write(root.0.join("canción.txt"), b"content").unwrap();
+        let files = files_received(&first).unwrap();
+        let id = files[0]["path"].as_str().unwrap();
+        let opened = open_file(&first.state, &*first.host, id).unwrap();
+        assert_eq!((opened.name.as_str(), opened.mime.as_str(), opened.length),
+            ("canción.txt", "text/plain", 7));
+        for bad in ["../x", "/etc/passwd", "unknown"] {
+            assert!(open_file(&first.state, &*first.host, bad).is_none());
+        }
+        assert!(open_file(&second.state, &*second.host, id).is_none());
+        std::fs::create_dir(root.0.join("enviados")).unwrap();
+        let sent = root.0.join("enviados/sent.png");
+        std::fs::write(&sent, b"sent").unwrap();
+        let outgoing = outgoing_value(&first.view(), json!({"path":sent}));
+        let outgoing_id = outgoing["path"].as_str().unwrap();
+        assert!(!outgoing.to_string().contains(&root.0.to_string_lossy().to_string()));
+        assert_eq!(open_file(&first.state, &*first.host, outgoing_id).unwrap().length, 4);
+        assert_eq!(attachment_preview(&first, outgoing_id).unwrap(), json!(outgoing_id));
+        std::fs::rename(root.0.join("enviados"), root.0.join("moved")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("moved"), root.0.join("enviados")).unwrap();
+        assert!(open_file(&first.state, &*first.host, outgoing_id).is_none());
+        assert!(open_file(&first.state, &*first.host, "enviados").is_none());
+        std::fs::remove_file(root.0.join("canción.txt")).unwrap();
+        assert!(open_file(&first.state, &*first.host, id).is_none());
+    }
+
     #[tokio::test]
     async fn missing_randomness_rejects_file_commands() {
         struct NoRandom;
@@ -921,9 +974,9 @@ mod tests {
         let id = sealed["local_path"].as_str().unwrap();
         assert_eq!(id.len(), 16);
         assert!(!sealed.to_string().contains(&root.0.to_string_lossy().to_string()));
-        let (_, _, size, mut file) = open_file(&session, id).unwrap();
-        let mut bytes = vec![]; file.read_to_end(&mut bytes).unwrap();
-        assert_eq!(size, 4);
+        let mut opened = open_file(&session.state, &*session.host, id).unwrap();
+        let mut bytes = vec![]; opened.file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(opened.length, 4);
         assert_eq!(bytes, b"data");
     }
     #[tokio::test]
@@ -1145,7 +1198,7 @@ mod tests {
         let id = list[0]["path"].as_str().unwrap();
         std::fs::rename(&path, root.0.join("old.txt")).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
-        assert!(open_file(&session, id).is_err());
+        assert!(open_file(&session.state, &*session.host, id).is_none());
         assert!(file_delete(&session, id).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"replacement");
     }
@@ -1161,7 +1214,7 @@ mod tests {
         let id = list[0]["path"].as_str().unwrap();
         std::fs::remove_file(root.0.join("real.txt")).unwrap();
         std::os::unix::fs::symlink(root.0.join("link.txt"), root.0.join("real.txt")).unwrap();
-        assert!(open_file(&session, id).is_err());
+        assert!(open_file(&session.state, &*session.host, id).is_none());
         assert!(file_delete(&session, id).is_err());
     }
 }
