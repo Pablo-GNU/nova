@@ -76,7 +76,7 @@ existing connections. The previous leaf is kept in `server/server.crt.auto.bak`,
 prior automatic backup. The manual `nova-core cert reissue` command remains useful for adding
 names or recovery; stop the daemon first and archive any existing `server/server.crt.bak` before
 using it.
-The CA rotation is described in odd/tasks/ca-rotation.md.
+The CA rotation is described in the [CA rotation design](design/ca-rotation.md).
 
 ## Speech services (voice)
 

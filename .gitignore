@@ -1,4 +1,6 @@
 .atl/
+/odd/
+/design/
 /target
 /apps/nova-control/src-tauri/target/
 /apps/nova-control/src-tauri/gen/

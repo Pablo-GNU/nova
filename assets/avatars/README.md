@@ -1,9 +1,8 @@
 # Built-in avatar source images
 
-Source images for the two built-in nova-control avatars
-(see `odd/tasks/phase-1.md` L23/L24):
+Source images for the two built-in nova-control avatars:
 
-- **PabloGNU** (`avatar.png`, 1728x2304): the user's portrait, frame-animated.
+- **PabloGNU** (`avatar.png`, 1728x2304): the hooded portrait, frame-animated.
 - **Gentleman** (`gentleman.png`, 2048x2048): the moustache, layer-animated.
   It replaces the generic pixel face.
 

@@ -107,11 +107,7 @@ Thin client of core's local API. It runs **only on the homelab server**, as `nov
 
 ## 4. Pairing protocol
 
-The operator's decision, verbatim:
-
-> "cuando client emite que esta en la red y core lo detecta, es core quien al configurarlo le envia una firma que solo core tiene, desde ahi en adelante client se comunicara con ese core solamente dejando de aceptar configuraciones. si quiero volver a configurar client usare cli en client para decirle que elimine al core que tiene registrado y acepte que vuelva a ser configurado."
-
-In short: core configures the client once with something only core can produce; afterwards the client talks to that core only and refuses any further configuration, until the local operator resets it.
+Decision: core configures the client once with something only core can produce; afterwards the client talks to that core only and refuses any further configuration, until the local operator resets it.
 
 ### 4.1 Client states
 

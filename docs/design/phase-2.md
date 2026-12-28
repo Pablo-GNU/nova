@@ -8,9 +8,7 @@
 on all nodes: MCP is the brain's hands. Phase 1's decision D9 is “Core becomes
 an MCP server (phase 2)” — “One interface for any AI agent to control all nodes.”
 
-The user's framing, verbatim:
-
-> “nova-core es el cerebro. nova-control es la aplicacion que habla con nova-core. para que me entiendas, nova-control seria como un teclado, un raton y una pantalla. el cerebro pensante se encuentra en nova-core.”
+Decision: nova-core is the brain; nova-control is its keyboard, mouse and screen.
 
 | Goal | Detail |
 |------|--------|
@@ -97,7 +95,7 @@ user; an audit trail is not an authorization or confirmation prompt.
 ## 5. Error model
 
 Operator errors become MCP tool results with `isError: true` and text containing
-the operator's verbatim `<code>: <message>`, for example
+the operator's exact `<code>: <message>`, for example
 `offline: node win-desktop is offline`. A missing operator socket reports:
 
 ```text
@@ -135,9 +133,7 @@ client-specific syntax depend on the client.
 
 ## 7. Next: brain host
 
-The user's decision, verbatim:
-
-> “con respecto al cerebro. este va en nova-core, debe usar una instancia de gentle-shell en rpc y mandarle ordenes. ese gentle-shell debe estar autoalojado en nova-core y podra ser actualizado y configurado desde nova-core.”
+Decision: nova-core hosts, controls, updates and configures its own Gentle Shell instance in RPC mode.
 
 The planned brain host has nova-core supervise its own gentle-shell installation
 under its state directory as a child in RPC mode (`gentle-shell --mode rpc`),
@@ -153,7 +149,7 @@ instance. This is a subsequent work package, not a feature delivered here.
 
 ## 8. Live verification
 
-Recorded in [phase-2 task log](../../odd/tasks/phase-2.md):
+Recorded live checks:
 
 | Check | Observed result |
 |-------|-----------------|
@@ -161,7 +157,7 @@ Recorded in [phase-2 task log](../../odd/tasks/phase-2.md):
 | Node and filesystem reads | `node_list` returned four nodes; `fs_stat` on `win-desktop/wsl` `/home/wsl` returned a directory; `fs_read` on `linux-1` `/etc/hostname` returned UTF-8. |
 | Inventory and error | `inventory` on `win-desktop` with refresh succeeded; unknown node returned `isError` with `not_found: node not found: nope`. |
 | `ssh server nova mcp --allow-exec` | `exec` appeared in the tool list; `fs_write` remained hidden without `--allow-write`. `node_list` without arguments succeeded. |
-| Execution | `win-desktop/wsl` produced `hola desde workstation` and exit code 3; `win-desktop` running `cmd /c ver` returned the Windows version with correct accents. |
+| Execution | `win-desktop/wsl` produced a greeting and exit code 3; `win-desktop` running `cmd /c ver` returned the Windows version with correct accents. |
 
 These are recorded live observations, not a claim that every tool or failure
 mode was exercised live.

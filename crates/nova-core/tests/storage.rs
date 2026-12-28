@@ -13,7 +13,7 @@ fn node(id: &str) -> Node {
         display_name: format!("name-{id}"),
         parent_id: None,
         os: "linux".into(),
-        user: "pablo".into(),
+        user: "alice".into(),
         host: "h".into(),
         fingerprint: format!("fp-{id}"),
         role: Role::Node,
@@ -1919,7 +1919,7 @@ fn migrate_exact_v1_preserves_records_and_chain() {
         .unwrap();
     c.pragma_update(None, "user_version", 1).unwrap();
     c.execute_batch("INSERT INTO nodes (id,display_name,os,user,host,fingerprint,status,bound_at)
-        VALUES ('win-desktop','name-win-desktop','linux','pablo','h','fp-win-desktop','offline',100);
+        VALUES ('win-desktop','name-win-desktop','linux','alice','h','fp-win-desktop','offline',100);
         INSERT INTO pending_nodes (id,name,address,pairing_endpoint,os,user,fingerprint,source,first_seen,expires_at)
         VALUES ('old','n','a','e','o','u','old-fp','mdns',10,200);").unwrap();
     let e = new_entry(1);

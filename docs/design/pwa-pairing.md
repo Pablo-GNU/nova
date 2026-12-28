@@ -1,6 +1,6 @@
 # Pairing and session of the PWA
 
-Specs: odd/tasks/pwa.md S2, S4, S6 and decisions D1 to D3. The gateway runs inside core.
+The gateway runs inside core.
 
 ## What must hold
 

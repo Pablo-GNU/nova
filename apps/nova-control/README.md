@@ -10,13 +10,13 @@ Por defecto escucha en todas las interfaces. Usa la IP de la máquina Windows de
 
 Conversa con Nova en el chat. Si llega un mensaje proactivo mientras la ventana está visible, aparece en el chat. Si está oculta o minimizada, aparece en el widget cuando está activado, sin notificación de Windows; si el widget está desactivado, Nova muestra una notificación de Windows. Si no se puede consultar la visibilidad de la ventana, Nova muestra una notificación de Windows y también el widget si está activado. Usa «Abrir» en la bandeja para volver al chat. Cerrar la ventana la oculta; «Cerrar app» termina la aplicación.
 
-## iOS
+## iPhone
 
-Mientras Nova está activa, los mensajes aparecen en el chat y el contador muestra las notificaciones pendientes. Si llega una notificación nueva cuando la app no tiene el foco, Nova intenta mostrar una notificación local. La insignia del icono refleja el número de pendientes. Estas funciones dependen de los permisos de iOS. Cuando la app está suspendida no se muestra nada: no hay notificaciones push. Al volver a abrirla se actualizan la conversación y los pendientes.
+En iPhone se usa la [PWA de Nova](../../docs/pwa.md), instalada desde Safari en la pantalla de inicio. Consulta esa guía para configurar Tailscale, vincular el dispositivo y activar las notificaciones.
 
 ## Ajustes
 
-En «Dirección alternativa del core» guarda una dirección `host:puerto` para usar después de las direcciones recibidas al emparejar. Déjala vacía para desactivarla y reinicia la aplicación para aplicar cambios. El certificado del core debe incluir el host configurado; se mantiene la verificación mTLS y la CA fijada. En iOS, durante el emparejamiento se muestran la IP local disponible, la huella y los comandos para core. Mantén la app abierta; no se impide automáticamente el bloqueo de pantalla.
+En Windows, «Dirección alternativa del core» permite guardar una dirección `host:puerto` para conectar fuera de casa después de probar las direcciones recibidas al emparejar. Déjala vacía para desactivarla y reinicia la aplicación para aplicar cambios. El certificado del core debe incluir el host configurado; se mantiene la verificación mTLS y la CA fijada.
 
 Abre «Ajustes» en la ventana principal o en la bandeja para activar o desactivar el widget de escritorio y el inicio automático con Windows. Esta última opción guarda la ruta de Nova en el inicio del usuario actual; para desactivarla elimina esa entrada. Si Windows no permite leer o guardar la configuración, el modal muestra un error. En «Personalidad del cerebro» elige Gentleman (por defecto) o Neutral: la preferencia es compartida por todos los clientes y se aplica al terminar la respuesta en curso.
 

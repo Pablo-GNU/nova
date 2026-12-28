@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn home_and_url_credentials_are_redacted_across_every_split() {
-        let input = b"/home/maple/file /Users/pablo/file https://user:pass@example.test/x\n";
+        let input = b"/home/maple/file /Users/alice/file https://user:pass@example.test/x\n";
         for split in 0..=input.len() {
             let dir = tempfile::tempdir().unwrap();
             let jobs = BrainJobs::new(move |_, output: &mut dyn FnMut(&[u8])| {

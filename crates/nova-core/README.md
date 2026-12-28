@@ -25,8 +25,8 @@ existing state before manually recovering it.
 Core automatically renews the server leaf 30 days before expiry without interrupting existing
 connections. The previous leaf is kept in `server/server.crt.auto.bak`, rotating the prior
 automatic backup; `server/server.crt.bak` is reserved for manual reissue. The manual command
-remains useful for adding names or recovery. The CA rotation is described in
-odd/tasks/ca-rotation.md.
+remains useful for adding names or recovery. The CA rotation is described in the
+[CA rotation design](../../docs/design/ca-rotation.md).
 
 To add a DNS name or IP without changing the CA, first stop the daemon and ensure no other
 reissue command is running. For the Linux user service, for example:

@@ -145,7 +145,7 @@ The browser already sends 16 kHz mono, so `feed_pcm` skips `StreamingResampler` 
 3. The shell wrapper compiles only on Windows.
 4. The Node tests run with `node --test apps/nova-control/tools/*.cjs`.
 
-The Windows check is done by the parent on a copy, as phase-5 L8/L38 describe. The docs I read (`docs/*.md`, `odd/tasks/phase-5.md:86,150,153`) never give literal `cargo.exe` commands. They only say "Windows cargo tests N/N and release build, from a copy". So the commands below are my inference and the parent should check them:
+The Windows check runs cargo tests and a release build on a copy. The commands below are inferred and should be checked:
 
 ```
 cd <copy>\apps\nova-control\src-tauri

@@ -2,7 +2,7 @@
 
 The PWA is Nova's browser-based control, installed on the iPhone's Home Screen. It connects
 through Tailscale to the core running on your server; it does not need a separate container.
-The native iPhone app was removed after the PWA was confirmed.
+Push notifications and file transfers were tested on an iPhone on 2026-12-28.
 
 ## Before you start
 
