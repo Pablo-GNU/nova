@@ -1,14 +1,21 @@
 use super::Subscription;
 use crate::storage::Store;
-use std::{cell::{Cell, RefCell}, collections::HashSet, path::Path};
+use std::{cell::RefCell, collections::HashSet, path::Path,
+    sync::atomic::{AtomicBool, Ordering}};
 use crate::services::secrets::Secrets;
 
 pub struct PushStore<'a> {
     store: &'a Store,
     dir: &'a Path,
     logged: RefCell<HashSet<(String, Vec<u8>)>>,
-    local_failed: Cell<bool>,
-    #[cfg(test)] pub(super) local_logs: Cell<usize>,
+    owned_log: LocalLog,
+    external_log: Option<&'a LocalLog>,
+}
+
+#[derive(Default)]
+pub(crate) struct LocalLog {
+    failed: AtomicBool,
+    #[cfg(test)] pub(super) count: std::sync::atomic::AtomicUsize,
 }
 pub struct StoredSubscription {
     pub node_id: String,
@@ -23,16 +30,24 @@ impl std::fmt::Debug for StoredSubscription {
 }
 impl<'a> PushStore<'a> {
     pub fn new(store: &'a Store, dir: &'a Path) -> Self {
-        Self { store, dir, logged: RefCell::new(HashSet::new()), local_failed: Cell::new(false),
-            #[cfg(test)] local_logs: Cell::new(0) }
+        Self { store, dir, logged: RefCell::new(HashSet::new()),
+            owned_log: LocalLog::default(), external_log: None }
     }
+    pub(crate) fn with_log(store: &'a Store, dir: &'a Path, log: &'a LocalLog) -> Self {
+        Self { external_log: Some(log), ..Self::new(store, dir) }
+    }
+    fn log(&self) -> &LocalLog { self.external_log.unwrap_or(&self.owned_log) }
     pub(super) fn local_error(&self) {
-        if !self.local_failed.replace(true) {
+        let log = self.log();
+        if !log.failed.swap(true, Ordering::Relaxed) {
             eprintln!("web push: subscriptions cannot be read");
-            #[cfg(test)] self.local_logs.set(self.local_logs.get() + 1);
+            #[cfg(test)] log.count.fetch_add(1, Ordering::Relaxed);
         }
     }
-    pub(super) fn local_success(&self) { self.local_failed.set(false); }
+    pub(super) fn local_success(&self) { self.log().failed.store(false, Ordering::Relaxed); }
+    #[cfg(test)] pub(super) fn local_log_count(&self) -> usize {
+        self.log().count.load(Ordering::Relaxed)
+    }
     pub fn set(&self, node_id: &str, value: &serde_json::Value, vapid_public_key: &str,
         now: i64) -> Result<(), String> {
         Subscription::parse(value).map_err(|_| "invalid subscription".to_string())?;
@@ -84,6 +99,19 @@ mod tests {
     use aws_lc_rs::agreement;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use serde_json::json;
+
+    #[test]
+    fn local_log_survives_temporary_store_handles() {
+        let db = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = LocalLog::default();
+        PushStore::with_log(&db, dir.path(), &log).local_error();
+        PushStore::with_log(&db, dir.path(), &log).local_error();
+        assert_eq!(log.count.load(Ordering::Relaxed), 1);
+        PushStore::with_log(&db, dir.path(), &log).local_success();
+        PushStore::with_log(&db, dir.path(), &log).local_error();
+        assert_eq!(log.count.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn seal_open_binding_and_missing_key() {

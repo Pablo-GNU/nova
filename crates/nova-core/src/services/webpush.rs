@@ -3,7 +3,7 @@ use aws_lc_rs::{aead, agreement, hkdf, rand};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::SecureRandom;
 
-mod notify;
+pub(crate) mod notify;
 mod send;
 mod store;
 mod vapid;

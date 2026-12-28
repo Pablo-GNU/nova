@@ -7,10 +7,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::{rustls, TlsConnector};
 
 pub struct Connector {
-    config: Arc<rustls::ClientConfig>,
-    #[cfg(test)] address: Option<std::net::SocketAddr>,
-    #[cfg(test)] timeout: Duration,
-    #[cfg(test)] error: Option<SendError>,
+    pub(super) config: Arc<rustls::ClientConfig>,
+    #[cfg(test)] pub(super) address: Option<std::net::SocketAddr>,
+    #[cfg(test)] pub(super) timeout: Duration,
+    #[cfg(test)] pub(super) error: Option<SendError>,
 }
 
 impl Connector {
@@ -51,37 +51,57 @@ pub async fn send(request: Request, connector: &Connector) -> Result<Sent, SendE
         .map_err(|_| SendError::Timeout)?
 }
 
-pub async fn deliver(store: &super::PushStore<'_>, vapid: &super::Vapid, subject: &str,
-    node_id: &str, plain: &[u8], ttl: u32, urgency: super::Urgency, now: i64,
-    connector: &Connector) -> super::Outcome {
+pub(crate) enum Prepared {
+    Send { request: Request, sealed: Vec<u8> },
+    Outcome(super::Outcome),
+}
+
+pub(crate) fn prepare(store: &super::PushStore<'_>, vapid: &super::Vapid, subject: &str,
+    node_id: &str, plain: &[u8], ttl: u32, urgency: super::Urgency, now: i64) -> Prepared {
     let rows = match store.list() {
         Ok(rows) => rows,
-        Err(_) => { store.local_error(); return super::Outcome::Local; }
+        Err(_) => { store.local_error(); return Prepared::Outcome(super::Outcome::Local); }
     };
     let Some(row) = rows.into_iter().find(|row| row.node_id == node_id) else {
         store.local_success();
-        return super::Outcome::Gone;
+        return Prepared::Outcome(super::Outcome::Gone);
     };
-    let outcome = if row.vapid.as_deref() != Some(vapid.public_key.as_str()) {
-        super::Outcome::Gone
-    } else {
-        let request = match super::request(&row.subscription, plain, vapid, subject, ttl,
-            urgency, now) {
-            Ok(request) => request,
-            Err(_) => { store.local_success(); return super::Outcome::Rejected; }
-        };
-        match send(request, connector).await {
-            Ok(sent) => super::classify(sent.status, sent.retry_after.as_deref()),
-            Err(SendError::InvalidRequest) => super::Outcome::Rejected,
-            Err(_) => super::Outcome::Retry(None),
-        }
+    if row.vapid.as_deref() != Some(vapid.public_key.as_str()) {
+        let outcome = if store.delete(node_id, &row.sealed).is_err() {
+            store.local_error(); super::Outcome::Local
+        } else { store.local_success(); super::Outcome::Gone };
+        return Prepared::Outcome(outcome);
+    }
+    match super::request(&row.subscription, plain, vapid, subject, ttl, urgency, now) {
+        Ok(request) => Prepared::Send { request, sealed: row.sealed },
+        Err(_) => { store.local_success(); Prepared::Outcome(super::Outcome::Rejected) }
+    }
+}
+
+pub(crate) fn finish(store: &super::PushStore<'_>, node_id: &str, sealed: &[u8],
+    sent: Result<Sent, SendError>) -> super::Outcome {
+    let outcome = match sent {
+        Ok(sent) => super::classify(sent.status, sent.retry_after.as_deref()),
+        Err(SendError::InvalidRequest) => super::Outcome::Rejected,
+        Err(_) => super::Outcome::Retry(None),
     };
-    if outcome == super::Outcome::Gone && store.delete(node_id, &row.sealed).is_err() {
+    if outcome == super::Outcome::Gone && store.delete(node_id, sealed).is_err() {
         store.local_error();
         return super::Outcome::Local;
     }
     store.local_success();
     outcome
+}
+
+pub async fn deliver(store: &super::PushStore<'_>, vapid: &super::Vapid, subject: &str,
+    node_id: &str, plain: &[u8], ttl: u32, urgency: super::Urgency, now: i64,
+    connector: &Connector) -> super::Outcome {
+    match prepare(store, vapid, subject, node_id, plain, ttl, urgency, now) {
+        Prepared::Outcome(outcome) => outcome,
+        Prepared::Send { request, sealed } => {
+            finish(store, node_id, &sealed, send(request, connector).await)
+        }
+    }
 }
 
 async fn send_inner(request: Request, connector: &Connector) -> Result<Sent, SendError> {
@@ -244,10 +264,10 @@ mod tests {
         let outcome = deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
             Urgency::High, 1, &connector).await;
         assert_eq!(format!("{outcome:?}"), "Local");
-        assert_eq!(store.local_logs.get(), 1);
+        assert_eq!(store.local_log_count(), 1);
         assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
             Urgency::High, 1, &connector).await, webpush::Outcome::Local);
-        assert_eq!(store.local_logs.get(), 1);
+        assert_eq!(store.local_log_count(), 1);
         std::fs::rename(&saved, &key).unwrap();
         let outcome = deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
             Urgency::High, 1, &connector).await;
@@ -258,7 +278,7 @@ mod tests {
         std::fs::rename(&key, &saved).unwrap();
         assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
             Urgency::High, 1, &connector).await, webpush::Outcome::Local);
-        assert_eq!(store.local_logs.get(), 2);
+        assert_eq!(store.local_log_count(), 2);
     }
 
     #[cfg(unix)]
