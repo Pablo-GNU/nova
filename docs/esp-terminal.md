@@ -2,6 +2,8 @@
 
 The Freenove FNK0104N board provides a 3.5-inch touch screen, microphone and speaker for Nova. Recognition, synthesis and the brain run on core; the board detects the wake phrase locally.
 
+See the [printable terminal case](../hardware/esp32-case/README.md) for printing and assembly.
+
 ## First start
 
 1. Select Wi-Fi on the board and enter its password on the screen. Wait for network time synchronization and the pairing screen; a valid clock is required.
