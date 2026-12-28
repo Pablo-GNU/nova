@@ -265,9 +265,14 @@ mod tests {
             let guard = shared.lock().unwrap();
             let mut rows = Vec::new();
             for id in ["first", "second"] {
+                let (title, detail) = if id == "first" {
+                    ("Nuevo dispositivo vinculado",
+                        "phone se ha vinculado a Nova. Si no has sido tú, revócalo.")
+                } else { (id, id) };
                 let item = crate::storage::Attention { id: 0, node: "host".into(),
-                    session: id.into(), kind: "finished".into(), title: id.into(), cwd: "/".into(),
-                    detail: Some(id.into()), question_id: None, options: None, since: now,
+                    session: id.into(), kind: "finished".into(),
+                    title: title.into(), cwd: "/".into(),
+                    detail: Some(detail.into()), question_id: None, options: None, since: now,
                     created_at: now, updated_at: now, resolved_at: None, resolution: None };
                 rows.push(guard.0.upsert_attention(&item).unwrap().0);
             }
@@ -293,6 +298,7 @@ mod tests {
             }).unwrap()
         };
         let mut tags = HashSet::new();
+        let mut linked_seen = false;
         for _ in 0..2 {
             let body = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await.unwrap().unwrap();
@@ -300,7 +306,11 @@ mod tests {
             let tag = payload["tag"].as_str().unwrap();
             assert!(tag.starts_with("webpush.b.sent."));
             assert!(tags.insert(tag.to_owned()));
+            if payload["body"] == "phone se ha vinculado a Nova. Si no has sido tú, revócalo." {
+                linked_seen = true;
+            }
         }
+        assert!(linked_seen);
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let guard = shared.lock().unwrap();

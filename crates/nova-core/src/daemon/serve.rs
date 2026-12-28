@@ -174,12 +174,17 @@ pub async fn start_with_pwa(
                     let leaf = presented.lock().map_err(|_| "certificate unavailable")?.clone();
                     let address = gateway_address(&bound, &leaf)
                         .ok_or("no reachable certificate-matched device listener")?;
+                    let revoke_shared = shared.clone();
                     let revoke: super::pwa::gateway::Revoke = Arc::new(move |id| {
-                        super::operator::revoke_device(&shared, &pairing, &desktop, id, None)
+                        super::operator::revoke_device(&revoke_shared, &pairing, &desktop, id, None)
                             .unwrap_or(false)
                     });
+                    let notice_shared = shared.clone();
+                    let linked: super::pwa::gateway::Linked = Arc::new(move |id, name| {
+                        pwa_linked_notice(&notice_shared, id, name);
+                    });
                     let gateway = super::pwa::gateway::Gateway::new(
-                        &dir, presented, vec![address], revoke)?;
+                        &dir, presented, vec![address], revoke, linked, shared)?;
                     gateway.sweep();
                     Ok::<_, Error>(Arc::new(gateway))
                 }).await;
@@ -303,7 +308,7 @@ pub struct ServeHandle {
     pub(crate) presented: Arc<Mutex<Vec<u8>>>,
     #[cfg(unix)]
     pub(crate) pairing: Arc<super::operator::PairingState>,
-    shared: Shared,
+    pub(crate) shared: Shared,
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
     brain_settle: Arc<Mutex<Duration>>,
@@ -2801,6 +2806,24 @@ pub(crate) type SharedState = (
     mpsc::Sender<crate::services::announcer::ConvEvent>,
 );
 pub(crate) type Shared = Arc<Mutex<SharedState>>;
+
+pub(crate) fn pwa_linked_notice(shared: &Shared, id: &str, name: &str) {
+    let result = (|| {
+        let guard = shared.lock().map_err(|_| ())?;
+        let at = now();
+        let item = storage::Attention {
+            id: 0, node: id.into(), session: format!("pwa:{id}"), kind: "finished".into(),
+            title: "Nuevo dispositivo vinculado".into(),
+            detail: Some(format!("{name} se ha vinculado a Nova. Si no has sido tú, revócalo.")),
+            cwd: String::new(), question_id: None, options: None, since: at, created_at: at,
+            updated_at: at, resolved_at: None, resolution: None,
+        };
+        let (item, _) = guard.0.upsert_attention(&item).map_err(|_| ())?;
+        crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
+        Ok::<_, ()>(())
+    })();
+    if result.is_err() { eprintln!("pwa: could not record linked-device notice"); }
+}
 
 pub(crate) fn audit_mcp_blocked(shared: &Shared, name: Option<&str>) {
     if let Ok(guard) = shared.lock() {

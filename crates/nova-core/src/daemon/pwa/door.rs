@@ -510,12 +510,22 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
             let mime = file_type(&file.mime);
             let force_download = request.uri().query().is_some_and(|query|
                 query.split('&').any(|item| item == "download=1"));
-            let disposition = if mime.starts_with("image/") && !force_download {
+            let disposition = if !force_download && (mime.starts_with("image/")
+                || matches!(mime, "application/pdf" | "text/plain")) {
                 "inline"
             } else { "attachment" };
             let name = file_name(&file.name);
             let length = file.length;
-            let mut result = super::response(StatusCode::OK, Bytes::new(), mime, host);
+            let content_type = if mime == "text/plain" {
+                "text/plain; charset=utf-8"
+            } else { mime };
+            let mut result = super::response(StatusCode::OK, Bytes::new(), content_type, host);
+            result.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
+                header::HeaderValue::from_static(super::file_policy()));
+            if result.headers().contains_key("x-frame-options") {
+                result.headers_mut().insert("x-frame-options",
+                    header::HeaderValue::from_static("SAMEORIGIN"));
+            }
             result.headers_mut().insert(header::CONTENT_LENGTH, length.to_string().parse().unwrap());
             result.headers_mut().insert(header::CACHE_CONTROL,
                 header::HeaderValue::from_static("private, max-age=3600"));

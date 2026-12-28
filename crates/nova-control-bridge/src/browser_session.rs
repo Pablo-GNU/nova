@@ -320,12 +320,12 @@ fn outgoing_value(items: &Vec<nova_control_core::OutgoingFile>) -> Value {
 
 /// Runs one browser's bridge. Dropping this future cancels its tasks and releases its client.
 pub async fn run(
+    state: Arc<crate::host::Bridge>,
     client: Arc<nova_control_core::ControlClient>, host: Arc<dyn crate::host::Host>,
     commands: mpsc::Receiver<Incoming>, answer: impl Fn(String) + Send + Sync + 'static,
     mut abort: tokio::sync::watch::Receiver<bool>,
 ) {
     use crate::{conversations::OwnedSession, subscribe::{self, SubscriptionStarter}};
-    let state = Arc::new(crate::host::Bridge::default());
     *state.client.lock().unwrap_or_else(|error| error.into_inner()) = Some(client.clone());
     let session = Arc::new(OwnedSession {
         state, host, runtime: tokio::runtime::Handle::current(),

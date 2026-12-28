@@ -22,6 +22,8 @@ impl Bell {
         Self(bell)
     }
     pub(super) fn ring(&self) { self.0.notify_one(); }
+    #[cfg(test)]
+    pub(crate) async fn notified(&self) { self.0.notified().await; }
     pub(super) fn ring_all() {
         let mut bells = BELLS.get_or_init(|| Mutex::new(HashMap::new()))
             .lock().unwrap_or_else(|e| e.into_inner());

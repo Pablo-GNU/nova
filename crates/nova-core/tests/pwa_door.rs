@@ -337,7 +337,7 @@ async fn files_require_session_and_sanitize_types_and_names() {
     status(&fixture.request("GET", "/api/file/image", "", "").await, 401);
     let cookie = format!("Cookie: {COOKIE}=token_123\r\n");
     for (id, mime, disposition) in [("image", "image/png", "inline"),
-        ("text", "text/plain", "attachment"), ("pdf", "application/pdf", "attachment"),
+        ("text", "text/plain; charset=utf-8", "inline"), ("pdf", "application/pdf", "inline"),
         ("html", "application/octet-stream", "attachment"),
         ("svg", "application/octet-stream", "attachment")] {
         let result = fixture.request("GET", &format!("/api/file/{id}"), &cookie, "").await;
@@ -346,14 +346,20 @@ async fn files_require_session_and_sanitize_types_and_names() {
         assert_eq!(header(&result, "content-length"), Some("7"));
         assert_eq!(header(&result, "cache-control"), Some("private, max-age=3600"));
         assert_eq!(header(&result, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header(&result, "content-security-policy"),
+            Some("default-src 'none'; frame-ancestors 'self'"));
+        if let Some(frame) = header(&result, "x-frame-options") { assert_eq!(frame, "SAMEORIGIN"); }
         let name = header(&result, "content-disposition").unwrap();
         assert!(name.starts_with(disposition), "{name}");
         assert!(name.contains("filename*=UTF-8''"), "{name}");
         assert!(!name.contains('/') && !name.contains('\\'), "{name}");
         assert!(result.ends_with("example"));
     }
-    let downloaded = fixture.request("GET", "/api/file/image?download=1", &cookie, "").await;
-    assert!(header(&downloaded, "content-disposition").unwrap().starts_with("attachment"));
+    for id in ["image", "pdf", "text"] {
+        let downloaded = fixture.request("GET", &format!("/api/file/{id}?download=1"),
+            &cookie, "").await;
+        assert!(header(&downloaded, "content-disposition").unwrap().starts_with("attachment"));
+    }
     status(&fixture.request("GET", "/api/file/missing", &cookie, "").await, 404);
     status(&fixture.request("GET", "/api/file/a.b", &cookie, "").await, 404);
     status(&fixture.request("GET", &format!("/api/file/{}", "a".repeat(64)), &cookie, "")

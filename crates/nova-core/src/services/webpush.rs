@@ -15,22 +15,32 @@ pub use vapid::{classify, request, Outcome, Request, Subscription, Urgency, Vapi
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SubscribeError { Invalid, Unavailable }
 
+pub(crate) fn unavailable(kind: &'static str) -> SubscribeError {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static KEY: AtomicBool = AtomicBool::new(false);
+    static LOCK: AtomicBool = AtomicBool::new(false);
+    static STORE: AtomicBool = AtomicBool::new(false);
+    let logged = match kind { "key" => &KEY, "lock" => &LOCK, _ => &STORE };
+    if !logged.swap(true, Ordering::Relaxed) { eprintln!("webpush: {kind} unavailable"); }
+    SubscribeError::Unavailable
+}
+
 pub(crate) fn subscribe(shared: &crate::daemon::serve::Shared, state_dir: &std::path::Path,
     node_id: &str, json: &serde_json::Value, now: i64) -> Result<(), SubscribeError> {
     Subscription::parse(json).map_err(|_| SubscribeError::Invalid)?;
-    let key = supervisor::public_key(state_dir).map_err(|_| SubscribeError::Unavailable)?;
-    let guard = shared.lock().map_err(|_| SubscribeError::Unavailable)?;
+    let key = supervisor::public_key(state_dir).map_err(|_| unavailable("key"))?;
+    let guard = shared.lock().map_err(|_| unavailable("lock"))?;
     PushStore::new(&guard.0, state_dir).set(node_id, json, &key, now)
-        .map_err(|_| SubscribeError::Unavailable)
+        .map_err(|_| unavailable("store"))
 }
 
 pub(crate) fn unsubscribe(shared: &crate::daemon::serve::Shared, node_id: &str)
     -> Result<(), SubscribeError> {
-    let guard = shared.lock().map_err(|_| SubscribeError::Unavailable)?;
-    let rows = guard.0.push_subscriptions().map_err(|_| SubscribeError::Unavailable)?;
+    let guard = shared.lock().map_err(|_| unavailable("lock"))?;
+    let rows = guard.0.push_subscriptions().map_err(|_| unavailable("store"))?;
     if let Some((_, sealed, _)) = rows.into_iter().find(|(id, _, _)| id == node_id) {
         if guard.0.delete_push_subscription(node_id, &sealed)
-            .map_err(|_| SubscribeError::Unavailable)? {
+            .map_err(|_| unavailable("store"))? {
             supervisor::Bell::ring_all();
         }
     }

@@ -71,9 +71,10 @@ impl Fixture {
             .await.unwrap().unwrap();
         String::from_utf8(bytes).unwrap()
     }
-    async fn pair(&self) -> String {
+    async fn pair(&self) -> String { self.pair_named("phone").await }
+    async fn pair_named(&self, name: &str) -> String {
         let code = self.core.pwa_code().expect("PWA code");
-        let body = serde_json::json!({"code":code,"name":"phone"}).to_string();
+        let body = serde_json::json!({"code":code,"name":name}).to_string();
         let response = self.request("POST", "/api/pair", &format!(
             "Origin: {}\r\nContent-Type: application/json\r\n", self.origin()), &body).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -138,6 +139,134 @@ async fn command(socket: &mut Socket, id: u64, name: &str, args: serde_json::Val
             if message["id"] == id { break message; }
         }
     }).await.unwrap()
+}
+
+#[tokio::test]
+async fn received_file_is_available_only_to_its_live_session() {
+    let fixture = Fixture::new().await;
+    let cookie = fixture.pair().await;
+    let node = fixture.node(&cookie);
+    let mut socket = fixture.websocket(&cookie).await;
+    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    std::fs::write(fixture.state.join("pwa/files").join(&node).join("test.pdf"), b"pdf bytes")
+        .unwrap();
+    let list = command(&mut socket, 1, "files_received", serde_json::json!({})).await;
+    let file = list["ok"].as_array().unwrap().iter()
+        .find(|file| file["name"] == "test.pdf").unwrap();
+    let id = file["path"].as_str().unwrap();
+    let path = format!("/api/file/{id}");
+    let headers = format!("Cookie: {cookie}\r\n");
+    let response = fixture.request("GET", &path, &headers, "").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("pdf bytes"));
+    assert!(response.contains("content-type: application/pdf"));
+    assert!(response.contains("content-disposition: inline"));
+    assert!(response.contains(
+        "content-security-policy: default-src 'none'; frame-ancestors 'self'"));
+    assert!(response.contains("x-content-type-options: nosniff"));
+    let downloaded = fixture.request("GET", &format!("{path}?download=1"), &headers, "").await;
+    assert!(downloaded.contains("content-disposition: attachment"));
+    let other = fixture.pair().await;
+    let mut other_socket = fixture.websocket(&other).await;
+    assert_eq!(next_json(&mut other_socket).await["event"], "ready");
+    let response = fixture.request("GET", &path, &format!("Cookie: {other}\r\n"), "").await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    drop(socket);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = fixture.request("GET", &path, &headers, "").await;
+            if response.starts_with("HTTP/1.1 404") { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("ended session still serves files");
+    drop(other_socket);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn push_key_and_invalid_subscription_use_real_gateway() {
+    let fixture = Fixture::new().await;
+    let cookie = fixture.pair().await;
+    let node = fixture.node(&cookie);
+    let mut socket = fixture.websocket(&cookie).await;
+    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    let key = command(&mut socket, 1, "push_key", serde_json::json!({})).await;
+    assert!(key["ok"].as_str().is_some_and(|key| !key.is_empty()), "{key}");
+    let invalid = command(&mut socket, 2, "push_subscribe",
+        serde_json::json!({"subscription":{}})).await;
+    assert_eq!(invalid["err"], "Los datos de los avisos no son válidos.");
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let private = aws_lc_rs::agreement::PrivateKey::generate(&aws_lc_rs::agreement::ECDH_P256)
+        .unwrap();
+    let subscription = serde_json::json!({"endpoint":"https://web.push.apple.com/example",
+        "keys":{"p256dh":URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap().as_ref()),
+        "auth":URL_SAFE_NO_PAD.encode([7;16])}});
+    let args = serde_json::json!({"subscription":subscription});
+    assert_eq!(command(&mut socket, 3, "push_subscribe", args.clone()).await.get("ok"),
+        Some(&serde_json::Value::Null));
+    let store = nova_core::storage::Store::open(fixture.state.join("core.db")).unwrap();
+    assert!(store.push_subscriptions().unwrap().iter().any(|row| row.0 == node));
+    let notice = store.list_attention(true).unwrap().into_iter()
+        .find(|item| item.session == format!("pwa:{node}")).unwrap();
+    let marker = format!("webpush.{node}.sent.{}.finished.s{}", notice.id, notice.since);
+    assert_eq!(store.get_setting(&marker).unwrap().as_deref(), Some("1"));
+    assert_eq!(command(&mut socket, 4, "push_unsubscribe", serde_json::json!({}))
+        .await.get("ok"), Some(&serde_json::Value::Null));
+    assert!(store.push_subscriptions().unwrap().is_empty());
+    assert_eq!(command(&mut socket, 5, "push_subscribe", args).await.get("ok"),
+        Some(&serde_json::Value::Null));
+    assert_eq!(store.push_subscriptions().unwrap().len(), 1);
+    let revoked = fixture.operator(serde_json::json!({"id":1,"op":"node.revoke",
+        "node_id":node})).await;
+    assert_eq!(revoked["ok"], true, "{revoked}");
+    assert!(store.push_subscriptions().unwrap().is_empty());
+    drop(store);
+    drop(socket);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn pairing_emits_a_dismissible_link_notice() {
+    let fixture = Fixture::new().await;
+    let first = fixture.pair().await;
+    let first_id = fixture.node(&first);
+    let mut observer = fixture.websocket(&first).await;
+    assert_eq!(next_json(&mut observer).await["event"], "ready");
+    fixture.online(&first_id).await;
+    assert!(command(&mut observer, 1, "attention_list", serde_json::json!({})).await
+        .get("ok").is_some());
+    let cookie = fixture.pair_named("  phone  ").await;
+    let id = fixture.node(&cookie);
+    let store = nova_core::storage::Store::open(fixture.state.join("core.db")).unwrap();
+    let items = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let items = store.list_attention(true).unwrap();
+            if items.iter().any(|item| item.session == format!("pwa:{id}")) { break items; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let matches: Vec<_> = items.iter().filter(|item| item.session == format!("pwa:{id}")).collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].kind, "finished");
+    assert_eq!(matches[0].title, "Nuevo dispositivo vinculado");
+    assert_eq!(matches[0].detail.as_deref(),
+        Some("phone se ha vinculado a Nova. Si no has sido tú, revócalo."));
+    let attention_id = matches[0].id;
+    let changed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = next_json(&mut observer).await;
+            if event["event"] == "attention-changed"
+                && event["payload"]["item"]["id"] == attention_id { break event; }
+        }
+    }).await.expect("other control did not receive link notice");
+    assert_eq!(changed["payload"]["item"]["title"], "Nuevo dispositivo vinculado");
+    let dismissed = command(&mut observer, 2, "attention_dismiss",
+        serde_json::json!({"attentionId":attention_id})).await;
+    assert!(dismissed.get("ok").is_some(), "{dismissed}");
+    assert!(store.get_attention(attention_id).unwrap().resolved_at.is_some());
+    drop(store);
+    drop(observer);
+    fixture.finish().await;
 }
 
 #[tokio::test]

@@ -2,8 +2,7 @@
 
 The PWA is Nova's browser-based control, installed on the iPhone's Home Screen. It connects
 through Tailscale to the core running on your server; it does not need a separate container.
-It is still being completed: push commands and file transfers are not yet connected through
-the gateway, and installation and the complete flow have not yet been tested on an iPhone.
+Installation and the complete flow have not yet been tested on an iPhone.
 Keep the existing iPhone app until you have confirmed the PWA works for you.
 
 ## Before you start
@@ -56,8 +55,7 @@ settings. If the pages cannot be loaded, core logs `pwa: cannot use pages`.
    `nova approvals allow <id>`. The administration web cannot grant approval rights.
 
 To enable notifications, open the installed app's general settings, find **Avisos en este
-iPhone**, tap **Activar** and allow notifications when iOS asks. This control is present, but
-push subscription commands still need gateway wiring, so notifications are not yet reliable.
+iPhone**, tap **Activar** and allow notifications when iOS asks.
 Allow microphone access when iOS asks to use voice. iOS chooses the microphone and speaker;
 the PWA does not offer a device selector.
 
@@ -73,12 +71,11 @@ identity and files. Pair again with a new code to use that device again.
   enabled, the configured name is correct and core may request certificates. Inspect core's
   `pwa:` logs; it retries certificate and listener failures.
 - **No notifications:** open the installed app, not Safari; check **Avisos en este iPhone**
-  and iPhone Settings › Notifications › Nova. Gateway push wiring is still open.
+  and iPhone Settings › Notifications › Nova.
 - **No sound:** check iPhone volume and microphone permission; try the **Escuchar** button
   for the answer. iOS controls the audio devices.
 - **«Sin conexión»:** check Tailscale on both devices, that core is running, and the configured
   address, name and port. Reopen the installed app after the connection returns.
 
-Only one window per device can be active: opening another replaces the first. The new-device
-notice is not connected yet. Full tests and the real-iPhone installation and test remain open;
-the existing app is not removed.
+Only one window per device can be active: opening another replaces the first. The real-iPhone
+installation and test remain open; the existing app is not removed.
