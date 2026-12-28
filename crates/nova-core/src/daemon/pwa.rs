@@ -40,15 +40,17 @@ impl PwaConfig {
         }) {
             return Err("invalid PWA host name".into());
         }
-        Ok(Self { listen, host: format!("{name}:{}", listen.port()), loopback: false,
-            idle: Duration::from_secs(60) })
+        let host = if listen.port() == 443 { name.to_owned() }
+            else { format!("{name}:{}", listen.port()) };
+        Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60) })
     }
 
     #[doc(hidden)]
     pub fn for_tests(listen: SocketAddr, name: &str) -> Self {
         assert_eq!(listen.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        Self { listen, host: format!("{name}:{}", listen.port()), loopback: true,
-            idle: Duration::from_secs(60) }
+        let host = if listen.port() == 443 { name.to_owned() }
+            else { format!("{name}:{}", listen.port()) };
+        Self { listen, host, loopback: true, idle: Duration::from_secs(60) }
     }
 
     #[doc(hidden)]
@@ -109,9 +111,15 @@ fn response(status: StatusCode, body: Bytes, kind: &'static str) -> Response<Ful
         .body(Full::new(body)).unwrap()
 }
 
+fn host_matches(actual: &str, expected: &str) -> bool {
+    actual.eq_ignore_ascii_case(expected) || !expected.contains(':')
+        && actual.strip_suffix(":443").is_some_and(|host| host.eq_ignore_ascii_case(expected))
+}
+
 fn respond(request: &Request<Incoming>, host: &str) -> Response<Full<Bytes>> {
     let mut hosts = request.headers().get_all(hyper::header::HOST).iter();
-    if hosts.next().and_then(|v| v.to_str().ok()) != Some(host) || hosts.next().is_some() {
+    if !hosts.next().and_then(|v| v.to_str().ok()).is_some_and(|v| host_matches(v, host))
+        || hosts.next().is_some() {
         return response(StatusCode::MISDIRECTED_REQUEST, Bytes::new(), "text/plain");
     }
     let Some(file) = FILES.iter().find(|file| file.path == request.uri().path()) else {
@@ -430,6 +438,29 @@ pub async fn run(config: PwaConfig, store: PwaCertStore,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_header_default_port_and_case() {
+        let config = PwaConfig::new("100.64.0.1:443".parse().unwrap(), "nova.example.ts.net")
+            .unwrap();
+        assert_eq!(config.host, "nova.example.ts.net");
+        let test_config = PwaConfig::for_tests("127.0.0.1:443".parse().unwrap(),
+            "nova.example.ts.net");
+        assert_eq!(test_config.host, config.host);
+        for (expected, actual, accepted) in [
+            ("nova.example.ts.net", "nova.example.ts.net", true),
+            ("nova.example.ts.net", "nova.example.ts.net:443", true),
+            ("nova.example.ts.net:8444", "nova.example.ts.net:8444", true),
+            ("nova.example.ts.net:8444", "nova.example.ts.net", false),
+            ("nova.example.ts.net", "other.example.ts.net", false),
+            ("nova.example.ts.net", "nova.example.ts.net:8444", false),
+            ("nova.example.ts.net", "NOVA.EXAMPLE.TS.NET", true),
+            ("nova.example.ts.net:8444", "NOVA.EXAMPLE.TS.NET:8444", true),
+            ("nova.example.ts.net", "", false),
+        ] {
+            assert_eq!(host_matches(actual, expected), accepted, "{expected} {actual}");
+        }
+    }
 
     #[test]
     fn connection_limit_guards_release_both_counters() {

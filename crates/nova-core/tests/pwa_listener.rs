@@ -123,7 +123,10 @@ async fn files_and_errors() {
         security_headers(&head);
         assert!(body.is_empty());
     }
+    let (uppercase, _) = fixture.request("GET", "/", &host.to_ascii_uppercase(), "").await;
+    assert!(uppercase.starts_with("HTTP/1.1 200"), "{uppercase}");
     for (method, path, host, status) in [
+        ("GET", "/", NAME, 421),
         ("GET", "/", "wrong", 421), ("GET", "/missing", host.as_str(), 404),
         ("POST", "/", host.as_str(), 405),
     ] {
