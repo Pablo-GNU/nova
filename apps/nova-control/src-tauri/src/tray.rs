@@ -27,16 +27,7 @@ pub fn serialize_avatar_visibility(visible: bool) -> String {
     serde_json::json!({"visible": visible}).to_string()
 }
 
-// None means visibility could not be determined; use both channels as a fail-safe.
-pub fn proactive_delivery(visible: Option<bool>, minimized: bool, enabled: bool) -> (bool, bool) {
-    match visible {
-        None => (enabled, true),
-        Some(visible) => {
-            let hidden = !visible || minimized;
-            (enabled && hidden, !enabled && hidden)
-        }
-    }
-}
+pub use nova_control_bridge::events::proactive_delivery;
 
 pub fn avatar_label(enabled: bool) -> &'static str {
     if enabled { "Desactivar widget" } else { "Activar widget" }

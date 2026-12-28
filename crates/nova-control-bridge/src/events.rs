@@ -1,6 +1,6 @@
-use crate::host::Session;
+use crate::host::{HostKind, Session, WindowState};
 use nova_control_core::ChatEvent;
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub fn turn_event(session: &Session<'_>, event: nova_control_app::ControlTurnEvent) {
     use nova_control_app::ControlTurnEventKind as Kind;
@@ -81,6 +81,100 @@ pub fn own_turn_reply(session: &Session<'_>, id: u64, event: ChatEvent) -> bool 
         session.host.emit("chat-event", value);
     }
     done
+}
+
+// None means visibility could not be determined; use both channels as a fail-safe.
+pub fn proactive_delivery(visible: Option<bool>, minimized: bool, enabled: bool) -> (bool, bool) {
+    match visible {
+        None => (enabled, true),
+        Some(visible) => {
+            let hidden = !visible || minimized;
+            (enabled && hidden, !enabled && hidden)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PushDecision {
+    pub main: bool,
+    pub avatar: bool,
+    pub notify: Option<bool>,
+    pub unseen: bool,
+}
+
+pub fn push_decision(
+    kind: HostKind, window: WindowState, widget: bool, final_event: bool, _quiet: bool,
+) -> PushDecision {
+    let (avatar, eligible) = match kind {
+        HostKind::Desktop => proactive_delivery(window.visible, window.minimized, widget),
+        HostKind::Mobile | HostKind::Browser => (false, false),
+    };
+    let notify = kind == HostKind::Desktop && eligible && final_event;
+    PushDecision {
+        main: true,
+        avatar,
+        notify: notify.then_some(false),
+        unseen: notify || (kind == HostKind::Mobile && final_event),
+    }
+}
+
+pub fn push_event(session: &Session<'_>, id: &str, event: ChatEvent, asks: Value) {
+    let (mut value, final_text) = match &event {
+        ChatEvent::Delta { text } => (json!({"kind":"delta", "text":text}), None),
+        ChatEvent::Tool { name } => (json!({"kind":"tool", "tool":name}), None),
+        ChatEvent::Final { text, aborted } => (
+            json!({"kind":"final", "text":text, "aborted":aborted}),
+            Some(text.clone()),
+        ),
+        ChatEvent::Error { code, message } => (
+            json!({"kind":"error", "code":code, "message":message}),
+            None,
+        ),
+    };
+    let state = session.state;
+    let mut chats = state.chats.lock().unwrap();
+    chats.retained_pushes.retain(|message| message["chat_id"].as_str() != Some(id));
+    chats.transcript.apply_push(id, &event);
+    if let Some(asks) = asks.as_array() {
+        let asks: Vec<_> = asks
+            .iter()
+            .filter(|ask| {
+                ask["attention_id"].as_i64().is_some_and(|id| {
+                    !chats.resolved.contains(&id)
+                        && !chats
+                            .asks
+                            .values()
+                            .flatten()
+                            .any(|existing| existing["attention_id"].as_i64() == Some(id))
+                })
+            })
+            .cloned()
+            .collect();
+        if !asks.is_empty() {
+            chats.asks.insert(id.to_owned(), asks);
+        }
+    }
+    chats.version += 1;
+    value["version"] = json!(chats.version);
+    value["chat_id"] = json!(id);
+    value["asks"] = json!(chats.asks.get(id));
+    value["messages"] = chats.messages();
+    let kind = session.host.kind();
+    let (window, widget) = if kind == HostKind::Desktop {
+        (session.host.window_state(), session.host.widget_enabled())
+    } else {
+        (WindowState::default(), false)
+    };
+    // Existing push delivery does not consult quiet mode.
+    let decision = push_decision(kind, window, widget, final_text.is_some(), false);
+    if decision.main { session.host.emit_to("main", "nova-push", value.clone()); }
+    if decision.avatar { session.host.emit_to("avatar", "nova-push", value); }
+    drop(chats);
+    if decision.unseen { session.host.set_unseen(); }
+    if let (Some(silent), Some(text)) = (decision.notify, final_text) {
+        let body = nova_control_app::notification_body(&text);
+        session.host.notify(&body, silent);
+    }
 }
 
 #[cfg(test)]

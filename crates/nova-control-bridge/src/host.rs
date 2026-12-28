@@ -6,11 +6,25 @@ use std::{
     time::Instant,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKind { Desktop, Mobile, Browser }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowState {
+    pub visible: Option<bool>,
+    pub minimized: bool,
+}
+
 /// Device event delivery. Implementations must not block or call back into the bridge.
 /// Events can be emitted while a bridge mutex is held.
 pub trait Host: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
     fn emit_to(&self, target: &str, event: &str, payload: Value);
+    fn kind(&self) -> HostKind { HostKind::Browser }
+    fn window_state(&self) -> WindowState { WindowState::default() }
+    fn widget_enabled(&self) -> bool { false }
+    fn notify(&self, _body: &str, _silent: bool) {}
+    fn set_unseen(&self) {}
 }
 
 pub struct Bridge {

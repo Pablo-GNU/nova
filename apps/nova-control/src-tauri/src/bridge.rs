@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use nova_control_bridge::{
     chats::UNCERTAIN_REASON,
-    host::{Host, Session},
+    host::{Host, HostKind, Session, WindowState},
     files::{contained_file, copy_sent_image, is_partial_name, prune_previews},
     quiet,
 };
@@ -331,6 +331,29 @@ impl Host for TauriHost {
     fn emit_to(&self, target: &str, event: &str, payload: Value) {
         let _ = self.0.emit_to(target, event, payload);
     }
+    fn kind(&self) -> HostKind {
+        if cfg!(mobile) { HostKind::Mobile } else { HostKind::Desktop }
+    }
+    fn window_state(&self) -> WindowState {
+        #[cfg(desktop)]
+        {
+            let (visible, minimized) = self.0.get_webview_window("main")
+                .map(|window| (window.is_visible().ok(), window.is_minimized().unwrap_or(false)))
+                .unwrap_or((None, false));
+            WindowState { visible, minimized }
+        }
+        #[cfg(mobile)]
+        { WindowState::default() }
+    }
+    fn widget_enabled(&self) -> bool {
+        super::WIDGET_ENABLED.load(Ordering::SeqCst)
+    }
+    fn notify(&self, body: &str, silent: bool) {
+        let builder = self.0.notification().builder().title("Nova").body(body);
+        let result = if silent { builder.silent().show() } else { builder.show() };
+        if let Err(error) = result { eprintln!("No se pudo mostrar la notificación: {error}"); }
+    }
+    fn set_unseen(&self) { super::set_unseen(&self.0); }
 }
 fn publish(app: &tauri::AppHandle, event: &str, value: Value) {
     let state = app.state::<Bridge>();
@@ -1095,69 +1118,9 @@ pub async fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
 }
 
 fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
-    let (mut value, final_text) = match &event {
-        ChatEvent::Delta { text } => (json!({"kind":"delta", "text":text}), None),
-        ChatEvent::Tool { name } => (json!({"kind":"tool", "tool":name}), None),
-        ChatEvent::Final { text, aborted } => (
-            json!({"kind":"final", "text":text, "aborted":aborted}),
-            Some(text.clone()),
-        ),
-        ChatEvent::Error { code, message } => (
-            json!({"kind":"error", "code":code, "message":message}),
-            None,
-        ),
-    };
     let state = app.state::<Bridge>();
-    let mut chats = state.chats.lock().unwrap();
-    chats.retained_pushes.retain(|message| message["chat_id"].as_str() != Some(id));
-    chats.transcript.apply_push(id, &event);
-    if let Some(asks) = asks.as_array() {
-        let asks: Vec<_> = asks
-            .iter()
-            .filter(|ask| {
-                ask["attention_id"].as_i64().is_some_and(|id| {
-                    !chats.resolved.contains(&id)
-                        && !chats
-                            .asks
-                            .values()
-                            .flatten()
-                            .any(|existing| existing["attention_id"].as_i64() == Some(id))
-                })
-            })
-            .cloned()
-            .collect();
-        if !asks.is_empty() {
-            chats.asks.insert(id.to_owned(), asks);
-        }
-    }
-    chats.version += 1;
-    value["version"] = json!(chats.version);
-    value["chat_id"] = json!(id);
-    value["asks"] = json!(chats.asks.get(id));
-    value["messages"] = chats.messages();
-    #[cfg(desktop)]
-    let (main_visible, main_minimized) = app.get_webview_window("main")
-        .map(|window| (window.is_visible().ok(), window.is_minimized().unwrap_or(false)))
-        .unwrap_or((None, false));
-    #[cfg(desktop)]
-    let (emit_avatar, notify) = super::tray::proactive_delivery(
-        main_visible, main_minimized, super::WIDGET_ENABLED.load(Ordering::SeqCst));
-    #[cfg(mobile)]
-    let (emit_avatar, notify) = (false, false);
-    TauriHost(app.clone()).emit_to("main", "nova-push", value.clone());
-    if emit_avatar { TauriHost(app.clone()).emit_to("avatar", "nova-push", value); }
-    drop(chats);
-    #[cfg(mobile)]
-    if final_text.is_some() { super::set_unseen(app); }
-    if notify {
-        if let Some(text) = final_text {
-            super::set_unseen(app);
-            let body = nova_control_app::notification_body(&text);
-            if let Err(error) = app.notification().builder().title("Nova").body(body).show() {
-                eprintln!("No se pudo mostrar la notificación: {error}");
-            }
-        }
-    }
+    let host = TauriHost(app.clone());
+    nova_control_bridge::events::push_event(&Session { state: &state, host: &host }, id, event, asks);
 }
 
 #[tauri::command]

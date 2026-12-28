@@ -6,3 +6,6 @@ pub mod picked;
 pub mod quiet;
 pub mod settings;
 pub mod transcript;
+
+#[cfg(test)]
+mod push_tests;
