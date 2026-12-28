@@ -351,7 +351,9 @@ impl WebOperation {
             #[cfg(unix)]
             Self::PairConfirm => &[Op::NodeApprove],
             #[cfg(unix)]
-            Self::PairCancel | Self::PwaCode | Self::PwaCancel => &[],
+            Self::PwaCode => &[Op::PwaCode],
+            #[cfg(unix)]
+            Self::PairCancel | Self::PwaCancel => &[],
             #[cfg(unix)]
             Self::BrainJob | Self::Restart | Self::Providers | Self::ProviderLogin
                 | Self::ProviderAnswer | Self::ProviderCancel | Self::ProviderLogout => &[],
