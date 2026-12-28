@@ -191,6 +191,18 @@ test('resampler preserves phase over arbitrary blocks', () => {
   }
 });
 
+test('binary parser matches shared Rust audio frames', () => {
+  const { parse } = load();
+  const fixtures = JSON.parse(readFileSync(new URL('./audio-frames.json', import.meta.url), 'utf8'));
+  for (const {name, bytes, frame} of fixtures) {
+    const parsed = parse(Uint8Array.from(Buffer.from(bytes, 'hex')).buffer);
+    assert.ok(parsed, name);
+    const actual = {...parsed};
+    if (actual.pcm) actual.pcm = Array.from(actual.pcm);
+    assert.deepEqual(actual, frame, name);
+  }
+});
+
 test('binary parser validates message shapes', () => {
   const { parse } = load();
   const parseBytes = bytes => parse(Uint8Array.from(bytes).buffer);

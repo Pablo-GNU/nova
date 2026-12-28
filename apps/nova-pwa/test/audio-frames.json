@@ -1,0 +1,9 @@
+[
+  {"name":"start 16000","bytes":"020403020100803e0000","frame":{"id":16909060,"kind":"start","rate":16000}},
+  {"name":"start 22050","bytes":"02090000000022560000","frame":{"id":9,"kind":"start","rate":22050}},
+  {"name":"pcm continuing","bytes":"0202000000010100feff2c01008000","frame":{"id":2,"kind":"pcm","pcm":[1,-2,300,-32768],"last":false}},
+  {"name":"pcm last negative","bytes":"0203000000010c00d6ff01","frame":{"id":3,"kind":"pcm","pcm":[12,-42],"last":true}},
+  {"name":"pcm last empty","bytes":"02040000000101","frame":{"id":4,"kind":"pcm","pcm":[],"last":true}},
+  {"name":"end","bytes":"02050000000200","frame":{"id":5,"kind":"end","cancelled":false}},
+  {"name":"end cancelled","bytes":"02060000000201","frame":{"id":6,"kind":"end","cancelled":true}}
+]

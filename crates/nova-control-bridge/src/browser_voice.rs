@@ -22,8 +22,9 @@ pub fn encode(frame: &BrowserAudio) -> Vec<u8> {
             result.extend_from_slice(&rate.to_le_bytes());
         }
         BrowserAudio::Pcm { bytes, last, .. } => {
-            result.extend_from_slice(&[1, u8::from(*last)]);
+            result.push(1);
             result.extend_from_slice(bytes);
+            result.push(u8::from(*last));
         }
         BrowserAudio::End { cancelled, .. } => {
             result.extend_from_slice(&[2, u8::from(*cancelled)]);
@@ -413,12 +414,34 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn encode_matches_shared_browser_frames() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../apps/nova-pwa/test/audio-frames.json")).unwrap();
+        for item in fixtures.as_array().unwrap() {
+            let data = &item["frame"];
+            let id = data["id"].as_u64().unwrap() as u32;
+            let frame = match data["kind"].as_str().unwrap() {
+                "start" => BrowserAudio::Start { id, rate: data["rate"].as_u64().unwrap() as u32 },
+                "pcm" => BrowserAudio::Pcm { id, last: data["last"].as_bool().unwrap(),
+                    bytes: data["pcm"].as_array().unwrap().iter()
+                        .flat_map(|sample| (sample.as_i64().unwrap() as i16).to_le_bytes()).collect() },
+                "end" => BrowserAudio::End { id, cancelled: data["cancelled"].as_bool().unwrap() },
+                _ => panic!("unknown fixture kind"),
+            };
+            let hex = item["bytes"].as_str().unwrap();
+            let expected: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+            }).collect();
+            assert_eq!(encode(&frame), expected, "{}", item["name"]);
+        }
+    }
+    #[test]
     fn encode_table_to_bytes() {
         for (frame, bytes) in [
             (BrowserAudio::Start { id: 0x01020304, rate: 16000 },
                 vec![2, 4, 3, 2, 1, 0, 128, 62, 0, 0]),
             (BrowserAudio::Pcm { id: 2, bytes: vec![0x34, 0x12], last: true },
-                vec![2, 2, 0, 0, 0, 1, 1, 0x34, 0x12]),
+                vec![2, 2, 0, 0, 0, 1, 0x34, 0x12, 1]),
             (BrowserAudio::End { id: 3, cancelled: false }, vec![2, 3, 0, 0, 0, 2, 0]),
             (BrowserAudio::End { id: 3, cancelled: true }, vec![2, 3, 0, 0, 0, 2, 1]),
         ] { assert_eq!(encode(&frame), bytes); }
