@@ -3,6 +3,9 @@ use aws_lc_rs::{aead, agreement, hkdf, rand};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::SecureRandom;
 
+mod vapid;
+pub use vapid::{classify, request, Outcome, Request, Subscription, Urgency, Vapid, VapidError};
+
 /// Receiver keys of a subscription.
 pub struct Receiver {
     public: [u8; 65],
@@ -31,7 +34,7 @@ impl Receiver {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error { InvalidKey, TooLong, Crypto }
+pub enum Error { InvalidKey, TooLong, Crypto, InvalidEndpoint, InvalidSubscription }
 
 struct Length(usize);
 impl hkdf::KeyType for Length {
