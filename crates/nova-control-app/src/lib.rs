@@ -405,28 +405,6 @@ pub enum ScreenState {
     Pairing,
     Main,
 }
-fn is_tailnet(ip: std::net::Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 100 && (64..=127).contains(&octets[1])
-}
-
-/// Find a Tailscale-range address on a tunnel interface.
-pub fn tailscale_ipv4(addresses: &[(String, std::net::Ipv4Addr)]) -> Option<std::net::Ipv4Addr> {
-    addresses.iter().find(|(name, ip)| name.starts_with("utun") && is_tailnet(*ip)).map(|(_, ip)| *ip)
-}
-
-/// Choose a usable pairing address, preferring Wi-Fi and LAN to tailnet.
-pub fn pairing_ipv4(addresses: &[(String, std::net::Ipv4Addr)]) -> Option<std::net::Ipv4Addr> {
-    addresses.iter().filter(|(name, ip)| {
-        let o = ip.octets();
-        !name.starts_with("pdp_ip") && !ip.is_unspecified() && !ip.is_loopback()
-            && !(o[0] == 192 && o[1] == 0 && o[2] == 0)
-            && !(o[0] == 169 && o[1] == 254)
-            && (!is_tailnet(*ip) || name.starts_with("utun"))
-    }).min_by_key(|(name, ip)| {
-        if is_tailnet(*ip) { 3 } else if name == "en0" { 0 } else if name.starts_with("en") { 1 } else { 2 }
-    }).map(|(_, ip)| *ip)
-}
 pub fn screen_state(status: &Status) -> ScreenState {
     match status {
         Status::Paired { .. } => ScreenState::Main,

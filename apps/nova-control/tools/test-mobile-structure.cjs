@@ -5,11 +5,6 @@ const root = path.join(__dirname, '../src-tauri');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const base = JSON.parse(read('tauri.conf.json'));
 assert.deepEqual(base.app.windows.map(window => window.label), ['main']);
-assert.match(base.bundle.iOS.minimumSystemVersion, /^\d+\.\d+(?:\.\d+)?$/);
-assert.ok(Number(base.bundle.iOS.minimumSystemVersion.split('.')[0]) >= 15, 'iOS minimum system version must be at least 15');
-for (const framework of ['AudioToolbox', 'CoreAudio', 'AVFoundation', 'AVFAudio']) {
-  assert.ok(base.bundle.iOS.frameworks?.includes(framework), `iOS must link ${framework}`);
-}
 for (const platform of ['windows', 'linux', 'macos']) {
   const config = JSON.parse(read(`tauri.${platform}.conf.json`));
   assert.deepEqual(config.app.windows.map(window => window.label), ['main', 'avatar']);
@@ -23,7 +18,4 @@ assert.match(css, /env\(safe-area-inset-bottom\)/);
 assert.match(css, /env\(safe-area-inset-top\)/);
 const avatar = JSON.parse(read('capabilities/avatar.json'));
 assert.deepEqual(avatar.platforms, ['windows', 'linux', 'macOS']);
-const plist = read('Info.ios.plist');
-assert.match(plist, /<key>NSMicrophoneUsageDescription<\/key>\s*<string>Nova usa el micrófono para que puedas hablarle\.<\/string>/);
-assert.match(plist, /<key>NSLocalNetworkUsageDescription<\/key>\s*<string>Nova se conecta a tu core en la red local\.<\/string>/);
 console.log('mobile configuration and desktop window separation passed');

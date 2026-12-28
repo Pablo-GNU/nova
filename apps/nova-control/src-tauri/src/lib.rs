@@ -6,10 +6,6 @@ mod settings;
 mod tray;
 mod voice;
 mod voice_state;
-#[cfg(target_os = "ios")]
-mod ios_audio;
-#[cfg(any(target_os = "ios", test))]
-mod audio_session_refs;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -306,19 +302,6 @@ fn set_attention(app: &tauri::AppHandle, attention: bool) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(mobile)]
-fn set_attention(_: &tauri::AppHandle, _: bool) -> tauri::Result<()> { Ok(()) }
-
-#[cfg(mobile)]
-#[tauri::command]
-fn avatar_resize(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<(), String> { let _ = (window, width, height); Err("No disponible en esta plataforma.".into()) }
-#[cfg(mobile)]
-#[tauri::command]
-fn avatar_open_main(window: tauri::WebviewWindow) -> Result<(), String> { let _ = window; Err("No disponible en esta plataforma.".into()) }
-#[cfg(mobile)]
-fn set_widget(_: &tauri::AppHandle, _: bool) -> Result<(), String> { Err("No disponible en esta plataforma.".into()) }
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(bridge::Bridge::default())
@@ -405,12 +388,6 @@ pub fn run() {
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 if let Err(error) = app.deep_link().register_all() { eprintln!("No se pudo registrar el enlace de Nova: {error}"); }
-            }
-            #[cfg(mobile)]
-            bridge::init_state_dir(app.handle())?;
-            #[cfg(target_os = "ios")]
-            if settings::voice().unwrap_or(false) {
-                if let Err(error) = ios_audio::set_voice_enabled(true) { eprintln!("iOS audio session: {error}"); }
             }
             #[cfg(desktop)]
             {

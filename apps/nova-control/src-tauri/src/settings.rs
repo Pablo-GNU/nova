@@ -64,7 +64,7 @@ pub fn get() -> Result<serde_json::Value, String> {
         dir.as_deref().map_err(Clone::clone),
         super::WIDGET_ENABLED.load(std::sync::atomic::Ordering::SeqCst),
         autostart_get(),
-        cfg!(mobile),
+        false,
     ))
 }
 pub fn set_autostart(enabled: bool) -> Result<(), String> { autostart_set(enabled) }

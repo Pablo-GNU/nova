@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::Ordering,
         Arc,
     },
     time::Instant,
@@ -19,11 +19,7 @@ use tauri_plugin_dialog::DialogExt;
 #[tauri::command]
 pub async fn attention_list(app: tauri::AppHandle) -> Result<Value, String> {
     let client = client(&app)?;
-    #[cfg(mobile)]
-    resync_conversation(&app, &client).await;
     let list = client.attention_list(false).await.map_err(|e| e.to_string())?;
-    #[cfg(mobile)]
-    update_tray(&app, list.counts.attention);
     Ok(json!(list))
 }
 
@@ -308,8 +304,6 @@ async fn sync_voice(client: &ControlClient, enabled: bool) -> Result<(), String>
 #[tauri::command]
 pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     super::settings::set_voice(enabled)?;
-    #[cfg(target_os = "ios")]
-    super::ios_audio::set_voice_enabled(enabled)?;
     if let Ok(client) = client(&app) {
         let connected = matches!(*client.connection_state().borrow(), ConnState::Connected);
         if connected { sync_voice(&client, enabled).await?; }
@@ -398,7 +392,7 @@ impl Host for TauriHost {
         let _ = self.0.emit_to(target, event, payload);
     }
     fn kind(&self) -> HostKind {
-        if cfg!(mobile) { HostKind::Mobile } else { HostKind::Desktop }
+        HostKind::Desktop
     }
     fn window_state(&self) -> WindowState {
         #[cfg(desktop)]
@@ -408,8 +402,6 @@ impl Host for TauriHost {
                 .unwrap_or((None, false));
             WindowState { visible, minimized }
         }
-        #[cfg(mobile)]
-        { WindowState::default() }
     }
     fn widget_enabled(&self) -> bool {
         super::WIDGET_ENABLED.load(Ordering::SeqCst)
@@ -421,15 +413,11 @@ impl Host for TauriHost {
     }
     fn set_unseen(&self) { super::set_unseen(&self.0); }
     fn attention_count(&self) -> u64 {
-        #[cfg(mobile)]
-        { MOBILE_PENDING.load(Ordering::SeqCst) }
         #[cfg(desktop)]
         { 0 }
     }
     fn set_attention_count(&self, count: u64) { update_tray(&self.0, count); }
     fn focused(&self) -> bool {
-        #[cfg(mobile)]
-        { mobile_focused(&self.0) }
         #[cfg(desktop)]
         { true }
     }
@@ -442,18 +430,6 @@ fn publish(app: &tauri::AppHandle, event: &str, value: Value) {
     let state = app.state::<Bridge>();
     let host = TauriHost(app.clone());
     Session { state: &state, host: &host }.publish(event, value);
-}
-#[cfg(mobile)]
-static MOBILE_STATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-#[cfg(mobile)]
-pub(crate) fn init_state_dir(app: &tauri::AppHandle) -> tauri::Result<()> {
-    let path = app.path().app_data_dir()?;
-    let _ = MOBILE_STATE_DIR.set(path);
-    Ok(())
-}
-#[cfg(mobile)]
-pub(crate) fn state_dir() -> Result<PathBuf, String> {
-    MOBILE_STATE_DIR.get().cloned().ok_or_else(|| "No se encuentra el directorio de estado".into())
 }
 #[cfg(desktop)]
 pub(crate) fn state_dir() -> Result<PathBuf, String> {
@@ -488,43 +464,8 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
     }
 }
 
-#[cfg(target_os = "ios")]
-fn pairing_addresses(endpoint: &str) -> Option<(Option<String>, Option<String>)> {
-    use std::net::{Ipv4Addr, SocketAddr};
-    let port = endpoint.parse::<SocketAddr>().ok()?.port();
-    let mut list = std::ptr::null_mut();
-    // getifaddrs owns the linked list until freeifaddrs; every pointer is checked before use.
-    let result = unsafe { libc::getifaddrs(&mut list) };
-    if result != 0 { return None; }
-    let mut addresses = Vec::new();
-    let mut current = list;
-    unsafe {
-        while !current.is_null() {
-            let item = &*current;
-            if item.ifa_flags & libc::IFF_UP as u32 != 0 && !item.ifa_addr.is_null()
-                && (*item.ifa_addr).sa_family as i32 == libc::AF_INET {
-                let addr = &*(item.ifa_addr as *const libc::sockaddr_in);
-                if !item.ifa_name.is_null() {
-                    let name = std::ffi::CStr::from_ptr(item.ifa_name).to_string_lossy().into_owned();
-                    addresses.push((name, Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes())));
-                }
-            }
-            current = item.ifa_next;
-        }
-        if !list.is_null() { libc::freeifaddrs(list); }
-    }
-    Some((nova_control_app::pairing_ipv4(&addresses).map(|ip| format!("{ip}:{port}")),
-        nova_control_app::tailscale_ipv4(&addresses).map(|ip| format!("{ip}:{port}"))))
-}
-
 fn pairing_payload(fingerprint: &str, endpoint: &str) -> Value {
-    #[cfg(target_os = "ios")]
-    {
-        let (phone, tailscale) = pairing_addresses(endpoint).unwrap_or_default();
-        json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint,"ios":true,"phone_endpoint":phone,"tailscale_endpoint":tailscale})
-    }
-    #[cfg(not(target_os = "ios"))]
-    { json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint}) }
+    json!({"active":true,"fingerprint":fingerprint,"endpoint":endpoint})
 }
 
 pub async fn start(app: tauri::AppHandle) {
@@ -653,23 +594,7 @@ fn owned_session(app: &tauri::AppHandle) -> Arc<nova_control_bridge::conversatio
 async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
     nova_control_bridge::conversations::resync_conversation(&owned_session(app), client).await;
 }
-#[cfg(mobile)]
-static MOBILE_PENDING: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(mobile)]
-fn mobile_focused(app: &tauri::AppHandle) -> bool {
-    app.get_webview_window("main").and_then(|window| window.is_focused().ok()).unwrap_or(true)
-}
-
 fn update_tray(app: &tauri::AppHandle, count: u64) {
-    #[cfg(mobile)]
-    MOBILE_PENDING.store(count, Ordering::SeqCst);
-    #[cfg(target_os = "ios")]
-    if let Some(window) = app.get_webview_window("main") {
-        if let Err(error) = window.set_badge_count(Some(count.min(i64::MAX as u64) as i64)) {
-            eprintln!("No se pudo actualizar la insignia del icono: {error}");
-        }
-    }
     let (attention, tooltip) = nova_control_app::tray_state(count);
     super::set_pending_attention(app, attention);
     #[cfg(desktop)]

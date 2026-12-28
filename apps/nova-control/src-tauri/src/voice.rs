@@ -4,10 +4,7 @@ use nova_control_app::audio::{downmix_f32, downmix_i16, downmix_u16, Chunker, Ji
 use nova_control_core::{ClientError, ControlClient, VoiceEvent, VOICE_MAX_SECONDS, VOICE_SAMPLE_RATE};
 use super::voice_state::{capture_core_ended, capture_diagnostic, capture_stop, playback_diagnostic, playback_interrupted, playback_tail_elapsed, CaptureAction, CaptureGate, Event, OutputAvailability, Phase, PlaybackStatus};
 
-#[cfg(not(target_os = "ios"))]
 const MIC_ERROR: &str = "Micrófono no disponible o bloqueado en Privacidad de Windows.";
-#[cfg(target_os = "ios")]
-const MIC_ERROR: &str = "No se pudo acceder al micrófono: flujo de entrada interrumpido";
 const AUDIO_ERROR: &str = "No se pudo procesar el audio. Intenta de nuevo.";
 const FORMAT_ERROR: &str = "Formato de micrófono no compatible.";
 const SEND_ERROR: &str = "Se cortó el envío del audio.";
@@ -92,11 +89,6 @@ fn devices(kind: DeviceKind) -> Result<Vec<(String, cpal::Device)>, String> {
     }
     Ok(result)
 }
-#[cfg(target_os = "ios")]
-fn selected_device(kind: DeviceKind, _: Option<&str>) -> Result<cpal::Device, ()> {
-    use cpal::traits::HostTrait;
-    match kind { DeviceKind::Input => cpal::default_host().default_input_device(), DeviceKind::Output => cpal::default_host().default_output_device() }.ok_or(())
-}
 #[cfg(windows)]
 fn selected_device(kind: DeviceKind, selected: Option<&str>) -> Result<cpal::Device, ()> {
     use cpal::traits::HostTrait;
@@ -110,9 +102,7 @@ pub fn voice_devices() -> Result<serde_json::Value, String> {
     let settings = super::settings::voice_settings()?;
     #[cfg(windows)]
     let (inputs, outputs) = (devices(DeviceKind::Input).map(|d| d.into_iter().map(|(name, _)| name).collect::<Vec<_>>()), devices(DeviceKind::Output).map(|d| d.into_iter().map(|(name, _)| name).collect::<Vec<_>>()));
-    #[cfg(target_os = "ios")]
-    let (inputs, outputs): (Result<Vec<String>, String>, Result<Vec<String>, String>) = (Ok(vec!["Predeterminado".into()]), Ok(vec!["Predeterminado".into()]));
-    #[cfg(not(any(windows, target_os = "ios")))]
+    #[cfg(not(windows))]
     let (inputs, outputs): (Result<Vec<String>, String>, Result<Vec<String>, String>) = (Ok(vec![]), Ok(vec![]));
     let (inputs, input_error) = match inputs { Ok(names) => (names, None), Err(error) => (vec![], Some(error)) };
     let (outputs, output_error) = match outputs { Ok(names) => (names, None), Err(error) => (vec![], Some(error)) };
@@ -263,9 +253,6 @@ pub async fn voice_listen_start(app: tauri::AppHandle) -> Result<(), String> {
         Ok(Ok(value)) => value,
         error => {
             voice_log("input_ready", &error, &device.lock().unwrap());
-            #[cfg(target_os = "ios")]
-            let message = format!("No se pudo acceder al micrófono: {}", device.lock().unwrap().error.clone().unwrap_or_else(|| "hilo de entrada terminado".into()));
-            #[cfg(not(target_os = "ios"))]
             let message = match error { Ok(Err(InputError::Format)) => FORMAT_ERROR, Ok(Err(InputError::PermissionDenied)) => "Nova no tiene permiso para usar el micrófono. Actívalo en Ajustes › Privacidad › Micrófono.", _ => MIC_ERROR }.to_string();
             action.store(CaptureAction::Cancel as u8, Ordering::SeqCst);
             let owned = slot.gate.is_starting(token);
@@ -322,33 +309,13 @@ pub async fn voice_listen_cancel(app: tauri::AppHandle) -> Result<(), String> { 
 #[derive(Debug)]
 enum InputError { Format, PermissionDenied, Unavailable }
 
-#[cfg(any(windows, target_os = "ios"))]
+#[cfg(windows)]
 fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, tx: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), InputError>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
-    #[cfg(target_os = "ios")]
-    let (fresh_grant, _session) = {
-        use super::ios_audio::{self, PermissionError};
-        let fresh_grant = match ios_audio::request_record_permission() {
-            Ok(granted) => granted,
-            Err(error) => {
-                let (kind, detail) = match error { PermissionError::Denied => (InputError::PermissionDenied, "permiso denegado"), PermissionError::Unavailable => (InputError::Unavailable, "solicitud de permiso agotada o interrumpida") };
-                output_error(&info, "permiso", detail);
-                let _ = ready.send(Err(kind));
-                return;
-            }
-        };
-        if action.load(Ordering::SeqCst) != CaptureAction::Running as u8 { let _ = ready.send(Err(InputError::Unavailable)); return; }
-        match ios_audio::acquire_session() {
-            Ok(session) => (fresh_grant, session),
-            Err(error) => { output_error(&info, "sesión", error); let _ = ready.send(Err(InputError::Unavailable)); return; }
-        }
-    };
     let dropped = Arc::new(AtomicU64::new(0));
     let mut format_error = false;
-    let retryable = std::cell::Cell::new(false);
     let mut open = || open_with_fallback(selected.as_deref(), |name| -> Result<(cpal::Stream, u32), ()> {
         format_error = false;
-        retryable.set(false);
         let device = selected_device(DeviceKind::Input, name).map_err(|_| output_error(&info, "input_device", "dispositivo no disponible"))?;
         let config = device.default_input_config().map_err(|error| output_error(&info, "input_config", error))?;
         *info.lock().unwrap() = DeviceInfo { name: device.name().ok(), rate: Some(config.sample_rate().0), channels: Some(config.channels()), format: Some(format!("{:?}", config.sample_format())), ..DeviceInfo::default() };
@@ -366,30 +333,21 @@ fn input_thread(id: u32, selected: Option<String>, info: Arc<Mutex<DeviceInfo>>,
             cpal::SampleFormat::I16 => device.build_input_stream(&config.clone().into(), move |data: &[i16], _| send(downmix_i16(data, channels)), on_error, None),
             cpal::SampleFormat::U16 => device.build_input_stream(&config.clone().into(), move |data: &[u16], _| send(downmix_u16(data, channels)), on_error, None),
             other => { format_error = true; output_error(&info, "input_format", format!("no compatible: {other:?}")); return Err(()); },
-        }.map_err(|error| { retryable.set(true); output_error(&info, "input_build", error); })?;
-        stream.play().map_err(|error| { retryable.set(true); output_error(&info, "input_play", error); })?;
+        }.map_err(|error| output_error(&info, "input_build", error))?;
+        stream.play().map_err(|error| output_error(&info, "input_play", error))?;
         Ok((stream, rate))
     });
     let result = open();
-    #[cfg(target_os = "ios")]
-    let result = if result.is_err() && fresh_grant && retryable.get() && action.load(Ordering::SeqCst) == CaptureAction::Running as u8 {
-        match super::ios_audio::restart_session() {
-            Ok(()) => open(),
-            Err(error) => { output_error(&info, "sesión al reintentar", error); Err(()) }
-        }
-    } else { result };
     drop(open);
     match result { Ok(((stream, rate), missing)) => { let _ = ready.send(Ok((rate, missing))); while action.load(Ordering::SeqCst) == CaptureAction::Running as u8 { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); }, Err(()) => { let _ = ready.send(Err(if format_error { InputError::Format } else { InputError::Unavailable })); } }
     if let Some(message) = capture_diagnostic(id, dropped.load(Ordering::Relaxed)) { eprintln!("{message}"); }
 }
-#[cfg(not(any(windows, target_os = "ios")))]
+#[cfg(not(windows))]
 fn input_thread(_: u32, _: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, _: mpsc::SyncSender<Vec<i16>>, ready: tokio::sync::oneshot::Sender<Result<(u32, bool), InputError>>) { let _ = ready.send(Err(InputError::Unavailable)); }
 
 fn input_runtime_error(info: &Mutex<DeviceInfo>) -> String {
-    #[cfg(target_os = "ios")]
-    { format!("No se pudo acceder al micrófono: {}", info.lock().unwrap().error.as_deref().unwrap_or("flujo de entrada interrumpido")) }
-    #[cfg(not(target_os = "ios"))]
-    { let _ = info; MIC_ERROR.into() }
+    let _ = info;
+    MIC_ERROR.into()
 }
 
 async fn capture_worker(app: tauri::AppHandle, client: Arc<ControlClient>, id: u32, rate: u32, device: Arc<Mutex<DeviceInfo>>, rx: mpsc::Receiver<Vec<i16>>, action: Arc<AtomicU8>, core_ended: Arc<AtomicBool>, started: std::time::Instant) -> Result<(), String> {
@@ -580,8 +538,6 @@ pub async fn voice_event(app: &tauri::AppHandle, client: &Arc<ControlClient>, ev
             voice_log("voice_rejected", &(command, stream_id, &code, &message), &DeviceInfo::default());
             if super::voice_state::settings_rejection(command) {
                 let notice = super::settings::rejection_notice(|| super::settings::set_voice(false));
-                #[cfg(target_os = "ios")]
-                if let Err(error) = super::ios_audio::set_voice_enabled(false) { eprintln!("iOS audio session: {error}"); }
                 let _ = app.emit("settings-voice-rejected", serde_json::json!({"message": notice}));
                 return;
             }
@@ -705,19 +661,9 @@ pub async fn voice_test_tone(app: tauri::AppHandle) -> serde_json::Value {
     serde_json::json!({"platform": std::env::consts::OS, "output_device": info.name, "sample_rate": info.rate, "channels": info.channels, "sample_format": info.format, "session": info.session, "first_output_ms": first_output_ms, "prefill_ms": 100, "result": result})
 }
 
-#[cfg(any(windows, target_os = "ios"))]
+#[cfg(windows)]
 fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action: Arc<AtomicU8>, timing: Arc<Mutex<PlaybackTiming>>, utterance: Option<u32>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) {
     use cpal::traits::{DeviceTrait, StreamTrait};
-    #[cfg(target_os = "ios")]
-    let _session = match super::ios_audio::acquire_session() {
-        Ok(session) => session,
-        Err(error) => { output_error(&info, "iOS audio session", error); let _ = ready.send(Err(())); return; }
-    };
-    #[cfg(target_os = "ios")]
-    match super::ios_audio::prepare_playback_route() {
-        Ok(session) => info.lock().unwrap().session = Some(session),
-        Err(error) => { output_error(&info, "iOS audio route", error); let _ = ready.send(Err(())); return; }
-    }
     let result = open_with_fallback(selected.as_deref(), |name| -> Result<_, ()> {
         let device = selected_device(DeviceKind::Output, name).map_err(|_| output_error(&info, "output_device", "device unavailable"))?;
         let config = device.default_output_config().map_err(|error| output_error(&info, "output_config", error))?;
@@ -742,7 +688,7 @@ fn output_thread(selected: Option<String>, info: Arc<Mutex<DeviceInfo>>, action:
     });
     match result { Ok(((stream, rate, jitter), missing)) => { let _ = ready.send(Ok((rate, jitter, missing))); while matches!(action.load(Ordering::SeqCst), value if value == PlaybackStatus::Running as u8 || value == PlaybackStatus::Drained as u8) { std::thread::sleep(std::time::Duration::from_millis(10)); } drop(stream); if let Some(id) = utterance { eprintln!("voice playback stream_id={id} first_output_ms={:?} prefill_ms=100", timing.lock().unwrap().first_output_ms()); } }, Err(()) => { if let Some(id) = utterance { eprintln!("voice playback stream_id={id} first_output_ms=None prefill_ms=100"); } let _ = ready.send(Err(())); } }
 }
-#[cfg(not(any(windows, target_os = "ios")))]
+#[cfg(not(windows))]
 fn output_thread(_: Option<String>, _: Arc<Mutex<DeviceInfo>>, _: Arc<AtomicU8>, _: Arc<Mutex<PlaybackTiming>>, _: Option<u32>, ready: tokio::sync::oneshot::Sender<Result<(u32, Arc<Mutex<JitterBuffer>>, bool), ()>>) { let _ = ready.send(Err(())); }
 
 // PCM16 is signed; unsigned device formats center silence at 32768.
