@@ -195,6 +195,10 @@ pub struct SnapshotChannels<E, M, S> {
 }
 
 pub struct SubscriptionHandle(Vec<AbortHandle>);
+impl SubscriptionHandle {
+    pub fn from_abort_handle(handle: AbortHandle) -> Self { Self(vec![handle]) }
+    pub fn add(&mut self, handle: AbortHandle) { self.0.push(handle); }
+}
 pub type SubscriptionStarter = Box<dyn FnOnce(Arc<OwnedSession>) -> SubscriptionHandle + Send>;
 
 pub fn start_all_subscribers(

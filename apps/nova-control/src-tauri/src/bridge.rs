@@ -320,8 +320,6 @@ pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<
 
 pub type Bridge = Arc<nova_control_bridge::host::Bridge>;
 
-struct SnapshotSubscriptions(nova_control_bridge::subscribe::SubscriptionHandle);
-
 struct TauriAuxiliarySource {
     app: tauri::AppHandle,
     client: Arc<ControlClient>,
@@ -357,6 +355,38 @@ impl nova_control_bridge::subscribe::NoticeSource for TauriAuxiliarySource {
             self.client.quiet_get().await.map(|snapshot| json!(snapshot))
                 .map_err(|error| error.to_string())
         })
+    }
+}
+
+struct TauriConnectionSync(TauriAuxiliarySource);
+impl nova_control_bridge::supervisor::ConnectionSync for TauriConnectionSync {
+    fn offline(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { super::voice::offline(&self.0.app).await; })
+    }
+    fn voice(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Ok(speak) = super::settings::voice() {
+                let _ = sync_voice(&self.0.client, speak).await;
+            }
+        })
+    }
+    fn conversation(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { resync_conversation(&self.0.app, &self.0.client).await; })
+    }
+    fn persona(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { resync_persona(&self.0.app, &self.0.client).await; })
+    }
+    fn style(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { resync_style(&self.0.app, &self.0.client).await; })
+    }
+    fn quiet(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        let handle = self.0.app.clone();
+        let connected_client = self.0.client.clone();
+        Box::pin(async move { resync_quiet(&handle, &connected_client).await; })
+    }
+    fn brain(&self) { notify_brain_refetch(&self.0.app); }
+    fn attention(&self) -> nova_control_bridge::subscribe::CountFuture<'_> {
+        nova_control_bridge::subscribe::NoticeSource::attention_count(&self.0)
     }
 }
 
@@ -548,7 +578,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let quiets = client.subscribe_quiet();
     let brain_models = client.subscribe_brain_model();
     let mut voice = client.subscribe_voice();
-    let mut connection = client.connection_state();
+    let connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
     let source = Arc::new(TauriAuxiliarySource { app: app.clone(), client: client.clone() });
     let conversation_client = client.clone();
@@ -572,13 +602,11 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             nova_control_bridge::subscribe::NoticeChannels { desktop, attention: changes, quiet: quiets },
         )),
     ];
-    let subscriptions = nova_control_bridge::subscribe::start_all_subscribers(owned_session(&app), starters);
-    if !app.manage(SnapshotSubscriptions(subscriptions)) {
-        return Err("Los observadores ya están activos".into());
-    }
+    let session = owned_session(&app);
+    let mut subscriptions = nova_control_bridge::subscribe::start_all_subscribers(session.clone(), starters);
     let handle = app.clone();
     let voice_client = client.clone();
-    tauri::async_runtime::spawn(async move {
+    let voice_task = session.runtime.spawn(async move {
         loop {
             match voice.recv().await {
                 Ok(event) => super::voice::voice_event(&handle, &voice_client, event).await,
@@ -587,39 +615,11 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             }
         }
     });
-    let handle = app.clone();
-    let connected_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let current = connection.borrow().clone();
-            let connected = matches!(current, ConnState::Connected);
-            if matches!(current, ConnState::Offline { .. }) { super::voice::offline(&handle).await; }
-            let payload = match current {
-                ConnState::Connected => json!({"state":"Conectado"}),
-                ConnState::Connecting => json!({"state":"Conectando"}),
-                ConnState::Offline { reason } => json!({"state":"Sin conexión", "reason":reason}),
-            };
-            publish(&handle, "conn-state", payload);
-            if connected {
-                publish(&handle, "attention-refresh", json!({}));
-                if let Ok(speak) = super::settings::voice() {
-                    let _ = sync_voice(&connected_client, speak).await;
-                }
-                resync_conversation(&handle, &connected_client).await;
-                resync_persona(&handle, &connected_client).await;
-                resync_style(&handle, &connected_client).await;
-                resync_quiet(&handle, &connected_client).await;
-                notify_brain_refetch(&handle);
-                if let Ok(list) = connected_client.attention_list(false).await {
-                    update_tray(&handle, list.counts.attention);
-                    publish(&handle, "attention-refresh", json!({}));
-                }
-            }
-            if connection.changed().await.is_err() {
-                break;
-            }
-        }
-    });
+    subscriptions.add(voice_task.abort_handle());
+    let sync = Arc::new(TauriConnectionSync(TauriAuxiliarySource {
+        app: app.clone(), client: client.clone(),
+    }));
+    nova_control_bridge::supervisor::run_connected(session, connection, sync, subscriptions).await;
     Ok(())
 }
 async fn resync_persona(app: &tauri::AppHandle, client: &Arc<ControlClient>) {

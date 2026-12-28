@@ -1,0 +1,170 @@
+use crate::{conversations::OwnedSession, host::Session, subscribe::{CountFuture, SubscriptionHandle}};
+use nova_control_core::ConnState;
+use serde_json::json;
+use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::sync::watch;
+
+pub type SyncFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+pub trait ConnectionSync: Send + Sync + 'static {
+    fn offline(&self) -> SyncFuture<'_>;
+    fn voice(&self) -> SyncFuture<'_>;
+    fn conversation(&self) -> SyncFuture<'_>;
+    fn persona(&self) -> SyncFuture<'_>;
+    fn style(&self) -> SyncFuture<'_>;
+    fn quiet(&self) -> SyncFuture<'_>;
+    fn brain(&self);
+    fn attention(&self) -> CountFuture<'_>;
+}
+
+/// Runs the existing connection-state supervisor; dropping it aborts its subscribers.
+pub async fn run_connected(
+    session: Arc<OwnedSession>, mut connection: watch::Receiver<ConnState>,
+    sync: Arc<dyn ConnectionSync>, _subscriptions: SubscriptionHandle,
+) {
+    loop {
+        let current = connection.borrow().clone();
+        let connected = matches!(current, ConnState::Connected);
+        if matches!(current, ConnState::Offline { .. }) { sync.offline().await; }
+        let payload = match current {
+            ConnState::Connected => json!({"state":"Conectado"}),
+            ConnState::Connecting => json!({"state":"Conectando"}),
+            ConnState::Offline { reason } => json!({"state":"Sin conexión", "reason":reason}),
+        };
+        let publisher = Session { state: &session.state, host: &*session.host };
+        publisher.publish("conn-state", payload);
+        if connected {
+            publisher.publish("attention-refresh", json!({}));
+            sync.voice().await;
+            sync.conversation().await;
+            sync.persona().await;
+            sync.style().await;
+            sync.quiet().await;
+            sync.brain();
+            if let Ok(count) = sync.attention().await {
+                session.host.set_attention_count(count);
+                publisher.publish("attention-refresh", json!({}));
+            }
+        }
+        if connection.changed().await.is_err() { break; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{host::{Bridge, Host}, subscribe::start_all_subscribers};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use tokio::{sync::watch, time::{timeout, Duration}};
+
+    #[derive(Default)]
+    struct FakeHost(Mutex<Vec<(String, Value)>>);
+    impl Host for FakeHost {
+        fn emit(&self, event: &str, value: Value) {
+            self.0.lock().unwrap().push((event.into(), value));
+        }
+        fn emit_to(&self, _: &str, _: &str, _: Value) { panic!("unexpected targeted event") }
+        fn set_attention_count(&self, count: u64) {
+            self.0.lock().unwrap().push(("count".into(), json!(count)));
+        }
+    }
+    struct FakeSync { host: Arc<FakeHost>, block: AtomicBool }
+    impl FakeSync {
+        fn mark(&self, label: &str) { self.host.0.lock().unwrap().push((label.into(), Value::Null)); }
+    }
+    impl ConnectionSync for FakeSync {
+        fn offline(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("offline"); }) }
+        fn voice(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("voice"); }) }
+        fn conversation(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("conversation"); }) }
+        fn persona(&self) -> SyncFuture<'_> { Box::pin(async move {
+            self.mark("persona");
+            if self.block.load(Ordering::SeqCst) { std::future::pending::<()>().await; }
+        }) }
+        fn style(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("style"); }) }
+        fn quiet(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("quiet"); }) }
+        fn brain(&self) { self.mark("brain"); }
+        fn attention(&self) -> crate::subscribe::CountFuture<'_> {
+            Box::pin(async move { self.mark("attention"); Ok(4) })
+        }
+    }
+    async fn wait(host: &FakeHost, n: usize) {
+        timeout(Duration::from_secs(2), async {
+            while host.0.lock().unwrap().len() < n { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+    fn setup() -> (Arc<OwnedSession>, Arc<FakeHost>, Arc<FakeSync>) {
+        let host = Arc::new(FakeHost::default());
+        let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+            host: host.clone(), runtime: tokio::runtime::Handle::current() });
+        let sync = Arc::new(FakeSync { host: host.clone(), block: AtomicBool::new(false) });
+        (session, host, sync)
+    }
+    #[tokio::test]
+    async fn state_and_resync_order_survive_disconnect_and_reconnect() {
+        let (session, host, sync) = setup();
+        let (tx, rx) = watch::channel(ConnState::Connecting);
+        let subscriptions = start_all_subscribers(session.clone(), vec![]);
+        let task = tokio::spawn(run_connected(session, rx, sync, subscriptions));
+        wait(&host, 1).await;
+        tx.send(ConnState::Connected).unwrap();
+        wait(&host, 12).await;
+        assert_eq!(*host.0.lock().unwrap(), vec![
+            ("conn-state".into(), json!({"state":"Conectando"})),
+            ("conn-state".into(), json!({"state":"Conectado"})),
+            ("attention-refresh".into(), json!({})),
+            ("voice".into(), Value::Null), ("conversation".into(), Value::Null),
+            ("persona".into(), Value::Null), ("style".into(), Value::Null),
+            ("quiet".into(), Value::Null), ("brain".into(), Value::Null),
+            ("attention".into(), Value::Null), ("count".into(), json!(4)),
+            ("attention-refresh".into(), json!({})),
+        ]);
+        tx.send(ConnState::Offline { reason:"lost".into() }).unwrap();
+        wait(&host, 14).await;
+        assert_eq!(&host.0.lock().unwrap()[12..], &[
+            ("offline".into(), Value::Null),
+            ("conn-state".into(), json!({"state":"Sin conexión","reason":"lost"})),
+        ]);
+        tx.send(ConnState::Connected).unwrap();
+        wait(&host, 25).await;
+        assert_eq!(host.0.lock().unwrap()[14], ("conn-state".into(), json!({"state":"Conectado"})));
+        drop(tx); task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn dropping_while_sync_is_pending_cancels_subscribers_and_releases_session() {
+        let (session, host, sync) = setup();
+        sync.block.store(true, Ordering::SeqCst);
+        let weak = Arc::downgrade(&session);
+        let (_tx, rx) = watch::channel(ConnState::Connected);
+        let starter: crate::subscribe::SubscriptionStarter = Box::new(|s| {
+            let runtime = s.runtime.clone();
+            let task = runtime.spawn(async move { let _session = s; std::future::pending::<()>().await; });
+            crate::subscribe::SubscriptionHandle::from_abort_handle(task.abort_handle())
+        });
+        let subscriptions = start_all_subscribers(session.clone(), vec![starter]);
+        let task = tokio::spawn(run_connected(session.clone(), rx, sync, subscriptions));
+        wait(&host, 5).await;
+        drop(session); task.abort(); assert!(task.await.unwrap_err().is_cancelled());
+        timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_session_in_each_connection_state() {
+        for (state, expected) in [(ConnState::Connecting, 1),
+            (ConnState::Offline { reason:"lost".into() }, 2), (ConnState::Connected, 11)] {
+            let (session, host, sync) = setup();
+            let weak = Arc::downgrade(&session);
+            let (_tx, rx) = watch::channel(state);
+            let subscriptions = start_all_subscribers(session.clone(), vec![]);
+            let task = tokio::spawn(run_connected(session.clone(), rx, sync, subscriptions));
+            wait(&host, expected).await;
+            drop(session); task.abort(); let _ = task.await;
+            timeout(Duration::from_secs(2), async {
+                while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+            }).await.unwrap();
+        }
+    }
+
+}
