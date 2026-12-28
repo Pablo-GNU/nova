@@ -5,6 +5,188 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::{sync::watch, task::AbortHandle};
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoticeDecision {
+    pub show_main: bool,
+    pub count: Option<u64>,
+    pub unseen: bool,
+    pub notify: Option<(String, bool)>,
+    pub summary: Option<String>,
+}
+
+pub fn desktop_decision(
+    kind: crate::host::HostKind, quiet: bool, controller: &str, node: &str,
+) -> NoticeDecision {
+    let desktop = kind == crate::host::HostKind::Desktop;
+    NoticeDecision {
+        show_main: desktop, count: None, unseen: false,
+        notify: (desktop && !quiet).then(|| (format!("{controller} quiere controlar {node}"), false)),
+        summary: None,
+    }
+}
+
+pub fn attention_decision(
+    kind: crate::host::HostKind, previous: u64, count: u64, focused: bool, _widget: bool,
+    item: Option<(&str, &str, bool)>, quiet: &mut crate::quiet::QuietNow, now: u64,
+) -> NoticeDecision {
+    use crate::{host::HostKind, quiet::Plan};
+    let mut decision = NoticeDecision {
+        show_main: false, count: (kind != HostKind::Browser).then_some(count),
+        unseen: false, notify: None, summary: None,
+    };
+    if kind == HostKind::Mobile && count > previous && !focused {
+        if let Some((session, title, false)) = item {
+            decision.summary = quiet.take_summary(now);
+            decision.notify = match quiet.plan(session, now) {
+                Plan::Show => Some((title.to_owned(), false)),
+                Plan::ShowSilent => Some((title.to_owned(), true)),
+                Plan::Hold => None,
+            };
+        }
+    }
+    decision
+}
+
+pub type CountFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<u64, String>> + Send + 'a>,
+>;
+pub trait NoticeSource: Send + Sync + 'static {
+    fn attention_count(&self) -> CountFuture<'_>;
+    fn quiet_snapshot(&self) -> crate::conversations::ConversationFuture<'_>;
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
+
+pub fn publish_quiet(session: &OwnedSession, snapshot: serde_json::Value) {
+    let mut quiet = session.state.quiet.lock().unwrap();
+    quiet.update(snapshot["state"]["active"].as_bool().unwrap_or(false),
+        snapshot["state"]["until_ms"].as_u64());
+    let summary = if session.host.kind() == crate::host::HostKind::Mobile {
+        quiet.take_summary(now_ms())
+    } else { None };
+    drop(quiet);
+    if let Some(summary) = summary { session.host.notify(&summary, false); }
+    publish(session, "quiet-changed", json!({"snapshot":snapshot}));
+}
+
+pub async fn resync_quiet(session: &OwnedSession, source: &dyn NoticeSource) {
+    if let Ok(snapshot) = source.quiet_snapshot().await { publish_quiet(session, snapshot); }
+}
+
+pub struct NoticeChannels<D, A: Clone, Q: Clone> {
+    pub desktop: watch::Receiver<D>,
+    pub attention: tokio::sync::broadcast::Receiver<A>,
+    pub quiet: tokio::sync::broadcast::Receiver<Q>,
+}
+
+pub fn start_notice_subscribers<D, A, Q>(
+    session: Arc<OwnedSession>, source: Arc<dyn NoticeSource>, channels: NoticeChannels<D, A, Q>,
+) -> SubscriptionHandle
+where
+    D: Clone + Serialize + Send + Sync + 'static,
+    A: Clone + Serialize + Send + 'static,
+    Q: Clone + Serialize + Send + 'static,
+{
+    use crate::host::HostKind;
+    use std::collections::HashSet;
+    use tokio::sync::broadcast::error::RecvError;
+    let NoticeChannels { mut desktop, mut attention, mut quiet } = channels;
+    let runtime = session.runtime.clone();
+    let desktop_session = session.clone();
+    let mut tasks = vec![runtime.spawn(async move {
+        let mut previous = HashSet::new();
+        loop {
+            let snapshot = json!(desktop.borrow_and_update().clone());
+            if let Some(pending) = snapshot["pending"].as_array() {
+                if desktop_session.host.kind() == HostKind::Desktop {
+                    for request in pending.iter().filter(|request| {
+                        request["request_id"].as_u64().is_some_and(|id| !previous.contains(&id))
+                    }) {
+                        desktop_session.host.show_main();
+                        let active = desktop_session.state.quiet.lock().unwrap().is_active(now_ms());
+                        let decision = desktop_decision(HostKind::Desktop, active,
+                            request["controller"].as_str().unwrap_or_default(),
+                            request["node"].as_str().unwrap_or_default());
+                        if let Some((body, silent)) = decision.notify {
+                            desktop_session.host.notify(&body, silent);
+                        }
+                    }
+                }
+                previous = pending.iter().filter_map(|r| r["request_id"].as_u64()).collect();
+            }
+            publish(&desktop_session, "desktop-changed", snapshot);
+            if desktop.changed().await.is_err() { break; }
+        }
+    }).abort_handle()];
+    let attention_session = session.clone();
+    let attention_source = source.clone();
+    tasks.push(runtime.spawn(async move {
+        loop {
+            match attention.recv().await {
+                Ok(change) => {
+                    let change = json!(change);
+                    let kind = attention_session.host.kind();
+                    let previous = if kind == HostKind::Mobile {
+                        attention_session.host.attention_count()
+                    } else { 0 };
+                    let count = change["counts"]["attention"].as_u64().unwrap_or_default();
+                    let item = change.get("item").filter(|item| !item.is_null());
+                    if let Some(item) = item {
+                        if !item["resolved_at"].is_null() {
+                            if let Some(id) = item["id"].as_i64() {
+                                attention_session.state.chats.lock().unwrap().resolve(id);
+                            }
+                        }
+                    }
+                    if kind != HostKind::Browser { attention_session.host.set_attention_count(count); }
+                    if kind == HostKind::Mobile && count > previous {
+                        if let Some(item) = item.filter(|item| item["resolved_at"].is_null()) {
+                            if !attention_session.host.focused() {
+                                let mut quiet = attention_session.state.quiet.lock().unwrap();
+                                let decision = attention_decision(kind, previous, count, false, false,
+                                    Some((item["session"].as_str().unwrap_or_default(),
+                                        item["title"].as_str().unwrap_or_default(), false)),
+                                    &mut quiet, now_ms());
+                                drop(quiet);
+                                if let Some(summary) = decision.summary {
+                                    attention_session.host.notify(&summary, false);
+                                }
+                                if let Some((body, silent)) = decision.notify {
+                                    attention_session.host.notify(&body, silent);
+                                }
+                            }
+                        }
+                    }
+                    publish(&attention_session, "attention-changed", change);
+                }
+                Err(RecvError::Lagged(_)) => {
+                    if let Ok(count) = attention_source.attention_count().await {
+                        if attention_session.host.kind() != HostKind::Browser {
+                            attention_session.host.set_attention_count(count);
+                        }
+                        publish(&attention_session, "attention-refresh", json!({}));
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle());
+    tasks.push(runtime.spawn(async move {
+        loop {
+            match quiet.recv().await {
+                Ok(change) => publish_quiet(&session, json!(change)["snapshot"].clone()),
+                Err(RecvError::Lagged(_)) => resync_quiet(&session, &*source).await,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle());
+    SubscriptionHandle(tasks)
+}
+
 pub struct SnapshotChannels<E, M, S> {
     pub email: watch::Receiver<E>,
     pub mcp: watch::Receiver<M>,
@@ -13,6 +195,19 @@ pub struct SnapshotChannels<E, M, S> {
 }
 
 pub struct SubscriptionHandle(Vec<AbortHandle>);
+pub type SubscriptionStarter = Box<dyn FnOnce(Arc<OwnedSession>) -> SubscriptionHandle + Send>;
+
+pub fn start_all_subscribers(
+    session: Arc<OwnedSession>, starters: Vec<SubscriptionStarter>,
+) -> SubscriptionHandle {
+    let mut tasks = Vec::new();
+    for start in starters {
+        let mut group = start(session.clone());
+        tasks.append(&mut group.0);
+    }
+    SubscriptionHandle(tasks)
+}
+
 impl Drop for SubscriptionHandle {
     fn drop(&mut self) {
         for task in &self.0 { task.abort(); }

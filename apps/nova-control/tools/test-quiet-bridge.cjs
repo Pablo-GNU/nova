@@ -15,5 +15,5 @@ test('quiet bridge exposes commands and resynchronizes changes', () => {
   }
   assert.match(bridge, /subscribe_quiet\(\)/);
   assert.match(bridge, /resync_quiet\(&handle, &connected_client\)\.await/);
-  assert.match(bridge, /"quiet-changed"/);
+  assert.match(fs.readFileSync(path.join(root, '../../../crates/nova-control-bridge/src/subscribe.rs'), 'utf8'), /"quiet-changed"/);
 });

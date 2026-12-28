@@ -25,6 +25,10 @@ pub trait Host: Send + Sync + 'static {
     fn widget_enabled(&self) -> bool { false }
     fn notify(&self, _body: &str, _silent: bool) {}
     fn set_unseen(&self) {}
+    fn attention_count(&self) -> u64 { 0 }
+    fn set_attention_count(&self, _count: u64) {}
+    fn focused(&self) -> bool { true }
+    fn show_main(&self) {}
 }
 
 pub struct Bridge {

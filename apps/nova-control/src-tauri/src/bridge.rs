@@ -2,12 +2,10 @@ use futures_util::StreamExt;
 use nova_control_bridge::{
     host::{Host, HostKind, Session, WindowState},
     files::{contained_file, copy_sent_image, is_partial_name, prune_previews},
-    quiet,
 };
 use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -322,11 +320,7 @@ pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<
 
 pub type Bridge = Arc<nova_control_bridge::host::Bridge>;
 
-struct SnapshotSubscriptions(
-    nova_control_bridge::subscribe::SubscriptionHandle,
-    nova_control_bridge::subscribe::SubscriptionHandle,
-    nova_control_bridge::subscribe::SubscriptionHandle,
-);
+struct SnapshotSubscriptions(nova_control_bridge::subscribe::SubscriptionHandle);
 
 struct TauriAuxiliarySource {
     app: tauri::AppHandle,
@@ -349,6 +343,21 @@ impl nova_control_bridge::subscribe::AuxiliarySource for TauriAuxiliarySource {
 }
 fn outgoing_value(items: &Vec<nova_control_core::OutgoingFile>) -> Value {
     json!(items.iter().map(|item| item.as_json()).collect::<Vec<_>>())
+}
+
+impl nova_control_bridge::subscribe::NoticeSource for TauriAuxiliarySource {
+    fn attention_count(&self) -> nova_control_bridge::subscribe::CountFuture<'_> {
+        Box::pin(async move {
+            self.client.attention_list(false).await.map(|list| list.counts.attention)
+                .map_err(|error| error.to_string())
+        })
+    }
+    fn quiet_snapshot(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.quiet_get().await.map(|snapshot| json!(snapshot))
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 struct TauriHost(tauri::AppHandle);
@@ -382,6 +391,23 @@ impl Host for TauriHost {
         if let Err(error) = result { eprintln!("No se pudo mostrar la notificación: {error}"); }
     }
     fn set_unseen(&self) { super::set_unseen(&self.0); }
+    fn attention_count(&self) -> u64 {
+        #[cfg(mobile)]
+        { MOBILE_PENDING.load(Ordering::SeqCst) }
+        #[cfg(desktop)]
+        { 0 }
+    }
+    fn set_attention_count(&self, count: u64) { update_tray(&self.0, count); }
+    fn focused(&self) -> bool {
+        #[cfg(mobile)]
+        { mobile_focused(&self.0) }
+        #[cfg(desktop)]
+        { true }
+    }
+    fn show_main(&self) {
+        #[cfg(desktop)]
+        super::show_main(&self.0);
+    }
 }
 fn publish(app: &tauri::AppHandle, event: &str, value: Value) {
     let state = app.state::<Bridge>();
@@ -506,8 +532,8 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?,
     );
-    let mut changes = client.subscribe_attention();
-    let mut desktop = client.subscribe_desktop();
+    let changes = client.subscribe_attention();
+    let desktop = client.subscribe_desktop();
     let schedule = client.subscribe_schedule();
     let email = client.subscribe_email();
     let mcp = client.subscribe_mcp();
@@ -519,37 +545,37 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let conversations = client.subscribe_conversation();
     let settings = client.subscribe_settings();
     let styles = client.subscribe_style();
-    let mut quiets = client.subscribe_quiet();
+    let quiets = client.subscribe_quiet();
     let brain_models = client.subscribe_brain_model();
     let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let mut previous = HashSet::new();
-        loop {
-            let snapshot = desktop.borrow_and_update().clone();
-            #[cfg(desktop)]
-            for request in snapshot.pending.iter().filter(|request| !previous.contains(&request.request_id)) {
-                super::show_main(&handle);
-                let active = handle.state::<Bridge>().quiet.lock().unwrap().is_active(now_ms());
-                if !active {
-                    let body = format!("{} quiere controlar {}", request.controller, request.node);
-                    let result = handle.notification().builder().title("Nova").body(&body).show();
-                    if let Err(error) = result {
-                        eprintln!("No se pudo mostrar la notificación: {error}");
-                    }
-                }
-            }
-            previous = snapshot.pending.iter().map(|request| request.request_id).collect::<HashSet<_>>();
-            publish(&handle, "desktop-changed", json!(snapshot));
-            if desktop.changed().await.is_err() { break; }
-        }
-    });
-    let snapshot_subscriptions = nova_control_bridge::subscribe::start_snapshot_subscribers(
-        owned_session(&app),
-        nova_control_bridge::subscribe::SnapshotChannels { email, mcp, schedule, secrets },
-    );
+    let source = Arc::new(TauriAuxiliarySource { app: app.clone(), client: client.clone() });
+    let conversation_client = client.clone();
+    let auxiliary_source = source.clone();
+    let starters: Vec<nova_control_bridge::subscribe::SubscriptionStarter> = vec![
+        Box::new(move |session| nova_control_bridge::subscribe::start_snapshot_subscribers(
+            session, nova_control_bridge::subscribe::SnapshotChannels { email, mcp, schedule, secrets },
+        )),
+        Box::new(move |session| nova_control_bridge::subscribe::start_conversation_subscribers(
+            session, conversation_client,
+            nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
+        )),
+        Box::new(move |session| nova_control_bridge::subscribe::start_auxiliary_subscribers(
+            session, auxiliary_source,
+            nova_control_bridge::subscribe::AuxiliaryChannels {
+                received, outgoing, settings, styles, brain_models,
+            }, outgoing_value,
+        )),
+        Box::new(move |session| nova_control_bridge::subscribe::start_notice_subscribers(
+            session, source,
+            nova_control_bridge::subscribe::NoticeChannels { desktop, attention: changes, quiet: quiets },
+        )),
+    ];
+    let subscriptions = nova_control_bridge::subscribe::start_all_subscribers(owned_session(&app), starters);
+    if !app.manage(SnapshotSubscriptions(subscriptions)) {
+        return Err("Los observadores ya están activos".into());
+    }
     let handle = app.clone();
     let voice_client = client.clone();
     tauri::async_runtime::spawn(async move {
@@ -557,35 +583,6 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             match voice.recv().await {
                 Ok(event) => super::voice::voice_event(&handle, &voice_client, event).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => super::voice::voice_desync(&handle, &voice_client).await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    let conversation_subscriptions = nova_control_bridge::subscribe::start_conversation_subscribers(
-        owned_session(&app), client.clone(),
-        nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
-    );
-    let auxiliary_subscriptions = nova_control_bridge::subscribe::start_auxiliary_subscribers(
-        owned_session(&app), Arc::new(TauriAuxiliarySource { app: app.clone(), client: client.clone() }),
-        nova_control_bridge::subscribe::AuxiliaryChannels {
-            received, outgoing, settings, styles, brain_models,
-        },
-        outgoing_value,
-    );
-    if !app.manage(SnapshotSubscriptions(
-        snapshot_subscriptions, conversation_subscriptions, auxiliary_subscriptions,
-    )) {
-        return Err("Los observadores ya están activos".into());
-    }
-    let handle = app.clone();
-    let quiet_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match quiets.recv().await {
-                Ok(change) => publish_quiet(&handle, json!(change.snapshot)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    resync_quiet(&handle, &quiet_client).await;
-                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -623,55 +620,6 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             }
         }
     });
-    loop {
-        match changes.recv().await {
-            Ok(change) => {
-                #[cfg(mobile)]
-                let previous_count = MOBILE_PENDING.load(Ordering::SeqCst);
-                if let Some(item) = &change.item {
-                    if item.resolved_at.is_some() {
-                        app.state::<Bridge>().chats.lock().unwrap().resolve(item.id);
-                    }
-                }
-                update_tray(&app, change.counts.attention);
-                #[cfg(mobile)]
-                if change.counts.attention > previous_count {
-                    if let Some(item) = &change.item {
-                        if item.resolved_at.is_none() && !mobile_focused(&app) {
-                            let now = now_ms();
-                            let (summary, plan) = {
-                                let state = app.state::<Bridge>();
-                                let mut quiet = state.quiet.lock().unwrap();
-                                let summary = quiet.take_summary(now);
-                                let plan = quiet.plan(&item.session, now);
-                                (summary, plan)
-                            };
-                            show_quiet_summary(&app, summary);
-                            let builder = app.notification().builder()
-                                .title("Nova")
-                                .body(&item.title);
-                            let result = match plan {
-                                quiet::Plan::Show => Some(builder.show()),
-                                quiet::Plan::ShowSilent => Some(builder.silent().show()),
-                                quiet::Plan::Hold => None,
-                            };
-                            if let Some(Err(error)) = result {
-                                eprintln!("No se pudo mostrar la notificación: {error}");
-                            }
-                        }
-                    }
-                }
-                publish(&app, "attention-changed", json!(change));
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                if let Ok(list) = client.attention_list(false).await {
-                    update_tray(&app, list.counts.attention);
-                    publish(&app, "attention-refresh", json!({}));
-                }
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    }
     Ok(())
 }
 async fn resync_persona(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
@@ -682,40 +630,9 @@ async fn resync_style(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
     let source = TauriAuxiliarySource { app: app.clone(), client: client.clone() };
     nova_control_bridge::subscribe::resync_style(&owned_session(app), &source).await;
 }
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or_default()
-}
-
-#[cfg(mobile)]
-fn show_quiet_summary(app: &tauri::AppHandle, summary: Option<String>) {
-    if let Some(summary) = summary {
-        if let Err(error) = app.notification().builder().title("Nova").body(&summary).show() {
-            eprintln!("No se pudo mostrar la notificación: {error}");
-        }
-    }
-}
-
-fn publish_quiet(app: &tauri::AppHandle, snapshot: Value) {
-    let state = app.state::<Bridge>();
-    let mut quiet = state.quiet.lock().unwrap();
-    quiet.update(
-        snapshot["state"]["active"].as_bool().unwrap_or(false),
-        snapshot["state"]["until_ms"].as_u64(),
-    );
-    #[cfg(mobile)]
-    let summary = quiet.take_summary(now_ms());
-    drop(quiet);
-    #[cfg(mobile)]
-    show_quiet_summary(app, summary);
-    publish(app, "quiet-changed", json!({"snapshot": snapshot}));
-}
-
-async fn resync_quiet(app: &tauri::AppHandle, client: &ControlClient) {
-    if let Ok(snapshot) = client.quiet_get().await {
-        publish_quiet(app, json!(snapshot));
-    }
+async fn resync_quiet(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
+    let source = TauriAuxiliarySource { app: app.clone(), client: client.clone() };
+    nova_control_bridge::subscribe::resync_quiet(&owned_session(app), &source).await;
 }
 fn notify_brain_refetch(app: &tauri::AppHandle) {
     // The UI refetches options and reports availability itself.
