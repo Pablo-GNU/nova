@@ -6,6 +6,7 @@ pub mod host;
 pub mod picked;
 pub mod quiet;
 pub mod settings;
+pub mod subscribe;
 pub mod transcript;
 
 #[cfg(test)]

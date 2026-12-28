@@ -32,8 +32,9 @@ assert.deepEqual(commands('avatar-commands').sort(), ['attention_list','attentio
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const names = (source, pattern) => [...new Set([...source.matchAll(pattern)].map(m => m[1]))].sort();
 const bridge = read('src/bridge.rs');
-assert.equal((bridge.match(/"secrets-changed"/g) || []).length, 1);
-assert.match(bridge, /tauri::async_runtime::spawn\(async move \{\s*(?:\/\/[^\n]*\n\s*)?while secrets\.changed\(\)\.await\.is_ok\(\) \{\s*let snapshot = secrets\.borrow_and_update\(\)\.clone\(\);\s*publish\(&handle,\s*"secrets-changed",\s*json!\(\{\s*"supported":\s*snapshot\.supported,\s*"secrets":\s*snapshot\.secrets\s*\}\)\);\s*\}\s*\}\);/);
+const subscriptions = read('../../../crates/nova-control-bridge/src/subscribe.rs').split('#[cfg(test)]')[0];
+assert.equal((subscriptions.match(/"secrets-changed"/g) || []).length, 1);
+assert.match(subscriptions, /runtime\.spawn\(async move \{\s*(?:\/\/[^\n]*\n\s*)?while secrets\.changed\(\)\.await\.is_ok\(\) \{\s*let snapshot = secrets\.borrow_and_update\(\)\.clone\(\);\s*publish\(&secret_session,\s*"secrets-changed",\s*json!\(\{\s*"supported":\s*snapshot\.supported,\s*"secrets":\s*snapshot\.secrets\s*\}\)\);\s*\}\s*\}\)\.abort_handle\(\)/);
 assert.match(bridge, /pub async fn attachment_preview[\s\S]*?attachment_cached\(&path,\s*&files_dir\(&app\)\?\.join\("cache"\)\)/);
 assert.match(read('../../../crates/nova-control-bridge/src/files.rs'), /name == "enviados"\s*\|\|\s*name == "cache"/);
 const handlers = read('src/lib.rs').split('generate_handler![')[1].split(']')[0];

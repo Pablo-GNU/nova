@@ -322,6 +322,11 @@ pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<
 
 pub type Bridge = Arc<nova_control_bridge::host::Bridge>;
 
+struct SnapshotSubscriptions(
+    nova_control_bridge::subscribe::SubscriptionHandle,
+    nova_control_bridge::subscribe::SubscriptionHandle,
+);
+
 struct TauriHost(tauri::AppHandle);
 impl Host for TauriHost {
     fn emit(&self, event: &str, payload: Value) {
@@ -395,6 +400,7 @@ fn fail(app: &tauri::AppHandle, error: String) {
         json!({"state":"Sin conexión", "reason":error}),
     );
 }
+#[cfg(test)]
 async fn handle_broadcast_error<F, Fut>(error: tokio::sync::broadcast::error::RecvError, resync: F) -> bool
 where F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
     match error {
@@ -478,15 +484,15 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     );
     let mut changes = client.subscribe_attention();
     let mut desktop = client.subscribe_desktop();
-    let mut schedule = client.subscribe_schedule();
-    let mut email = client.subscribe_email();
-    let mut mcp = client.subscribe_mcp();
-    let mut secrets = client.subscribe_secrets();
+    let schedule = client.subscribe_schedule();
+    let email = client.subscribe_email();
+    let mcp = client.subscribe_mcp();
+    let secrets = client.subscribe_secrets();
     let mut received = client.subscribe_received_files();
     let mut outgoing = client.subscribe_outgoing();
-    let mut pushes = client.subscribe_chat_push();
-    let mut turns = client.subscribe_turns();
-    let mut conversations = client.subscribe_conversation();
+    let pushes = client.subscribe_chat_push();
+    let turns = client.subscribe_turns();
+    let conversations = client.subscribe_conversation();
     let mut settings = client.subscribe_settings();
     let mut styles = client.subscribe_style();
     let mut quiets = client.subscribe_quiet();
@@ -534,38 +540,10 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             if outgoing.changed().await.is_err() { break; }
         }
     });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let snapshot = email.borrow_and_update().clone();
-            publish(&handle, "email-changed", json!(snapshot));
-            if email.changed().await.is_err() { break; }
-        }
-    });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let snapshot = mcp.borrow_and_update().clone();
-            publish(&handle, "mcp-changed", json!(snapshot));
-            if mcp.changed().await.is_err() { break; }
-        }
-    });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        // The default snapshot only means "not negotiated yet"; wait for a handshake.
-        while secrets.changed().await.is_ok() {
-            let snapshot = secrets.borrow_and_update().clone();
-            publish(&handle, "secrets-changed", json!({ "supported": snapshot.supported, "secrets": snapshot.secrets }));
-        }
-    });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let snapshot = schedule.borrow_and_update().clone();
-            publish(&handle, "schedule-changed", json!(snapshot));
-            if schedule.changed().await.is_err() { break; }
-        }
-    });
+    let snapshot_subscriptions = nova_control_bridge::subscribe::start_snapshot_subscribers(
+        owned_session(&app),
+        nova_control_bridge::subscribe::SnapshotChannels { email, mcp, schedule, secrets },
+    );
     let handle = app.clone();
     let voice_client = client.clone();
     tauri::async_runtime::spawn(async move {
@@ -577,45 +555,13 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             }
         }
     });
-    let handle = app.clone();
-    let push_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match pushes.recv().await {
-                Ok(push) => push_event(&handle, &push.chat_id, push.event, json!(push.asks)),
-                Err(error) => if !handle_broadcast_error(error, || resync_conversation(&handle, &push_client)).await { break; },
-            }
-        }
-    });
-    let handle = app.clone();
-    let turn_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match turns.recv().await {
-                Ok(event) => turn_event(&handle, event),
-                Err(error) => if !handle_broadcast_error(error, || resync_conversation(&handle, &turn_client)).await { break; },
-            }
-        }
-    });
-    let handle = app.clone();
-    let conversation_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match conversations.recv().await {
-                Ok(change) => {
-                    let state = handle.state::<Bridge>();
-                    let mut chats = state.chats.lock().unwrap();
-                    if chats.apply_changed(&json!(change)).is_ok() {
-                        let _ = handle.emit("conversation-sync", json!({"version":chats.version}));
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    resync_conversation(&handle, &conversation_client).await;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    let conversation_subscriptions = nova_control_bridge::subscribe::start_conversation_subscribers(
+        owned_session(&app), client.clone(),
+        nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
+    );
+    if !app.manage(SnapshotSubscriptions(snapshot_subscriptions, conversation_subscriptions)) {
+        return Err("Los observadores ya están activos".into());
+    }
     let handle = app.clone();
     let settings_client = client.clone();
     tauri::async_runtime::spawn(async move {
@@ -976,12 +922,6 @@ pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     snapshot["conversation_id"] = json!(chats.conversation_id);
     snapshot
 }
-fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent) {
-    let state = app.state::<Bridge>();
-    let host = TauriHost(app.clone());
-    nova_control_bridge::events::turn_event(&Session { state: &state, host: &host }, event);
-}
-
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
     let host = TauriHost(app.clone());
@@ -1054,12 +994,6 @@ pub async fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
     if let (Ok(id), Ok(client)) = (chat_id.parse::<u64>(), client(&app)) {
         let _ = client.cancel_turn(id).await;
     }
-}
-
-fn push_event(app: &tauri::AppHandle, id: &str, event: ChatEvent, asks: Value) {
-    let state = app.state::<Bridge>();
-    let host = TauriHost(app.clone());
-    nova_control_bridge::events::push_event(&Session { state: &state, host: &host }, id, event, asks);
 }
 
 #[tauri::command]

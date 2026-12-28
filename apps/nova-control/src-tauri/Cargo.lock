@@ -2426,6 +2426,7 @@ version = "0.1.0"
 dependencies = [
  "nova-control-app",
  "nova-control-core",
+ "serde",
  "serde_json",
  "tokio",
 ]
