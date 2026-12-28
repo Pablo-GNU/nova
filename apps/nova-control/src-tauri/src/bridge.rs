@@ -325,7 +325,31 @@ pub type Bridge = Arc<nova_control_bridge::host::Bridge>;
 struct SnapshotSubscriptions(
     nova_control_bridge::subscribe::SubscriptionHandle,
     nova_control_bridge::subscribe::SubscriptionHandle,
+    nova_control_bridge::subscribe::SubscriptionHandle,
 );
+
+struct TauriAuxiliarySource {
+    app: tauri::AppHandle,
+    client: Arc<ControlClient>,
+}
+impl nova_control_bridge::subscribe::AuxiliarySource for TauriAuxiliarySource {
+    fn received_snapshot(&self) -> Result<Value, String> { received_snapshot(&self.app) }
+    fn persona(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.settings_get().await.map(|value| json!(value))
+                .map_err(|error| error.to_string())
+        })
+    }
+    fn style(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.style_get().await.map(|value| json!(value))
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+fn outgoing_value(items: &Vec<nova_control_core::OutgoingFile>) -> Value {
+    json!(items.iter().map(|item| item.as_json()).collect::<Vec<_>>())
+}
 
 struct TauriHost(tauri::AppHandle);
 impl Host for TauriHost {
@@ -488,15 +512,15 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let email = client.subscribe_email();
     let mcp = client.subscribe_mcp();
     let secrets = client.subscribe_secrets();
-    let mut received = client.subscribe_received_files();
-    let mut outgoing = client.subscribe_outgoing();
+    let received = client.subscribe_received_files();
+    let outgoing = client.subscribe_outgoing();
     let pushes = client.subscribe_chat_push();
     let turns = client.subscribe_turns();
     let conversations = client.subscribe_conversation();
-    let mut settings = client.subscribe_settings();
-    let mut styles = client.subscribe_style();
+    let settings = client.subscribe_settings();
+    let styles = client.subscribe_style();
     let mut quiets = client.subscribe_quiet();
-    let mut brain_models = client.subscribe_brain_model();
+    let brain_models = client.subscribe_brain_model();
     let mut voice = client.subscribe_voice();
     let mut connection = client.connection_state();
     *app.state::<Bridge>().client.lock().unwrap() = Some(client.clone());
@@ -522,24 +546,6 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             if desktop.changed().await.is_err() { break; }
         }
     });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            received.borrow_and_update();
-            match received_snapshot(&handle) {
-                Ok(snapshot) => publish(&handle, "files-received-changed", snapshot),
-                Err(error) => eprintln!("No se pudieron leer los archivos recibidos: {error}"),
-            }
-            if received.changed().await.is_err() { break; }
-        }
-    });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            publish(&handle, "files-outgoing-changed", json!(outgoing.borrow_and_update().iter().map(|item| item.as_json()).collect::<Vec<_>>()));
-            if outgoing.changed().await.is_err() { break; }
-        }
-    });
     let snapshot_subscriptions = nova_control_bridge::subscribe::start_snapshot_subscribers(
         owned_session(&app),
         nova_control_bridge::subscribe::SnapshotChannels { email, mcp, schedule, secrets },
@@ -559,31 +565,18 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
         owned_session(&app), client.clone(),
         nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
     );
-    if !app.manage(SnapshotSubscriptions(snapshot_subscriptions, conversation_subscriptions)) {
+    let auxiliary_subscriptions = nova_control_bridge::subscribe::start_auxiliary_subscribers(
+        owned_session(&app), Arc::new(TauriAuxiliarySource { app: app.clone(), client: client.clone() }),
+        nova_control_bridge::subscribe::AuxiliaryChannels {
+            received, outgoing, settings, styles, brain_models,
+        },
+        outgoing_value,
+    );
+    if !app.manage(SnapshotSubscriptions(
+        snapshot_subscriptions, conversation_subscriptions, auxiliary_subscriptions,
+    )) {
         return Err("Los observadores ya están activos".into());
     }
-    let handle = app.clone();
-    let settings_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match settings.recv().await {
-                Ok(change) => { let _ = handle.emit("persona-changed", json!({"persona": change.persona})); }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => resync_persona(&handle, &settings_client).await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    let handle = app.clone();
-    let style_client = client.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match styles.recv().await {
-                Ok(change) => publish(&handle, "style-changed", json!(change)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => resync_style(&handle, &style_client).await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
     let handle = app.clone();
     let quiet_client = client.clone();
     tauri::async_runtime::spawn(async move {
@@ -593,16 +586,6 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     resync_quiet(&handle, &quiet_client).await;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match brain_models.recv().await {
-                Ok(_) => notify_brain_refetch(&handle),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => notify_brain_refetch(&handle),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -691,15 +674,13 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
-async fn resync_persona(app: &tauri::AppHandle, client: &ControlClient) {
-    if let Ok(persona) = client.settings_get().await {
-        let _ = app.emit("persona-changed", json!({"persona": persona}));
-    }
+async fn resync_persona(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
+    let source = TauriAuxiliarySource { app: app.clone(), client: client.clone() };
+    nova_control_bridge::subscribe::resync_persona(&owned_session(app), &source).await;
 }
-async fn resync_style(app: &tauri::AppHandle, client: &ControlClient) {
-    if let Ok(avatar) = client.style_get().await {
-        publish(app, "style-changed", json!({"avatar": avatar}));
-    }
+async fn resync_style(app: &tauri::AppHandle, client: &Arc<ControlClient>) {
+    let source = TauriAuxiliarySource { app: app.clone(), client: client.clone() };
+    nova_control_bridge::subscribe::resync_style(&owned_session(app), &source).await;
 }
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -738,7 +719,7 @@ async fn resync_quiet(app: &tauri::AppHandle, client: &ControlClient) {
 }
 fn notify_brain_refetch(app: &tauri::AppHandle) {
     // The UI refetches options and reports availability itself.
-    let _ = app.emit("brain-model-changed", json!({}));
+    nova_control_bridge::subscribe::notify_brain_refetch(&owned_session(app));
 }
 #[cfg(test)]
 use nova_control_bridge::conversations::resync_backoff;

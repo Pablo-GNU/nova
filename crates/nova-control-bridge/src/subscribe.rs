@@ -126,6 +126,110 @@ where C: Clone + Serialize + Send + 'static {
     SubscriptionHandle(tasks)
 }
 
+pub trait AuxiliarySource: Send + Sync + 'static {
+    fn received_snapshot(&self) -> Result<serde_json::Value, String>;
+    fn persona(&self) -> crate::conversations::ConversationFuture<'_>;
+    fn style(&self) -> crate::conversations::ConversationFuture<'_>;
+}
+
+pub async fn resync_persona(session: &OwnedSession, source: &dyn AuxiliarySource) {
+    if let Ok(persona) = source.persona().await {
+        session.host.emit("persona-changed", json!({"persona":persona}));
+    }
+}
+
+pub async fn resync_style(session: &OwnedSession, source: &dyn AuxiliarySource) {
+    if let Ok(avatar) = source.style().await {
+        publish(session, "style-changed", json!({"avatar":avatar}));
+    }
+}
+
+pub fn notify_brain_refetch(session: &OwnedSession) {
+    session.host.emit("brain-model-changed", json!({}));
+}
+
+pub struct AuxiliaryChannels<R, O, P: Clone, T: Clone, B: Clone> {
+    pub received: watch::Receiver<R>,
+    pub outgoing: watch::Receiver<O>,
+    pub settings: tokio::sync::broadcast::Receiver<P>,
+    pub styles: tokio::sync::broadcast::Receiver<T>,
+    pub brain_models: tokio::sync::broadcast::Receiver<B>,
+}
+
+pub fn start_auxiliary_subscribers<R, O, P, T, B>(
+    session: Arc<OwnedSession>, source: Arc<dyn AuxiliarySource>,
+    channels: AuxiliaryChannels<R, O, P, T, B>, outgoing_value: fn(&O) -> serde_json::Value,
+) -> SubscriptionHandle
+where
+    R: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    P: Clone + Serialize + Send + 'static,
+    T: Clone + Serialize + Send + 'static,
+    B: Clone + Send + 'static,
+{
+    use tokio::sync::broadcast::error::RecvError;
+    let AuxiliaryChannels { mut received, mut outgoing, mut settings, mut styles, mut brain_models } =
+        channels;
+    let runtime = session.runtime.clone();
+    let received_session = session.clone();
+    let received_source = source.clone();
+    let mut tasks = vec![runtime.spawn(async move {
+        loop {
+            received.borrow_and_update();
+            match received_source.received_snapshot() {
+                Ok(snapshot) => publish(&received_session, "files-received-changed", snapshot),
+                Err(error) => eprintln!("No se pudieron leer los archivos recibidos: {error}"),
+            }
+            if received.changed().await.is_err() { break; }
+        }
+    }).abort_handle()];
+    let outgoing_session = session.clone();
+    tasks.push(runtime.spawn(async move {
+        loop {
+            let value = outgoing_value(&outgoing.borrow_and_update());
+            publish(&outgoing_session, "files-outgoing-changed", value);
+            if outgoing.changed().await.is_err() { break; }
+        }
+    }).abort_handle());
+    let settings_session = session.clone();
+    let settings_source = source.clone();
+    tasks.push(runtime.spawn(async move {
+        loop {
+            match settings.recv().await {
+                Ok(change) => {
+                    let change = json!(change);
+                    settings_session.host.emit("persona-changed", json!({"persona":change["persona"]}));
+                }
+                Err(RecvError::Lagged(_)) => {
+                    resync_persona(&settings_session, &*settings_source).await;
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle());
+    let style_session = session.clone();
+    tasks.push(runtime.spawn(async move {
+        loop {
+            match styles.recv().await {
+                Ok(change) => publish(&style_session, "style-changed", json!(change)),
+                Err(RecvError::Lagged(_)) => {
+                    resync_style(&style_session, &*source).await;
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle());
+    tasks.push(runtime.spawn(async move {
+        loop {
+            match brain_models.recv().await {
+                Ok(_) | Err(RecvError::Lagged(_)) => notify_brain_refetch(&session),
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle());
+    SubscriptionHandle(tasks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

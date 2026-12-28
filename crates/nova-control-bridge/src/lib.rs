@@ -11,3 +11,5 @@ pub mod transcript;
 
 #[cfg(test)]
 mod push_tests;
+#[cfg(test)]
+mod aux_tests;
