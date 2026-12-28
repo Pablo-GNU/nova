@@ -1,0 +1,124 @@
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+use std::fmt::Display;
+use nova_control_core::{ClientError, ControlClient};
+
+/// The complete set of client-only commands exposed to pages.
+pub const COMMANDS: &[&str] = &[
+    "attention_answer", "attention_dismiss", "desktop_answer", "desktop_stop",
+    "desktop_dequeue", "mcp_list", "mcp_upsert", "mcp_delete", "mcp_test",
+    "secret_list", "secret_upsert", "secret_delete", "email_accounts", "email_upsert",
+    "email_delete", "email_test", "files_targets", "files_sessions", "schedule_upsert",
+    "schedule_delete", "schedule_enable", "schedule_run_now", "schedule_runs",
+    "conversation_list", "persona_set", "style_get", "style_set", "brain_options_get",
+    "brain_model_set", "quiet_get", "quiet_set", "quiet_schedule_save", "quiet_schedule_remove",
+];
+
+fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
+    args.get(name).cloned().ok_or_else(|| format!("falta o no es válido: {name}"))
+        .and_then(|value| serde_json::from_value(value)
+            .map_err(|_| format!("falta o no es válido: {name}")))
+}
+
+fn optional<T: DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
+    if args.get(name).is_none() { Ok(None) } else { arg(args, name) }
+}
+
+fn json(result: Result<impl Serialize, impl Display>) -> Result<Value, String> {
+    serde_json::to_value(result.map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
+}
+
+fn brain_error(error: ClientError) -> String {
+    match error {
+        ClientError::Core { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
+/// Dispatch the closed set of commands that only need a control client.
+pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "attention_answer" => json(client.attention_answer(
+            arg(args, "attentionId")?, arg(args, "value")?).await),
+        "attention_dismiss" => json(client.attention_resolve(
+            arg(args, "attentionId")?, None, true).await),
+        "desktop_answer" => json(client.desktop_answer(
+            arg(args, "requestId")?, arg(args, "accept")?).await),
+        "desktop_stop" => json(client.desktop_stop(optional(args, "node")?).await),
+        "desktop_dequeue" => json(client.desktop_dequeue(arg(args, "queueId")?).await),
+        "mcp_list" => json(client.mcp_list().await),
+        "mcp_upsert" => json(client.mcp_upsert(arg(args, "server")?).await),
+        "mcp_delete" => json(client.mcp_delete(&arg::<String>(args, "id")?).await),
+        "mcp_test" => json(client.mcp_test(&arg::<String>(args, "id")?).await),
+        "secret_list" => json(client.secret_list().await),
+        "secret_upsert" => json(client.secret_upsert(arg(args, "create")?, arg(args, "name")?,
+            optional(args, "value")?, arg(args, "destinations")?).await),
+        "secret_delete" => json(client.secret_delete(&arg::<String>(args, "name")?).await),
+        "email_accounts" => json(client.email_accounts().await),
+        "email_upsert" => json(client.email_upsert(arg(args, "account")?).await),
+        "email_delete" => json(client.email_delete(&arg::<String>(args, "id")?).await),
+        "email_test" => json(client.email_test(&arg::<String>(args, "id")?).await),
+        "files_targets" => json(client.file_targets().await),
+        "files_sessions" => json(client.session_list(&arg::<String>(args, "node")?).await
+            .map(|result| result.sessions)),
+        "schedule_upsert" => json(client.schedule_upsert(arg(args, "task")?).await),
+        "schedule_delete" => json(client.schedule_delete(&arg::<String>(args, "id")?).await),
+        "schedule_enable" => json(client.schedule_enable(
+            &arg::<String>(args, "id")?, arg(args, "enabled")?).await),
+        "schedule_run_now" => json(client.schedule_run_now(&arg::<String>(args, "id")?).await),
+        "schedule_runs" => json(client.schedule_runs(
+            &arg::<String>(args, "id")?, optional(args, "limit")?).await),
+        "conversation_list" => json(client.conversation_list(optional(args, "cursor")?).await),
+        "persona_set" => {
+            let persona: String = arg(args, "persona")?;
+            if !matches!(persona.as_str(), "gentleman" | "neutral") {
+                return Err("Personalidad inválida. Elegí Gentleman o Neutral.".into());
+            }
+            json(client.settings_set(&persona).await)
+        }
+        "style_get" => json(client.style_get().await),
+        "style_set" => {
+            let avatar: String = arg(args, "avatar")?;
+            if !matches!(avatar.as_str(), "pablo" | "gentleman") {
+                return Err("Avatar inválido".into());
+            }
+            let avatar = serde_json::from_value(Value::String(avatar))
+                .map_err(|_| "falta o no es válido: avatar".to_string())?;
+            json(client.style_set(avatar).await)
+        }
+        "brain_options_get" => json(client.brain_options_get().await.map_err(brain_error)),
+        "brain_model_set" => {
+            let provider: String = arg(args, "provider")?;
+            let model: String = arg(args, "model")?;
+            let level: String = arg(args, "level")?;
+            let valid = (provider.is_empty() && model.is_empty() && level == "off")
+                || (!provider.is_empty() && !model.is_empty()
+                    && matches!(level.as_str(), "off" | "minimal" | "low" | "medium" |
+                        "high" | "xhigh" | "max"));
+            if !valid { return Err("Selección de cerebro inválida.".into()); }
+            json(client.brain_model_set(&provider, &model, &level).await.map_err(brain_error))
+        }
+        "quiet_get" => json(client.quiet_get().await),
+        "quiet_set" => json(client.quiet_set(arg(args, "targets")?, arg(args, "on")?).await),
+        "quiet_schedule_save" => json(client.quiet_schedule_save(arg(args, "schedule")?).await),
+        "quiet_schedule_remove" => json(client.quiet_schedule_remove(arg(args, "id")?).await),
+        _ => Err("orden desconocida".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn arguments_are_checked_without_echoing_values() {
+        assert_eq!(arg::<String>(&json!({}), "id").unwrap_err(), "falta o no es válido: id");
+        assert_eq!(arg::<Option<String>>(&json!({"id": null}), "id").unwrap(), None);
+        assert_eq!(arg::<u64>(&json!({"id": "secret"}), "id").unwrap_err(),
+            "falta o no es válido: id");
+        assert_eq!(arg::<u64>(&json!({"id": 9, "extra": true}), "id").unwrap(), 9);
+    }
+}
