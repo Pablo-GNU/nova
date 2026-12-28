@@ -6371,6 +6371,21 @@ async fn forward_unwritten(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn configured_pwa_starts_and_stops_push_supervisor() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("core");
+        super::super::init::init(&dir, &["127.0.0.1".into()], now()).unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let pwa = super::super::pwa::PwaConfig::for_tests(address, "node.example.ts.net");
+        let server = start_with_pwa(Config { state_dir: dir, listen: address },
+            vec![address], None, AnnouncementConfig::default(), None, Ok(Some(pwa)))
+            .await.unwrap();
+        assert!(!server.webpush_task.as_ref().unwrap().is_finished());
+        tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn no_pwa_configuration_does_not_start_push_or_create_key() {
         use super::*;
         let tmp = tempfile::tempdir().unwrap();

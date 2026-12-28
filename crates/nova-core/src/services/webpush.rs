@@ -12,6 +12,31 @@ pub use send::{deliver, send, Connector, SendError, Sent};
 pub use store::{PushStore, StoredSubscription};
 pub use vapid::{classify, request, Outcome, Request, Subscription, Urgency, Vapid, VapidError};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SubscribeError { Invalid, Unavailable }
+
+pub(crate) fn subscribe(shared: &crate::daemon::serve::Shared, state_dir: &std::path::Path,
+    node_id: &str, json: &serde_json::Value, now: i64) -> Result<(), SubscribeError> {
+    Subscription::parse(json).map_err(|_| SubscribeError::Invalid)?;
+    let key = supervisor::public_key(state_dir).map_err(|_| SubscribeError::Unavailable)?;
+    let guard = shared.lock().map_err(|_| SubscribeError::Unavailable)?;
+    PushStore::new(&guard.0, state_dir).set(node_id, json, &key, now)
+        .map_err(|_| SubscribeError::Unavailable)
+}
+
+pub(crate) fn unsubscribe(shared: &crate::daemon::serve::Shared, node_id: &str)
+    -> Result<(), SubscribeError> {
+    let guard = shared.lock().map_err(|_| SubscribeError::Unavailable)?;
+    let rows = guard.0.push_subscriptions().map_err(|_| SubscribeError::Unavailable)?;
+    if let Some((_, sealed, _)) = rows.into_iter().find(|(id, _, _)| id == node_id) {
+        if guard.0.delete_push_subscription(node_id, &sealed)
+            .map_err(|_| SubscribeError::Unavailable)? {
+            supervisor::Bell::ring_all();
+        }
+    }
+    Ok(())
+}
+
 /// Receiver keys of a subscription.
 pub struct Receiver {
     public: [u8; 65],

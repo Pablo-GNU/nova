@@ -1,15 +1,16 @@
 use crate::{daemon::serve::Shared, services::notice_engine, storage::Store};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak}, time::Duration};
-use tokio::{sync::{watch, Notify}, task::JoinHandle, time::Instant};
+use tokio::{sync::{mpsc, watch, Notify}, task::JoinHandle, time::Instant};
 use super::{notify::PushDestination, Connector, Vapid};
+
+static BELLS: OnceLock<Mutex<HashMap<PathBuf, Weak<Notify>>>> = OnceLock::new();
 
 #[derive(Clone)]
 pub(crate) struct Bell(Arc<Notify>);
 
 impl Bell {
     pub(crate) fn for_dir(dir: &Path) -> Self {
-        static BELLS: OnceLock<Mutex<HashMap<PathBuf, Weak<Notify>>>> = OnceLock::new();
         let mut bells = BELLS.get_or_init(|| Mutex::new(HashMap::new()))
             .lock().unwrap_or_else(|e| e.into_inner());
         bells.retain(|_, bell| bell.strong_count() > 0);
@@ -21,6 +22,13 @@ impl Bell {
         Self(bell)
     }
     pub(super) fn ring(&self) { self.0.notify_one(); }
+    pub(super) fn ring_all() {
+        let mut bells = BELLS.get_or_init(|| Mutex::new(HashMap::new()))
+            .lock().unwrap_or_else(|e| e.into_inner());
+        bells.retain(|_, bell| {
+            if let Some(bell) = bell.upgrade() { bell.notify_one(); true } else { false }
+        });
+    }
 }
 
 #[cfg(unix)]
@@ -52,21 +60,66 @@ struct Engine {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     restart: Option<Instant>,
-    hash: [u8; 32],
+    generation: u64,
 }
 
-fn cleanup(store: &Store, node_id: &str) -> crate::storage::Result<()> {
+pub(super) fn cleanup(store: &Store, node_id: &str) -> crate::storage::Result<()> {
     let prefix = format!("webpush.{node_id}.");
     store.guard_write()?;
-    store.conn.execute("DELETE FROM settings WHERE substr(key,1,?1)=?2",
-        rusqlite::params![prefix.chars().count(), prefix])?;
+    let protected: Vec<_> = store.push_subscriptions()?.into_iter().map(|(id, _, _)| id)
+        .filter(|id| id.starts_with(&format!("{node_id}.")))
+        .map(|id| format!("webpush.{id}.")).collect();
+    let mut statement = store.conn.prepare(
+        "SELECT key FROM settings WHERE substr(key,1,?1)=?2")?;
+    let keys = statement.query_map(rusqlite::params![prefix.chars().count(), prefix],
+        |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        if !protected.iter().any(|other| key.starts_with(other)) {
+            store.conn.execute("DELETE FROM settings WHERE key=?1", [key])?;
+        }
+    }
     Ok(())
+}
+
+fn cleanup_orphans(store: &Store, active: &HashSet<String>) -> crate::storage::Result<()> {
+    let mut statement = store.conn.prepare("SELECT key FROM settings WHERE key LIKE 'webpush.%'")?;
+    let keys = statement.query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut nodes = HashSet::new();
+    for key in keys {
+        let Some(rest) = key.strip_prefix("webpush.") else { continue };
+        let node = rest.strip_suffix(".since")
+            .or_else(|| rest.rsplit_once(".sent.").map(|(node, _)| node))
+            .or_else(|| rest.rsplit_once(".held.").map(|(node, _)| node))
+            .or_else(|| {
+                if active.iter().any(|id| rest.starts_with(&format!("{id}."))) { None }
+                else { rest.rsplit_once('.').map(|(node, _)| node) }
+            });
+        if let Some(node) = node {
+            if !active.contains(node) { nodes.insert(node.to_owned()); }
+        }
+    }
+    for node in nodes { cleanup(store, &node)?; }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ErrorLog(HashMap<&'static str, String>);
+impl ErrorLog {
+    fn error(&mut self, kind: &'static str, cause: String) {
+        if self.0.get(kind) != Some(&cause) {
+            eprintln!("web push: {kind}: {cause}");
+            self.0.insert(kind, cause);
+        }
+    }
+    fn success(&mut self, kind: &'static str) { self.0.remove(kind); }
 }
 
 #[cfg(test)]
 struct TestHook {
     panic_once: Mutex<HashSet<String>>,
     started: tokio::sync::mpsc::UnboundedSender<String>,
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) async fn run(shared: Shared, state_dir: PathBuf, subject: String, bell: Bell,
@@ -79,12 +132,21 @@ async fn run_inner(shared: Shared, state_dir: PathBuf, subject: String, bell: Be
     connector: Arc<Connector>, mut shutdown: watch::Receiver<bool>, restart_delay: Duration,
     #[cfg(test)] hook: Option<Arc<TestHook>>) {
     let mut engines: HashMap<String, Engine> = HashMap::new();
+    let (finished_tx, mut finished_rx) = mpsc::unbounded_channel::<(String, u64)>();
+    let mut generation = 0u64;
+    let mut errors = ErrorLog::default();
     let mut key: Option<Arc<Vapid>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     tick.tick().await;
     loop {
-        let rows = shared.lock().ok().and_then(|guard| guard.0.push_subscriptions().ok());
-        if let Some(rows) = rows {
+        #[cfg(test)]
+        if let Some(hook) = &hook {
+            hook.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let rows = shared.lock().map_err(|_| "store lock poisoned".to_string())
+            .and_then(|guard| guard.0.push_subscriptions().map_err(|e| e.to_string()));
+        if let Ok(rows) = rows {
+            errors.success("subscription read failed");
             let active: HashSet<_> = rows.iter().map(|(node, _, _)| node.clone()).collect();
             let removed: Vec<_> = engines.keys().filter(|id| !active.contains(*id))
                 .cloned().collect();
@@ -93,54 +155,49 @@ async fn run_inner(shared: Shared, state_dir: PathBuf, subject: String, bell: Be
                     let _ = engine.stop.send(true);
                     let _ = engine.task.await;
                 }
-                if let Ok(guard) = shared.lock() {
-                    match guard.0.push_subscriptions() {
-                        Ok(rows) if !rows.iter().any(|(node, _, _)| node == &id) => {
-                            if let Err(error) = cleanup(&guard.0, &id) {
-                                eprintln!("web push: cannot remove markers: {error}");
-                            }
-                        }
-                        _ => (),
-                    }
-                }
+            }
+            let orphan_result = shared.lock().map_err(|_| "store lock poisoned".to_string())
+                .and_then(|guard| guard.0.transaction(|store| {
+                    let current = store.push_subscriptions()?.into_iter()
+                        .map(|(node, _, _)| node).collect();
+                    cleanup_orphans(store, &current)
+                }).map_err(|e| e.to_string()));
+            match orphan_result {
+                Ok(()) => errors.success("marker cleanup failed"),
+                Err(error) => errors.error("marker cleanup failed", error),
             }
             if !rows.is_empty() {
                 match vapid(&state_dir) {
                     Ok(value) => {
+                        errors.success("VAPID key unavailable");
                         if key.as_ref().is_some_and(|old| old.public_key != value.public_key) {
-                            for (_, engine) in engines.drain() {
-                                let _ = engine.stop.send(true);
-                                let _ = engine.task.await;
-                            }
+                            for engine in engines.values() { let _ = engine.stop.send(true); }
+                            for (_, engine) in engines.drain() { let _ = engine.task.await; }
                         }
                         key = Some(Arc::new(value));
                     }
-                    Err(_) => {
-                        for (_, engine) in engines.drain() {
-                            let _ = engine.stop.send(true);
-                            let _ = engine.task.await;
-                        }
+                    Err(error) => {
+                        for engine in engines.values() { let _ = engine.stop.send(true); }
+                        for (_, engine) in engines.drain() { let _ = engine.task.await; }
                         key = None;
-                        eprintln!("web push: VAPID key unavailable");
+                        errors.error("VAPID key unavailable", error);
                     }
                 }
             }
-            for (id, sealed, _) in rows {
-                let hash: [u8; 32] = aws_lc_rs::digest::digest(
-                    &aws_lc_rs::digest::SHA256, &sealed).as_ref().try_into().unwrap();
-                if let Some(engine) = engines.get_mut(&id) {
-                    engine.hash = hash;
-                    if !engine.task.is_finished() { continue; }
-                    let restart = *engine.restart.get_or_insert_with(|| {
-                        Instant::now() + restart_delay
-                    });
+            let mut baseline_error = None;
+            for (id, _, _) in rows {
+                if let Some(engine) = engines.get(&id) {
+                    let Some(restart) = engine.restart else { continue };
                     if Instant::now() < restart { continue; }
                     engines.remove(&id);
                 }
                 let Some(vapid) = key.clone() else { continue };
-                let initialized = shared.lock().ok()
-                    .is_some_and(|guard| initialize(&guard.0, &id).is_ok());
-                if !initialized { continue; }
+                let initialized = shared.lock().map_err(|_| "store lock poisoned".to_string())
+                    .and_then(|guard| initialize(&guard.0, &id).map_err(|e| e.to_string()));
+                if let Err(error) = initialized {
+                    if baseline_error.is_none() { baseline_error = Some(error); }
+                    continue;
+                }
                 let destination = Arc::new(PushDestination::new(id.clone(), state_dir.clone(),
                     vapid, subject.clone(), shared.clone(), connector.clone()));
                 let (stop, receiver) = watch::channel(false);
@@ -155,13 +212,27 @@ async fn run_inner(shared: Shared, state_dir: PathBuf, subject: String, bell: Be
                     if panic_now { panic!("injected push engine panic"); }
                     notice_engine::run(engine_shared, destination, receiver).await;
                 });
-                let notify = bell.clone();
+                generation = generation.wrapping_add(1);
+                let current = generation;
+                let completed_id = id.clone();
+                let completed = finished_tx.clone();
                 let task = tokio::spawn(async move {
                     let _ = inner.await;
-                    notify.ring();
+                    let _ = completed.send((completed_id, current));
                 });
-                engines.insert(id, Engine { stop, task, restart: None, hash });
+                engines.insert(id, Engine { stop, task, restart: None, generation: current });
             }
+            match baseline_error {
+                Some(error) => errors.error("baseline failed", error),
+                None => errors.success("baseline failed"),
+            }
+        } else if let Err(error) = rows {
+            errors.error("subscription read failed", error);
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+            }
+            continue;
         }
         let next_restart = engines.values().filter_map(|engine| engine.restart).min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
@@ -169,16 +240,21 @@ async fn run_inner(shared: Shared, state_dir: PathBuf, subject: String, bell: Be
             _ = shutdown.changed() => break,
             _ = tick.tick() => (),
             _ = bell.0.notified() => (),
+            Some((id, completed)) = finished_rx.recv() => {
+                if let Some(engine) = engines.get_mut(&id) {
+                    if engine.generation == completed {
+                        engine.restart = Some(Instant::now() + restart_delay);
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(next_restart) => (),
         }
     }
-    for (_, engine) in engines {
-        let _ = engine.stop.send(true);
-        let _ = engine.task.await;
-    }
+    for engine in engines.values() { let _ = engine.stop.send(true); }
+    for (_, engine) in engines { let _ = engine.task.await; }
 }
 
-fn initialize(store: &Store, node_id: &str) -> crate::storage::Result<()> {
+pub(super) fn initialize(store: &Store, node_id: &str) -> crate::storage::Result<()> {
     let prefix = format!("webpush.{node_id}");
     let since = format!("{prefix}.since");
     store.transaction(|store| {
@@ -206,8 +282,41 @@ mod tests {
             resolved_at: None, resolution: None }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn failed_store_read_waits_five_seconds_even_when_rung() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let db = Store::open_in_memory().unwrap();
+        let shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(),
+            Duration::from_secs(1), HashMap::new(), Duration::from_secs(1), HashMap::new(),
+            tokio::sync::broadcast::channel(64).0, tokio::sync::mpsc::channel(256).0)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.lock().unwrap();
+            panic!("poison store lock for test");
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let bell = Bell::for_dir(dir.path());
+        let (stop, receiver) = watch::channel(false);
+        let (started, _) = mpsc::unbounded_channel();
+        let hook = Arc::new(TestHook { panic_once: Mutex::new(HashSet::new()), started,
+            reads: AtomicUsize::new(0) });
+        let task = tokio::spawn(run_inner(shared, dir.path().to_owned(), "https://example".into(),
+            bell.clone(), Arc::new(Connector::new().unwrap()), receiver, Duration::ZERO,
+            Some(hook.clone())));
+        tokio::task::yield_now().await;
+        assert_eq!(hook.reads.load(Ordering::Relaxed), 1);
+        bell.ring();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(hook.reads.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(hook.reads.load(Ordering::Relaxed), 2);
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn supervisor_wakes_for_subscriptions_and_cleans_gone_devices() {
         use aws_lc_rs::agreement;
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -280,7 +389,7 @@ mod tests {
         let (stop, receiver) = watch::channel(false);
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let hook = Arc::new(TestHook { panic_once: Mutex::new(HashSet::from(["a".into()])),
-            started: started_tx });
+            started: started_tx, reads: std::sync::atomic::AtomicUsize::new(0) });
         let task = tokio::spawn(run_inner(shared.clone(), dir.path().to_owned(),
             "mailto:a@b".into(), bell.clone(), connector.clone(), receiver,
             Duration::from_secs(3), Some(hook)));
@@ -360,7 +469,7 @@ mod tests {
         };
         let (stop, receiver) = watch::channel(false);
         let task = tokio::spawn(run(shared.clone(), dir.path().to_owned(), "mailto:a@b".into(),
-            bell, connector, receiver));
+            bell.clone(), connector.clone(), receiver));
         let mut saw_b = false;
         for _ in 0..3 {
             let path = tokio::time::timeout(Duration::from_secs(3), rx.recv())
@@ -407,6 +516,29 @@ mod tests {
             }
         }).await.unwrap();
         assert_eq!(shared.lock().unwrap().0.push_subscriptions().unwrap()[0].1, sealed);
+        stop.send(true).unwrap(); task.await.unwrap();
+        {
+            let guard = shared.lock().unwrap();
+            assert!(guard.0.delete_push_subscription("b", &sealed).unwrap());
+            for session in ["offline-one", "offline-two"] {
+                let mut notice = item(session); notice.since = now; notice.created_at = now;
+                guard.0.upsert_attention(&notice).unwrap();
+            }
+            PushStore::new(&guard.0, dir.path()).set("b", &subscription("new"), &key, now)
+                .unwrap();
+        }
+        let (stop, receiver) = watch::channel(false);
+        let task = tokio::spawn(run(shared.clone(), dir.path().to_owned(), "mailto:a@b".into(),
+            bell, connector, receiver));
+        assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.is_err());
+        {
+            let guard = shared.lock().unwrap();
+            let mut third = item("after-resubscription"); third.since = now; third.created_at = now;
+            guard.0.upsert_attention(&third).unwrap();
+            crate::services::attention::broadcast_change(&guard.0, &guard.8, None, vec![]);
+        }
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap(),
+            "/new");
         {
             let guard = shared.lock().unwrap();
             guard.0.set_node_status("b", crate::storage::NodeStatus::Revoked).unwrap();
@@ -416,6 +548,69 @@ mod tests {
         }
         assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.is_err());
         stop.send(true).unwrap(); task.await.unwrap(); server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_api_validates_stores_and_wakes_on_unsubscribe() {
+        use aws_lc_rs::agreement;
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+        use crate::services::webpush::{subscribe, unsubscribe, PushStore, SubscribeError};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','ios','u','h','f','offline',1)", []).unwrap();
+        let shared = Arc::new(Mutex::new((db, HashMap::new(), HashMap::new(), HashSet::new(),
+            Duration::from_secs(1), HashMap::new(), Duration::from_secs(1), HashMap::new(),
+            tokio::sync::broadcast::channel(64).0, tokio::sync::mpsc::channel(256).0)));
+        assert_eq!(subscribe(&shared, dir.path(), "a", &serde_json::json!({}), 1),
+            Err(SubscribeError::Invalid));
+        assert!(!dir.path().join("pwa").exists());
+        let key = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = serde_json::json!({"endpoint":"https://web.push.apple.com/a", "keys": {
+            "p256dh": B64.encode(key.compute_public_key().unwrap().as_ref()),
+            "auth": B64.encode([7;16]) }});
+        let bell = Bell::for_dir(dir.path());
+        subscribe(&shared, dir.path(), "a", &data, 1).unwrap();
+        bell.0.notified().await;
+        let current = public_key(dir.path()).unwrap();
+        bell.0.notified().await;
+        {
+            let guard = shared.lock().unwrap();
+            let saved = PushStore::new(&guard.0, dir.path()).list().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].vapid.as_deref(), Some(current.as_str()));
+        }
+        unsubscribe(&shared, "a").unwrap();
+        tokio::time::timeout(Duration::from_secs(1), bell.0.notified()).await.unwrap();
+        assert!(shared.lock().unwrap().0.push_subscriptions().unwrap().is_empty());
+        unsubscribe(&shared, "a").unwrap();
+        assert_eq!(subscribe(&shared, dir.path(), "missing", &data, 1),
+            Err(SubscribeError::Unavailable));
+    }
+
+    #[test]
+    fn orphan_markers_are_removed_without_in_memory_engines() {
+        let store = Store::open_in_memory().unwrap();
+        store.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('orphan.child','c','ios','u','h','f','offline',1)", []).unwrap();
+        store.set_push_subscription("orphan.child", b"sealed", 1).unwrap();
+        for key in ["webpush.orphan.since", "webpush.orphan.sent.1.finished.s1",
+            "webpush.active.since", "webpush.active.held.2.finished.s1",
+            "webpush.active.other.setting", "webpush.orphan.child.since",
+            "webpush.orphan.child.sent.3.finished.s1"] {
+            store.set_setting(key, "1").unwrap();
+        }
+        cleanup_orphans(&store, &HashSet::from(["active".to_string(),
+            "orphan.child".to_string()])).unwrap();
+        for key in ["webpush.orphan.since", "webpush.orphan.sent.1.finished.s1"] {
+            assert_eq!(store.get_setting(key).unwrap(), None);
+        }
+        for key in ["webpush.active.since", "webpush.active.held.2.finished.s1",
+            "webpush.active.other.setting", "webpush.orphan.child.since",
+            "webpush.orphan.child.sent.3.finished.s1"] {
+            assert_eq!(store.get_setting(key).unwrap().as_deref(), Some("1"));
+        }
     }
 
     #[test]

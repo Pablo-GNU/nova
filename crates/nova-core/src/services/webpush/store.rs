@@ -57,8 +57,13 @@ impl<'a> PushStore<'a> {
         let bytes = serde_json::to_vec(&normalized).map_err(|_| "invalid subscription")?;
         let secret = Secrets::load_for_store(self.dir, self.store)?;
         let sealed = secret.seal(&bytes, &aad(node_id))?;
-        self.store.set_push_subscription(node_id, sealed.as_bytes(), now)
-            .map_err(|e| e.to_string())?;
+        self.store.transaction(|store| {
+            let existed = store.push_subscriptions()?.iter().any(|(id, _, _)| id == node_id);
+            if !existed { super::supervisor::cleanup(store, node_id)?; }
+            store.set_push_subscription(node_id, sealed.as_bytes(), now)?;
+            if !existed { super::supervisor::initialize(store, node_id)?; }
+            Ok(())
+        }).map_err(|e| e.to_string())?;
         super::supervisor::Bell::for_dir(self.dir).ring();
         Ok(())
     }
@@ -116,6 +121,39 @@ mod tests {
         PushStore::with_log(&db, dir.path(), &log).local_success();
         PushStore::with_log(&db, dir.path(), &log).local_error();
         assert_eq!(log.count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn resubscription_clears_old_baseline_before_supervisor_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','ios','u','h','f','offline',1)", []).unwrap();
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = json!({"endpoint":"https://web.push.apple.com/a", "keys": {
+            "p256dh": URL_SAFE_NO_PAD.encode(private.compute_public_key().unwrap().as_ref()),
+            "auth": URL_SAFE_NO_PAD.encode([7;16]) }});
+        let push = PushStore::new(&db, dir.path());
+        push.set("a", &data, "key", 1).unwrap();
+        db.set_setting("webpush.a.since", "1").unwrap();
+        db.set_setting("webpush.a.sent.old", "1").unwrap();
+        let old = db.push_subscriptions().unwrap()[0].1.clone();
+        assert!(db.delete_push_subscription("a", &old).unwrap());
+        let notice = crate::storage::Attention { id: 0, node: "host".into(), session: "one".into(),
+            kind: "finished".into(), title: "title".into(), cwd: "/".into(), detail: None,
+            question_id: None, options: None, since: 2, created_at: 2, updated_at: 2,
+            resolved_at: None, resolution: None };
+        let one = db.upsert_attention(&notice).unwrap().0;
+        let mut notice = notice; notice.session = "two".into();
+        let two = db.upsert_attention(&notice).unwrap().0;
+        push.set("a", &data, "key", 2).unwrap();
+        assert_eq!(db.get_setting("webpush.a.since").unwrap().as_deref(), Some("1"));
+        for row in [one, two] {
+            assert_eq!(db.get_setting(&format!("webpush.a.sent.{}.finished.s{}", row.id, row.since))
+                .unwrap().as_deref(), Some("1"));
+        }
+        assert!(db.get_setting("webpush.a.sent.old").unwrap().is_none());
+        assert_eq!(db.push_subscriptions().unwrap().len(), 1);
     }
 
     #[test]
