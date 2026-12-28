@@ -199,7 +199,8 @@ conditions before use. Some ready-made negatives include non-commercial-only mat
   the local files have no license metadata, so their license and redistribution rights remain unverified.
 * Ready-made microWakeWord negative features: [source](https://huggingface.co/datasets/kahrendt/microwakeword);
   mixed upstream sources, including WHAM! non-commercial data. Treat as non-commercial until each
-  source is checked. These files are not produced or consumed by the commands above.
+  source is checked. These files are not produced by the commands above; the saved `wake_v1`
+  training configuration used them as negative features.
 * LibriTTS-R English generator: [piper-sample-generator v2.0.0](https://github.com/rhasspy/piper-sample-generator/releases/tag/v2.0.0),
   trained from LibriTTS-R; verify checkpoint and underlying LibriTTS-R terms before use.
 * Spanish Piper voice dataset licenses from the local model cards: `daniela` CC BY-SA 4.0;

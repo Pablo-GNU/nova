@@ -6,8 +6,9 @@ Source images for the two built-in nova-control avatars:
 - **Gentleman** (`gentleman.png`, 2048x2048): the moustache, layer-animated.
   It replaces the generic pixel face.
 
-These are AI-generated, pixel-style images at high resolution. They are not
-true pixel grids.
+These pixel-style images were AI-generated for Nova at the owner's request and are
+licensed under the repository's [MIT license](../../LICENSE). They are high-resolution
+images, not true pixel grids.
 
 The nova-control phase converts them to true pixel art with a fixed palette
 and generates the animation frames (idle, listening, thinking, speaking x4,

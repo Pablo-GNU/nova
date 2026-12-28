@@ -280,7 +280,7 @@ For the Linux user-service installation, keep a private, consistent backup befor
 
 ## License
 
-Nova is licensed under the [MIT License](LICENSE). The rose image, [docs/assets/brand/rose.png](docs/assets/brand/rose.png), comes from Gentle-AI under its own [MIT notice](docs/assets/brand/LICENSE-rose.txt).
+Nova is licensed under the [MIT License](LICENSE), except the [wake model](firmware/esp32/components/wake/model/LICENSE), which is CC BY-NC-SA 4.0; see [third-party notices](THIRD_PARTY.md) for material under other terms.
 
 <div align="center">
 

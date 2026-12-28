@@ -1,5 +1,7 @@
 # ESP32 portable protocol (in progress)
 
+The bundled [wake model](components/wake/model/README.md) is licensed under CC BY-NC-SA 4.0; a firmware image containing it is not for commercial use. For commercial use, train your own model using the [wake tooling](wake/README.md).
+
 The wake engine uses [esp-tflite-micro](https://github.com/espressif/esp-tflite-micro)
 (commit `131773e66a9860ae88a32bde952676af4615f338`, Apache-2.0) and
 [esp-nn](https://github.com/espressif/esp-nn) (commit
