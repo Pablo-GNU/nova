@@ -1,4 +1,5 @@
 pub mod chats;
+pub mod events;
 pub mod files;
 pub mod host;
 pub mod picked;

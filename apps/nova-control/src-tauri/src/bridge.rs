@@ -1015,84 +1015,21 @@ pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     snapshot
 }
 fn turn_event(app: &tauri::AppHandle, event: nova_control_app::ControlTurnEvent) {
-    use nova_control_app::ControlTurnEventKind as Kind;
     let state = app.state::<Bridge>();
-    let mut chats = state.chats.lock().unwrap();
-    let id = event.turn_id.to_string();
-    if chats.discard_included_turn(event.turn_id) { return; }
-    chats.turns.apply_event(&event);
-    let terminal = matches!(event.kind, Kind::Final | Kind::Error | Kind::Cancelled);
-    let turn = chats.turns.turns.get_mut(&event.turn_id).unwrap();
-    if terminal && turn.local && !turn.finished {
-        turn.finished = true;
-        chats.gate.finish_chat();
-        chats.streams.remove(&id);
-    }
-    chats.version += 1;
-    let kind = match event.kind { Kind::Queued => "queued", Kind::User => "user", Kind::Started => "started", Kind::Delta => "delta", Kind::Tool => "tool", Kind::Final => "final", Kind::Error | Kind::Cancelled => "error" };
-    let mut value = json!({"kind":kind, "chat_id":id, "version":chats.version, "text":event.text, "tool":event.tool, "aborted":event.aborted, "code":event.code, "message":event.message, "position":event.position});
-    chats.add_event_messages(&mut value);
-    if event.kind == Kind::Cancelled { value["code"] = json!("cancelled"); value["message"] = json!("cancelled"); }
-    TauriHost(app.clone()).emit("chat-event", value);
+    let host = TauriHost(app.clone());
+    nova_control_bridge::events::turn_event(&Session { state: &state, host: &host }, event);
 }
 
 fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
-    let mut chats = state.chats.lock().unwrap();
-    let (mut value, done) = match &event {
-        ChatEvent::Tool { name } => (json!({"kind":"tool", "tool":name}), false),
-        ChatEvent::Delta { text } => (json!({"kind":"delta", "text":text}), false),
-        ChatEvent::Final { text, aborted } => (
-            json!({"kind":"final", "text":text, "aborted":aborted}),
-            true,
-        ),
-        ChatEvent::Error { code, message } => (
-            json!({"kind":"error", "code":code, "message":message}),
-            true,
-        ),
-    };
-    chats.transcript.apply(id, &event);
-    if done {
-        chats.streams.remove(id);
-        chats.gate.finish_chat();
-    }
-    chats.version += 1;
-    value["version"] = json!(chats.version);
-    value["chat_id"] = json!(id);
-    chats.add_event_messages(&mut value);
-    TauriHost(app.clone()).emit("chat-event", value);
-    done
+    let host = TauriHost(app.clone());
+    nova_control_bridge::events::chat_event(&Session { state: &state, host: &host }, id, event)
 }
 
 fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
     let state = app.state::<Bridge>();
-    let mut chats = state.chats.lock().unwrap();
-    let done = matches!(event, ChatEvent::Final { .. } | ChatEvent::Error { .. });
-    if chats.included_local.contains(&id) || chats.discard_included_turn(id) {
-        if done && chats.included_local.remove(&id) { chats.gate.finish_chat(); chats.streams.remove(&id.to_string()); }
-        return done;
-    }
-    let (kind, text, tool, aborted, code, message) = match &event {
-        ChatEvent::Delta { text } => ("delta", Some(text), None, None, None, None),
-        ChatEvent::Tool { name } => ("tool", None, Some(name), None, None, None),
-        ChatEvent::Final { text, aborted } => ("final", Some(text), None, Some(*aborted), None, None),
-        ChatEvent::Error { code, message } => ("error", None, None, None, Some(code), Some(message)),
-    };
-    let seen = chats.turns.turns.get(&id).is_some_and(|turn| turn.seen_events);
-    chats.turns.apply_own_reply(id, &event);
-    let turn = chats.turns.turns.get_mut(&id).unwrap();
-    if done && !turn.finished {
-        turn.finished = true;
-        chats.gate.finish_chat();
-    }
-    if done { chats.streams.remove(&id.to_string()); }
-    if !seen {
-        chats.version += 1;
-        let mut value = json!({"kind":kind,"chat_id":id.to_string(),"version":chats.version,"text":text,"tool":tool,"aborted":aborted,"code":code,"message":message});
-        chats.add_event_messages(&mut value);
-        TauriHost(app.clone()).emit("chat-event", value);
-    }
-    done
+    let host = TauriHost(app.clone());
+    nova_control_bridge::events::own_turn_reply(&Session { state: &state, host: &host }, id, event)
 }
 
 #[tauri::command]
