@@ -78,7 +78,7 @@ async fn desktop_attention_updates_count_and_publishes_change() {
     attention_tx.send(change.clone()).unwrap();
     wait(&host, "attention-changed", change).await;
     assert_eq!(host.count.load(Ordering::SeqCst), 2);
-    assert!(!host.calls.lock().unwrap().iter().any(|(event, _)| event == "notify"));
+    assert!(!host.calls.lock().unwrap().iter().any(|(event, _)| event == "notify" || event == "show"));
     drop(handle);
 }
 
@@ -112,24 +112,27 @@ fn outgoing(value: &Vec<Value>) -> Value { json!(value) }
 
 #[tokio::test]
 async fn lagged_notices_refresh_and_closed_end() {
-    let (session, host) = session(HostKind::Browser);
-    let weak = Arc::downgrade(&session);
-    let (desktop_tx, desktop) = watch::channel(json!({"pending":[]}));
-    let (attention_tx, attention) = broadcast::channel::<Value>(1);
-    let (quiet_tx, quiet) = broadcast::channel::<Value>(1);
-    for _ in 0..2 {
-        attention_tx.send(json!({"counts":{"attention":1}})).unwrap();
-        quiet_tx.send(json!({"snapshot":{"state":{"active":false}}})).unwrap();
+    for kind in [HostKind::Desktop, HostKind::Browser] {
+        let (session, host) = session(kind);
+        let weak = Arc::downgrade(&session);
+        let (desktop_tx, desktop) = watch::channel(json!({"pending":[]}));
+        let (attention_tx, attention) = broadcast::channel::<Value>(1);
+        let (quiet_tx, quiet) = broadcast::channel::<Value>(1);
+        for _ in 0..2 {
+            attention_tx.send(json!({"counts":{"attention":1}})).unwrap();
+            quiet_tx.send(json!({"snapshot":{"state":{"active":false}}})).unwrap();
+        }
+        let handle = start_notice_subscribers(session.clone(), Arc::new(FakeSource),
+            NoticeChannels { desktop, attention, quiet });
+        wait(&host, "attention-refresh", json!({})).await;
+        if kind == HostKind::Desktop { wait(&host, "count", json!(7)).await; }
+        wait(&host, "quiet-changed", json!({"snapshot":{"state":{"active":false}}})).await;
+        drop(session); drop(desktop_tx); drop(attention_tx); drop(quiet_tx);
+        timeout(Duration::from_secs(2), async {
+            while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        drop(handle);
     }
-    let handle = start_notice_subscribers(session.clone(), Arc::new(FakeSource),
-        NoticeChannels { desktop, attention, quiet });
-    wait(&host, "attention-refresh", json!({})).await;
-    wait(&host, "quiet-changed", json!({"snapshot":{"state":{"active":false}}})).await;
-    drop(session); drop(desktop_tx); drop(attention_tx); drop(quiet_tx);
-    timeout(Duration::from_secs(2), async {
-        while weak.upgrade().is_some() { tokio::task::yield_now().await; }
-    }).await.unwrap();
-    drop(handle);
 }
 
 #[tokio::test]
