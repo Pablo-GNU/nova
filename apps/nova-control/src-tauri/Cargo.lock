@@ -2425,6 +2425,7 @@ name = "nova-control-bridge"
 version = "0.1.0"
 dependencies = [
  "nova-control-app",
+ "nova-control-core",
  "serde_json",
  "tokio",
 ]

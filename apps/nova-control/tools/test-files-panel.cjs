@@ -117,7 +117,7 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   assert.match(html,/id="files-open"/); assert.match(html,/src="files.js"/); assert.match(html,/href="files.css"/);
   assert.match(html,/id="files-viewer-open"[^>]*>Abrir con…/); assert.match(html,/id="files-viewer-download"[^>]*>Descargar/); assert.match(html,/id="files-viewer-delete"[^>]*>Borrar/);
   assert.match(fs.readFileSync(path.join(__dirname,'../dist/attention-view.js'),'utf8'),/files:window\.filesView/);
-  const bridge=fs.readFileSync(path.join(__dirname,'../src-tauri/src/bridge.rs'),'utf8');
+  const bridge=fs.readFileSync(path.join(__dirname,'../../../crates/nova-control-bridge/src/files.rs'),'utf8');
   assert.match(bridge,/if name == "enviados" \|\| name == "cache" \|\| is_partial_name\(&name\) \{ continue; \}/);
   view.close(); assert.equal(elements['files-dialog'].hidden,true);
   console.log('files panel lists, destination and sending passed');

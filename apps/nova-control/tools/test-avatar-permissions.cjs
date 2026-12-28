@@ -35,7 +35,7 @@ const bridge = read('src/bridge.rs');
 assert.equal((bridge.match(/"secrets-changed"/g) || []).length, 1);
 assert.match(bridge, /tauri::async_runtime::spawn\(async move \{\s*(?:\/\/[^\n]*\n\s*)?while secrets\.changed\(\)\.await\.is_ok\(\) \{\s*let snapshot = secrets\.borrow_and_update\(\)\.clone\(\);\s*publish\(&handle,\s*"secrets-changed",\s*json!\(\{\s*"supported":\s*snapshot\.supported,\s*"secrets":\s*snapshot\.secrets\s*\}\)\);\s*\}\s*\}\);/);
 assert.match(bridge, /pub async fn attachment_preview[\s\S]*?attachment_cached\(&path,\s*&files_dir\(&app\)\?\.join\("cache"\)\)/);
-assert.match(bridge, /name == "enviados"\s*\|\|\s*name == "cache"/);
+assert.match(read('../../../crates/nova-control-bridge/src/files.rs'), /name == "enviados"\s*\|\|\s*name == "cache"/);
 const handlers = read('src/lib.rs').split('generate_handler![')[1].split(']')[0];
 assert.deepEqual(commands('main-commands').sort(), names(handlers, /(?:bridge|voice)::(\w+)/g));
 for (const [page, cap, label] of [['index', main, 'main'], ['avatar', avatar, 'avatar']]) {
