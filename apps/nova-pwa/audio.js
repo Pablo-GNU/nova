@@ -68,12 +68,18 @@
   const modules = new WeakMap(), captures = new Set();
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   function ensureContext() {
-    if (!context || context.state === 'closed') context = new (window.AudioContext || window.webkitAudioContext)();
+    if (!context || context.state === 'closed') {
+      context = new (window.AudioContext || window.webkitAudioContext)();
+      const ctx = context;
+      ctx.onstatechange = () => {
+        if (context === ctx && playing && (ctx.state === 'interrupted' || ctx.state === 'suspended')) void readyPlayback(playing);
+      };
+    }
     return context;
   }
   async function running(ctx) {
     if (ctx.state === 'running') return true;
-    await Promise.race([Promise.resolve(ctx.resume()).catch(() => {}), delay(1000)]);
+    try { await Promise.race([Promise.resolve(ctx.resume()).catch(() => {}), delay(1000)]); } catch (_) { /* Try a replacement context. */ }
     return ctx.state === 'running';
   }
   function errorText(error) {
@@ -85,9 +91,12 @@
     for (const track of cap.tracks.splice(0)) { track.onended = null; track.stop(); }
     for (const node of cap.nodes.splice(0)) { if (node.port) node.port.onmessage = null; node.disconnect(); }
   }
-  function clear(cap) { if (current === cap) current = null; }
+  function clear(cap) {
+    if (current === cap) { current = null; try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (_) {} }
+  }
   function drop(cap) { cap.ended = true; release(cap); clear(cap); captures.delete(cap); }
   function start(call) {
+    dropPlayback(playing);
     if (current) void finish(current, 'cancel').catch(() => {});
     if (diagnostic) { drop(diagnostic); diagnostic = null; }
     const cap = current = {token: ++token, call, id: null, kept: [], keptSamples: 0, tracks: [], nodes: [], released: null, ended: false};
@@ -108,6 +117,7 @@
       if (!await resumed || ctx.state !== 'running') {
         if (context === ctx) context = null;
         ctx = ensureContext();
+        if (playing) void readyPlayback(playing);
         if (!await running(ctx)) throw new Error('context');
       }
       if (cap.ended || cap.released) { drop(cap); return; }
@@ -168,7 +178,7 @@
   }
   function stop() { return current ? finish(current, 'stop') : Promise.resolve(); }
   function cancel() { return current ? finish(current, 'cancel') : Promise.resolve(); }
-  function reset() { for (const cap of captures) drop(cap); if (diagnostic) drop(diagnostic); }
+  function reset() { for (const cap of captures) drop(cap); if (diagnostic) drop(diagnostic); dropPlayback(playing); }
   async function testMicrophone() {
     if (current || diagnostic) throw 'Termina de hablar antes de probar el micrófono.';
     const cap = diagnostic = {tracks: [], nodes: [], ended: false};
@@ -183,6 +193,7 @@
       if (!await resumed || ctx.state !== 'running') {
         if (context === ctx) context = null;
         ctx = ensureContext();
+        if (playing) void readyPlayback(playing);
         if (!await running(ctx)) throw new Error('context');
       }
       if (cap.ended) throw new Error('cancelled');
@@ -199,12 +210,129 @@
       if (cap.ended) throw new Error('cancelled');
       return {input_device: cap.tracks[0]?.label || 'Micrófono', sample_rate: ctx.sampleRate, channels: 1, sample_format: 'f32', peak: Math.round(peak * 1000) / 1000, result: peak > 0.001 ? 'ok' : 'silencio'};
     } catch (e) { throw errorText(e); }
-    finally { drop(cap); if (diagnostic === cap) diagnostic = null; }
+    finally { drop(cap); if (diagnostic === cap) { diagnostic = null; try { if (navigator.audioSession && !current) navigator.audioSession.type = 'playback'; } catch (_) {} } }
   }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && current) void finish(current, 'cancel').catch(() => {});
+    else if (document.visibilityState === 'visible' && playing) void readyPlayback(playing);
   });
+  let playing = null;
+  function makePlayback(id, rate) { return {id, rate, queue: [], samples: 0, next: 0, sources: new Set(), last: false, reported: false, waiting: null}; }
+  function movePlayback(p) {
+    const pending = [];
+    for (const source of p.sources) { pending.push(source.novaSamples); source.onended = null; try { source.stop(); } catch (_) {} }
+    p.sources.clear(); p.queue = pending.concat(p.queue); p.next = 0; p.ctx = null;
+  }
+  async function readyPlayback(p) {
+    const generation = p.generation = (p.generation || 0) + 1;
+    try {
+      if (!current && !diagnostic && navigator.audioSession) navigator.audioSession.type = 'playback';
+      let ctx = ensureContext();
+      if (p.ctx && p.ctx !== ctx) movePlayback(p);
+      let ok = await running(ctx);
+      if (playing !== p || p.generation !== generation) return;
+      if (!ok) {
+        if (p.ctx === ctx) movePlayback(p);
+        if (context === ctx) context = null;
+        ctx = ensureContext(); ok = await running(ctx);
+        if (playing !== p || p.generation !== generation) return;
+      }
+      if (ok) { if (p.button) { p.button.remove(); p.button = null; } p.waiting = null; p.ctx = ctx; pumpPlayback(p); }
+      else buttonPlayback(p);
+    } catch (_) { if (playing === p && p.generation === generation) buttonPlayback(p); }
+  }
+  function addPlayback(p, samples) {
+    const length = Math.min(samples.length, Math.max(0, p.rate * 60 - p.samples));
+    if (length) {
+      const data = new Float32Array(length);
+      for (let i = 0; i < length; i++) data[i] = samples[i] / 32768;
+      p.samples += length; p.queue.push(data);
+    }
+    if (p.ctx && p.ctx === context && p.ctx.state === 'running' && !p.waiting) pumpPlayback(p);
+  }
+  function pumpPlayback(p) {
+    if (playing !== p || !p.ctx || p.ctx.state !== 'running') return;
+    const ctx = p.ctx;
+    while (p.queue.length) {
+      const samples = p.queue.shift(), buffer = ctx.createBuffer(1, samples.length, p.rate);
+      buffer.getChannelData(0).set(samples);
+      const source = ctx.createBufferSource(); source.buffer = buffer; source.novaSamples = samples; source.connect(ctx.destination);
+      const at = Math.max(p.next, ctx.currentTime + (p.next <= ctx.currentTime ? 0.08 : 0));
+      p.next = at + buffer.duration; p.sources.add(source);
+      source.onended = () => { p.sources.delete(source); donePlayback(p); };
+      source.start(at);
+    }
+    donePlayback(p);
+  }
+  function donePlayback(p) {
+    if (playing !== p || !p.last || p.queue.length || p.sources.size || p.reported) return;
+    p.reported = true; playing = null;
+    if (p.button) p.button.remove();
+    try { Promise.resolve(window.__TAURI__.core.invoke('voice_play_done', {id:p.id})).catch(() => {}); } catch (_) {}
+  }
+  function dropPlayback(p) {
+    if (!p) return;
+    if (playing === p) playing = null;
+    p.generation = (p.generation || 0) + 1;
+    if (p.button) p.button.remove();
+    for (const source of p.sources) { source.onended = null; try { source.stop(); } catch (_) {} }
+    p.sources.clear(); p.queue = [];
+  }
+  function buttonPlayback(p) {
+    if (playing !== p || p.button) return;
+    p.waiting = 'button'; p.ctx = null;
+    const button = p.button = document.createElement('button');
+    button.className = 'nova-pwa-listen'; button.textContent = 'Escuchar';
+    button.addEventListener('click', () => {
+      if (playing !== p) return;
+      const ctx = ensureContext();
+      const resumed = running(ctx);
+      void resumed.then(ok => {
+        if (playing !== p || !ok) return;
+        button.remove(); p.button = null; p.waiting = null; p.ctx = ctx; pumpPlayback(p);
+      });
+    });
+    document.body.appendChild(button);
+  }
+  function onAudio(data) {
+    const m = parse(data); if (!m) return;
+    if (m.kind === 'start') { dropPlayback(playing); playing = makePlayback(m.id, m.rate); void readyPlayback(playing); }
+    else if (!playing || playing.id !== m.id) return;
+    else if (m.kind === 'pcm') { addPlayback(playing, m.pcm); if (m.last) { playing.last = true; donePlayback(playing); } }
+    else if (m.cancelled) dropPlayback(playing); else { playing.last = true; donePlayback(playing); }
+  }
+  document.addEventListener('pointerdown', () => {
+    if (context && context.state === 'running') return;
+    try {
+      const ctx = ensureContext();
+      void running(ctx);
+      const source = ctx.createBufferSource(); source.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+      source.connect(ctx.destination); source.start();
+    } catch (_) { /* A later touch can try again. */ }
+  }, {capture:true, passive:true});
+  async function testTone() {
+    if (current || diagnostic) throw 'Termina de hablar antes de probar el micrófono.';
+    const failure = 'El teléfono no deja reproducir sonido. Toca la pantalla e inténtalo de nuevo.';
+    try {
+      if (navigator.audioSession) navigator.audioSession.type = 'playback';
+      let ctx = ensureContext();
+      if (!await running(ctx)) {
+        if (context === ctx) context = null;
+        ctx = ensureContext();
+        if (!await running(ctx)) throw new Error('context');
+      }
+      const length = Math.round(ctx.sampleRate * 0.4), buffer = ctx.createBuffer(1, length, ctx.sampleRate), data = buffer.getChannelData(0);
+      for (let i = 0; i < length; i++) {
+        const fade = Math.min(1, i / (ctx.sampleRate * 0.01), (length - 1 - i) / (ctx.sampleRate * 0.01));
+        data[i] = 0.25 * fade * Math.sin(2 * Math.PI * 440 * i / ctx.sampleRate);
+      }
+      const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination); source.start();
+      return {platform:'pwa', output_device:'Predeterminado', sample_rate:ctx.sampleRate, channels:1, sample_format:'f32', session:'playback', first_output_ms:null, prefill_ms:null, result:'ok'};
+    } catch (_) { throw failure; }
+  }
   window.novaPwa = window.novaPwa || {};
+  window.novaPwa.testTone = testTone;
+  window.novaPwa.onAudio = onAudio;
   window.novaPwa.audio = { Resampler, parse, frame };
   window.novaPwa.voice = { start, stop, cancel, reset };
   window.novaPwa.testMicrophone = testMicrophone;

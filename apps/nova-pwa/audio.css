@@ -1,0 +1,16 @@
+.nova-pwa-listen {
+  position: fixed;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: calc(90px + env(safe-area-inset-bottom));
+  z-index: 19;
+  min-height: 48px;
+  padding: 8px 14px;
+  border: 3px solid #160f20;
+  border-radius: 0;
+  color: #160f20;
+  background: #bcf66a;
+  box-shadow: 4px 4px 0 #ff9c36;
+  font: 700 16px/1.4 system-ui, sans-serif;
+  cursor: pointer;
+}
+.nova-pwa-listen:focus-visible { outline: 3px solid #ff9c36; outline-offset: 3px; }
