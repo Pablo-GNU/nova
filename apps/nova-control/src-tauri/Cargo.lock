@@ -2423,6 +2423,11 @@ dependencies = [
 [[package]]
 name = "nova-control-bridge"
 version = "0.1.0"
+dependencies = [
+ "nova-control-app",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "nova-control-core"
