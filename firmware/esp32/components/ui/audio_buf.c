@@ -55,9 +55,13 @@ size_t audio_ring_write(audio_ring *ring, const int16_t *samples, size_t count)
     uint32_t read = atomic_load_explicit(&ring->read_index, memory_order_acquire);
     uint32_t room = ring->capacity - distance(write, read, ring->capacity);
     size_t accepted = count < room ? count : room;
-    for (size_t i = 0; i < accepted; i++) {
-        uint32_t index = advance(write, (uint32_t)i, ring->capacity);
-        ring->storage[index % ring->capacity] = samples[i];
+    if (accepted) {
+        size_t position = write % ring->capacity;
+        size_t first = ring->capacity - position;
+        if (first > accepted) first = accepted;
+        memcpy(ring->storage + position, samples, first * sizeof(*samples));
+        if (accepted > first)
+            memcpy(ring->storage, samples + first, (accepted - first) * sizeof(*samples));
     }
     atomic_store_explicit(&ring->write_index, advance(write, (uint32_t)accepted, ring->capacity),
                           memory_order_release);
@@ -75,9 +79,13 @@ size_t audio_ring_read(audio_ring *ring, int16_t *samples, size_t count)
     uint32_t write = atomic_load_explicit(&ring->write_index, memory_order_acquire);
     uint32_t available = distance(write, read, ring->capacity);
     size_t taken = count < available ? count : available;
-    for (size_t i = 0; i < taken; i++) {
-        uint32_t index = advance(read, (uint32_t)i, ring->capacity);
-        samples[i] = ring->storage[index % ring->capacity];
+    if (taken) {
+        size_t position = read % ring->capacity;
+        size_t first = ring->capacity - position;
+        if (first > taken) first = taken;
+        memcpy(samples, ring->storage + position, first * sizeof(*samples));
+        if (taken > first)
+            memcpy(samples + first, ring->storage, (taken - first) * sizeof(*samples));
     }
     atomic_store_explicit(&ring->read_index, advance(read, (uint32_t)taken, ring->capacity),
                           memory_order_release);

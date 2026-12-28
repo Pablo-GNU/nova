@@ -98,6 +98,17 @@ Each completed voice turn logs one `voice: turn` line with its wake source and e
 `blocks`, `loud`, `started_ms`, `floor_rms` and `peak_rms` summarize endpoint detection.
 `pre_rms`, `pre_tail_rms` and `sent` summarize pre-roll and transmitted sample counts.
 
+The audio task services capture, the wake tap and playback in sequence. RX uses four
+80-frame descriptors at 16 kHz: 20 ms nominal, or 15 ms allowing one descriptor
+already full. A pre-roll copy at or above 15 ms is logged as potentially gapped,
+not discarded: a short gap is acceptable and the core verifies the wake phrase.
+This bound does not measure existing DMA backlog or prove whether samples were lost.
+`wake: dropped reason` codes are 1 below cutoff, 2 voice start busy, 3 service
+unavailable or busy, and 4 prelisten expired or capture unhealthy at adoption.
+Capture-ring overflow or an I2S failure makes prelisten unhealthy and prevents adoption;
+the timing warning itself does not. Prelisten expires after 1.9 seconds to bound
+capture lifetime.
+
 ## Board voice controls
 
 Once paired and connected, touch **Hablar** to start a voice turn. The screen shows

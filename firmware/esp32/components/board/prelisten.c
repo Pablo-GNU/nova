@@ -1,7 +1,9 @@
 #include "prelisten.h"
+#include "audio_dma.h"
 #include <string.h>
 
-#define PREROLL_COPY_LIMIT_US 10000u
+/* 0.8 seconds at the 16 kHz capture rate preserves the wake phrase. */
+#define PRELISTEN_WAKE_MIN_SAMPLES 12800u
 
 void prelisten_ring_init(prelisten_ring *ring, int16_t *storage, size_t capacity)
 {
@@ -30,10 +32,16 @@ void prelisten_ring_write(prelisten_ring *ring, const int16_t *samples, size_t c
 size_t prelisten_ring_read(prelisten_ring *ring, int16_t *samples, size_t count)
 {
     size_t read = count < ring->count ? count : ring->count;
-    for (size_t i = 0; i < read; i++) {
-        samples[i] = ring->samples[ring->start];
-        ring->samples[ring->start] = 0;
-        ring->start = (ring->start + 1) % ring->capacity;
+    if (read) {
+        size_t first = ring->capacity - ring->start;
+        if (first > read) first = read;
+        memcpy(samples, ring->samples + ring->start, first * sizeof(*samples));
+        memset(ring->samples + ring->start, 0, first * sizeof(*samples));
+        if (read > first) {
+            memcpy(samples + first, ring->samples, (read - first) * sizeof(*samples));
+            memset(ring->samples, 0, (read - first) * sizeof(*samples));
+        }
+        ring->start = (ring->start + read) % ring->capacity;
     }
     ring->count -= read;
     return read;
@@ -50,12 +58,12 @@ void prelisten_ring_clear(prelisten_ring *ring)
 
 int prelisten_wake_ready(size_t samples)
 {
-    return samples >= 12800u;
+    return samples >= PRELISTEN_WAKE_MIN_SAMPLES;
 }
 
 int prelisten_copy_ok(size_t samples, uint32_t elapsed_us)
 {
-    return !samples || elapsed_us < PREROLL_COPY_LIMIT_US;
+    return !samples || elapsed_us < AUDIO_DMA_SAFE_US;
 }
 
 int prelisten_route_frame(size_t *left, size_t count)

@@ -13,6 +13,10 @@ static int16_t input[32000];
 static size_t position;
 static unsigned lines;
 static bool refuse;
+static unsigned preroll_samples = 12800;
+static unsigned copy_duration;
+static unsigned checked_starts;
+static unsigned unchecked_starts;
 static char line[256];
 
 void turn_report_emit(const char *text)
@@ -49,13 +53,13 @@ esp_err_t audio_capture_prelisten(void)
 
 size_t audio_capture_preroll(void)
 {
-    return 12800;
+    return preroll_samples;
 }
 
 void audio_preroll_stats(unsigned *samples, unsigned *copy_us)
 {
-    *samples = 12800;
-    *copy_us = 0;
+    *samples = preroll_samples;
+    *copy_us = copy_duration;
 }
 
 esp_err_t audio_capture_start(void)
@@ -93,12 +97,6 @@ esp_err_t audio_play_cancel(void) { return ESP_OK; }
 uint32_t audio_play_played(void) { return 0; }
 
 void power_board_raise(void) {}
-bool nova_wake_accept(unsigned mean, bool checked)
-{
-    (void)mean;
-    (void)checked;
-    return true;
-}
 
 int nova_voice_start_wake(nova_voice *voice)
 {
@@ -107,6 +105,7 @@ int nova_voice_start_wake(nova_voice *voice)
     {
         return 0;
     }
+    checked_starts++;
     nova_audio_mic(1, 6000, true);
     return 1;
 }
@@ -114,7 +113,10 @@ int nova_voice_start_wake(nova_voice *voice)
 int nova_voice_start(nova_voice *voice)
 {
     (void)voice;
-    return 0;
+    if (refuse) return 0;
+    unchecked_starts++;
+    nova_audio_mic(1, 6000, false);
+    return 1;
 }
 
 void nova_voice_press(nova_voice *voice) { (void)voice; }
@@ -166,5 +168,33 @@ int main(void)
     refuse = true;
     result = nova_service_turn_wake(NULL, 200, true);
     assert(result.started == 0 && !turn_report_active() && lines == 1);
+    assert(nova_audio_step(samples, &end) == 0);
+    refuse = false;
+
+    preroll_samples = 12799;
+    result = nova_service_turn_wake(NULL, 250, true);
+    assert(result.started == 1 && !result.wake && result.drop_reason == 0);
+    assert(unchecked_starts == 1 && checked_starts == 1);
+    nova_audio_mic(0, 0, false);
+    assert(nova_audio_step(samples, &end) == 0);
+    turn_report_discard();
+
+    result = nova_service_turn_wake(NULL, 235, true);
+    assert(result.started == 0 && !result.wake && result.drop_reason == 1);
+    assert(unchecked_starts == 1 && checked_starts == 1);
+    assert(nova_audio_step(samples, &end) == 0);
+
+    preroll_samples = 24000;
+    const unsigned durations[] = {12281, 40000};
+    for (size_t i = 0; i < sizeof(durations) / sizeof(durations[0]); i++) {
+        copy_duration = durations[i];
+        result = nova_service_turn_wake(NULL, 201, true);
+        assert(result.started == 1 && result.wake && result.drop_reason == 0);
+        assert(result.preroll_samples == 24000 && result.copy_us == durations[i]);
+        assert(checked_starts == 2 + i && unchecked_starts == 1);
+        nova_audio_mic(0, 0, false);
+        assert(nova_audio_step(samples, &end) == 0);
+        turn_report_discard();
+    }
     return 0;
 }

@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-#define AUDIO_RATE 16000u
+#include "audio_dma.h"
 #define AUDIO_FRAME_SAMPLES 320u
 
 typedef struct {

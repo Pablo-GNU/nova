@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "audio.h"
+#include "prelisten.h"
 #include "clock.h"
 #include "crypto_lock.h"
 #include "esp_heap_caps.h"
@@ -570,6 +571,17 @@ static void service_task(void *arg)
                 voice, wake_request - 1, nova_link_accepted_minor(link) >= 16);
             ESP_LOGI("wake", "wake: preroll samples=%u copy_us=%u wake=%d",
                      result.preroll_samples, result.copy_us, result.wake && result.started == 1);
+            if (!prelisten_copy_ok(result.preroll_samples, result.copy_us)) {
+                ESP_LOGW("wake", "wake: copy too slow samples=%u copy_us=%u limit_us=%u",
+                         result.preroll_samples, result.copy_us, AUDIO_DMA_SAFE_US);
+            }
+            if (result.drop_reason) {
+                ESP_LOGW("wake", "wake: dropped reason=%d mean=%u samples=%u copy_us=%u",
+                         result.drop_reason, wake_request - 1, result.preroll_samples, result.copy_us);
+            }
+        } else if (wake_request) {
+            /* 3: service unavailable or voice busy. */
+            ESP_LOGW("wake", "wake: dropped reason=3 mean=%u", wake_request - 1);
         }
         if (!atomic_load(&pause_acknowledged)) {
             nova_audio_end end;

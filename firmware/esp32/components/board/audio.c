@@ -20,7 +20,6 @@
 #define PREROLL_CAPACITY 24000u
 #define PLAY_CAPACITY 65536u
 /* Four 5 ms descriptors bound the queued tail during cancellation. */
-#define AUDIO_BLOCK 80u
 #define PLAY_PREBUFFER 3200u
 #define DMA_DRAIN_US 25000LL
 #define CANCEL_GUARD_US 45000u
@@ -129,7 +128,7 @@ static esp_err_t open_device(audio_device *device)
     if (error != ESP_OK) return error;
     i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     channel.auto_clear = true;
-    channel.dma_desc_num = 4;
+    channel.dma_desc_num = AUDIO_DMA_DESCRIPTORS;
     channel.dma_frame_num = AUDIO_BLOCK;
     error = i2s_new_channel(&channel, &device->tx, &device->rx);
     if (error != ESP_OK) return error;
@@ -194,10 +193,6 @@ static esp_err_t process_command(audio_device *device, audio_command command)
         if (command == AUDIO_CAPTURE_PRELISTEN) {
             atomic_store(&preroll_copy_samples, (unsigned)copied);
             atomic_store(&preroll_copy_us, elapsed_us);
-        }
-        if (!prelisten_copy_ok(copied, elapsed_us)) {
-            atomic_store(&capture_preroll, 0);
-            return ESP_ERR_TIMEOUT;
         }
         atomic_store(&capture_preroll, (unsigned)copied);
         device->discard = command == AUDIO_CAPTURE_START ? 20 : 0;

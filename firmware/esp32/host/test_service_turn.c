@@ -141,7 +141,7 @@ static void run(int source, int failing)
     if (source == 0)
     {
         nova_service_wake_result result = nova_service_turn_wake(NULL, 200, true);
-        assert(result.started == 1 && result.wake && result.preroll_samples == 12);
+        assert(result.started == 1 && result.wake && result.preroll_samples == 12 && !result.drop_reason);
         assert(report_begins && report_wake == 1 && report_mean == 200 && report_preroll == 12);
         assert(strcmp(trace, "RCWOS") == 0);
     }
@@ -180,12 +180,12 @@ int main(void)
     count = 0;
     trace[0] = 0;
     result = nova_service_turn_wake(NULL, 200, true);
-    assert(result.started == 0 && strcmp(trace, "ROX") == 0);
+    assert(result.started == 0 && result.drop_reason == 1 && strcmp(trace, "ROX") == 0);
     accept = true;
     start_result = 0;
     count = 0;
     trace[0] = 0;
     result = nova_service_turn_wake(NULL, 200, true);
-    assert(result.started == 0 && strcmp(trace, "ROSX") == 0);
+    assert(result.started == 0 && result.drop_reason == 2 && strcmp(trace, "ROSX") == 0);
     return 0;
 }

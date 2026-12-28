@@ -165,7 +165,7 @@ build/test_prelisten: test_prelisten.c ../components/board/prelisten.c ../compon
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/board -I../components/ui/include $(filter %.c,$^) -o $@
 
-build/test_turn_integration: test_turn_integration.c ../components/board/nova_service_turn.c ../components/board/nova_audio.c ../components/board/prelisten.c ../components/board/turn_report.c ../components/nova/endpoint.c ../components/ui/voice_play.c
+build/test_turn_integration: test_turn_integration.c ../components/board/nova_service_turn.c ../components/board/nova_audio.c ../components/board/prelisten.c ../components/board/turn_report.c ../components/nova/endpoint.c ../components/ui/voice_play.c ../components/wake/decide.c
 	mkdir -p build
 	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/wake/include -I../components/power_policy/include -I../components/ui/include $(INCLUDES) $^ -o $@
 

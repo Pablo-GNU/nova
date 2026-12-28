@@ -8,6 +8,7 @@ typedef struct {
     unsigned copy_us;
     bool wake;
     int started;
+    int drop_reason; /* 1: below cutoff, 2: voice busy */
 } nova_service_wake_result;
 
 nova_service_wake_result nova_service_turn_wake(nova_voice *voice, unsigned mean,

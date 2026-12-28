@@ -4,9 +4,60 @@
 
 static void test_copy_budget(void)
 {
-    assert(prelisten_copy_ok(24000, 9999));
-    assert(prelisten_copy_ok(24000, 10000) == 0);
-    assert(prelisten_copy_ok(0, 10000) == 1);
+    assert(prelisten_copy_ok(24000, 10119));
+    assert(prelisten_copy_ok(24000, 12281));
+    assert(prelisten_copy_ok(24000, 14999));
+    assert(!prelisten_copy_ok(24000, 15000));
+    assert(prelisten_copy_ok(0, 20000));
+}
+
+static void test_ring_reference(void)
+{
+    for (size_t capacity = 0; capacity <= 20; capacity++) {
+        for (size_t start = 0; start < (capacity ? capacity : 1); start++) {
+            for (size_t available = 0; available <= capacity; available++) {
+                for (size_t request = 0; request <= capacity + 2; request++) {
+                    int16_t storage[20], expected[20], output[22];
+                    for (size_t i = 0; i < 20; i++) storage[i] = expected[i] = (int16_t)(i + 1);
+                    prelisten_ring ring = {storage, capacity, start, available};
+                    size_t taken = request < available ? request : available;
+                    for (size_t i = 0; i < taken; i++) expected[(start + i) % capacity] = 0;
+                    assert(prelisten_ring_read(&ring, output, request) == taken);
+                    for (size_t i = 0; i < taken; i++)
+                        assert(output[i] == (int16_t)((start + i) % capacity + 1));
+                    for (size_t i = 0; i < 20; i++) assert(storage[i] == expected[i]);
+                    assert(ring.count == available - taken);
+                    assert(ring.start == (capacity ? (start + taken) % capacity : 0));
+                }
+            }
+        }
+    }
+}
+
+static void test_audio_ring_blocks(void)
+{
+    for (size_t capacity = 1; capacity <= 20; capacity++) {
+        for (size_t start = 0; start < capacity * 2; start++) {
+            for (size_t available = 0; available <= capacity; available++) {
+                for (size_t request = 0; request <= capacity + 2; request++) {
+                    int16_t storage[20] = {0}, input[22], output[22];
+                    audio_ring ring;
+                    assert(audio_ring_init(&ring, storage, capacity));
+                    atomic_store(&ring.read_index, (uint32_t)start);
+                    atomic_store(&ring.write_index, (uint32_t)((start + available) % (2 * capacity)));
+                    for (size_t i = 0; i < 22; i++) input[i] = (int16_t)(i + 1);
+                    size_t accepted = request < capacity - available ? request : capacity - available;
+                    assert(audio_ring_write(&ring, input, request) == accepted);
+                    assert(audio_ring_overflow(&ring) == request - accepted);
+                    assert(audio_ring_count(&ring) == available + accepted);
+                    assert(audio_ring_read(&ring, output, available + accepted) == available + accepted);
+                    for (size_t i = 0; i < available; i++) assert(output[i] == 0);
+                    for (size_t i = 0; i < accepted; i++) assert(output[available + i] == input[i]);
+                    assert(audio_ring_count(&ring) == 0);
+                }
+            }
+        }
+    }
 }
 
 static void test_handover(void)
@@ -32,6 +83,7 @@ static void test_handover(void)
     for (size_t i = 0; i < count; i++) {
         assert(captured[i] == (int16_t)(i + 2));
     }
+    assert(!prelisten_wake_ready(0));
     assert(!prelisten_wake_ready(12799));
     assert(prelisten_wake_ready(12800));
     size_t left = 5;
@@ -78,6 +130,8 @@ static void test_ring(void)
 int main(void)
 {
     test_ring();
+    test_ring_reference();
+    test_audio_ring_blocks();
     test_handover();
     test_copy_budget();
     prelisten_state state = {0};

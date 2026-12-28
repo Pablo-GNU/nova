@@ -5,6 +5,7 @@
 
 #include "audio.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "nova/endpoint.h"
 #include "prelisten.h"
@@ -192,6 +193,9 @@ void nova_audio_mic(int on, uint32_t no_speech_ms, bool wake)
         preroll_left = 0;
         restart = action != PRELISTEN_END;
         if (action == PRELISTEN_END) {
+            /* 4: prelisten expired or capture became unhealthy before adoption. */
+            ESP_LOGW("wake", "wake: dropped reason=4 samples=%u healthy=%d",
+                     (unsigned)audio_capture_preroll(), capture_healthy());
             requested = 0;
             pending_nothing = 1;
             wake_prelisten = 0;
