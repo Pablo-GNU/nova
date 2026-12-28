@@ -1,5 +1,7 @@
-use nova_core::daemon::pwa::{parse_listen, run, PwaCertStore, PwaConfig, serve};
-use std::{sync::{Arc, atomic::{AtomicI64, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use nova_core::daemon::pwa::{parse_listen, run, run_with_issuer, IssueError, Issuer,
+    PwaCertStore, PwaConfig, serve};
+use std::{sync::{Arc, atomic::{AtomicI64, AtomicUsize, Ordering}},
+    time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, sync::watch};
 use tokio_rustls::{rustls, TlsConnector};
 
@@ -223,6 +225,24 @@ async fn certificate_appears_rotates_and_survives_damage() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     let new = connect(addr, client.clone()).await;
     assert_eq!(new.get_ref().1.peer_certificates().unwrap()[0], der2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        writer.replace(&first, now).unwrap();
+        let path = dir.join("pwa.pem");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let still_old = connect(addr, client.clone()).await;
+        assert_eq!(still_old.get_ref().1.peer_certificates().unwrap()[0], der2);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let next = connect(addr, client.clone()).await;
+                if next.get_ref().1.peer_certificates().unwrap()[0] == der1 { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("unchanged file was not retried");
+    }
     stop.send(true).unwrap();
     task.await.unwrap();
 }
@@ -262,6 +282,81 @@ async fn bind_retry_and_expired_certificate_stop_accepts() {
         }
     }).await.unwrap();
     assert!(!task.is_finished());
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}
+
+struct RetryIssuer { calls: AtomicUsize, pem: Vec<u8> }
+impl Issuer for RetryIssuer {
+    fn issue(&self, _: &str) -> Result<Vec<u8>, IssueError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 { Err(IssueError::NotPermitted) }
+        else { Ok(self.pem.clone()) }
+    }
+}
+
+#[tokio::test]
+async fn renewal_retries_after_failure_and_serves_old_certificate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cert");
+    let store = PwaCertStore::new(dir.clone(), NAME).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let make = || {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 100).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(now + 86400).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (format!("{}{}", cert.pem(), key.serialize_pem()).into_bytes(), cert.der().clone())
+    };
+    let (old, old_der) = make();
+    let (new, new_der) = make();
+    store.replace(&old, now).unwrap();
+    let issuer = Arc::new(RetryIssuer { calls: AtomicUsize::new(0), pem: new });
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupied.local_addr().unwrap();
+    drop(occupied);
+    let clock = Arc::new(AtomicI64::new(now));
+    let current = clock.clone();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(run_with_issuer(PwaConfig::for_tests(addr, NAME), store,
+        Arc::new(move || current.load(Ordering::SeqCst)), Duration::from_millis(30), rx,
+        Some(issuer.clone())));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if issuer.calls.load(Ordering::SeqCst) >= 1
+                && tokio::net::TcpStream::connect(addr).await.is_ok() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(old_der.clone()).unwrap();
+    roots.add(new_der.clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = Arc::new(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots)
+        .with_no_client_auth());
+    async fn cert_for(addr: std::net::SocketAddr, client: Arc<rustls::ClientConfig>)
+        -> rustls::pki_types::CertificateDer<'static> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(client).connect(NAME.try_into().unwrap(), tcp).await.unwrap();
+        tls.get_ref().1.peer_certificates().unwrap()[0].clone()
+    }
+    assert_eq!(cert_for(addr, client.clone()).await, old_der);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 1);
+    clock.store(now + 3600, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if issuer.calls.load(Ordering::SeqCst) >= 2 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if cert_for(addr, client.clone()).await == new_der { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
     stop.send(true).unwrap();
     task.await.unwrap();
 }

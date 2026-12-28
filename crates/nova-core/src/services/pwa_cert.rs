@@ -145,7 +145,8 @@ fn check(bytes: &[u8], name: &str, now: i64) -> Result<Loaded, Error> {
     }) { return Err("certificate name does not match".into()); }
     let start = cert.validity().not_before.timestamp();
     let end = cert.validity().not_after.timestamp();
-    if now < start || now > end { return Err("certificate is not valid now".into()); }
+    if now < start { return Err("certificate not valid yet".into()); }
+    if now > end { return Err("certificate expired".into()); }
     let loaded = Loaded { not_after: end, chain, key: key.ok_or("missing private key")? };
     loaded.server_config()?;
     Ok(loaded)

@@ -11,6 +11,7 @@ use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::TcpListener,
 use tokio_rustls::{rustls, TlsAcceptor};
 
 pub use crate::services::pwa_cert::Store as PwaCertStore;
+pub use crate::services::pwa_issue::{IssueError, Issuer};
 
 /// Parse a listener address restricted to the Tailscale IPv4 range.
 pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
@@ -224,6 +225,33 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for IdleStream<T> {
     }
 }
 
+fn accept_retry(_: &io::Error, last: &mut Option<Instant>, now: Instant) -> (Duration, bool) {
+    let log = last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60));
+    if log { *last = Some(now); }
+    (Duration::from_millis(100), log)
+}
+
+fn certificate_problem(error: &crate::services::pwa_cert::Error) -> &'static str {
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return if error.kind() == io::ErrorKind::NotFound { "missing" } else { "unreadable" };
+    }
+    match error.to_string().as_str() {
+        "certificate name does not match" => "other name",
+        "certificate not valid yet" => "not valid yet",
+        "certificate expired" => "expired",
+        _ => "invalid",
+    }
+}
+
+fn bind_problem(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::AddrInUse => "in use",
+        io::ErrorKind::AddrNotAvailable => "not available (Tailscale down?)",
+        io::ErrorKind::PermissionDenied => "not permitted",
+        _ => "other",
+    }
+}
+
 async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
     loop {
         if *stop.borrow() { return; }
@@ -282,15 +310,13 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
             accepted = listener.accept() => {
                 let (socket, peer) = match accepted {
                     Ok(result) => result,
-                    Err(_) => {
-                        if last_accept_log.is_none_or(|at|
-                            at.elapsed() >= Duration::from_secs(60)) {
-                            eprintln!("pwa: accept failed; retrying");
-                            last_accept_log = Some(Instant::now());
-                        }
+                    Err(error) => {
+                        let (delay, log) = accept_retry(&error, &mut last_accept_log,
+                            Instant::now());
+                        if log { eprintln!("pwa: accept failed; retrying"); }
                         tokio::select! {
                             _ = stop.changed() => (),
-                            _ = tokio::time::sleep(Duration::from_millis(100)) => (),
+                            _ = tokio::time::sleep(delay) => (),
                         }
                         continue;
                     }
@@ -342,20 +368,31 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
 
 /// Run the PWA listener, retrying certificate and bind failures until stopped.
 pub async fn run(config: PwaConfig, store: PwaCertStore,
-    clock: Arc<dyn Fn() -> i64 + Send + Sync>, every: Duration, mut stop: watch::Receiver<bool>) {
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>, every: Duration, stop: watch::Receiver<bool>) {
+    run_with_issuer(config, store, clock, every, stop, None).await;
+}
+
+pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>, every: Duration, mut stop: watch::Receiver<bool>,
+    issuer: Option<Arc<dyn Issuer>>) {
     assert!(!every.is_zero());
     let store = Arc::new(store);
     let mut revision = None;
     let mut attempted = false;
-    let mut active: Option<(i64, Arc<rustls::ServerConfig>)> = None;
+    let mut retry_load = false;
+    let mut active: Option<(Arc<crate::services::pwa_cert::Loaded>,
+        Arc<rustls::ServerConfig>)> = None;
+    let mut issue_task: Option<tokio::task::JoinHandle<Result<(), IssueError>>> = None;
+    let mut next_issue = i64::MIN;
+    let mut issue_result: Option<Result<(), IssueError>> = None;
     let mut listener_task: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
     let mut tls_sender: Option<watch::Sender<Arc<rustls::ServerConfig>>> = None;
-    let mut reason: Option<&str> = None;
-    let mut bad_revision = None;
+    let mut cert_reason: Option<&str> = None;
+    let mut bind_reason: Option<&str> = None;
     loop {
         if *stop.borrow() { break; }
         let now = clock();
-        if active.as_ref().is_some_and(|(expiry, _)| now > *expiry) {
+        if active.as_ref().is_some_and(|(cert, _)| now > cert.not_after) {
             active = None;
             if let Some((sender, task)) = listener_task.take() {
                 sender.send_replace(true);
@@ -363,49 +400,81 @@ pub async fn run(config: PwaConfig, store: PwaCertStore,
             }
             tls_sender = None;
         }
-        let store = store.clone();
+        let load_store = store.clone();
         let old_revision = revision.clone();
         let need_valid = active.is_none();
         let load = tokio::task::spawn_blocking(move || {
-            let current = store.revision().ok();
+            let result = load_store.revision();
+            let current = result.as_ref().ok().cloned();
             let changed = !attempted || current != old_revision;
-            let loaded = if current.is_some() && (changed || need_valid) {
-                Some(store.load(now).and_then(|loaded| {
-                    Ok((loaded.not_after, Arc::new(loaded.server_config()?)))
-                }))
-            } else { None };
-            let stable = store.revision().ok() == current;
-            (current, changed, loaded, stable)
+            let loaded = match result {
+                Err(error) => Some(Err(error.into())),
+                Ok(_) if changed || need_valid || retry_load => {
+                    Some(load_store.load(now).and_then(|loaded| {
+                        let config = Arc::new(loaded.server_config()?);
+                        Ok((Arc::new(loaded), config))
+                    }))
+                }
+                _ => None,
+            };
+            let stable = load_store.revision().ok() == current;
+            (current, loaded, stable)
         });
         let outcome = tokio::select! {
             _ = wait_for_stop(&mut stop) => break,
             outcome = load => outcome,
         };
-        if let Ok((current, changed, loaded, true)) = outcome {
+        if let Ok((current, loaded, true)) = outcome {
             attempted = true;
             revision = current.clone();
             match loaded {
-                Some(Ok((expiry, next))) => {
-                    active = Some((expiry, next.clone()));
+                Some(Ok((cert, next))) => {
+                    retry_load = false;
+                    active = Some((cert, next.clone()));
                     if let Some(sender) = &tls_sender { sender.send_replace(next); }
-                    bad_revision = None;
-                    reason = None;
+                    cert_reason = None;
                 }
-                Some(Err(_)) => {
-                    if changed || bad_revision != current {
-                        eprintln!("pwa: certificate invalid; retaining last valid certificate");
-                        bad_revision = current;
+                Some(Err(error)) => {
+                    retry_load = true;
+                    let category = certificate_problem(&error);
+                    if cert_reason != Some(category) {
+                        if active.is_some() {
+                            eprintln!("pwa: certificate {category}; retaining last good certificate");
+                        } else {
+                            eprintln!("pwa: certificate {category}; no valid certificate");
+                        }
+                        cert_reason = Some(category);
                     }
                 }
                 None => (),
             }
         }
-        if active.is_none() {
-            if reason != Some("certificate") {
-                eprintln!("pwa: no valid certificate; retrying");
-                reason = Some("certificate");
+        if issue_task.as_ref().is_some_and(|task| task.is_finished()) {
+            let result = issue_task.take().unwrap().await.unwrap_or(Err(IssueError::Failed(None)));
+            next_issue = clock().saturating_add(if result.is_ok() { 12 * 3600 } else { 3600 });
+            if issue_result.as_ref() != Some(&result) {
+                match &result {
+                    Ok(()) => eprintln!("pwa: certificate renewal succeeded"),
+                    Err(error) => eprintln!("pwa: certificate renewal failed: {error:?}"),
+                }
+                issue_result = Some(result);
             }
-        } else if listener_task.is_none() {
+        }
+        if let Some(issuer) = &issuer {
+            if issue_task.is_none() && now >= next_issue
+                && PwaCertStore::due(active.as_ref().map(|(cert, _)| cert.as_ref()), now) {
+                let issuer = issuer.clone();
+                let store = store.clone();
+                let clock = clock.clone();
+                let name = config.host.split(':').next().unwrap_or("").to_owned();
+                issue_task = Some(tokio::task::spawn_blocking(move || {
+                    let pem = issuer.issue(&name)?;
+                    store.replace(&pem, clock()).map_err(|_| IssueError::BadOutput)?;
+                    Ok(())
+                }));
+            }
+        }
+        if active.is_some() && listener_task.is_none() {
             match TcpListener::bind(config.listen).await {
                 Ok(listener) => {
                     let (_, tls) = active.as_ref().unwrap();
@@ -414,12 +483,13 @@ pub async fn run(config: PwaConfig, store: PwaCertStore,
                     let task = tokio::spawn(serve_with_tls(listener, receiver, config.clone(), rx));
                     tls_sender = Some(sender);
                     listener_task = Some((shutdown, task));
-                    reason = None;
+                    bind_reason = None;
                 }
-                Err(_) => {
-                    if reason != Some("bind") {
-                        eprintln!("pwa: listen address unavailable; retrying");
-                        reason = Some("bind");
+                Err(error) => {
+                    let category = bind_problem(error.kind());
+                    if bind_reason != Some(category) {
+                        eprintln!("pwa: listen address {category}; retrying");
+                        bind_reason = Some(category);
                     }
                 }
             }
@@ -438,6 +508,44 @@ pub async fn run(config: PwaConfig, store: PwaCertStore,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_error_retry_is_bounded_and_rate_limited() {
+        let now = Instant::now();
+        let mut last = None;
+        let error = io::Error::from(io::ErrorKind::Other);
+        assert_eq!(accept_retry(&error, &mut last, now), (Duration::from_millis(100), true));
+        assert_eq!(accept_retry(&error, &mut last, now + Duration::from_secs(59)),
+            (Duration::from_millis(100), false));
+        assert_eq!(accept_retry(&error, &mut last, now + Duration::from_secs(60)),
+            (Duration::from_millis(100), true));
+    }
+
+    #[test]
+    fn errors_are_reduced_to_safe_categories() {
+        for (error, expected) in [
+            (io::ErrorKind::NotFound, "missing"),
+            (io::ErrorKind::PermissionDenied, "unreadable"),
+            (io::ErrorKind::Other, "unreadable"),
+        ] {
+            let error: crate::services::pwa_cert::Error = io::Error::from(error).into();
+            assert_eq!(certificate_problem(&error), expected);
+        }
+        for (error, expected) in [
+            ("certificate name does not match", "other name"),
+            ("certificate not valid yet", "not valid yet"),
+            ("certificate expired", "expired"),
+            ("other sensitive text", "invalid"),
+        ] {
+            let error: crate::services::pwa_cert::Error = error.into();
+            assert_eq!(certificate_problem(&error), expected);
+        }
+        for (kind, expected) in [(io::ErrorKind::AddrInUse, "in use"),
+            (io::ErrorKind::AddrNotAvailable, "not available (Tailscale down?)"),
+            (io::ErrorKind::PermissionDenied, "not permitted"), (io::ErrorKind::Other, "other")] {
+            assert_eq!(bind_problem(kind), expected);
+        }
+    }
 
     #[test]
     fn host_header_default_port_and_case() {
