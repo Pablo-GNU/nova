@@ -23,6 +23,7 @@ pub mod secret_proposals;
 mod mcp_relay;
 mod mcp_proxy;
 pub mod web;
+pub mod pwa;
 #[cfg(unix)]
 pub(crate) mod web_providers;
 mod http_request;
