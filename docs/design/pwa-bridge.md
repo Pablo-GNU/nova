@@ -1,4 +1,6 @@
-# T3 plan: bridge logic moved to a shared crate (read-only; nothing edited)
+# T3 plan: bridge logic moved to a shared crate
+
+This is the historical plan, not the current interface. The shared bridge and browser sessions now exist; the gateway runs with core. The comparison found all 66 current commands present, not 68. Push commands and files still need gateway wiring. Browser audio uses the implemented binary protocol, not the proposed `AudioIo` trait below; its last-flag layout was corrected in bd68bcc6. iOS chooses audio devices, and only one window per device is active.
 
 Line numbers are for `apps/nova-control/src-tauri/src/` (`b` is bridge.rs, `l` is lib.rs, `v` is voice.rs, `s` is settings.rs). I did not run any build or test, so everything below comes from reading the code.
 
@@ -149,7 +151,7 @@ cargo.exe test --locked
 cargo.exe build --release --locked     # tauri-build needs the dist/ folder
 ```
 
-(The docs/ios.md:33 note says the lockfile is tracked.) From WSL, `cargo.exe` is at `/mnt/c/Users/user/.cargo/bin/cargo.exe`; the test copy should sit on the Windows disk, since cargo.exe cannot use WSL paths for the target dir without penalty.
+The lockfile is tracked. For a Windows check, the test copy should sit on the Windows disk.
 
 | # | Slice | Contents |
 |---|---|---|

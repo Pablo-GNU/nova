@@ -24,7 +24,7 @@ Specs: odd/tasks/pwa.md S2, S4, S6 and decisions D1 to D3. The gateway runs insi
 2. Core takes the code out before anything else, so that two requests at once cannot both use it.
 3. Core makes a new node id (`pwa-` and 8 random hexadecimal characters), a private directory for it, an ML-DSA-87 key and a request, and issues a control certificate through the same function and the same locks that pair any device. Node and certificate are recorded in one transaction; approvals are set to 0 in the same transaction.
 4. Core makes the session, and only then answers. If any step fails, everything made in 3 is undone and the user needs a new code.
-5. The other devices get a notice: «Nuevo dispositivo vinculado: <name>». A stolen code is seen at once.
+5. The notice «Nuevo dispositivo vinculado» to other devices is not connected yet.
 
 ## The session
 
@@ -36,8 +36,8 @@ Specs: odd/tasks/pwa.md S2, S4, S6 and decisions D1 to D3. The gateway runs insi
 ## The gateway
 
 - For each open browser: one ControlClient over the loopback connection to the device port with the certificate of that node. It renews its certificate like any client.
-- The page calls and gets events; the names are a closed list. Files are named by tokens, never by paths.
-- What the gateway sends to the page goes through a queue with a limit; a page that does not read is disconnected and starts again with a snapshot.
+- The page calls and gets events; the names are a closed list. Gateway wiring for files and push commands remains open; file identifiers are tokens, not server paths.
+- What the gateway sends to the page goes through a bounded queue. Only one window per device is active; a newer connection replaces the previous one.
 
 ## Not protected, and accepted
 
