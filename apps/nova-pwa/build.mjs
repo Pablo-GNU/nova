@@ -31,7 +31,7 @@ export async function build(source, target) {
   }
   for (const match of html.matchAll(/\b(?:src|href)="(assets\/[^"]+)"/gi)) dependencies.add(safe(match[1]));
   for (const name of dependencies) if (!files.has(name)) files.set(name, await readFile(path.join(source, name)));
-  for (const name of ['shim.js', 'pair.js', 'pair.css']) {
+  for (const name of ['shim.js', 'pair.js', 'pair.css', 'audio.js', 'audio-worklet.js']) {
     try { files.set(name, await readFile(path.join(here, name))); }
     catch (error) {
       if (error.code !== 'ENOENT' || name === 'shim.js') throw error;
@@ -44,7 +44,7 @@ export async function build(source, target) {
   html = replaceOnce(html, '<title>Nova</title>', '<title>Nova</title>' + head);
   const firstScript = html.indexOf('<script');
   if (firstScript < 0) throw new Error('No se encontró el primer script');
-  html = html.slice(0, firstScript) + '<script src="/shim.js"></script><script src="/pair.js" defer></script>' + html.slice(firstScript);
+  html = html.slice(0, firstScript) + '<script src="/shim.js"></script><script src="/pair.js" defer></script><script src="/audio.js" defer></script>' + html.slice(firstScript);
   files.set('index.html', Buffer.from(html));
   const entries = [...files.keys()].sort().map(file => {
     const type = types[path.extname(file).toLowerCase()];

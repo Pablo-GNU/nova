@@ -9,7 +9,7 @@ async function setup(options = {}) {
   class WebSocket {
     constructor(url, protocol) { this.url = url; this.protocol = protocol; this.sent = []; this.readyState = 0; sockets.push(this); }
     send(data) { this.sent.push(typeof data === 'string' ? JSON.parse(data) : data); }
-    message(data) { this.onmessage({data: JSON.stringify(data)}); }
+    message(data) { if (data.event === 'ready') this.readyState = 1; this.onmessage({data: JSON.stringify(data)}); }
     binary(data) { this.onmessage({data}); }
     closeWith(code) { this.onclose({code}); }
     close() { this.closed = true; this.readyState = 3; }
@@ -17,9 +17,9 @@ async function setup(options = {}) {
   const listeners = {};
   const window = { location: {protocol:'https:', host:'nova.test'}, addEventListener(name, fn) { listeners[name] = fn; } };
   const elements = [];
-  const document = { visibilityState:'visible', addEventListener(name, fn) { listeners[name] = fn; }, createElement(tag) { const el = {tag, style:{}, events:{}, addEventListener(name, fn) { this.events[name] = fn; }, click() { this.clicked = true; }}; elements.push(el); return el; } };
+  const document = { visibilityState:'visible', addEventListener(name, fn) { listeners[name] = fn; }, createElement(tag) { const el = {tag, style:{}, events:{}, addEventListener(name, fn) { this.events[name] = fn; }, click() { this.clicked = true; }}; if (options.cancelSupported && tag === 'input') el.oncancel = null; elements.push(el); return el; } };
   if (options.onUnpaired) window.novaPwa = {onUnpaired:options.onUnpaired};
-  vm.runInNewContext(source, {window, document, WebSocket, fetch:options.fetch || (async () => ({ok:true, json:async () => ({paired:true})})), setTimeout:options.clock?.setTimeout || setTimeout, clearTimeout:options.clock?.clearTimeout || clearTimeout, Date:options.clock?.Date || Date, Math:options.math || Math, encodeURIComponent, Uint8Array, btoa: s => Buffer.from(s, 'binary').toString('base64')});
+  vm.runInNewContext(source, {window, document, WebSocket, AbortController, fetch:options.fetch || (async () => ({ok:true, json:async () => ({paired:true})})), setTimeout:options.clock?.setTimeout || setTimeout, clearTimeout:options.clock?.clearTimeout || clearTimeout, Date:options.clock?.Date || Date, Math:options.math || Math, encodeURIComponent, Uint8Array, btoa: s => Buffer.from(s, 'binary').toString('base64')});
   await new Promise(resolve => setImmediate(resolve));
   return {window, document, sockets, listeners, elements};
 }
@@ -34,6 +34,93 @@ function fakeClock() {
     tick(ms) { const end = now + ms; for (;;) { const next = [...timers].filter(([,t]) => t.at <= end).sort((a,b) => a[1].at-b[1].at)[0]; if (!next) break; now = next[1].at; timers.delete(next[0]); next[1].fn(); } now = end; }
   };
 }
+
+test('first ready after a failed startup refreshes pages', async () => {
+  const clock = fakeClock(), math = Object.create(Math); math.random = () => 0.5;
+  let attempts = 0;
+  const {window, sockets} = await setup({clock, math, fetch:async () => { if (!attempts++) throw Error('offline'); return {ok:true, json:async () => ({paired:true})}; }});
+  const seen = [];
+  for (const name of ['conn-state','attention-refresh','conversation-sync']) await window.__TAURI__.event.listen(name, e => seen.push([name, e.payload]));
+  clock.tick(500); await new Promise(resolve => setImmediate(resolve));
+  sockets[0].message({event:'ready',payload:{}});
+  assert.ok(seen.some(([n,p]) => n === 'conn-state' && p.state === 'Conectado'));
+  assert.ok(seen.some(([n]) => n === 'attention-refresh'));
+  assert.ok(seen.some(([n]) => n === 'conversation-sync'));
+});
+
+test('session fetch times out and old checks restart on online, pageshow or visibility', async () => {
+  for (const event of ['online','pageshow','visibilitychange']) {
+    const clock = fakeClock(), math = Object.create(Math); math.random = () => 0.5;
+    const signals = [];
+    const {listeners} = await setup({clock, math, fetch:(_url,{signal}) => { signals.push(signal); return new Promise((resolve,reject) => signal.addEventListener('abort', () => reject(Error('abort')))); }});
+    assert.equal(signals.length, 1);
+    clock.tick(3001); listeners[event]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signals[0].aborted, true); assert.equal(signals.length, 2);
+    clock.tick(10000); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signals[1].aborted, true);
+    clock.tick(500); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signals.length, 3);
+  }
+});
+
+test('voice methods run synchronously and reset on disconnect', async () => {
+  const {window, sockets} = await setup(); sockets[0].message({event:'ready',payload:{}});
+  const methods = [], voice = {};
+  for (const name of ['start','stop','cancel']) voice[name] = call => { methods.push(name); return call('voice_' + name, {x:1}); };
+  voice.reset = () => methods.push('reset'); window.novaPwa.voice = voice;
+  for (const [command, name] of [['voice_listen_start','start'],['voice_listen_stop','stop'],['voice_listen_cancel','cancel']]) {
+    const result = window.__TAURI__.core.invoke(command);
+    assert.equal(methods.at(-1), name);
+    const sent = sockets[0].sent.at(-1); assert.equal(sent.cmd, 'voice_' + name);
+    sockets[0].message({id:sent.id,ok:1}); assert.equal(await result, 1);
+  }
+  sockets[0].closeWith(4001); assert.equal(methods.at(-1), 'reset');
+});
+
+test('voice commands without a voice adapter still go to core', async () => {
+  const {window, sockets} = await setup(); sockets[0].message({event:'ready',payload:{}});
+  const response = window.__TAURI__.core.invoke('voice_listen_start');
+  const call = sockets[0].sent.at(-1); assert.equal(call.cmd, 'voice_listen_start');
+  sockets[0].message({id:call.id,ok:true}); assert.equal(await response, true);
+});
+
+test('picker waits for native cancel or slow fallback and reports a late selection', async () => {
+  const clock = fakeClock(), native = await setup({clock,cancelSupported:true});
+  const a = native.window.__TAURI__.core.invoke('files_pick');
+  assert.equal(native.listeners.focus, undefined);
+  clock.tick(60000); native.elements[0].events.cancel(); assert.equal((await a).length, 0);
+  let notice = '';
+  const clock2 = fakeClock(), late = await setup({clock:clock2});
+  late.window.alert = message => { notice = message; };
+  const c = late.window.__TAURI__.core.invoke('files_pick');
+  late.listeners.focus(); clock2.tick(30000); assert.equal((await c).length, 0);
+  late.elements[0].files = [{name:'late'}]; late.elements[0].events.change();
+  assert.ok(notice);
+});
+
+test('silent pending call probes and closes only after the grace period', async () => {
+  const clock = fakeClock(), {window, sockets} = await setup({clock});
+  sockets[0].message({event:'ready',payload:{}});
+  const pending = window.__TAURI__.core.invoke('slow');
+  const rejected = assert.rejects(pending, e => e === 'Sin conexión');
+  clock.tick(14999); assert.equal(sockets[0].sent.length, 1);
+  clock.tick(1); assert.equal(sockets[0].sent.at(-1).cmd, 'bridge_snapshot');
+  clock.tick(9000); sockets[0].binary(new Uint8Array([1]));
+  clock.tick(1000); assert.notEqual(sockets[0].closed, true);
+  clock.tick(14000); assert.equal(sockets[0].sent.at(-1).cmd, 'bridge_snapshot');
+  clock.tick(10000); assert.equal(sockets[0].closed, true);
+  await rejected;
+});
+
+test('online probes an open socket immediately and times out after five seconds', async () => {
+  const clock = fakeClock(), {window, sockets, listeners} = await setup({clock});
+  sockets[0].message({event:'ready',payload:{}});
+  const pending = window.__TAURI__.core.invoke('slow');
+  const rejected = assert.rejects(pending, e => e === 'Sin conexión');
+  listeners.online(); assert.equal(sockets[0].sent.at(-1).cmd, 'bridge_snapshot');
+  clock.tick(5000); assert.equal(sockets[0].closed, true); await rejected;
+});
 
 test('visible after long background replaces stale socket and rejects pending calls', async () => {
   const clock = fakeClock();
@@ -87,7 +174,7 @@ test('picker cancel, focus timeout, and second-piece error', async () => {
   let pending = window.__TAURI__.core.invoke('files_pick');
   elements[0].events.cancel(); assert.equal((await pending).length, 0);
   pending = window.__TAURI__.core.invoke('files_pick');
-  listeners.focus(); clock.tick(1000); assert.equal((await pending).length, 0);
+  listeners.focus(); clock.tick(30000); assert.equal((await pending).length, 0);
   const bytes = new Uint8Array(262145);
   pending = window.__TAURI__.core.invoke('files_pick');
   elements[2].files = [{name:'x',size:bytes.length,slice(a,b) { return {arrayBuffer:async () => bytes.slice(a,b).buffer}; }}];

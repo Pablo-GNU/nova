@@ -4,6 +4,7 @@
   const handlers = new Map(), pending = new Map();
   let socket, ready = false, nextId = 1, retry, attempt = 0, stopped = false, checking = false, checkedSession = false, wasReady = false;
   const delays = [500, 1000, 2000, 5000, 10000];
+  let checkController = null, checkStarted = 0, livenessTimer, probeTimer, lastReceived = 0;
 
   function dispatch(name, payload) {
     for (const handler of [...(handlers.get(name) || [])]) {
@@ -21,32 +22,61 @@
     else if (document.body) document.body.textContent = message;
   }
   function failPending() {
+    clearTimeout(livenessTimer); clearTimeout(probeTimer);
+    wasReady = true;
+    try { window.novaPwa.voice?.reset?.(); } catch (error) { console.error('Error al reiniciar la voz', error); }
     for (const call of pending.values()) { clearTimeout(call.timer); call.reject('Sin conexión'); }
     pending.clear();
+  }
+  function checkLiveness() {
+    clearTimeout(livenessTimer);
+    if (!ready || !socket || document.visibilityState !== 'visible') return;
+    const sent = [...pending.values()].filter(call => call.sent);
+    if (!sent.length) return;
+    const oldest = Math.min(...sent.map(call => call.sentAt));
+    const delay = Math.max(0, Math.max(oldest, lastReceived) + 15000 - Date.now());
+    livenessTimer = setTimeout(() => probe(10000), delay);
+  }
+  function probe(timeout) {
+    if (!socket || !ready || document.visibilityState !== 'visible') return;
+    clearTimeout(livenessTimer); clearTimeout(probeTimer);
+    const current = socket;
+    current.send(JSON.stringify({id:nextId++, cmd:'bridge_snapshot', args:{}}));
+    probeTimer = setTimeout(() => {
+      if (socket !== current || document.visibilityState !== 'visible') return;
+      socket = null; ready = false; failPending();
+      dispatch('conn-state', {state:'Sin conexión', reason:'Sin conexión'});
+      current.close(); connect();
+    }, timeout);
   }
   function send(call) {
     clearTimeout(call.timer);
     call.timer = null;
     socket.send(JSON.stringify({id:call.id, cmd:call.cmd, args:call.args}));
     call.sent = true;
+    call.sentAt = Date.now();
+    checkLiveness();
   }
   function pickFiles() {
     return new Promise((resolve, reject) => {
       const input = document.createElement('input');
       input.type = 'file'; input.multiple = true; input.style.display = 'none';
       if (document.body) document.body.appendChild(input);
-      let settled = false, focusTimer;
-      function cleanup() {
+      let settled = false, focusTimer, timedOut = false;
+      function cleanup(keepInput = false) {
         clearTimeout(focusTimer);
         if (window.removeEventListener) window.removeEventListener('focus', onFocus);
-        if (input.remove) input.remove();
+        if (!keepInput && input.remove) input.remove();
       }
       function finish(value) { if (!settled) { settled = true; cleanup(); resolve(value); } }
-      function onFocus() { focusTimer = setTimeout(() => { if (!input.files || !input.files.length) finish([]); }, 1000); }
-      window.addEventListener('focus', onFocus);
+      function onFocus() { focusTimer = setTimeout(() => { if (!settled && (!input.files || !input.files.length)) { settled = true; timedOut = true; cleanup(true); resolve([]); } }, 30000); }
+      if (!('oncancel' in input)) window.addEventListener('focus', onFocus);
       input.addEventListener('cancel', () => finish([]));
       input.addEventListener('change', async () => {
-        if (settled) return;
+        if (settled) {
+          if (timedOut && input.files?.length) { window.alert('La selección tardó demasiado. Vuelve a elegir los archivos.'); cleanup(); }
+          return;
+        }
         settled = true; cleanup();
         try {
           const result = [];
@@ -89,9 +119,15 @@
     }
   };
   function invoke(cmd, args = {}) {
+    const voice = window.novaPwa.voice;
+    const method = {voice_listen_start:'start', voice_listen_stop:'stop', voice_listen_cancel:'cancel'}[cmd];
+    if (voice && method) return voice[method](callCore);
     if (Object.prototype.hasOwnProperty.call(local, cmd)) {
       try { return Promise.resolve(local[cmd](args)); } catch (error) { return Promise.reject(error); }
     }
+    return callCore(cmd, args);
+  }
+  function callCore(cmd, args = {}) {
     return new Promise((resolve, reject) => {
       const call = {id:nextId++, cmd, args, resolve, reject, sent:false};
       pending.set(call.id, call);
@@ -105,19 +141,28 @@
     dispatch('conn-state', {state:'Conectando'});
     if (!checkedSession) {
       checking = true;
+      const controller = new AbortController();
+      checkController = controller;
+      checkStarted = Date.now();
+      const timeout = setTimeout(() => controller.abort(), 10000);
       try {
-        const response = await fetch('/api/session', {credentials:'same-origin', cache:'no-store'});
+        const response = await fetch('/api/session', {credentials:'same-origin', cache:'no-store', signal:controller.signal});
         if (!response.ok) throw new Error('Sin conexión');
         const session = await response.json();
+        if (checkController !== controller) return;
         if (!session.paired) { stopped = true; terminal('onUnpaired', 'Este dispositivo ya no está emparejado.'); return; }
         checkedSession = true;
       } catch (_) {
+        if (checkController !== controller) return;
         failPending();
         dispatch('conn-state', {state:'Sin conexión', reason:'Sin conexión'});
         const delay = delays[Math.min(attempt++, delays.length - 1)];
         retry = setTimeout(connect, delay * (0.8 + Math.random() * 0.4));
         return;
-      } finally { checking = false; }
+      } finally {
+        clearTimeout(timeout);
+        if (checkController === controller) { checkController = null; checking = false; }
+      }
     }
     if (stopped || socket) return;
     socket = new WebSocket((window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/api/socket', 'nova.pwa.1');
@@ -126,6 +171,9 @@
     socket.binaryType = 'arraybuffer';
     socket.onmessage = message => {
       if (socket !== current) return;
+      lastReceived = Date.now();
+      clearTimeout(probeTimer);
+      checkLiveness();
       if (typeof message.data !== 'string') {
         if (typeof window.novaPwa.onAudio === 'function') window.novaPwa.onAudio(message.data);
         return;
@@ -149,6 +197,7 @@
         const call = pending.get(data.id);
         pending.delete(data.id);
         clearTimeout(call.timer);
+        checkLiveness();
         if (Object.prototype.hasOwnProperty.call(data, 'err')) call.reject(data.err);
         else call.resolve(data.ok);
       }
@@ -170,8 +219,15 @@
       }
     };
   }
-  function reconnect() { if (!ready && !stopped) connect(); }
-  window.addEventListener('online', reconnect);
+  function reconnect() {
+    if (checking && Date.now() - checkStarted > 3000) {
+      const old = checkController;
+      checkController = null; checking = false;
+      old.abort();
+    }
+    if (!ready && !stopped) connect();
+  }
+  window.addEventListener('online', () => { if (ready && socket?.readyState === 1) probe(5000); else reconnect(); });
   window.addEventListener('pageshow', reconnect);
   let hiddenAt = document.visibilityState === 'hidden' ? Date.now() : null;
   document.addEventListener('visibilitychange', () => {
@@ -185,7 +241,7 @@
       dispatch('conn-state', {state:'Sin conexión', reason:'Sin conexión'});
       old.close();
     }
-    reconnect();
+    if (ready && socket?.readyState === 1) probe(5000); else reconnect();
   });
   window.__TAURI__ = {
     core: {invoke, convertFileSrc: id => '/api/file/' + encodeURIComponent(id)},

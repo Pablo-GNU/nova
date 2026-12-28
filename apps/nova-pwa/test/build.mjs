@@ -23,14 +23,14 @@ test('build copies dependencies, makes safe HTML and deterministic manifest', as
   const html = await readFile(path.join(first, 'index.html'), 'utf8');
   assert.match(html, /<html lang="es">/);
   assert.match(html, /href="\/manifest.webmanifest"/);
-  assert.match(html, /<script src="\/shim.js"><\/script><script src="\/pair.js" defer><\/script><script src="\/app.js" defer>/);
+  assert.match(html, /<script src="\/shim.js"><\/script><script src="\/pair.js" defer><\/script><script src="\/audio.js" defer><\/script><script src="\/app.js" defer>/);
   assert.doesNotMatch(html, /\s(?:style|on\w+)\s*=/i);
   assert.doesNotMatch(html, /<style\b|<script(?!\s+src=)/i);
   const list = JSON.parse(await readFile(path.join(first, 'files.json'), 'utf8'));
   assert.deepEqual(list.map(x => x.path), [...list.map(x => x.path)].sort());
   for (const entry of list) assert.deepEqual(await readFile(path.join(first, entry.file)), await readFile(path.join(second, entry.file)));
   assert.deepEqual(await readFile(path.join(first,'files.json')), await readFile(path.join(second,'files.json')));
-  for (const file of ['app.css','app.js','assets/a.png','assets/b.png','shim.js','pair.js','pair.css','index.html']) assert.ok(list.some(x => x.file === file), file);
+  for (const file of ['app.css','app.js','assets/a.png','assets/b.png','shim.js','pair.js','pair.css','audio.js','audio-worklet.js','index.html']) assert.ok(list.some(x => x.file === file), file);
 });
 test('real control index keeps script order, has no inline code, and references emitted files', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'nova-pwa-real-'));
@@ -41,7 +41,7 @@ test('real control index keeps script order, has no inline code, and references 
   const html = await readFile(path.join(root, 'index.html'), 'utf8');
   assert.doesNotMatch(html, /\s(?:style|on\w+)\s*=|<style\b|<script(?!\s+src=)/i);
   const scripts = s => [...s.matchAll(/<script\s+src="\/?([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual(scripts(html), ['shim.js', 'pair.js', ...scripts(originalHtml)]);
+  assert.deepEqual(scripts(html), ['shim.js', 'pair.js', 'audio.js', ...scripts(originalHtml)]);
   const external = new Set(['/manifest.webmanifest','/apple-touch-icon.png']);
   for (const [, address] of html.matchAll(/\b(?:src|href)="([^"]+)"/g)) {
     assert.ok(address.startsWith('/'), address);
