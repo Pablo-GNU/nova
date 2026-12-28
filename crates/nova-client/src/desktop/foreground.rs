@@ -46,20 +46,26 @@ impl Stable {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Focus { Focused(usize), NoFocus, Unknown }
+
 pub(super) trait InputProbe {
     fn foreground(&mut self) -> bool;
     fn visible(&mut self) -> bool;
     fn hung(&mut self) -> bool;
     fn responsive(&mut self) -> bool;
-    fn focused_descendant(&mut self) -> Option<usize>;
+    fn focused_descendant(&mut self) -> Focus;
 }
 
 pub(super) fn input_focus(probe: &mut impl InputProbe) -> Option<usize> {
     if !probe.foreground() || !probe.visible() || probe.hung() || !probe.responsive() {
         return None;
     }
-    let focus = probe.focused_descendant()?;
-    if probe.foreground() { Some(focus) } else { None }
+    let focus = probe.focused_descendant();
+    if !probe.foreground() { return None; }
+    // A null HWND cannot be a focused window, so zero uniquely tracks stable Unknown.
+    match focus { Focus::Focused(handle) => Some(handle), Focus::NoFocus => None,
+        Focus::Unknown => Some(0) }
 }
 
 #[derive(Default)]
@@ -132,7 +138,9 @@ mod tests {
             fn visible(&mut self) -> bool { self.visible }
             fn hung(&mut self) -> bool { self.hung }
             fn responsive(&mut self) -> bool { self.responds }
-            fn focused_descendant(&mut self) -> Option<usize> { self.focus }
+            fn focused_descendant(&mut self) -> Focus {
+                self.focus.map_or(Focus::NoFocus, Focus::Focused)
+            }
         }
         let mut p = Probe { front: true, visible: true, hung: false, responds: true,
             focus: Some(1) };
@@ -151,6 +159,36 @@ mod tests {
         p.front = true;
         p.visible = false;
         assert_eq!(input_focus(&mut p), None);
+    }
+
+    #[test]
+    fn failed_query_stabilizes_but_no_focus_and_lost_front_do_not() {
+        struct Probe { fail: bool, lost: bool, calls: usize }
+        impl InputProbe for Probe {
+            fn foreground(&mut self) -> bool {
+                self.calls += 1;
+                !self.lost || self.calls % 2 == 1
+            }
+            fn visible(&mut self) -> bool { true }
+            fn hung(&mut self) -> bool { false }
+            fn responsive(&mut self) -> bool { true }
+            fn focused_descendant(&mut self) -> Focus {
+                if self.fail { Focus::Unknown } else { Focus::NoFocus }
+            }
+        }
+        let mut p = Probe { fail: true, lost: false, calls: 0 };
+        let mut r = Readiness::default();
+        let ms = |n| std::time::Duration::from_millis(n);
+        assert!(!r.observe(ms(0), input_focus(&mut p)));
+        assert!(!r.observe(ms(149), input_focus(&mut p)));
+        assert!(r.observe(ms(150), input_focus(&mut p)));
+        p.fail = false;
+        assert!(!r.observe(ms(200), input_focus(&mut p)));
+        p.fail = true;
+        p.lost = true;
+        p.calls = 0;
+        assert!(!r.observe(ms(400), input_focus(&mut p)));
+        assert!(!r.observe(ms(600), input_focus(&mut p)));
     }
 
     #[test]

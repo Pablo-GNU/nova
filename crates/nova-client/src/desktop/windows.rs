@@ -204,19 +204,19 @@ impl super::foreground::InputProbe for InputProbe {
         unsafe { SendMessageTimeoutW(self.0, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 50,
             &mut result) != 0 }
     }
-    fn focused_descendant(&mut self) -> Option<usize> {
+    fn focused_descendant(&mut self) -> super::foreground::Focus {
+        use super::foreground::Focus;
         // SAFETY: Win32 validates the handle; the output structure is initialized.
         unsafe {
-            let tid = GetWindowThreadProcessId(self.0, std::ptr::null_mut());
-            if tid == 0 { return None; }
             let mut info: GUITHREADINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-            if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndFocus.is_null()
+            if GetGUIThreadInfo(0, &mut info) == 0 { return Focus::Unknown; }
+            if info.hwndFocus.is_null()
                 || (info.hwndFocus != self.0 && IsChild(self.0, info.hwndFocus) == 0)
             {
-                return None;
+                return Focus::NoFocus;
             }
-            Some(info.hwndFocus as usize)
+            Focus::Focused(info.hwndFocus as usize)
         }
     }
 }
