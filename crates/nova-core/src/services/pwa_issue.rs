@@ -115,7 +115,22 @@ pub(crate) fn cleanup_stale(root: &Path) -> io::Result<()> {
 pub(crate) fn cleanup_stale(_: &Path) -> io::Result<()> { Ok(()) }
 
 /// Resolve the executable anew for each issuance attempt.
-pub(crate) struct AutoTailscale(pub PathBuf);
+pub(crate) struct AutoTailscale {
+    root: PathBuf,
+    #[cfg(test)]
+    program: Option<PathBuf>,
+}
+
+impl AutoTailscale {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self { root, #[cfg(test)] program: None }
+    }
+
+    #[cfg(test)]
+    fn for_tests(root: PathBuf, program: PathBuf) -> Self {
+        Self { root, program: Some(program) }
+    }
+}
 
 impl Issuer for AutoTailscale {
     fn issue(&self, name: &str) -> Result<Vec<u8>, IssueError> {
@@ -123,8 +138,14 @@ impl Issuer for AutoTailscale {
     }
 
     fn issue_cancellable(&self, name: &str, cancel: &AtomicBool) -> Result<Vec<u8>, IssueError> {
+        #[cfg(test)]
+        if let Some(program) = &self.program {
+            if !program.is_file() { return Err(IssueError::NotFound); }
+            return Tailscale::for_tests(program.clone(), self.root.clone(), Duration::from_secs(10))
+                .issue_cancellable(name, cancel);
+        }
         let issuer = ["/usr/bin/tailscale", "/usr/local/bin/tailscale"].iter()
-            .find_map(|path| Tailscale::new(PathBuf::from(path), self.0.clone()).ok())
+            .find_map(|path| Tailscale::new(PathBuf::from(path), self.root.clone()).ok())
             .ok_or(IssueError::NotFound)?;
         issuer.issue_cancellable(name, cancel)
     }
@@ -304,6 +325,17 @@ mod tests {
             .map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["fake"]);
+    }
+
+    #[test]
+    fn missing_program_is_discovered_again_on_next_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake");
+        let issuer = AutoTailscale::for_tests(tmp.path().to_path_buf(), script.clone());
+        assert_eq!(issuer.issue("nova.example.ts.net"), Err(IssueError::NotFound));
+        fs::write(&script, "printf cert > \"$3\"; printf key > \"$5\"\n").unwrap();
+        assert_eq!(issuer.issue("nova.example.ts.net").unwrap(), b"cert\nkey");
+        assert_clean(&tmp);
     }
 
     #[test]

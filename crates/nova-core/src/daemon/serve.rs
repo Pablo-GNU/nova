@@ -151,7 +151,7 @@ pub async fn start_with_pwa(
                     if crate::services::pwa_issue::cleanup_stale(&root).is_err() {
                         eprintln!("pwa: could not clean old issuer files; continuing");
                     }
-                    let issuer = Arc::new(crate::services::pwa_issue::AutoTailscale(root))
+                    let issuer = Arc::new(crate::services::pwa_issue::AutoTailscale::new(root))
                         as Arc<dyn super::pwa::Issuer>;
                     Ok::<_, Error>((store, Some(issuer)))
                 }).await;

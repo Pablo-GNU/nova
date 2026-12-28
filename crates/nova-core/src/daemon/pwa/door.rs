@@ -5,7 +5,7 @@ use futures_util::{future::BoxFuture, SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::{Bytes, Incoming}, header, Method, Request, Response, StatusCode};
 use serde::Deserialize;
-use tokio::{sync::{mpsc, watch, Mutex, OwnedSemaphorePermit}, task::JoinSet};
+use tokio::{sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore}, task::JoinSet};
 use tokio_tungstenite::{tungstenite::{handshake::derive_accept_key,
     protocol::{frame::coding::CloseCode, CloseFrame, Message, Role, WebSocketConfig}},
     WebSocketStream};
@@ -29,6 +29,35 @@ pub struct Channel {
 }
 pub enum Frame { Text(String), Binary(Bytes) }
 
+#[derive(Clone, Copy)]
+pub struct DoorTimeouts {
+    ping: Duration,
+    silence: Duration,
+    slow: Duration,
+    body: Duration,
+    pub(super) stop: Duration,
+}
+impl Default for DoorTimeouts {
+    fn default() -> Self {
+        Self { ping: Duration::from_secs(20), silence: Duration::from_secs(60),
+            slow: Duration::from_secs(10), body: Duration::from_secs(10),
+            stop: Duration::from_millis(1900) }
+    }
+}
+impl DoorTimeouts {
+    #[doc(hidden)]
+    pub fn for_tests() -> Self {
+        Self { ping: Duration::from_millis(50), silence: Duration::from_millis(250),
+            slow: Duration::from_millis(200), body: Duration::from_millis(200),
+            stop: Duration::from_millis(1500) }
+    }
+    #[doc(hidden)]
+    pub fn with_silence_for_tests(mut self, silence: Duration) -> Self {
+        self.silence = silence;
+        self
+    }
+}
+
 type Permits = Arc<(OwnedSemaphorePermit, OwnedSemaphorePermit)>;
 type Socket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
@@ -36,11 +65,13 @@ pub(super) struct Hub {
     current: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
     next: AtomicU64,
     tasks: Mutex<JoinSet<()>>,
+    pairing: Semaphore,
+    timeouts: DoorTimeouts,
 }
 impl Hub {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(timeouts: DoorTimeouts) -> Self {
         Self { current: Mutex::new(HashMap::new()), next: AtomicU64::new(0),
-            tasks: Mutex::new(JoinSet::new()) }
+            tasks: Mutex::new(JoinSet::new()), pairing: Semaphore::new(1), timeouts }
     }
     pub(super) async fn finish(&self) {
         let mut tasks = self.tasks.lock().await;
@@ -93,23 +124,24 @@ fn set_cookie(response: &mut Response<Full<Bytes>>, token: &str) -> Result<(), (
 }
 
 async fn send(socket: &mut Socket, message: Message, stop: &mut watch::Receiver<bool>,
-    replaced: &mut watch::Receiver<bool>, closed: &mut watch::Receiver<bool>) -> Option<u16> {
+    replaced: &mut watch::Receiver<bool>, closed: &mut watch::Receiver<bool>,
+    timeouts: DoorTimeouts) -> Option<u16> {
     tokio::select! {
         biased;
         _ = super::wait_for_stop(stop) => Some(1001),
         _ = super::wait_for_stop(replaced) => Some(4000),
         _ = super::wait_for_stop(closed) => Some(4001),
-        result = tokio::time::timeout(Duration::from_secs(10), socket.send(message)) => {
+        result = tokio::time::timeout(timeouts.slow, socket.send(message)) => {
             if matches!(result, Ok(Ok(()))) { None } else { Some(1001) }
         }
     }
 }
 
 async fn socket_loop(mut socket: Socket, mut channel: Channel, mut stop: watch::Receiver<bool>,
-    mut replaced: watch::Receiver<bool>) {
-    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(20),
-        Duration::from_secs(20));
+    mut replaced: watch::Receiver<bool>, timeouts: DoorTimeouts) {
+    let mut deadline = tokio::time::Instant::now() + timeouts.silence;
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + timeouts.ping,
+        timeouts.ping);
     let reason = loop {
         let outgoing = tokio::select! {
             biased;
@@ -124,13 +156,13 @@ async fn socket_loop(mut socket: Socket, mut channel: Channel, mut stop: watch::
                 _ => break 1001,
             },
             value = socket.next() => {
-                deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                deadline = tokio::time::Instant::now() + timeouts.silence;
                 let frame = match value {
                     Some(Ok(Message::Text(text))) => Some(Frame::Text(text.to_string())),
                     Some(Ok(Message::Binary(bytes))) => Some(Frame::Binary(bytes)),
                     Some(Ok(Message::Ping(bytes))) => {
                         if let Some(reason) = send(&mut socket, Message::Pong(bytes), &mut stop,
-                            &mut replaced, &mut channel.closed).await { break reason; }
+                            &mut replaced, &mut channel.closed, timeouts).await { break reason; }
                         None
                     }
                     Some(Ok(Message::Pong(_))) => None,
@@ -142,7 +174,7 @@ async fn socket_loop(mut socket: Socket, mut channel: Channel, mut stop: watch::
                         _ = super::wait_for_stop(&mut stop) => break 1001,
                         _ = super::wait_for_stop(&mut replaced) => break 4000,
                         _ = super::wait_for_stop(&mut channel.closed) => break 4001,
-                        result = tokio::time::timeout(Duration::from_secs(10),
+                        result = tokio::time::timeout(timeouts.slow,
                             channel.to_gateway.send(frame)) => result,
                     };
                     if !matches!(result, Ok(Ok(()))) { break 1001; }
@@ -152,11 +184,12 @@ async fn socket_loop(mut socket: Socket, mut channel: Channel, mut stop: watch::
         };
         if let Some(message) = outgoing {
             if let Some(reason) = send(&mut socket, message, &mut stop, &mut replaced,
-                &mut channel.closed).await { break reason; }
+                &mut channel.closed, timeouts).await { break reason; }
         }
     };
     let close = Message::Close(Some(CloseFrame { code: CloseCode::from(reason), reason: "".into() }));
-    let _ = tokio::time::timeout(Duration::from_millis(500), socket.send(close)).await;
+    let _ = tokio::time::timeout(timeouts.stop.min(Duration::from_millis(500)),
+        socket.send(close)).await;
 }
 
 #[derive(Deserialize)]
@@ -181,7 +214,7 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 || types.next().is_some() {
                 return json(StatusCode::BAD_REQUEST, "{}", host);
             }
-            let body = tokio::time::timeout(Duration::from_secs(10),
+            let body = tokio::time::timeout(hub.timeouts.body,
                 Limited::new(request.into_body(), 1024).collect()).await;
             let bytes = match body {
                 Ok(Ok(body)) => body.to_bytes(),
@@ -195,6 +228,9 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 || pair.name.chars().any(char::is_control) {
                 return json(StatusCode::BAD_REQUEST, "{}", host);
             }
+            let Ok(_permit) = hub.pairing.try_acquire() else {
+                return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host);
+            };
             match backend.pair(&pair.code, &pair.name).await {
                 Ok(token) => {
                     let mut result = json(StatusCode::OK, "{}", host);
@@ -248,6 +284,12 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
         }
         (&Method::GET, "/api/socket") => {
             if !origin(&request, host) { return json(StatusCode::FORBIDDEN, "{}", host); }
+            let mut lengths = request.headers().get_all(header::CONTENT_LENGTH).iter();
+            if request.headers().contains_key(header::TRANSFER_ENCODING)
+                || lengths.next().is_some_and(|value| value.as_bytes() != b"0")
+                || lengths.next().is_some() {
+                return json(StatusCode::BAD_REQUEST, "{}", host);
+            }
             let token = match cookie(&request) {
                 Ok(Some(token)) => token,
                 Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
@@ -293,7 +335,7 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                         .max_frame_size(Some(1024 * 1024));
                     let socket = WebSocketStream::from_raw_socket(
                         hyper_util::rt::TokioIo::new(stream), Role::Server, Some(config)).await;
-                    socket_loop(socket, channel, stop, replaced).await;
+                    socket_loop(socket, channel, stop, replaced, worker_hub.timeouts).await;
                 }
                 let mut current = worker_hub.current.lock().await;
                 if current.get(&node).is_some_and(|(active, _)| *active == id) {

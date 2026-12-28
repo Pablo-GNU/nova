@@ -362,7 +362,7 @@ async fn core_pwa_is_off_on_invalid_and_serves_when_enabled() {
     let cert_store = PwaCertStore::new(dir.join("pwa"), NAME).unwrap();
     let stale = dir.join("pwa").join(format!("pwa-issue-{}", "a".repeat(32)));
     std::fs::create_dir(&stale).unwrap();
-    std::fs::write(stale.join("key"), b"old temporary key").unwrap();
+    std::fs::create_dir(stale.join("key")).unwrap();
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap()
         .self_signed(&key).unwrap();
@@ -391,7 +391,7 @@ async fn core_pwa_is_off_on_invalid_and_serves_when_enabled() {
     let mut reply = Vec::new();
     tls.read_to_end(&mut reply).await.unwrap();
     assert!(reply.starts_with(b"HTTP/1.1 200"));
-    assert!(!stale.exists());
+    assert!(stale.join("key").is_dir());
     tokio::time::timeout(Duration::from_secs(10), server.shutdown()).await.unwrap();
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
 }

@@ -14,7 +14,7 @@ use tokio_rustls::{rustls, TlsAcceptor};
 pub use crate::services::pwa_cert::Store as PwaCertStore;
 pub use crate::services::pwa_issue::{IssueError, Issuer};
 mod door;
-pub use door::{Backend, Channel, Frame, PairRefusal, Session};
+pub use door::{Backend, Channel, DoorTimeouts, Frame, PairRefusal, Session};
 
 /// Parse a listener address restricted to the Tailscale IPv4 range.
 pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
@@ -33,6 +33,7 @@ pub struct PwaConfig {
     loopback: bool,
     idle: Duration,
     backend: Option<Arc<dyn Backend>>,
+    timeouts: DoorTimeouts,
 }
 
 impl PwaConfig {
@@ -43,7 +44,8 @@ impl PwaConfig {
         }
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
-        Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60), backend: None })
+        Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60), backend: None,
+            timeouts: DoorTimeouts::default() })
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -55,11 +57,19 @@ impl PwaConfig {
         assert_eq!(listen.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
-        Self { listen, host, loopback: true, idle: Duration::from_secs(60), backend: None }
+        Self { listen, host, loopback: true, idle: Duration::from_secs(60), backend: None,
+            timeouts: DoorTimeouts::default() }
     }
 
     pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
         self.backend = Some(backend);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_timeouts_for_tests(mut self, timeouts: DoorTimeouts) -> Self {
+        assert!(self.loopback);
+        self.timeouts = timeouts;
         self
     }
 
@@ -350,7 +360,7 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
     config: PwaConfig, mut stop: watch::Receiver<bool>) {
     if listener.local_addr().ok() != Some(config.listen) { return; }
     let mut connections = JoinSet::new();
-    let hub = Arc::new(door::Hub::new());
+    let hub = Arc::new(door::Hub::new(config.timeouts));
     let mut limits = ConnectionLimits::new();
     let mut last_accept_log: Option<Instant> = None;
     loop {
@@ -424,7 +434,7 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
         }
     }
     drop(listener);
-    if tokio::time::timeout(Duration::from_millis(1900), async {
+    if tokio::time::timeout(config.timeouts.stop, async {
         while connections.join_next().await.is_some() {}
         hub.finish().await;
     }).await.is_err() {
@@ -581,7 +591,7 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
     let issuance = async {
         if let Some(task) = issue_task { let _ = task.await; }
     };
-    let _ = tokio::time::timeout(Duration::from_millis(1900), async {
+    let _ = tokio::time::timeout(config.timeouts.stop, async {
         tokio::join!(shutdown, issuance);
     }).await;
 }
