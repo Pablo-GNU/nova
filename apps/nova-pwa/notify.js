@@ -38,6 +38,7 @@
     try { await invoke('push_subscribe', {subscription: sub.toJSON()}); }
     catch (error) { await sub.unsubscribe(); throw error; }
     active = true;
+    try { localStorage.setItem('nova-notify-enabled', '1'); } catch (_) { /* Storage is optional. */ }
   }
   function activate() {
     if (busy || !supported) return;
@@ -61,7 +62,9 @@
         await invoke('push_unsubscribe', {});
         const sub = await (await registration).pushManager.getSubscription();
         if (sub) await sub.unsubscribe();
-        active = false; render();
+        active = false;
+        try { localStorage.removeItem('nova-notify-enabled'); } catch (_) { /* Storage is optional. */ }
+        render();
       } catch (_) { render(true); }
       finally { busy = false; button.disabled = !supported; }
     })();
@@ -88,7 +91,16 @@
     try {
       const sub = await (await registration).pushManager.getSubscription();
       if (sub) { await invoke('push_subscribe', {subscription: sub.toJSON()}); active = true; render(); }
-    } catch (_) { render(true); }
+      else {
+        let enabled = false;
+        try { enabled = localStorage.getItem('nova-notify-enabled') === '1'; } catch (_) { /* Storage is optional. */ }
+        if (enabled && !busy) {
+          busy = true; render();
+          try { await subscribe(); render(); }
+          finally { busy = false; button.disabled = !supported; }
+        }
+      }
+    } catch (_) { active = false; render(true); }
   });
   if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', event => {
     if (event.data?.type === 'nova-open') {

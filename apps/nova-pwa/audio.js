@@ -65,11 +65,40 @@
   }
 
   let context = null, current = null, token = 0, diagnostic = null;
-  const modules = new WeakMap(), captures = new Set();
+  const modules = new WeakMap(), captures = new Set(), users = new Map(), retired = new WeakSet();
+  let startGate = Promise.resolve();
+  function hold(ctx) { users.set(ctx, (users.get(ctx) || 0) + 1); }
+  function letGo(ctx) {
+    const n = (users.get(ctx) || 1) - 1;
+    if (n > 0) users.set(ctx, n);
+    else { users.delete(ctx); retire(ctx); }
+  }
+  function retire(ctx) {
+    if (!ctx || ctx === context || users.has(ctx) || ctx.state === 'closed' || retired.has(ctx)) return;
+    retired.add(ctx);
+    try { Promise.resolve(ctx.close()).catch(() => {}); } catch (_) { /* Closing is best effort. */ }
+  }
+  function replaceContext(ctx) { if (context === ctx) { context = null; retire(ctx); } }
+  function holdFor(owner, ctx) {
+    if (owner.held === ctx) return;
+    if (owner.held) letGo(owner.held);
+    owner.held = ctx;
+    if (ctx) hold(ctx);
+  }
+  function loadModule(ctx) {
+    let module = modules.get(ctx);
+    if (!module) {
+      module = Promise.resolve(ctx.audioWorklet.addModule('/audio-worklet.js')).catch(error => { modules.delete(ctx); throw error; });
+      modules.set(ctx, module);
+    }
+    return module;
+  }
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   function ensureContext() {
     if (!context || context.state === 'closed') {
+      const old = context;
       context = new (window.AudioContext || window.webkitAudioContext)();
+      retire(old);
       const ctx = context;
       ctx.onstatechange = () => {
         if (context === ctx && playing && (ctx.state === 'interrupted' || ctx.state === 'suspended')) void readyPlayback(playing);
@@ -90,11 +119,12 @@
   function release(cap) {
     for (const track of cap.tracks.splice(0)) { track.onended = null; track.stop(); }
     for (const node of cap.nodes.splice(0)) { if (node.port) node.port.onmessage = null; node.disconnect(); }
+    holdFor(cap, null);
   }
   function clear(cap) {
     if (current === cap) { current = null; try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (_) {} }
   }
-  function drop(cap) { cap.ended = true; release(cap); clear(cap); captures.delete(cap); }
+  function drop(cap) { cap.ended = true; release(cap); clear(cap); captures.delete(cap); if (cap.unlock) cap.unlock(); }
   function start(call) {
     dropPlayback(playing);
     if (current) void finish(current, 'cancel').catch(() => {});
@@ -115,23 +145,27 @@
     if (cap.ended || cap.released) { drop(cap); return; }
     try {
       if (!await resumed || ctx.state !== 'running') {
-        if (context === ctx) context = null;
+        replaceContext(ctx);
         ctx = ensureContext();
         if (playing) void readyPlayback(playing);
         if (!await running(ctx)) throw new Error('context');
       }
       if (cap.ended || cap.released) { drop(cap); return; }
-      let module = modules.get(ctx);
-      if (!module) { module = ctx.audioWorklet.addModule('/audio-worklet.js'); modules.set(ctx, module); }
-      await module;
+      await loadModule(ctx);
       if (cap.ended || cap.released) { drop(cap); return; }
       cap.resampler = new Resampler(ctx.sampleRate);
+      holdFor(cap, ctx);
       const source = ctx.createMediaStreamSource(stream), node = new (window.AudioWorkletNode || AudioWorkletNode)(ctx, 'capture-processor'), gain = ctx.createGain();
       cap.nodes.push(source, node, gain); gain.gain.value = 0;
       node.port.onmessage = event => push(cap, event.data);
       source.connect(node); node.connect(gain); gain.connect(ctx.destination);
       for (const track of cap.tracks) track.onended = () => { void finish(cap, 'cancel').catch(() => {}); };
     } catch (e) { drop(cap); throw errorText(e); }
+    const previous = startGate;
+    const finished = new Promise(resolve => { cap.unlock = resolve; });
+    startGate = previous.then(() => finished);
+    await previous;
+    if (cap.ended || cap.released) { drop(cap); return; }
     let id;
     try { id = await cap.call('voice_listen_start'); }
     catch (e) { drop(cap); throw e; }
@@ -165,7 +199,10 @@
     if (cap.released === 'stop') flush(cap, true);
     const command = cap.released === 'stop' && cap.recorded ? 'voice_listen_stop' : 'voice_listen_cancel';
     cap.kept = [];
-    cap.ending = Promise.resolve().then(() => cap.call(command));
+    cap.ending = Promise.resolve().then(() => {
+      try { return cap.call(command); }
+      finally { if (cap.unlock) cap.unlock(); }
+    });
     return cap.ending;
   }
   function finish(cap, mode) {
@@ -178,7 +215,7 @@
   }
   function stop() { return current ? finish(current, 'stop') : Promise.resolve(); }
   function cancel() { return current ? finish(current, 'cancel') : Promise.resolve(); }
-  function reset() { for (const cap of captures) drop(cap); if (diagnostic) drop(diagnostic); dropPlayback(playing); }
+  function reset() { for (const cap of captures) drop(cap); startGate = Promise.resolve(); if (diagnostic) drop(diagnostic); dropPlayback(playing); }
   async function testMicrophone() {
     if (current || diagnostic) throw 'Termina de hablar antes de probar el micrófono.';
     const cap = diagnostic = {tracks: [], nodes: [], ended: false};
@@ -191,16 +228,15 @@
       cap.tracks = stream.getTracks();
       if (cap.ended) throw new Error('cancelled');
       if (!await resumed || ctx.state !== 'running') {
-        if (context === ctx) context = null;
+        replaceContext(ctx);
         ctx = ensureContext();
         if (playing) void readyPlayback(playing);
         if (!await running(ctx)) throw new Error('context');
       }
       if (cap.ended) throw new Error('cancelled');
-      let module = modules.get(ctx);
-      if (!module) { module = ctx.audioWorklet.addModule('/audio-worklet.js'); modules.set(ctx, module); }
-      await module;
+      await loadModule(ctx);
       if (cap.ended) throw new Error('cancelled');
+      holdFor(cap, ctx);
       const source = ctx.createMediaStreamSource(stream), node = new (window.AudioWorkletNode || AudioWorkletNode)(ctx, 'capture-processor'), gain = ctx.createGain();
       cap.nodes.push(source, node, gain); gain.gain.value = 0;
       let peak = 0;
@@ -221,7 +257,7 @@
   function movePlayback(p) {
     const pending = [];
     for (const source of p.sources) { pending.push(source.novaSamples); source.onended = null; try { source.stop(); } catch (_) {} }
-    p.sources.clear(); p.queue = pending.concat(p.queue); p.next = 0; p.ctx = null;
+    p.sources.clear(); p.queue = pending.concat(p.queue); p.next = 0; p.ctx = null; holdFor(p, null);
   }
   async function readyPlayback(p) {
     const generation = p.generation = (p.generation || 0) + 1;
@@ -233,12 +269,12 @@
       if (playing !== p || p.generation !== generation) return;
       if (!ok) {
         if (p.ctx === ctx) movePlayback(p);
-        if (context === ctx) context = null;
+        replaceContext(ctx);
         ctx = ensureContext(); ok = await running(ctx);
         if (playing !== p || p.generation !== generation) return;
       }
-      if (ok) { if (p.button) { p.button.remove(); p.button = null; } p.waiting = null; p.ctx = ctx; pumpPlayback(p); }
-      else buttonPlayback(p);
+      if (ok) { if (p.button) { p.button.remove(); p.button = null; } p.waiting = null; p.ctx = ctx; if (!p.sources.size) holdFor(p, null); pumpPlayback(p); }
+      else buttonPlayback(p, ctx);
     } catch (_) { if (playing === p && p.generation === generation) buttonPlayback(p); }
   }
   function addPlayback(p, samples) {
@@ -257,9 +293,10 @@
       const samples = p.queue.shift(), buffer = ctx.createBuffer(1, samples.length, p.rate);
       buffer.getChannelData(0).set(samples);
       const source = ctx.createBufferSource(); source.buffer = buffer; source.novaSamples = samples; source.connect(ctx.destination);
+      holdFor(p, ctx);
       const at = Math.max(p.next, ctx.currentTime + (p.next <= ctx.currentTime ? 0.08 : 0));
       p.next = at + buffer.duration; p.sources.add(source);
-      source.onended = () => { p.sources.delete(source); donePlayback(p); };
+      source.onended = () => { if (p.sources.delete(source)) p.samples -= samples.length; if (!p.sources.size && !p.waiting) holdFor(p, null); donePlayback(p); };
       source.start(at);
     }
     donePlayback(p);
@@ -268,6 +305,7 @@
     if (playing !== p || !p.last || p.queue.length || p.sources.size || p.reported) return;
     p.reported = true; playing = null;
     if (p.button) p.button.remove();
+    holdFor(p, null);
     try { Promise.resolve(window.__TAURI__.core.invoke('voice_play_done', {id:p.id})).catch(() => {}); } catch (_) {}
   }
   function dropPlayback(p) {
@@ -276,11 +314,12 @@
     p.generation = (p.generation || 0) + 1;
     if (p.button) p.button.remove();
     for (const source of p.sources) { source.onended = null; try { source.stop(); } catch (_) {} }
-    p.sources.clear(); p.queue = [];
+    p.sources.clear(); p.queue = []; holdFor(p, null);
   }
-  function buttonPlayback(p) {
+  function buttonPlayback(p, ctx = context) {
     if (playing !== p || p.button) return;
     p.waiting = 'button'; p.ctx = null;
+    if (ctx) holdFor(p, ctx);
     const button = p.button = document.createElement('button');
     button.className = 'nova-pwa-listen'; button.textContent = 'Escuchar';
     button.addEventListener('click', () => {
@@ -289,7 +328,7 @@
       const resumed = running(ctx);
       void resumed.then(ok => {
         if (playing !== p || !ok) return;
-        button.remove(); p.button = null; p.waiting = null; p.ctx = ctx; pumpPlayback(p);
+        button.remove(); p.button = null; p.waiting = null; p.ctx = ctx; holdFor(p, null); pumpPlayback(p);
       });
     });
     document.body.appendChild(button);
@@ -317,7 +356,7 @@
       if (navigator.audioSession) navigator.audioSession.type = 'playback';
       let ctx = ensureContext();
       if (!await running(ctx)) {
-        if (context === ctx) context = null;
+        replaceContext(ctx);
         ctx = ensureContext();
         if (!await running(ctx)) throw new Error('context');
       }
@@ -326,7 +365,10 @@
         const fade = Math.min(1, i / (ctx.sampleRate * 0.01), (length - 1 - i) / (ctx.sampleRate * 0.01));
         data[i] = 0.25 * fade * Math.sin(2 * Math.PI * 440 * i / ctx.sampleRate);
       }
-      const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination); source.start();
+      const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination);
+      hold(ctx);
+      source.onended = () => { source.onended = null; letGo(ctx); };
+      try { source.start(); } catch (error) { source.onended = null; letGo(ctx); throw error; }
       return {platform:'pwa', output_device:'Predeterminado', sample_rate:ctx.sampleRate, channels:1, sample_format:'f32', session:'playback', first_output_ms:null, prefill_ms:null, result:'ok'};
     } catch (_) { throw failure; }
   }
