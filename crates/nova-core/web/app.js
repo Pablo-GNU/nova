@@ -221,25 +221,26 @@ function renderDevices(view) {
       }
     }, 10000);
   } else if (view.state === 'pwa-code') {
-    const row = card('Vincular iPhone', 'Abre Nova en el iPhone y escribe este código.');
+    const row = element('section', '', 'scene-card');
+    row.append(element('h2', 'Vincular iPhone'));
+    const approval = 'Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con ' +
+      'nova approvals allow.';
     if (view.pwaCode) {
       const countdown = element('p', `Caduca en ${view.pwaCountdown}`);
       countdown.id = 'pwa-countdown';
-      row.append(element('p', view.pwaCode, 'pwa-code'), countdown);
-    } else if (view.pwaGone) {
-      row.append(element('p', 'El código ya no es válido.'),
-        deviceButton('Crear otro', () => deviceFlow.beginPwa()));
-    } else if (view.pwaExpired) {
-      row.append(element('p', 'El código ha caducado.'),
-        deviceButton('Crear otro', () => deviceFlow.beginPwa()));
+      row.append(element('p', 'Abre Nova en el iPhone y escribe este código.'),
+        element('p', view.pwaCode, 'pwa-code'), countdown,
+        element('p', view.pwa?.origin || '', 'pwa-origin'), element('p', approval));
+      if (view.pwaNotice) row.append(element('p', view.pwaNotice));
+      if (view.pwaOffline) row.append(element('p', 'Sin conexión con Nova'));
+      row.append(deviceButton('Cancelar código', () => deviceFlow.cancelPwa()));
+    } else if (view.pwaNotice) {
+      row.append(element('p', view.pwaNotice), element('p', approval));
+    } else if (view.pwaGone || view.pwaExpired) {
+      row.append(element('p', view.pwaExpired ? 'El código ha caducado.' :
+        'El código ya no es válido.'), deviceButton('Crear otro', () => deviceFlow.beginPwa()));
     }
-    row.append(element('p', view.pwa?.origin || '', 'pwa-origin'),
-      element('p', 'Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con ' +
-        'nova approvals allow.'));
-    if (view.pwaNotice) row.append(element('p', view.pwaNotice));
-    if (view.pwaOffline) row.append(element('p', 'Sin conexión con Nova'));
-    row.append(deviceButton('Cancelar código', () => deviceFlow.cancelPwa()),
-      deviceButton('Cerrar', () => deviceFlow.closePwa()));
+    row.append(deviceButton('Cerrar', () => deviceFlow.closePwa()));
     page.append(row);
   } else if (view.state === 'confirm-remove') {
     const row = card(`¿Quitar ${view.selected.name}?`,

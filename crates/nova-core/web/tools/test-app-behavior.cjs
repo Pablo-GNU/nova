@@ -144,9 +144,39 @@ test('iPhone pairing panel is conditional and clears the code on close', async (
   assert.ok(text.includes('Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con ' +
     'nova approvals allow.'));
   assert.ok(text.includes('https://nova.example:443'));
+  assert.ok(text.includes('Cancelar código'));
   panel.children.find(child => child.textContent === 'Cerrar').listeners.click();
   assert.ok(!h.nodes.page.querySelectorAll('p').some(node => node.textContent === 'ABCDE-FGHJK'));
 });
+
+for (const ending of ['linked', 'expired', 'invalid']) {
+  test(`iPhone panel shows only the ${ending} result after the code ends`, async () => {
+    const h = harness('#dispositivos');
+    const origin = 'https://nova.example:443';
+    h.data['/api/devices'] = { devices: [], pwa: { origin, code_expires_in: null } };
+    h.data['/api/devices/pwa/code'] = { code: 'ABCDE-FGHJK',
+      expires_in: ending === 'expired' ? 0 : 600, origin };
+    await h.flush();
+    h.nodes.page.querySelectorAll('button')
+      .find(button => button.textContent === 'Vincular iPhone').listeners.click();
+    await h.flush();
+    const tick = [...h.timers.values()].find(timer => timer.delay === 1000).fn;
+    if (ending === 'expired') tick();
+    else {
+      h.data['/api/devices'] = { devices: ending === 'linked' ?
+        [{ id: 'phone', name: 'iPhone', revoked: false }] : [],
+        pwa: { origin, code_expires_in: null } };
+      for (let i = 0; i < 10; i++) tick();
+      await h.flush();
+    }
+    const text = h.nodes.page.children[0].children.map(child => child.textContent);
+    const expected = ending === 'linked' ? ['Vincular iPhone', 'Dispositivo vinculado: iPhone.',
+      'Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con nova approvals allow.',
+      'Cerrar'] : ['Vincular iPhone', ending === 'expired' ? 'El código ha caducado.' :
+      'El código ya no es válido.', 'Crear otro', 'Cerrar'];
+    assert.deepEqual(text, expected);
+  });
+}
 
 test('titles follow navigation and return to sign-in on logout or expiry', async () => {
   const h = harness('#inicio');
