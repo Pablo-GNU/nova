@@ -134,6 +134,14 @@ Gentle Shell version, or the highest valid runtime when that version is unavaila
 
 ## Daemon: serve
 
+The PWA is off by default. To enable it, set both `--pwa-listen <address:port>` and
+`--pwa-name <name>`, or `NOVA_PWA_LISTEN` and `NOVA_PWA_NAME`. The address must be a
+Tailscale IPv4 address and the name must be the machine's Tailscale DNS name. Empty settings
+turn it off; incomplete or invalid settings disable only the PWA. Its certificate and private
+issuer files live under `<state>/pwa`. Core uses Tailscale for certificate renewal if available.
+Run `sudo tailscale set --operator=<user>` to permit that user to obtain certificates without
+running core as root. The DNS name appears in public certificate-transparency logs.
+
 `nova-core serve --state-dir <dir> --listen <addr>[,<addr>...] [--admin-listen <ip:port>] [--announcement-idle-secs <seconds>]` loads the initialized identity and
 store, resets stale online presence, and accepts approved nodes over CNSA mTLS. `--listen` can also be repeated.
 

@@ -286,9 +286,110 @@ async fn bind_retry_and_expired_certificate_stop_accepts() {
     task.await.unwrap();
 }
 
+struct FailingIssuer(AtomicUsize);
+impl Issuer for FailingIssuer {
+    fn issue(&self, _: &str) -> Result<Vec<u8>, IssueError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(IssueError::NotPermitted)
+    }
+}
+
+#[tokio::test]
+async fn missing_certificate_retries_with_increasing_delays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = PwaCertStore::new(tmp.path().join("cert"), NAME).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let issuer = Arc::new(FailingIssuer(AtomicUsize::new(0)));
+    let clock = Arc::new(AtomicI64::new(1000));
+    let now = clock.clone();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(run_with_issuer(PwaConfig::for_tests(addr, NAME), store,
+        Arc::new(move || now.load(Ordering::SeqCst)), Duration::from_millis(20), rx,
+        Some(issuer.clone())));
+    for (index, delay) in [60, 120, 300, 600, 900, 900].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while issuer.0.load(Ordering::SeqCst) < index + 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        clock.fetch_add(delay - 1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(issuer.0.load(Ordering::SeqCst), index + 1);
+        clock.fetch_add(1, Ordering::SeqCst);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while issuer.0.load(Ordering::SeqCst) < 7 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+}
+
 struct InitialIssuer(Vec<u8>);
 impl Issuer for InitialIssuer {
     fn issue(&self, _: &str) -> Result<Vec<u8>, IssueError> { Ok(self.0.clone()) }
+}
+
+#[tokio::test]
+async fn core_pwa_is_off_on_invalid_and_serves_when_enabled() {
+    use nova_core::daemon::{init, serve::{self, AnnouncementConfig, Config}};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    for settings in [nova_core::daemon::pwa::parse_settings(None, None),
+        nova_core::daemon::pwa::parse_settings(Some("127.0.0.1:1234"), Some(NAME))] {
+        let server = serve::start_with_pwa(Config { state_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap() },
+            vec!["127.0.0.1:0".parse().unwrap()], None, AnnouncementConfig::default(),
+            None, settings).await.unwrap();
+        assert!(!dir.join("pwa").exists());
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), server.shutdown()).await.unwrap();
+    }
+    let cert_store = PwaCertStore::new(dir.join("pwa"), NAME).unwrap();
+    let stale = dir.join("pwa").join(format!("pwa-issue-{}", "a".repeat(32)));
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join("key"), b"old temporary key").unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap()
+        .self_signed(&key).unwrap();
+    cert_store.replace(format!("{}{}", cert.pem(), key.serialize_pem()).as_bytes(), now).unwrap();
+    let server = serve::start_with_pwa(Config { state_dir: dir.clone(),
+        listen: "127.0.0.1:0".parse().unwrap() }, vec!["127.0.0.1:0".parse().unwrap()],
+        None, AnnouncementConfig::default(), None, Ok(Some(PwaConfig::for_tests(addr, NAME))))
+        .await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = Arc::new(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots)
+        .with_no_client_auth());
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(tcp) = tokio::net::TcpStream::connect(addr).await {
+                if let Ok(tls) = TlsConnector::from(client.clone())
+                    .connect(NAME.try_into().unwrap(), tcp).await { break tls; }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    tls.write_all(format!("GET / HTTP/1.1\r\nHost: {NAME}:{}\r\n\
+        Connection: close\r\n\r\n", addr.port()).as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tls.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 200"));
+    assert!(!stale.exists());
+    tokio::time::timeout(Duration::from_secs(10), server.shutdown()).await.unwrap();
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
 }
 
 #[tokio::test]

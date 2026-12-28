@@ -126,6 +126,46 @@ pub async fn start_with_admin_error(
         admin, admin_error).await
 }
 
+/// Start core with optional PWA settings; invalid settings disable only the PWA.
+pub async fn start_with_pwa(
+    config: Config,
+    listens: Vec<SocketAddr>,
+    admin: Option<super::web::AdminConfig>,
+    announcements: AnnouncementConfig,
+    admin_error: Option<&'static str>,
+    settings: Result<Option<super::pwa::PwaConfig>, String>,
+) -> Result<ServeHandle, Error> {
+    let state_dir = config.state_dir.clone();
+    let mut handle = start_with_admin_error(config, listens, admin, announcements, admin_error)
+        .await?;
+    match settings {
+        Err(_) => eprintln!("pwa: invalid listen address or Tailscale name; disabled"),
+        Ok(None) => (),
+        Ok(Some(pwa)) => {
+            let stop = handle.stop.subscribe();
+            handle.pwa_task = Some(tokio::spawn(async move {
+                let root = state_dir.join("pwa");
+                let name = pwa.name().to_owned();
+                let setup = tokio::task::spawn_blocking(move || {
+                    let store = crate::services::pwa_cert::Store::new(root.clone(), &name)?;
+                    crate::services::pwa_issue::cleanup_stale(&root)?;
+                    let issuer = ["/usr/bin/tailscale", "/usr/local/bin/tailscale"].iter()
+                        .find_map(|path| crate::services::pwa_issue::Tailscale::new(
+                            PathBuf::from(path), root.clone()).ok())
+                        .map(|issuer| Arc::new(issuer) as Arc<dyn super::pwa::Issuer>);
+                    Ok::<_, Error>((store, issuer))
+                }).await;
+                match setup {
+                    Ok(Ok((store, issuer))) => super::pwa::run_with_issuer(pwa, store,
+                        Arc::new(now), Duration::from_secs(60), stop, issuer).await,
+                    _ => eprintln!("pwa: could not prepare private state; disabled"),
+                }
+            }));
+        }
+    }
+    Ok(handle)
+}
+
 pub struct ServeHandle {
     pub local_addr: SocketAddr,
     /// Advertised addresses in configuration order; additional listeners may still be retrying.
@@ -139,6 +179,7 @@ pub struct ServeHandle {
     restart_rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    pwa_task: Option<JoinHandle<()>>,
     shared: Shared,
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
@@ -338,7 +379,9 @@ impl ServeHandle {
 
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
-        let _ = self.task.await;
+        let pwa = async { if let Some(task) = self.pwa_task { let _ = task.await; } };
+        let core = async { let _ = self.task.await; };
+        tokio::join!(core, pwa);
     }
 }
 pub(crate) async fn dispatch(
@@ -1579,6 +1622,7 @@ async fn start_with_cert_options(
         restart_rx,
         stop,
         task,
+        pwa_task: None,
         shared: handle_shared,
         brain,
         brain_override: handle_brain_override,

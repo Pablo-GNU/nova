@@ -58,6 +58,12 @@ enum Command {
         /// Private IPv4 address and port; an invalid value disables only the web
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         admin_listen: Option<String>,
+        /// Tailscale IPv4 address and port for the PWA
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        pwa_listen: Option<String>,
+        /// Tailscale DNS name for the PWA
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        pwa_name: Option<String>,
         /// Seconds of inactivity before proactive announcements
         #[arg(long, default_value_t = 120)]
         announcement_idle_secs: u64,
@@ -123,6 +129,23 @@ mod listen_tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         sender.send(75).unwrap();
         assert_eq!(restart_code(&mut receiver).await, 75);
+    }
+
+    #[test]
+    fn pwa_flags_and_settings_are_optional_and_validated() {
+        let cli = Cli::try_parse_from(["nova-core", "serve", "--state-dir", "state",
+            "--listen", "127.0.0.1:7443", "--pwa-listen", "100.64.0.1:8443",
+            "--pwa-name", "nova.example.ts.net"]);
+        assert!(cli.is_ok());
+        use nova_core::daemon::pwa::parse_settings;
+        assert!(matches!(parse_settings(None, None), Ok(None)));
+        assert!(matches!(parse_settings(Some(""), Some("")), Ok(None)));
+        assert!(parse_settings(Some("100.64.0.1:8443"), None).is_err());
+        assert!(parse_settings(None, Some("nova.example.ts.net")).is_err());
+        assert!(parse_settings(Some("127.0.0.1:8443"), Some("nova.example.ts.net")).is_err());
+        assert!(parse_settings(Some("100.64.0.1:8443"), Some("bad.example.com")).is_err());
+        assert!(matches!(parse_settings(Some("100.64.0.1:8443"),
+            Some("nova.example.ts.net")), Ok(Some(_))));
     }
 
     #[test]
@@ -226,6 +249,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             state_dir,
             listen,
             admin_listen,
+            pwa_listen,
+            pwa_name,
             announcement_idle_secs,
         } => {
             use nova_core::daemon::web::{AdminConfig, AdminLimits, AdminNet};
@@ -254,12 +279,27 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 Ok(admin) => (admin, None),
                 Err(error) => (None, Some(error)),
             };
+            let setting = |flag: Option<String>, variable: &str| -> Result<Option<String>, String> {
+                match flag {
+                    Some(value) => Ok(Some(value)),
+                    None => match std::env::var(variable) {
+                        Ok(value) => Ok(Some(value)),
+                        Err(std::env::VarError::NotPresent) => Ok(None),
+                        Err(_) => Err("invalid PWA setting".into()),
+                    },
+                }
+            };
+            let pwa = setting(pwa_listen, "NOVA_PWA_LISTEN").and_then(|listen| {
+                setting(pwa_name, "NOVA_PWA_NAME").and_then(|name| {
+                    nova_core::daemon::pwa::parse_settings(listen.as_deref(), name.as_deref())
+                })
+            });
             let code = tokio::runtime::Runtime::new()?.block_on(async {
-                let mut server = nova_core::daemon::serve::start_with_admin_error(
+                let mut server = nova_core::daemon::serve::start_with_pwa(
                     nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen,
                     admin, nova_core::daemon::serve::AnnouncementConfig {
                         idle: std::time::Duration::from_secs(announcement_idle_secs),
-                    }, admin_error).await.map_err(|e| e.to_string())?;
+                    }, admin_error, pwa).await.map_err(|e| e.to_string())?;
                 let mut restart = server.take_restart_receiver();
                 #[cfg(unix)]
                 let code = {

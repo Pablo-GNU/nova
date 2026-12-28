@@ -42,7 +42,7 @@ impl Loaded {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.len() <= 253 && name.ends_with(".ts.net") && name.split('.').all(|label| {
         !label.is_empty() && label.len() <= 63 && !label.starts_with('-')
             && !label.ends_with('-')

@@ -55,6 +55,20 @@ A web-requested restart shuts core down with exit code 75. The systemd unit must
 `deploy/linux/nova-core.service` uses `Restart=on-failure` and `RestartSec=5s`;
 exit code 75 is treated as a failure and triggers that restart.
 
+## PWA
+
+The PWA is off by default. To enable it, set both `NOVA_PWA_LISTEN=100.64.0.1:8443`
+(use this machine's Tailscale IPv4 address and an available port) and
+`NOVA_PWA_NAME=nova.example.ts.net` (use this machine's actual Tailscale DNS name) in
+`~/.config/nova/core.env`, then restart the core service. The equivalent command-line flags are
+`--pwa-listen` and `--pwa-name`. Empty settings turn it off; incomplete or invalid settings
+disable only the PWA. No PWA port should be forwarded to the internet.
+
+The PWA uses `<state>/pwa` for its certificate and private temporary files. With Tailscale
+installed, `sudo tailscale set --operator=<user>` permits the core user to request and renew its
+certificate without running core as root. The Tailscale DNS name appears in public
+certificate-transparency logs.
+
 ## Server certificate renewal
 
 Core automatically renews its server certificate 30 days before expiry without interrupting

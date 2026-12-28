@@ -35,16 +35,16 @@ pub struct PwaConfig {
 impl PwaConfig {
     pub fn new(listen: SocketAddr, name: &str) -> Result<Self, String> {
         parse_listen(&listen.to_string())?;
-        if name.is_empty() || name.len() > 253 || !name.split('.').all(|label| {
-            !label.is_empty() && label.len() <= 63 && !label.starts_with('-')
-                && !label.ends_with('-') && label.bytes().all(|c|
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        }) {
+        if !crate::services::pwa_cert::valid_name(name) {
             return Err("invalid PWA host name".into());
         }
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
         Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60) })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.host.split(':').next().unwrap_or("")
     }
 
     #[doc(hidden)]
@@ -60,6 +60,15 @@ impl PwaConfig {
         assert!(self.loopback);
         self.idle = idle;
         self
+    }
+}
+
+pub fn parse_settings(listen: Option<&str>, name: Option<&str>)
+    -> Result<Option<PwaConfig>, String> {
+    match (listen.filter(|value| !value.is_empty()), name.filter(|value| !value.is_empty())) {
+        (None, None) => Ok(None),
+        (Some(address), Some(name)) => PwaConfig::new(parse_listen(address)?, name).map(Some),
+        _ => Err("PWA requires both listen address and Tailscale name".into()),
     }
 }
 
@@ -244,6 +253,33 @@ fn certificate_problem(error: &crate::services::pwa_cert::Error) -> &'static str
     }
 }
 
+fn renewal_delay(success: bool, has_certificate: bool, failures: &mut usize) -> i64 {
+    if success { *failures = 0; return 12 * 3600; }
+    if has_certificate { *failures = 0; return 3600; }
+    let delay = [60, 120, 300, 600, 900][(*failures).min(4)];
+    *failures = failures.saturating_add(1);
+    delay
+}
+
+fn certificate_log_state(category: &'static str, has_certificate: bool) -> (&'static str, bool) {
+    (category, has_certificate)
+}
+
+fn replace_issued(store: &PwaCertStore, pem: &[u8], now: i64) -> Result<(), IssueError> {
+    store.replace(pem, now).map(|_| ()).map_err(|_| IssueError::LocalStorage)
+}
+
+fn issue_problem(error: &IssueError) -> &'static str {
+    match error {
+        IssueError::NotFound => "not found",
+        IssueError::NotPermitted => "not permitted",
+        IssueError::TimedOut => "timed out",
+        IssueError::Failed(_) => "process failed",
+        IssueError::BadOutput => "bad output",
+        IssueError::LocalStorage => "local storage",
+    }
+}
+
 fn bind_problem(kind: io::ErrorKind) -> &'static str {
     match kind {
         io::ErrorKind::AddrInUse => "in use",
@@ -387,9 +423,10 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
     let issue_cancel = Arc::new(AtomicBool::new(false));
     let mut next_issue = i64::MIN;
     let mut issue_result: Option<Result<(), IssueError>> = None;
+    let mut issue_failures = 0;
     let mut listener_task: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
     let mut tls_sender: Option<watch::Sender<Arc<rustls::ServerConfig>>> = None;
-    let mut cert_reason: Option<&str> = None;
+    let mut cert_reason: Option<(&str, bool)> = None;
     let mut bind_reason: Option<&str> = None;
     loop {
         if *stop.borrow() { break; }
@@ -439,13 +476,14 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
                 Some(Err(error)) => {
                     retry_load = true;
                     let category = certificate_problem(&error);
-                    if cert_reason != Some(category) {
+                    let log_state = certificate_log_state(category, active.is_some());
+                    if cert_reason != Some(log_state) {
                         if active.is_some() {
                             eprintln!("pwa: certificate {category}; retaining last good certificate");
                         } else {
                             eprintln!("pwa: certificate {category}; no valid certificate");
                         }
-                        cert_reason = Some(category);
+                        cert_reason = Some(log_state);
                     }
                 }
                 None => (),
@@ -453,11 +491,13 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
         }
         if issue_task.as_ref().is_some_and(|task| task.is_finished()) {
             let result = issue_task.take().unwrap().await.unwrap_or(Err(IssueError::Failed(None)));
-            next_issue = clock().saturating_add(if result.is_ok() { 12 * 3600 } else { 3600 });
+            let delay = renewal_delay(result.is_ok(), active.is_some(), &mut issue_failures);
+            next_issue = clock().saturating_add(delay);
             if issue_result.as_ref() != Some(&result) {
                 match &result {
                     Ok(()) => eprintln!("pwa: certificate renewal succeeded"),
-                    Err(error) => eprintln!("pwa: certificate renewal failed: {error:?}"),
+                    Err(error) => eprintln!("pwa: certificate renewal failed: {}",
+                        issue_problem(error)),
                 }
                 issue_result = Some(result);
             }
@@ -473,8 +513,7 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
                 issue_task = Some(tokio::task::spawn_blocking(move || {
                     let pem = issuer.issue_cancellable(&name, &cancel)?;
                     if cancel.load(Ordering::Acquire) { return Err(IssueError::TimedOut); }
-                    store.replace(&pem, clock()).map_err(|_| IssueError::BadOutput)?;
-                    Ok(())
+                    replace_issued(&store, &pem, clock())
                 }));
             }
         }
@@ -519,6 +558,29 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_certificate_replace_is_local_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PwaCertStore::new(tmp.path().join("cert"), "nova.example.ts.net").unwrap();
+        assert_eq!(replace_issued(&store, b"invalid", 0), Err(IssueError::LocalStorage));
+        assert!(!tmp.path().join("cert/pwa.pem").exists());
+    }
+
+    #[test]
+    fn failed_renewal_backoff_and_certificate_log_state() {
+        let mut failures = 0;
+        for minutes in [1, 2, 5, 10, 15, 15] {
+            assert_eq!(renewal_delay(false, false, &mut failures), minutes * 60);
+        }
+        assert_eq!(renewal_delay(false, true, &mut failures), 3600);
+        assert_eq!(renewal_delay(true, false, &mut failures), 12 * 3600);
+        assert_eq!(renewal_delay(false, false, &mut failures), 60);
+        assert_ne!(certificate_log_state("expired", true),
+            certificate_log_state("expired", false));
+        assert_eq!(certificate_log_state("expired", false), ("expired", false));
+        assert_eq!(issue_problem(&IssueError::LocalStorage), "local storage");
+    }
 
     #[test]
     fn accept_error_retry_is_bounded_and_rate_limited() {

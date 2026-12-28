@@ -2,7 +2,9 @@ use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, process::{Command,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IssueError { NotFound, NotPermitted, TimedOut, Failed(Option<i32>), BadOutput }
+pub enum IssueError {
+    NotFound, NotPermitted, TimedOut, Failed(Option<i32>), BadOutput, LocalStorage,
+}
 
 pub trait Issuer: Send + Sync {
     fn issue(&self, name: &str) -> Result<Vec<u8>, IssueError>;
@@ -38,6 +40,79 @@ impl Tailscale {
             script: Some(program) }
     }
 }
+
+/// Remove only private, owned issuer scratch directories without following symlinks.
+#[cfg(unix)]
+pub(crate) fn cleanup_stale(root: &Path) -> io::Result<()> {
+    use rustix::fs::{open, openat, unlinkat, AtFlags, Dir, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = fs::File::from(open(root, flags, Mode::empty())?);
+    let metadata = root.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe issuer root"));
+    }
+    fn clear(dir: &fs::File) -> io::Result<()> {
+        use rustix::fs::{openat, unlinkat, AtFlags, Dir, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") { continue; }
+            match openat(dir, name, flags, Mode::empty()) {
+                Ok(child) => {
+                    clear(&fs::File::from(child))?;
+                    unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+                }
+                Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                    unlinkat(dir, name, AtFlags::empty())?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+    for entry in Dir::read_from(&root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_bytes().strip_prefix(b"pwa-issue-") else { continue };
+        if suffix.len() != 32 || !suffix.iter().all(|c| c.is_ascii_digit()
+            || (b'a'..=b'f').contains(c)) { continue; }
+        let dir = match openat(&root, name, flags, Mode::empty()) {
+            Ok(dir) => fs::File::from(dir),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR
+                | rustix::io::Errno::LOOP) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if dir.metadata()?.uid() != rustix::process::geteuid().as_raw() { continue; }
+        match openat(&dir, "key", OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK
+            | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(key) => {
+                let mut key = fs::File::from(key);
+                let metadata = key.metadata()?;
+                if metadata.is_file() {
+                    if metadata.nlink() != 1 { continue; }
+                    let zeros = [0u8; 4096];
+                    let mut remaining = metadata.len();
+                    while remaining > 0 {
+                        let count = remaining.min(zeros.len() as u64) as usize;
+                        key.write_all(&zeros[..count])?;
+                        remaining -= count as u64;
+                    }
+                    key.sync_all()?;
+                }
+            }
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => (),
+            Err(error) => return Err(error.into()),
+        }
+        clear(&dir)?;
+        unlinkat(&root, name, AtFlags::REMOVEDIR)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn cleanup_stale(_: &Path) -> io::Result<()> { Ok(()) }
 
 struct Scratch(PathBuf);
 
@@ -213,6 +288,40 @@ mod tests {
             .map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["fake"]);
+    }
+
+    #[test]
+    fn stale_scratch_cleanup_ignores_other_entries_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let stale = root.join(format!("pwa-issue-{}", "a".repeat(32)));
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("key"), b"private").unwrap();
+        let wrong = root.join("pwa-issue-not-a-random-id");
+        fs::create_dir(&wrong).unwrap();
+        let regular = root.join(format!("pwa-issue-{}", "b".repeat(32)));
+        fs::write(&regular, b"keep").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("key"), b"keep").unwrap();
+        let link = root.join(format!("pwa-issue-{}", "c".repeat(32)));
+        symlink(&outside, &link).unwrap();
+        let nested = root.join(format!("pwa-issue-{}", "d".repeat(32)));
+        fs::create_dir(&nested).unwrap();
+        symlink(outside.join("key"), nested.join("key")).unwrap();
+        let root_link = tmp.path().join("root-link");
+        symlink(&root, &root_link).unwrap();
+        assert!(cleanup_stale(&root_link).is_err());
+        cleanup_stale(&root).unwrap();
+        assert!(!nested.exists());
+        assert!(!stale.exists());
+        assert!(wrong.is_dir());
+        assert_eq!(fs::read(regular).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(outside.join("key")).unwrap(), b"keep");
     }
 
     #[test]
