@@ -60,10 +60,47 @@ fn choose_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo], 
     else { after.iter().find(|window| pids.contains(&window.pid)).map(|window| window.handle) }
 }
 
+#[cfg(any(windows, test))]
+fn choose_stable_window(before: &[helpers::WindowInfo], after: &[helpers::WindowInfo],
+    program: &str, pids: &[u32], last: bool, reuse: bool,
+    elapsed: std::time::Duration, candidate: &mut foreground::Candidate) -> Option<usize> {
+    let matched = choose_window(before, after, program, pids, false, reuse);
+    let sole = choose_window(before, after, program, pids, true, false)
+        .filter(|handle| !before.iter().any(|old| old.handle == *handle));
+    let stable = candidate.observe(elapsed, sole);
+    matched.or(stable).or_else(|| choose_window(before, after, program, pids, last, reuse))
+}
+
 #[cfg(test)]
 mod launch_reuse_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn stable_unmatched_candidate_waits_and_yields_to_match() {
+        let window = |handle, image: &str| helpers::WindowInfo {
+            handle, pid: handle as u32, image: image.into(),
+        };
+        let before = vec![window(1, "old.exe")];
+        let sole = vec![window(2, "other.exe")];
+        let mut candidate = foreground::Candidate::default();
+        let pick = |candidate: &mut foreground::Candidate, after: &[helpers::WindowInfo], ms| {
+            choose_stable_window(&before, after, "app.exe", &[], false, false,
+                Duration::from_millis(ms), candidate)
+        };
+        assert_eq!(pick(&mut candidate, &sole, 0), None);
+        assert_eq!(pick(&mut candidate, &sole, 999), None);
+        let matching = vec![window(2, "other.exe"), window(3, "app.exe")];
+        assert_eq!(pick(&mut candidate, &matching, 1000), Some(3));
+        let mut candidate = foreground::Candidate::default();
+        assert_eq!(pick(&mut candidate, &sole, 0), None);
+        assert_eq!(pick(&mut candidate, &sole, 1000), Some(2));
+        let many = vec![window(2, "other.exe"), window(4, "else.exe")];
+        let mut candidate = foreground::Candidate::default();
+        assert_eq!(pick(&mut candidate, &many, 0), None);
+        assert_eq!(pick(&mut candidate, &many, 2000), None);
+        assert_eq!(pick(&mut candidate, &before, 3000), None);
+    }
 
     #[test]
     fn reuse_waits_for_grace_and_exit_or_last_attempt() {
@@ -132,6 +169,8 @@ pub trait LaunchWatch: Send {
     fn focus(&mut self, window: isize) -> Result<()>;
     /// Tells whether the window is in front. May wait; never called with the mutex held.
     fn front(&mut self, window: isize) -> Result<bool>;
+    /// Checks input readiness without holding the desktop mutex.
+    fn ready(&mut self, _window: isize) -> Result<bool> { Ok(true) }
 }
 
 pub trait DesktopBackend: Send {

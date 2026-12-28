@@ -40,6 +40,9 @@ impl LaunchWatch for Watch {
         self.raised.lock().unwrap().push(window);
         Ok(())
     }
+    fn ready(&mut self, window: isize) -> Result<bool> {
+        Ok(window != 50)
+    }
     fn front(&mut self, window: isize) -> Result<bool> {
         if let Some((started, release)) = self.slow.take() {
             started.send(()).unwrap();
@@ -276,6 +279,51 @@ async fn focus_retry_when_never_seen() { stolen(46).await; }
 async fn nonzero_handoff_can_open_window_late() { stolen(49).await; }
 #[tokio::test]
 async fn focus_failure_is_unverified_unless_denied() { stolen(47).await; stolen(48).await; }
+#[tokio::test]
+async fn no_input_focus_reports_unverified_after_front_verification() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (window_tx, window_rx) = channel::channel();
+    let (poll_tx, _) = channel::channel();
+    let backend = Backend { fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
+        raised: Arc::new(Mutex::new(Vec::new())), slow: None };
+    let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
+    send(&h, &mut rx, open("old")).await;
+    window_tx.send(50).unwrap();
+    let start = std::time::Instant::now();
+    let reply = send(&h, &mut rx, Message::DesktopLaunch(DesktopLaunch {
+        session: "old".into(), program: "app".into(), args: vec![],
+    })).await;
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(matches!(reply, Message::Error(e) if e.code == ErrorCode::Internal
+        && e.message == "application opened but the window may not accept input yet"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emergency_stop_interrupts_input_readiness_wait() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let (window_tx, window_rx) = channel::channel();
+    let (poll_tx, _) = channel::channel();
+    let raised = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend { fake: Fake::default(), receiver: Some(window_rx), polled: poll_tx,
+        raised: raised.clone(), slow: None };
+    let h = Handler::with_desktop_backend("node", tx, Box::new(backend));
+    send(&h, &mut rx, open("old")).await;
+    window_tx.send(50).unwrap();
+    let worker = h.clone();
+    let launch = tokio::spawn(async move {
+        worker.handle(Envelope::new("launch", "node", None,
+            Message::DesktopLaunch(DesktopLaunch {
+                session: "old".into(), program: "app".into(), args: vec![],
+            }))).await;
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(*raised.lock().unwrap(), vec![50]);
+    assert!(matches!(send(&h, &mut rx, close()).await, Message::DesktopResult(r) if r.ok));
+    tokio::time::timeout(Duration::from_millis(300), launch).await.unwrap().unwrap();
+    assert!(matches!(rx.recv().await.unwrap().message,
+        Message::Error(e) if e.code == ErrorCode::Denied));
+}
+
 #[tokio::test]
 async fn close_during_wait() { scenario(0).await; }
 #[tokio::test]

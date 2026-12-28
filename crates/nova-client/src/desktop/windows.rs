@@ -1,6 +1,6 @@
 //! Windows desktop implementation. All overlay windows belong to the overlay thread.
 use super::{
-    encode_screenshot, choose_window,
+    encode_screenshot,
     helpers::{frame_bars, parse_key, button_index, typing_plan, unicode_input,
         NamedKey, TypeAction, WindowInfo},
     DesktopBackend, LaunchWatch, Result,
@@ -180,7 +180,47 @@ struct WindowsLaunchWatch {
     pids: Vec<u32>,
     child: std::process::Child,
     started: std::time::Instant,
+    candidate: super::foreground::Candidate,
+    readiness: super::foreground::Readiness,
 }
+
+struct InputProbe(HWND);
+impl super::foreground::InputProbe for InputProbe {
+    fn foreground(&mut self) -> bool {
+        // SAFETY: Win32 validates the handle.
+        unsafe { !self.0.is_null() && GetForegroundWindow() == self.0 }
+    }
+    fn visible(&mut self) -> bool {
+        // SAFETY: Win32 validates the handle.
+        unsafe { IsWindowVisible(self.0) != 0 }
+    }
+    fn hung(&mut self) -> bool {
+        // SAFETY: Win32 validates the handle.
+        unsafe { IsHungAppWindow(self.0) != 0 }
+    }
+    fn responsive(&mut self) -> bool {
+        let mut result = 0usize;
+        // SAFETY: The result pointer is valid for this bounded call.
+        unsafe { SendMessageTimeoutW(self.0, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 50,
+            &mut result) != 0 }
+    }
+    fn focused_descendant(&mut self) -> Option<usize> {
+        // SAFETY: Win32 validates the handle; the output structure is initialized.
+        unsafe {
+            let tid = GetWindowThreadProcessId(self.0, std::ptr::null_mut());
+            if tid == 0 { return None; }
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(tid, &mut info) == 0 || info.hwndFocus.is_null()
+                || (info.hwndFocus != self.0 && IsChild(self.0, info.hwndFocus) == 0)
+            {
+                return None;
+            }
+            Some(info.hwndFocus as usize)
+        }
+    }
+}
+
 impl LaunchWatch for WindowsLaunchWatch {
     fn poll(&mut self, last: bool) -> Result<Option<isize>> {
         for pid in descendant_pids(self.pid) {
@@ -190,7 +230,8 @@ impl LaunchWatch for WindowsLaunchWatch {
         let reuse = super::reuse_allowed(last, status.is_some_and(|s| s.success()),
             self.started.elapsed());
         let after = visible_windows();
-        let found = choose_window(&self.before, &after, &self.program, &self.pids, last, reuse);
+        let found = super::choose_stable_window(&self.before, &after, &self.program, &self.pids,
+            last, reuse, self.started.elapsed(), &mut self.candidate);
         let found = found.filter(|w| status.is_none_or(|s| s.success())
             || !self.before.iter().any(|old| old.handle == *w));
         if found.is_none() {
@@ -208,6 +249,10 @@ impl LaunchWatch for WindowsLaunchWatch {
         Ok(super::foreground::Foreground::front(&mut ForegroundWindow {
             hwnd: window as HWND, attached: None,
         }))
+    }
+    fn ready(&mut self, window: isize) -> Result<bool> {
+        let focus = super::foreground::input_focus(&mut InputProbe(window as HWND));
+        Ok(self.readiness.observe(self.started.elapsed(), focus))
     }
 }
 
@@ -341,6 +386,8 @@ impl DesktopBackend for WindowsBackend {
         Ok(Some(Box::new(WindowsLaunchWatch {
             before, program: program.into(), pid, pids: vec![pid], child,
             started: std::time::Instant::now(),
+            candidate: super::foreground::Candidate::default(),
+            readiness: super::foreground::Readiness::default(),
         })))
     }
     fn border(&mut self, show: bool) -> Result<()> {

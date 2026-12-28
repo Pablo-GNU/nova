@@ -269,7 +269,20 @@ impl Handler {
 
                                         }
                                     }
-                                    check()?;
+                                    let ready_end = std::time::Instant::now()
+                                        + Duration::from_secs(2);
+                                    loop {
+                                        check()?;
+                                        let ready = watch.ready(window).unwrap_or(false);
+                                        check()?;
+                                        if ready { break; }
+                                        if std::time::Instant::now() >= ready_end {
+                                            return Err((ErrorCode::Internal, format!(
+                                                "{}the window may not accept input yet",
+                                                nova_proto::LAUNCH_OPENED_UNVERIFIED)));
+                                        }
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
                                     break;
                                 }
                                 wait.watch = Some(watch);
