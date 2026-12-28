@@ -286,6 +286,51 @@ async fn bind_retry_and_expired_certificate_stop_accepts() {
     task.await.unwrap();
 }
 
+struct InitialIssuer(Vec<u8>);
+impl Issuer for InitialIssuer {
+    fn issue(&self, _: &str) -> Result<Vec<u8>, IssueError> { Ok(self.0.clone()) }
+}
+
+#[tokio::test]
+async fn missing_certificate_is_issued_then_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = PwaCertStore::new(tmp.path().join("cert"), NAME).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap()
+        .self_signed(&key).unwrap();
+    let issuer = Arc::new(InitialIssuer(format!("{}{}", cert.pem(), key.serialize_pem())
+        .into_bytes()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let (stop, rx) = watch::channel(false);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let task = tokio::spawn(run_with_issuer(PwaConfig::for_tests(addr, NAME), store,
+        Arc::new(move || now), Duration::from_millis(30), rx, Some(issuer)));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = Arc::new(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots)
+        .with_no_client_auth());
+    let mut tls = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(tcp) = tokio::net::TcpStream::connect(addr).await {
+                if let Ok(tls) = TlsConnector::from(client.clone())
+                    .connect(NAME.try_into().unwrap(), tcp).await { break tls; }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    tls.write_all(format!("GET / HTTP/1.1\r\nHost: {NAME}:{}\r\n\
+        Connection: close\r\n\r\n", addr.port()).as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    tls.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 200"));
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+}
+
 struct RetryIssuer { calls: AtomicUsize, pem: Vec<u8> }
 impl Issuer for RetryIssuer {
     fn issue(&self, _: &str) -> Result<Vec<u8>, IssueError> {

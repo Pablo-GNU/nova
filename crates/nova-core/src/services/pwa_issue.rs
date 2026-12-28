@@ -1,17 +1,22 @@
 use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio},
-    sync::{Arc, Mutex}, time::{Duration, Instant}};
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IssueError { NotFound, NotPermitted, TimedOut, Failed(Option<i32>), BadOutput }
 
 pub trait Issuer: Send + Sync {
     fn issue(&self, name: &str) -> Result<Vec<u8>, IssueError>;
+    fn issue_cancellable(&self, name: &str, _: &AtomicBool) -> Result<Vec<u8>, IssueError> {
+        self.issue(name)
+    }
 }
 
 pub struct Tailscale {
     program: PathBuf,
     temporary_root: PathBuf,
     timeout: Duration,
+    #[cfg(test)]
+    script: Option<PathBuf>,
 }
 
 impl Tailscale {
@@ -23,12 +28,14 @@ impl Tailscale {
         if !fs::metadata(&program).map_err(|_| IssueError::NotFound)?.is_file() {
             return Err(IssueError::NotFound);
         }
-        Ok(Self { program, temporary_root, timeout: Duration::from_secs(60) })
+        Ok(Self { program, temporary_root, timeout: Duration::from_secs(60),
+            #[cfg(test)] script: None })
     }
 
     #[cfg(test)]
     fn for_tests(program: PathBuf, temporary_root: PathBuf, timeout: Duration) -> Self {
-        Self { program, temporary_root, timeout }
+        Self { program: PathBuf::from("/bin/sh"), temporary_root, timeout,
+            script: Some(program) }
     }
 }
 
@@ -117,8 +124,15 @@ fn drain(mut input: impl Read, output: Arc<Mutex<(Vec<u8>, bool)>>) {
 
 impl Issuer for Tailscale {
     fn issue(&self, name: &str) -> Result<Vec<u8>, IssueError> {
+        self.issue_cancellable(name, &AtomicBool::new(false))
+    }
+
+    fn issue_cancellable(&self, name: &str, cancel: &AtomicBool) -> Result<Vec<u8>, IssueError> {
+        if cancel.load(Ordering::Acquire) { return Err(IssueError::TimedOut); }
         let scratch = Scratch::create(&self.temporary_root)?;
         let mut cmd = Command::new(&self.program);
+        #[cfg(test)]
+        if let Some(script) = &self.script { cmd.arg(script); }
         cmd.args(["cert", "--cert-file"]).arg(scratch.0.join("crt"))
             .arg("--key-file").arg(scratch.0.join("key")).arg(name)
             .env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -144,6 +158,7 @@ impl Issuer for Tailscale {
         let second = std::thread::spawn(move || drain(stderr, b));
         let deadline = Instant::now() + self.timeout;
         let status = loop {
+            if cancel.load(Ordering::Acquire) { break Err(IssueError::TimedOut); }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) if Instant::now() < deadline => {
@@ -189,7 +204,7 @@ mod tests {
         fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
         let issuer = Tailscale::for_tests(program, tmp.path().to_path_buf(),
-            Duration::from_millis(150));
+            Duration::from_secs(10));
         (tmp, issuer)
     }
 
@@ -221,17 +236,53 @@ mod tests {
             ("yes X | head -c 10000", IssueError::BadOutput),
             ("sleep 30 & wait", IssueError::TimedOut),
         ] {
-            let (tmp, issuer) = setup(script);
+            let (tmp, mut issuer) = setup(script);
+            if expected == IssueError::TimedOut { issuer.timeout = Duration::from_millis(150); }
             assert_eq!(issuer.issue("nova.example.ts.net").unwrap_err(), expected, "{script}");
             assert_clean(&tmp);
         }
     }
 
-    #[test]
-    fn timeout_kills_children_and_cleans_scratch() {
+    #[tokio::test]
+    async fn shutdown_cancels_running_issuer_and_removes_scratch() {
+        use crate::daemon::pwa::{run_with_issuer, PwaCertStore, PwaConfig};
+        use tokio::{net::TcpListener, sync::watch};
         let (tmp, issuer) = setup(concat!(
             "root=${3%/*}; root=${root%/*}\n",
             "sleep 30 & echo $! > \"$root/pid\"; wait"));
+        let store = PwaCertStore::new(tmp.path().join("cert"), "nova.example.ts.net").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(run_with_issuer(PwaConfig::for_tests(addr, "nova.example.ts.net"),
+            store, Arc::new(|| 0), Duration::from_millis(10), rx, Some(Arc::new(issuer))));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tmp.path().join("pid").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        stop.send(true).unwrap();
+        tokio::time::timeout_at(deadline, task).await.unwrap().unwrap();
+        let pid: u32 = fs::read_to_string(tmp.path().join("pid")).unwrap().trim().parse().unwrap();
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                let state = fs::read_to_string(format!("/proc/{pid}/stat"));
+                if state.as_ref().map_or(true, |s| s.rsplit_once(") ")
+                    .is_some_and(|(_, tail)| tail.starts_with('Z'))) { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("child still running");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3, "scratch directory remains");
+    }
+
+    #[test]
+    fn timeout_kills_children_and_cleans_scratch() {
+        let (tmp, mut issuer) = setup(concat!(
+            "root=${3%/*}; root=${root%/*}\n",
+            "sleep 30 & echo $! > \"$root/pid\"; wait"));
+        issuer.timeout = Duration::from_millis(150);
         assert_eq!(issuer.issue("nova.example.ts.net").unwrap_err(), IssueError::TimedOut);
         let pid: u32 = fs::read_to_string(tmp.path().join("pid")).unwrap().trim().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);

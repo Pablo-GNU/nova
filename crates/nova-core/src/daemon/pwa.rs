@@ -1,5 +1,6 @@
 use std::{collections::HashMap, convert::Infallible, future::Future, io,
-    net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Weak}, task::{Context, Poll},
+    net::{IpAddr, SocketAddr}, pin::Pin, sync::{Arc, Weak, atomic::{AtomicBool, Ordering}},
+    task::{Context, Poll},
     time::{Duration, Instant}};
 
 use http_body_util::Full;
@@ -383,6 +384,7 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
     let mut active: Option<(Arc<crate::services::pwa_cert::Loaded>,
         Arc<rustls::ServerConfig>)> = None;
     let mut issue_task: Option<tokio::task::JoinHandle<Result<(), IssueError>>> = None;
+    let issue_cancel = Arc::new(AtomicBool::new(false));
     let mut next_issue = i64::MIN;
     let mut issue_result: Option<Result<(), IssueError>> = None;
     let mut listener_task: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
@@ -466,9 +468,11 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
                 let issuer = issuer.clone();
                 let store = store.clone();
                 let clock = clock.clone();
+                let cancel = issue_cancel.clone();
                 let name = config.host.split(':').next().unwrap_or("").to_owned();
                 issue_task = Some(tokio::task::spawn_blocking(move || {
-                    let pem = issuer.issue(&name)?;
+                    let pem = issuer.issue_cancellable(&name, &cancel)?;
+                    if cancel.load(Ordering::Acquire) { return Err(IssueError::TimedOut); }
                     store.replace(&pem, clock()).map_err(|_| IssueError::BadOutput)?;
                     Ok(())
                 }));
@@ -499,10 +503,17 @@ pub async fn run_with_issuer(config: PwaConfig, store: PwaCertStore,
             _ = tokio::time::sleep(every) => (),
         }
     }
-    if let Some((sender, task)) = listener_task {
-        sender.send_replace(true);
-        let _ = task.await;
-    }
+    issue_cancel.store(true, Ordering::Release);
+    if let Some((sender, _)) = &listener_task { sender.send_replace(true); }
+    let shutdown = async {
+        if let Some((_, task)) = listener_task { let _ = task.await; }
+    };
+    let issuance = async {
+        if let Some(task) = issue_task { let _ = task.await; }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(1900), async {
+        tokio::join!(shutdown, issuance);
+    }).await;
 }
 
 #[cfg(test)]
