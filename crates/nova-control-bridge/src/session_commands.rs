@@ -337,6 +337,7 @@ pub async fn call_session(
                     state.browser_voice.stop_stream(&*timer_client, id).await;
                 }
             });
+            let voice_client = client.clone();
             session.runtime.spawn(async move {
                 loop {
                     match events.recv().await {
@@ -355,7 +356,13 @@ pub async fn call_session(
                             break;
                         }
                         Ok(_) => {},
-                        Err(_) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(state) = state.upgrade() {
+                                state.browser_voice.desync(&*voice_client).await;
+                            }
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });

@@ -55,6 +55,13 @@ pub struct Capture {
 }
 struct Active { stream: u32, seq: u32, rest: Vec<i16>, samples: usize }
 
+struct StartGuard<'a>(&'a std::sync::Mutex<Capture>);
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).starting = false;
+    }
+}
+
 #[derive(Default)]
 pub struct BrowserVoice {
     capture: std::sync::Mutex<Capture>,
@@ -84,9 +91,10 @@ impl BrowserVoice {
             }
             capture.starting = true;
         }
+        let guard = StartGuard(&self.capture);
         let result = client.listen_start().await;
+        drop(guard);
         let mut capture = self.capture.lock().unwrap();
-        capture.starting = false;
         match result {
             Ok(stream) => {
                 capture.transcribing = None;
@@ -185,6 +193,10 @@ impl BrowserVoice {
             self.event("idle", None);
         }
     }
+    pub async fn desync(&self, client: &dyn VoiceClient) {
+        self.cancel(client).await;
+        self.event("error", Some("Se perdió audio de voz. Intenta de nuevo."));
+    }
     pub fn core_ended(&self, stream: u32) { self.core_ended_reason(stream, ""); }
     pub fn core_ended_reason(&self, stream: u32, reason: &str) {
         let mut capture = self.capture.lock().unwrap();
@@ -222,6 +234,59 @@ mod tests {
         fn listen_cancel(&self, _: u32) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
+    }
+    #[tokio::test]
+    async fn dropped_start_releases_reservation() {
+        struct Pending(tokio::sync::Notify);
+        impl VoiceClient for Pending {
+            fn listen_start(&self) -> BoxFuture<'_, Result<u32, String>> {
+                self.0.notify_one();
+                Box::pin(std::future::pending())
+            }
+            fn send(&self, _: u32, _: u32, _: Vec<i16>, _: bool)
+                -> BoxFuture<'_, Result<u32, String>> { unreachable!() }
+            fn listen_cancel(&self, _: u32) -> BoxFuture<'_, Result<(), String>> { unreachable!() }
+        }
+        let voice = std::sync::Arc::new(BrowserVoice::default());
+        let client = std::sync::Arc::new(Pending(tokio::sync::Notify::new()));
+        let task = tokio::spawn({
+            let voice = voice.clone();
+            let client = client.clone();
+            async move { voice.start(&*client).await }
+        });
+        client.0.notified().await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(voice.start(&Fake::default()).await.unwrap(), 7);
+    }
+    #[tokio::test]
+    async fn desync_cancels_active_capture_and_emits_error() {
+        #[derive(Default)]
+        struct Client(Mutex<Vec<u32>>);
+        impl VoiceClient for Client {
+            fn listen_start(&self) -> BoxFuture<'_, Result<u32, String>> {
+                Box::pin(async { Ok(7) })
+            }
+            fn send(&self, _: u32, _: u32, _: Vec<i16>, _: bool)
+                -> BoxFuture<'_, Result<u32, String>> { unreachable!() }
+            fn listen_cancel(&self, id: u32) -> BoxFuture<'_, Result<(), String>> {
+                self.0.lock().unwrap().push(id);
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let client = Client::default();
+        let voice = BrowserVoice::default();
+        let host = std::sync::Arc::new(Events::default());
+        voice.attach(host.clone());
+        voice.start(&client).await.unwrap();
+        voice.desync(&client).await;
+        assert_eq!(*client.0.lock().unwrap(), vec![7]);
+        assert_eq!(*host.0.lock().unwrap(), vec![
+            serde_json::json!({"state":"listening"}),
+            serde_json::json!({"state":"idle"}),
+            serde_json::json!({"state":"error",
+                "message":"Se perdió audio de voz. Intenta de nuevo."}),
+        ]);
     }
     #[test]
     fn rejection_messages_match_native_voice() {
