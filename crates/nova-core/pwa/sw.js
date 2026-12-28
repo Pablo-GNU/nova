@@ -17,12 +17,13 @@ self.addEventListener('push', event => {
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   event.waitUntil((async () => {
+    const url = 'nova://notifications';
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const client = windows.find(window => new URL(window.url).origin === self.location.origin);
     if (client) {
       await client.focus();
-      client.postMessage({ ...(event.notification.data || {}), type: 'nova-open' });
-    } else await self.clients.openWindow('/');
+      client.postMessage({ type: 'nova-open', url });
+    } else await self.clients.openWindow('/?open=' + encodeURIComponent(url));
   })());
 });
 self.addEventListener('pushsubscriptionchange', event => {

@@ -12,6 +12,25 @@
     }
   }
   window.novaPwa = window.novaPwa || {};
+  const deepLinkHandlers = new Set(), queuedUrls = [];
+  function validDeepLink(url) {
+    if (typeof url !== 'string') return false;
+    if (/^nova:\/\/files\/?$/i.test(url) || /^nova:\/\/schedules(?:\/[A-Za-z0-9_-]+)?\/?$/i.test(url)) return true;
+    const match = /^nova:\/\/notifications(?:\/([1-9][0-9]*))?\/?$/i.exec(url);
+    return !!match && (match[1] === undefined || Number.isSafeInteger(Number(match[1])));
+  }
+  const pageUrl = new URL(window.location.href);
+  const initialUrl = pageUrl.searchParams.get('open');
+  let currentUrl = validDeepLink(initialUrl) ? initialUrl : null;
+  if (pageUrl.searchParams.has('open')) {
+    pageUrl.searchParams.delete('open');
+    window.history.replaceState(window.history.state, '', pageUrl.pathname + pageUrl.search + pageUrl.hash);
+  }
+  window.novaPwa.openUrl = url => {
+    if (!validDeepLink(url)) return;
+    if (!deepLinkHandlers.size) queuedUrls.push(url);
+    else for (const handler of [...deepLinkHandlers]) handler([url]);
+  };
   window.novaPwa.sendAudio = bytes => {
     if (!ready || !socket) throw 'Sin conexión';
     socket.send(bytes);
@@ -254,7 +273,14 @@
       async emit(name, payload) { dispatch(name, payload); }
     },
     opener: {openPath: id => window.open('/api/file/' + encodeURIComponent(id), '_blank', 'noopener')},
-    deepLink: {async onOpenUrl() { return () => {}; }, async getCurrent() { return null; }},
+    deepLink: {
+      async onOpenUrl(handler) {
+        deepLinkHandlers.add(handler);
+        for (const url of queuedUrls.splice(0)) handler([url]);
+        return () => deepLinkHandlers.delete(handler);
+      },
+      async getCurrent() { const url = currentUrl; currentUrl = null; return url ? [url] : null; }
+    },
     window: {getCurrentWindow() { return {async startDragging() {}}; }}
   };
   connect();

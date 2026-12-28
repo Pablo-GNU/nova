@@ -16,8 +16,13 @@ function setup({permission='default', installed=true, existing=null, fail=false,
   vm.runInNewContext(readFileSync('apps/nova-pwa/notify.js','utf8'), {window, navigator, document, Notification, localStorage, Uint8Array, atob:s=>Buffer.from(s,'base64').toString('binary'), CustomEvent:class{}});
   const flush=async()=>{for(let i=0;i<20;i++) await Promise.resolve();};
   const button=text=>elements.find(e=>e.tag==='button' && e.textContent===text && !e.removed);
-  return {calls,listeners,swListeners,elements,button,flush,Notification,makeSub,storage};
+  return {calls,listeners,swListeners,elements,button,flush,Notification,makeSub,storage,window};
 }
+test('notification opens deep link without clicking the badge', async()=>{
+  const s=setup(); const urls=[]; s.window.novaPwa={openUrl:url=>urls.push(url)};
+  s.swListeners.message({data:{type:'nova-open',url:'nova://notifications'}});
+  assert.deepEqual(urls,['nova://notifications']);
+});
 test('asks synchronously and enables in order', async()=>{const s=setup({permission:'granted'}); await s.flush(); s.button('Activar').click(); assert.equal(s.calls.at(-1),'permission'); await s.flush(); assert.deepEqual(s.calls.slice(-4),['permission','push_key','subscribe','push_subscribe']);});
 test('denied and default do not subscribe', async()=>{for(const permission of ['denied','default']) {const s=setup({permission}); await s.flush(); s.button('Activar').click(); await s.flush(); assert.ok(!s.calls.includes('subscribe'));}});
 test('other key is unsubscribed before subscribe',async()=>{const old={options:{applicationServerKey:new Uint8Array([9]).buffer},unsubscribe:async()=>{s.calls.push('old unsubscribe');},toJSON:()=>({})}; const s=setup({permission:'granted',existing:old}); await s.flush(); s.swListeners.message({data:{type:'nova-resubscribe'}}); await s.flush(); assert.ok(s.calls.includes('old unsubscribe')); assert.ok(s.calls.indexOf('old unsubscribe')<s.calls.indexOf('subscribe'));});

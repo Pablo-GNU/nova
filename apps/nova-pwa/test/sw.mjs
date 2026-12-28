@@ -27,6 +27,7 @@ for (const [name, data, title, body, tag] of [
 test('click focuses and messages an app window', async () => {
   let focused = 0, closed = 0, message; const s = setup([{url:'https://nova.test/', focus: async () => focused++, postMessage: m => message = m}]);
   await s.fire('notificationclick', {notification:{data:{target:'attention'}, close(){closed++;}}});
-  assert.equal(closed, 1); assert.equal(focused, 1); assert.equal(message.type, 'nova-open'); assert.equal(message.target, 'attention');
+  assert.equal(closed, 1); assert.equal(focused, 1); assert.equal(message.type, 'nova-open');
+  assert.equal(message.url, 'nova://notifications'); assert.equal(message.target, undefined);
 });
-test('click opens root without a window', async () => { const s = setup(); await s.fire('notificationclick', {notification:{close(){}}}); assert.deepEqual(s.opened, ['/']); });
+test('click opens notification list without a window, ignoring payload URLs', async () => { const s = setup(); await s.fire('notificationclick', {notification:{data:{url:'https://evil.test'}, close(){}}}); assert.deepEqual(s.opened, ['/?open=nova%3A%2F%2Fnotifications']); });

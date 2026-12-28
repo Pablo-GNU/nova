@@ -94,8 +94,7 @@
     if (event.data?.type === 'nova-open') {
       const {type, ...detail} = event.data;
       window.dispatchEvent(new CustomEvent('nova-pwa-open', {detail}));
-      const attention = document.getElementById('attention-badge');
-      if (attention && !attention.hidden) attention.click();
+      window.novaPwa.openUrl(event.data.url);
     } else if (event.data?.type === 'nova-resubscribe' && supported && Notification.permission === 'granted' && !busy) {
       busy = true; render();
       subscribe().catch(() => { active = false; render(true); }).finally(() => { busy = false; button.disabled = !supported; });

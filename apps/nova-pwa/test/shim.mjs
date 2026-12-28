@@ -15,14 +15,47 @@ async function setup(options = {}) {
     close() { this.closed = true; this.readyState = 3; }
   }
   const listeners = {};
-  const window = { location: {protocol:'https:', host:'nova.test'}, addEventListener(name, fn) { listeners[name] = fn; } };
+  const location = new URL(options.url || 'https://nova.test/');
+  const replaced = [];
+  const window = { location, history:{state:null, replaceState(_state, _title, url) { replaced.push(url); }}, addEventListener(name, fn) { listeners[name] = fn; } };
   const elements = [];
   const document = { visibilityState:'visible', addEventListener(name, fn) { listeners[name] = fn; }, createElement(tag) { const el = {tag, style:{}, events:{}, addEventListener(name, fn) { this.events[name] = fn; }, click() { this.clicked = true; }}; if (options.cancelSupported && tag === 'input') el.oncancel = null; elements.push(el); return el; } };
   if (options.onUnpaired) window.novaPwa = {onUnpaired:options.onUnpaired};
-  vm.runInNewContext(source, {window, document, WebSocket, AbortController, fetch:options.fetch || (async () => ({ok:true, json:async () => ({paired:true})})), setTimeout:options.clock?.setTimeout || setTimeout, clearTimeout:options.clock?.clearTimeout || clearTimeout, Date:options.clock?.Date || Date, Math:options.math || Math, encodeURIComponent, Uint8Array, btoa: s => Buffer.from(s, 'binary').toString('base64')});
+  vm.runInNewContext(source, {window, document, URL, WebSocket, AbortController, fetch:options.fetch || (async () => ({ok:true, json:async () => ({paired:true})})), setTimeout:options.clock?.setTimeout || setTimeout, clearTimeout:options.clock?.clearTimeout || clearTimeout, Date:options.clock?.Date || Date, Math:options.math || Math, encodeURIComponent, Uint8Array, btoa: s => Buffer.from(s, 'binary').toString('base64')});
   await new Promise(resolve => setImmediate(resolve));
-  return {window, document, sockets, listeners, elements};
+  return {window, document, sockets, listeners, elements, replaced};
 }
+
+test('deep links validate, queue, unlisten and consume the initial URL once', async () => {
+  const s = await setup({url:'https://nova.test/?keep=1&open=nova%3A%2F%2Fnotifications#part'});
+  assert.equal((await s.window.__TAURI__.deepLink.getCurrent())[0], 'nova://notifications');
+  assert.equal(await s.window.__TAURI__.deepLink.getCurrent(), null);
+  assert.equal(s.replaced[0], '/?keep=1#part');
+  const seen = []; s.window.novaPwa.openUrl('nova://files');
+  const unlisten = await s.window.__TAURI__.deepLink.onOpenUrl(urls => seen.push(urls[0]));
+  for (const url of ['nova://notifications/12', 'NOVA://schedules/a-b_/', 'nova://files/',
+    'https://evil.test', 'nova://notifications/0', 'nova://notifications/9007199254740992']) s.window.novaPwa.openUrl(url);
+  unlisten();
+  assert.deepEqual(seen, ['nova://files','nova://notifications/12','NOVA://schedules/a-b_/','nova://files/']);
+  const bad = await setup({url:'https://nova.test/?open=https%3A%2F%2Fevil.test'});
+  assert.equal(await bad.window.__TAURI__.deepLink.getCurrent(), null);
+  assert.equal(bad.replaced[0], '/');
+});
+
+test('cold notification waits for attention view and queued core invocation', async () => {
+  const s = await setup({url:'https://nova.test/?open=nova%3A%2F%2Fnotifications'});
+  const source = await readFile(new URL('../../nova-control/dist/deep-link.js', import.meta.url), 'utf8');
+  const context = {window:s.window}; vm.runInNewContext(source, context);
+  const attentionSource = await readFile(new URL('../../nova-control/dist/attention.js', import.meta.url), 'utf8');
+  vm.runInNewContext(attentionSource, context);
+  const actualView = s.window.Attention.create({list:async () => ({items:[]})});
+  const view = (async () => { await s.window.__TAURI__.core.invoke('attention_list'); return actualView; })();
+  const started = s.window.DeepLinkRouter.start({listen:s.window.__TAURI__.deepLink.onOpenUrl, current:s.window.__TAURI__.deepLink.getCurrent, view});
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(actualView.state().open, false); assert.equal(s.sockets[0].sent.length, 0);
+  s.sockets[0].message({event:'ready',payload:{}}); const call=s.sockets[0].sent[0];
+  assert.equal(call.cmd, 'attention_list'); s.sockets[0].message({id:call.id,ok:{items:[]}});
+  await started; assert.equal(actualView.state().open, true); assert.equal(actualView.state().count, 0);
+});
 
 function fakeClock() {
   let now = 0, id = 0;
