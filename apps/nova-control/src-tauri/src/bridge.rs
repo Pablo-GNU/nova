@@ -1,9 +1,8 @@
-use futures_util::StreamExt;
 use nova_control_bridge::{
     host::{Host, HostKind, Session, WindowState},
     files::{contained_file, copy_sent_image, is_partial_name, prune_previews},
 };
-use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform};
+use nova_control_core::{ConnState, ControlClient, Platform};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -822,166 +821,39 @@ pub fn bridge_snapshot(app: tauri::AppHandle) -> Value {
     snapshot["conversation_id"] = json!(chats.conversation_id);
     snapshot
 }
-fn chat_event(app: &tauri::AppHandle, id: &str, event: ChatEvent) -> bool {
-    let state = app.state::<Bridge>();
-    let host = TauriHost(app.clone());
-    nova_control_bridge::events::chat_event(&Session { state: &state, host: &host }, id, event)
-}
-
-fn own_turn_reply(app: &tauri::AppHandle, id: u64, event: ChatEvent) -> bool {
-    let state = app.state::<Bridge>();
-    let host = TauriHost(app.clone());
-    nova_control_bridge::events::own_turn_reply(&Session { state: &state, host: &host }, id, event)
-}
-
 #[tauri::command]
-pub async fn chat_send(app: tauri::AppHandle, text: String, attachments: Option<Vec<String>>) -> Result<String, String> {
+pub async fn chat_send(app: tauri::AppHandle, text: String, attachments: Option<Vec<String>>)
+    -> Result<String, String> {
     nova_control_app::validate_chat(&text).map_err(str::to_string)?;
     let client = client(&app)?;
-    {
-        let state = app.state::<Bridge>();
-        state.chats.lock().unwrap().start_chat().map_err(str::to_string)?;
-    }
-    let mut stream = client.ask_with_attachments(&text, None, attachments.unwrap_or_default()).await;
-    let first = stream.next().await;
-    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-    let shared = first.as_ref().and_then(|reply| reply.turn_id);
-    let id = {
-        let state = app.state::<Bridge>();
-        let mut chats = state.chats.lock().unwrap();
-        let id = if let Some(id) = shared {
-            chats.turns.register_local(id, &text);
-            let turn = chats.turns.turns.get_mut(&id).unwrap();
-            if matches!(turn.state, nova_control_app::TurnState::Done | nova_control_app::TurnState::Cancelled | nova_control_app::TurnState::Error) && !turn.finished {
-                turn.finished = true;
-                chats.gate.finish_chat();
-            }
-            id.to_string()
-        } else {
-            let id = state.next_chat.fetch_add(1, Ordering::Relaxed).to_string();
-            chats.transcript.start(&id, &text);
-            id
-        };
-        chats.streams.insert(id.clone(), cancel);
-        id
-    };
-    let task_id = id.clone();
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        // The correlated acceptance is an empty delta; it only supplies the ID.
-        let mut next = first.and_then(|reply| match reply {
-            nova_control_core::ChatReply { turn_id: Some(_), event: ChatEvent::Delta { ref text } } if text.is_empty() => None,
-            reply => Some(reply.event),
-        });
-        loop {
-            let event = if let Some(event) = next.take() { Some(event) } else {
-                tokio::select! {
-                    reply = stream.next() => reply.map(|reply| reply.event),
-                    _ = &mut cancelled => Some(ChatEvent::Error { code: "cancelled".into(), message: "cancelled".into() }),
-                }
-            }.unwrap_or_else(|| ChatEvent::Error { code: "offline".into(), message: "Conexión perdida".into() });
-            let done = if let Some(id) = shared { own_turn_reply(&handle, id, event) } else { chat_event(&handle, &task_id, event) };
-            if done { return; }
-        }
-    });
-    Ok(id)
+    nova_control_bridge::session_commands::chat_send(owned_session(&app), client, text, attachments)
+        .await
 }
 
 #[tauri::command]
 pub async fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
-    let cancel = app.state::<Bridge>().chats.lock().unwrap().streams.remove(&chat_id);
-    if let Some(cancel) = cancel { let _ = cancel.send(()); }
-    if let (Ok(id), Ok(client)) = (chat_id.parse::<u64>(), client(&app)) {
-        let _ = client.cancel_turn(id).await;
-    }
+    let client = client(&app).ok().map(|client| client as Arc<dyn
+        nova_control_bridge::session_commands::ChatClient>);
+    nova_control_bridge::session_commands::chat_cancel(owned_session(&app), client, chat_id).await
 }
 
 #[tauri::command]
 pub async fn answer_ask(
-    app: tauri::AppHandle,
-    node: String,
-    session: String,
-    question_id: String,
-    attention_id: i64,
-    value: String,
+    app: tauri::AppHandle, node: String, session: String, question_id: String,
+    attention_id: i64, value: String,
 ) -> Result<(), String> {
     let client = client(&app)?;
-    let state = app.state::<Bridge>();
-    {
-        let mut chats = state.chats.lock().unwrap();
-        let valid = chats.asks.values().flatten().any(|ask| {
-            ask["attention_id"].as_i64() == Some(attention_id)
-                && ask["node"] == node
-                && ask["session"] == session
-                && ask["question_id"] == question_id
-                && ask["answered"] != true
-                && ask["options"]
-                    .as_array()
-                    .is_some_and(|options| options.iter().any(|option| option == &value))
-        });
-        if !valid || !chats.in_flight.insert(attention_id) {
-            return Err("La pregunta ya no está disponible".into());
-        }
-    }
-    let result = client
-        .session_answer(
-            &node,
-            &session,
-            &question_id,
-            nova_control_core::Answer::Value(value.clone()),
-        )
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|result| {
-            if result.ok {
-                Ok(())
-            } else {
-                Err("La sesión no aceptó la respuesta".into())
-            }
-        });
-    let mut chats = state.chats.lock().unwrap();
-    chats.in_flight.remove(&attention_id);
-    if result.is_ok() {
-        let transcript_len = chats.transcript.messages().len() + chats.turns.to_messages().len();
-        chats.choices.record(transcript_len, value.clone());
-        chats.version += 1;
-        for ask in chats
-            .asks
-            .values_mut()
-            .flatten()
-            .filter(|ask| ask["attention_id"].as_i64() == Some(attention_id))
-        {
-            ask["answered"] = json!(true);
-            ask["choice"] = json!(value);
-        }
-    }
-    result
+    nova_control_bridge::session_commands::answer_ask(
+        &owned_session(&app), &*client, &node, &session, &question_id, attention_id, value,
+    ).await
 }
 
 #[tauri::command]
 pub async fn resolve_ask(app: tauri::AppHandle, attention_id: i64) -> Result<(), String> {
     let client = client(&app)?;
-    let state = app.state::<Bridge>();
-    {
-        let mut chats = state.chats.lock().unwrap();
-        if !chats.asks.values().flatten().any(|ask| {
-            ask["attention_id"].as_i64() == Some(attention_id) && ask["answered"] == true
-        }) || !chats.in_flight.insert(attention_id)
-        {
-            return Err("La pregunta ya no está disponible".into());
-        }
-    }
-    let result = client
-        .attention_resolve(attention_id, None, false)
-        .await
-        .map_err(|e| e.to_string());
-    let mut chats = state.chats.lock().unwrap();
-    chats.in_flight.remove(&attention_id);
-    if result.is_ok() {
-        chats.resolve(attention_id);
-        chats.version += 1;
-    }
-    result
+    nova_control_bridge::session_commands::resolve_ask(
+        &owned_session(&app), &*client, attention_id,
+    ).await
 }
 
 #[cfg(test)]
@@ -1007,26 +879,12 @@ mod tests {
 }
 
 #[tauri::command]
-pub async fn presence(app: tauri::AppHandle, active: bool, foreground: Option<bool>) -> Result<(), String> {
-    if foreground.unwrap_or(false) {
-        let state = app.state::<Bridge>();
-        if state.snapshot.lock().unwrap()["pairing"]["active"] == true {
-            state.pairing_foreground.notify_one();
-        }
-        return Ok(());
-    }
-    let client = client(&app)?;
-    let state = app.state::<Bridge>();
-    {
-        let mut presence = state.presence.lock().unwrap();
-        let now = presence.0.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        if !nova_control_app::should_send(now, presence.1, active) {
-            return Ok(());
-        }
-        if active {
-            presence.1 = Some(now);
-        }
-    }
-    client.presence(active).await;
-    Ok(())
+pub async fn presence(
+    app: tauri::AppHandle, active: bool, foreground: Option<bool>,
+) -> Result<(), String> {
+    let client = client(&app).ok();
+    nova_control_bridge::session_commands::presence(
+        &owned_session(&app), client.as_deref().map(|client| client as &dyn
+            nova_control_bridge::session_commands::PresenceClient), active, foreground,
+    ).await
 }

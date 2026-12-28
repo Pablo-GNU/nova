@@ -7,6 +7,7 @@ pub mod host;
 pub mod picked;
 pub mod quiet;
 pub mod settings;
+pub mod session_commands;
 pub mod subscribe;
 pub mod supervisor;
 pub mod transcript;

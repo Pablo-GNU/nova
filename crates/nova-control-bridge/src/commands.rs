@@ -15,13 +15,13 @@ pub const COMMANDS: &[&str] = &[
     "brain_model_set", "quiet_get", "quiet_set", "quiet_schedule_save", "quiet_schedule_remove",
 ];
 
-fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
+pub(crate) fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
     args.get(name).cloned().ok_or_else(|| format!("falta o no es válido: {name}"))
         .and_then(|value| serde_json::from_value(value)
             .map_err(|_| format!("falta o no es válido: {name}")))
 }
 
-fn optional<T: DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
+pub(crate) fn optional<T: DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
     if args.get(name).is_none() { Ok(None) } else { arg(args, name) }
 }
 
@@ -106,6 +106,18 @@ pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Va
         "quiet_schedule_remove" => json(client.quiet_schedule_remove(arg(args, "id")?).await),
         _ => Err("orden desconocida".into()),
     }
+}
+
+/// Dispatch a command against the session or its client.
+pub async fn dispatch(
+    session: std::sync::Arc<crate::conversations::OwnedSession>, name: &str, args: &Value,
+) -> Result<Value, String> {
+    if crate::session_commands::SESSION_COMMANDS.contains(&name) {
+        return crate::session_commands::call_session(session, name, args).await;
+    }
+    if !COMMANDS.contains(&name) { return Err("orden desconocida".into()); }
+    let client = session.state.client.lock().unwrap().clone().ok_or("Sin conexión")?;
+    call(&client, name, args).await
 }
 
 #[cfg(test)]

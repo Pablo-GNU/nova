@@ -216,6 +216,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switch_applies_history_and_failure_is_uncertain() {
+        let (session, host, client) = setup(Ok(json!({"id":"b","messages":[
+            {"role":"user","text":"previous"}
+        ]})), false);
+        let result = conversation_mutation(session, client, Some("b".into())).await.unwrap();
+        assert_eq!(result["messages"], json!([
+            {"role":"user","origin":"history","text":"previous","lines":[]}
+        ]));
+        wait_events(&host, 4).await;
+        let (session, host, client) = setup(Err("rejected".into()), false);
+        assert_eq!(conversation_mutation(session, client, Some("b".into())).await.unwrap_err(),
+            format!("{UNCERTAIN_REASON} (rejected)"));
+        wait_events(&host, 3).await;
+    }
+
+    #[tokio::test]
     async fn certain_rejection_still_resyncs() {
         let (session, host, client) = setup(Err("rejected".into()), false);
         assert_eq!(conversation_mutation(session, client, None).await.unwrap_err(),
