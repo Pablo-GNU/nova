@@ -27,6 +27,10 @@ impl PickedFiles {
         self.expire(now);
         self.files.get(token).map(|(path, _, _)| path.clone())
     }
+    pub fn take(&mut self, token: &str, now: Instant) -> Option<PathBuf> {
+        self.expire(now);
+        self.files.remove(token).map(|(path, _, _)| path)
+    }
 }
 
 #[cfg(test)]

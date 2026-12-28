@@ -214,6 +214,7 @@ pub const SESSION_COMMANDS: &[&str] = &[
     "bridge_snapshot", "attention_list", "desktop_snapshot", "conversation_new",
     "conversation_switch", "chat_send", "chat_cancel", "answer_ask", "resolve_ask",
     "presence", "persona_get", "settings_get", "settings_set_voice", "schedule_list",
+    "files_received", "files_outgoing", "file_delete", "attachment_preview", "file_send",
 ];
 
 fn client(session: &OwnedSession) -> Result<Arc<ControlClient>, String> {
@@ -246,7 +247,7 @@ pub async fn call_session(
                 crate::host::HostKind::Mobile => {
                     session.host.set_attention_count(list.counts.attention);
                 }
-                crate::host::HostKind::Browser => session.host.emit("badge", json!({
+                crate::host::HostKind::Browser => session.view().emit("badge", json!({
                     "count": list.counts.attention
                 })),
                 crate::host::HostKind::Desktop => {},
@@ -288,6 +289,33 @@ pub async fn call_session(
                 }
             }
             Ok(result)
+        }
+        "files_received" => crate::browser_files::files_received(&session),
+        "files_outgoing" => crate::browser_files::files_outgoing(&session),
+        "file_send" => {
+            let args = crate::browser_files::SendArgs {
+                token: optional(args, "token")?, to_kind: arg(args, "toKind")?,
+                to_id: optional(args, "toId")?, dest_path: optional(args, "destPath")?,
+                conversation: optional(args, "conversation")?, session: optional(args, "session")?,
+                note: optional(args, "note")?, upload_id: arg(args, "uploadId")?,
+            };
+            let client = client(&session)?;
+            crate::browser_files::file_send(&session, &*client, args).await
+        }
+        "file_delete" => {
+            let id: String = arg(args, "path")?;
+            crate::browser_files::file_delete(&session, &id)?;
+            Ok(serde_json::Value::Null)
+        }
+        "attachment_preview" => {
+            let id: String = arg(args, "path")?;
+            if id.starts_with("attachments/") {
+                let client = client(&session)?;
+                crate::browser_files::remote_attachment_preview(&session, &*client, &id)
+                    .await.map(|value| json!(value))
+            } else {
+                crate::browser_files::attachment_preview(&session, &id)
+            }
         }
         "desktop_snapshot" => Ok(json!(client(&session)?.desktop_snapshot())),
         "persona_get" => client(&session)?.settings_get().await.map(|value| json!(value))
@@ -354,6 +382,12 @@ mod tests {
     #[derive(Default)]
     struct FakeHost(Mutex<Vec<(String, Value)>>);
     impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
         fn emit(&self, name: &str, value: Value) {
             self.0.lock().unwrap().push((name.into(), value));
         }
@@ -390,6 +424,7 @@ mod tests {
     impl Host for SettingsHost {
         fn emit(&self, _: &str, _: Value) {}
         fn emit_to(&self, _: &str, _: &str, _: Value) {}
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.join("files")) }
         fn state_dir(&self) -> Result<std::path::PathBuf, String> { Ok(self.0.clone()) }
     }
     struct Scratch(std::path::PathBuf);

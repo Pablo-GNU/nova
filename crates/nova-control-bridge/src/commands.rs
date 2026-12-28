@@ -112,6 +112,26 @@ pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Va
 pub async fn dispatch(
     session: std::sync::Arc<crate::conversations::OwnedSession>, name: &str, args: &Value,
 ) -> Result<Value, String> {
+    let result = dispatch_inner(session.clone(), name, args).await;
+    if session.host.kind() != crate::host::HostKind::Browser { return result; }
+    let view = crate::host::Session { state: &session.state, host: &*session.host };
+    match result {
+        Ok(value) => Ok(crate::browser_files::seal(&view, value)),
+        Err(error) => {
+            let value = crate::browser_files::seal(&view, serde_json::json!({"error":error}));
+            Err(value["error"].as_str().unwrap_or("No se pudo acceder al archivo").into())
+        }
+    }
+}
+
+async fn dispatch_inner(
+    session: std::sync::Arc<crate::conversations::OwnedSession>, name: &str, args: &Value,
+) -> Result<Value, String> {
+    if session.host.kind() == crate::host::HostKind::Browser
+        && matches!(name, "files_targets" | "files_sessions" | "files_received" |
+            "files_outgoing" | "file_delete" | "file_send" | "attachment_preview") {
+        crate::browser_files::entropy(&session)?;
+    }
     if crate::session_commands::SESSION_COMMANDS.contains(&name) {
         return crate::session_commands::call_session(session, name, args).await;
     }

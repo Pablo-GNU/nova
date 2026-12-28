@@ -9,6 +9,7 @@ pub const VOICE_MAX_SECONDS: u32 = 30;
 mod client;
 mod received;
 pub use received::ReceivedFile;
+pub use nova_proto::{valid_file_name, valid_file_size, MAX_FILE_SIZE};
 pub use client::{
     Answer, AttentionChanged, AttentionList, ChatEvent, ChatPush, ChatReply, ClientError, ConnState,
     ClientConfig, ControlClient, DeviceInfo, OutgoingFile, SecretSnapshot, VoiceCommandKind, VoiceEvent, ordered_core_addresses,

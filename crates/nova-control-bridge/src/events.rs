@@ -21,7 +21,7 @@ pub fn turn_event(session: &Session<'_>, event: nova_control_app::ControlTurnEve
     let mut value = json!({"kind":kind, "chat_id":id, "version":chats.version, "text":event.text, "tool":event.tool, "aborted":event.aborted, "code":event.code, "message":event.message, "position":event.position});
     chats.add_event_messages(&mut value);
     if event.kind == Kind::Cancelled { value["code"] = json!("cancelled"); value["message"] = json!("cancelled"); }
-    session.host.emit("chat-event", value);
+    session.emit("chat-event", value);
 }
 
 pub fn chat_event(session: &Session<'_>, id: &str, event: ChatEvent) -> bool {
@@ -48,7 +48,7 @@ pub fn chat_event(session: &Session<'_>, id: &str, event: ChatEvent) -> bool {
     value["version"] = json!(chats.version);
     value["chat_id"] = json!(id);
     chats.add_event_messages(&mut value);
-    session.host.emit("chat-event", value);
+    session.emit("chat-event", value);
     done
 }
 
@@ -78,7 +78,7 @@ pub fn own_turn_reply(session: &Session<'_>, id: u64, event: ChatEvent) -> bool 
         chats.version += 1;
         let mut value = json!({"kind":kind,"chat_id":id.to_string(),"version":chats.version,"text":text,"tool":tool,"aborted":aborted,"code":code,"message":message});
         chats.add_event_messages(&mut value);
-        session.host.emit("chat-event", value);
+        session.emit("chat-event", value);
     }
     done
 }
@@ -167,8 +167,8 @@ pub fn push_event(session: &Session<'_>, id: &str, event: ChatEvent, asks: Value
     };
     // Existing push delivery does not consult quiet mode.
     let decision = push_decision(kind, window, widget, final_text.is_some(), false);
-    if decision.main { session.host.emit_to("main", "nova-push", value.clone()); }
-    if decision.avatar { session.host.emit_to("avatar", "nova-push", value); }
+    if decision.main { session.emit_to("main", "nova-push", value.clone()); }
+    if decision.avatar { session.emit_to("avatar", "nova-push", value); }
     drop(chats);
     if decision.unseen { session.host.set_unseen(); }
     if let (Some(silent), Some(text)) = (decision.notify, final_text) {
@@ -189,6 +189,12 @@ mod tests {
         events: Mutex<Vec<(String, Value)>>,
     }
     impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
         fn emit(&self, event: &str, payload: Value) {
             assert!(self.state.upgrade().unwrap().chats.try_lock().is_err());
             self.events.lock().unwrap().push((event.into(), payload));

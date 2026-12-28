@@ -21,12 +21,7 @@ const arms = [...dispatch.matchAll(/^\s*"(\w+)"\s*=>/gm)].map(m => m[1]);
 // Commands not yet dispatched need session state, or are native device operations.
 const other = {
   files_pick: ['device', 'native picker'],
-  file_send: ['session', 'picked files and progress events'],
   file_save_as: ['device', 'native save dialog'],
-  attachment_preview: ['session', 'local cache directory'],
-  files_received: ['session', 'received directory and state'],
-  files_outgoing: ['session', 'client snapshot'],
-  file_delete: ['session', 'directory and event'],
   settings_set_core_alternative: ['device', 'endpoint is configured by the device'],
   settings_set_widget: ['device', 'native widget'],
   settings_set_autostart: ['device', 'native autostart'],

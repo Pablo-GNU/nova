@@ -75,6 +75,12 @@ struct FakeHost {
     calls: Mutex<Vec<(String, Value)>>,
 }
 impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
     fn emit(&self, event: &str, value: Value) { self.calls.lock().unwrap().push((event.into(), value)); }
     fn emit_to(&self, _: &str, _: &str, _: Value) { panic!("unexpected targeted emit") }
     fn kind(&self) -> HostKind { self.kind }

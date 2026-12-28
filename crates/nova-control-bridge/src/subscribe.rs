@@ -313,7 +313,7 @@ where C: Clone + Serialize + Send + 'static {
                 Ok(change) => {
                     let mut chats = session.state.chats.lock().unwrap();
                     if chats.apply_changed(&json!(change)).is_ok() {
-                        session.host.emit("conversation-sync", json!({"version":chats.version}));
+                        session.view().emit("conversation-sync", json!({"version":chats.version}));
                     }
                 }
                 Err(RecvError::Lagged(_)) =>
@@ -333,7 +333,7 @@ pub trait AuxiliarySource: Send + Sync + 'static {
 
 pub async fn resync_persona(session: &OwnedSession, source: &dyn AuxiliarySource) {
     if let Ok(persona) = source.persona().await {
-        session.host.emit("persona-changed", json!({"persona":persona}));
+        session.view().emit("persona-changed", json!({"persona":persona}));
     }
 }
 
@@ -344,7 +344,7 @@ pub async fn resync_style(session: &OwnedSession, source: &dyn AuxiliarySource) 
 }
 
 pub fn notify_brain_refetch(session: &OwnedSession) {
-    session.host.emit("brain-model-changed", json!({}));
+    session.view().emit("brain-model-changed", json!({}));
 }
 
 pub struct AuxiliaryChannels<R, O, P: Clone, T: Clone, B: Clone> {
@@ -397,7 +397,8 @@ where
             match settings.recv().await {
                 Ok(change) => {
                     let change = json!(change);
-                    settings_session.host.emit("persona-changed", json!({"persona":change["persona"]}));
+                    settings_session.view().emit("persona-changed",
+                        json!({"persona":change["persona"]}));
                 }
                 Err(RecvError::Lagged(_)) => {
                     resync_persona(&settings_session, &*settings_source).await;
@@ -441,6 +442,12 @@ mod tests {
     #[derive(Default)]
     struct FakeHost(Mutex<Vec<(String, Value)>>);
     impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
         fn emit(&self, event: &str, payload: Value) {
             self.0.lock().unwrap().push((event.into(), payload));
         }

@@ -39,7 +39,7 @@ pub fn prune_previews(root: &std::path::Path) {
     prune_dir_set(&[root.join("enviados"), root.join("cache")], PREVIEW_MAX_BYTES, PREVIEW_MAX_AGE, std::time::SystemTime::now());
 }
 
-fn file_mime(path: &std::path::Path) -> &'static str {
+pub(crate) fn file_mime(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "pdf" => "application/pdf", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml",
@@ -76,7 +76,7 @@ pub fn received_snapshot(dir: &std::path::Path, snapshot: &[ReceivedFile]) -> Re
     Ok(json!(files))
 }
 
-fn sent_component(value: &str) -> String {
+pub(crate) fn sent_component(value: &str) -> String {
     let result: String = value.chars().map(|ch| if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { ch }).collect();
     let result = result.trim_matches(|ch| ch == ' ' || ch == '.');
     if result.is_empty() { "archivo".into() } else { result.to_owned() }

@@ -7,6 +7,12 @@ use tokio::{sync::{broadcast, watch}, time::{timeout, Duration}};
 #[derive(Default)]
 struct FakeHost(Mutex<Vec<(String, Value)>>);
 impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
     fn emit(&self, event: &str, payload: Value) {
         self.0.lock().unwrap().push((event.into(), payload));
     }

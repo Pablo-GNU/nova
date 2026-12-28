@@ -10,6 +10,12 @@ pub struct OwnedSession {
     pub runtime: Handle,
 }
 
+impl OwnedSession {
+    pub fn view(&self) -> crate::host::Session<'_> {
+        crate::host::Session { state: &self.state, host: &*self.host }
+    }
+}
+
 pub type ConversationFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
 pub trait ConversationClient: Send + Sync + 'static {
@@ -89,15 +95,16 @@ pub async fn resync_conversation(session: &OwnedSession, client: &dyn Conversati
         let result = result.and_then(|history| chats.apply_history(&history));
         match result {
             Ok(()) => {
-                session.host.emit("conversation-sync", json!({"version":chats.version}));
-                session.host.emit("conversation-uncertain", json!({"uncertain":false}));
+                session.view().emit("conversation-sync", json!({"version":chats.version}));
+                session.view().emit("conversation-uncertain", json!({"uncertain":false}));
                 return;
             }
             Err(error) => eprintln!("conversation history resync attempt {} failed: {}", attempt + 1, error),
         }
         if attempt == 2 {
             chats.conversation_uncertain = true;
-            session.host.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
+            session.view().emit("conversation-uncertain",
+            json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
         }
     }
 }
@@ -132,7 +139,8 @@ pub async fn conversation_mutation(
         if !chats.begin_conversation() {
             return Err("Hay una conversación en curso".into());
         }
-        session.host.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
+        session.view().emit("conversation-uncertain",
+            json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
     }
     let _guard = MutationGuard::new(session.clone(), client.clone());
     let switched = id.is_some();
@@ -141,7 +149,7 @@ pub async fn conversation_mutation(
     let mut chats = session.state.chats.lock().unwrap();
     chats.apply_conversation(&mut result, switched)
         .map_err(|error| format!("{UNCERTAIN_REASON} ({error})"))?;
-    session.host.emit("conversation-uncertain", json!({"uncertain":false}));
+    session.view().emit("conversation-uncertain", json!({"uncertain":false}));
     Ok(result)
 }
 
@@ -156,6 +164,12 @@ mod tests {
     #[derive(Default)]
     struct FakeHost(Mutex<Vec<(String, Value)>>);
     impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
         fn emit(&self, event: &str, payload: Value) {
             self.0.lock().unwrap().push((event.into(), payload));
         }

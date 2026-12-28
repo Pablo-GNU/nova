@@ -49,6 +49,12 @@ struct FakeHost {
     widget: bool,
 }
 impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
     fn emit(&self, _: &str, _: Value) { panic!("unexpected broadcast") }
     fn emit_to(&self, target: &str, event: &str, value: Value) {
         assert!(self.state.upgrade().unwrap().chats.try_lock().is_err());

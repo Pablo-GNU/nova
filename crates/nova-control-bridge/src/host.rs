@@ -24,6 +24,12 @@ pub trait Host: Send + Sync + 'static {
     fn state_dir(&self) -> Result<std::path::PathBuf, String> {
         Err("Directorio de sesión no disponible".into())
     }
+    fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+        Err("Directorio de archivos no disponible".into())
+    }
+    fn random(&self) -> Result<[u8; 16], String> {
+        Err("Aleatoriedad no disponible".into())
+    }
     fn window_state(&self) -> WindowState { WindowState::default() }
     fn widget_enabled(&self) -> bool { false }
     fn notify(&self, _body: &str, _silent: bool) {}
@@ -41,6 +47,7 @@ pub struct Bridge {
     pub next_chat: AtomicU64,
     pub next_file: AtomicU64,
     pub picked_files: Mutex<PickedFiles>,
+    pub browser_files: Mutex<crate::browser_files::BrowserFiles>,
     pub quiet: Mutex<quiet::QuietNow>,
     pub presence: Mutex<(Instant, Option<u64>)>,
     pub pairing_foreground: tokio::sync::Notify,
@@ -54,6 +61,7 @@ impl Default for Bridge {
             next_chat: AtomicU64::new(1),
             next_file: AtomicU64::new(1),
             picked_files: Mutex::new(PickedFiles::default()),
+            browser_files: Mutex::new(crate::browser_files::BrowserFiles::default()),
             quiet: Mutex::new(quiet::QuietNow::default()),
             presence: Mutex::new((Instant::now(), None)),
             pairing_foreground: tokio::sync::Notify::new(),
@@ -66,7 +74,18 @@ pub struct Session<'a> {
     pub host: &'a dyn Host,
 }
 impl Session<'_> {
+    fn seal(&self, value: Value) -> Value {
+        if self.host.kind() == HostKind::Browser { crate::browser_files::seal(self, value) }
+        else { value }
+    }
+    pub fn emit(&self, event: &str, value: Value) {
+        self.host.emit(event, self.seal(value));
+    }
+    pub fn emit_to(&self, target: &str, event: &str, value: Value) {
+        self.host.emit_to(target, event, self.seal(value));
+    }
     pub fn publish(&self, event: &str, value: Value) {
+        let value = self.seal(value);
         self.state.snapshot.lock().unwrap()[event] = value.clone();
         self.host.emit(event, value);
     }
@@ -83,6 +102,12 @@ mod tests {
         events: Mutex<Vec<(String, Value, Value)>>,
     }
     impl Host for FakeHost {
+        fn files_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_files__".into())
+        }
+        fn state_dir(&self) -> Result<std::path::PathBuf, String> {
+            Ok("/__nova_test_state__".into())
+        }
         fn emit(&self, event: &str, payload: Value) {
             let state = self.state.upgrade().unwrap();
             let snapshot = state.snapshot.lock().unwrap().clone();
