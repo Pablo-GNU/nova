@@ -1,7 +1,7 @@
 use super::{encrypt, Error, Receiver};
 use aws_lc_rs::{rand, signature::{self, KeyPair}};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use std::{fmt, fs, io::{self, Read, Write}, path::Path};
+use std::{fmt, fs, io::{self, Read, Write}, path::Path, time::Duration};
 
 pub struct Subscription { endpoint: String, receiver: Receiver }
 impl fmt::Debug for Subscription {
@@ -35,6 +35,7 @@ impl Subscription {
         let endpoint = json.get("endpoint").and_then(|v| v.as_str())
             .ok_or(Error::InvalidSubscription)?;
         origin(endpoint)?;
+        endpoint.parse::<hyper::Uri>().map_err(|_| Error::InvalidEndpoint)?;
         let keys = json.get("keys").ok_or(Error::InvalidSubscription)?;
         let public = keys.get("p256dh").and_then(|v| v.as_str())
             .ok_or(Error::InvalidSubscription)?;
@@ -164,12 +165,19 @@ pub fn request(to: &Subscription, plain: &[u8], vapid: &Vapid, subject: &str, tt
     ], body: encrypt(plain, &to.receiver)? })
 }
 #[derive(Debug, PartialEq, Eq)]
-pub enum Outcome { Delivered, Gone, Retry, Rejected }
-pub fn classify(status: u16) -> Outcome {
+pub enum Outcome { Delivered, Gone, Retry(Option<Duration>), Rejected, Local }
+pub fn classify(status: u16, retry_after: Option<&str>) -> Outcome {
     match status {
         200..=299 => Outcome::Delivered,
         404 | 410 => Outcome::Gone,
-        408 | 429 | 500..=599 => Outcome::Retry,
+        408 | 429 | 500..=599 => {
+            let delay = retry_after
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|seconds| (1..=3600).contains(seconds))
+                .map(Duration::from_secs);
+            Outcome::Retry(delay)
+        }
         _ => Outcome::Rejected,
     }
 }
@@ -216,6 +224,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_endpoint_that_is_not_a_hyper_uri() {
+        let endpoint = (33u8..=126).map(|c| format!("https://web.push.apple.com/{}", c as char))
+            .find(|url| origin(url).is_ok() && url.parse::<hyper::Uri>().is_err())
+            .expect("an endpoint accepted by origin but rejected by hyper");
+        assert_eq!(Subscription::parse(&sub(&endpoint)).unwrap_err(), Error::InvalidEndpoint);
+    }
+
+    #[test]
+    fn retry_without_header_has_no_delay() {
+        assert_eq!(format!("{:?}", classify(429, None)), "Retry(None)");
+    }
+
+    #[test]
+    fn retry_after_seconds_are_bounded() {
+        for (header, expected) in [(None, None), (Some("5"), Some(5)), (Some("1"), Some(1)),
+            (Some("3600"), Some(3600)), (Some("0"), None), (Some("3601"), None),
+            (Some("soon"), None), (Some("Wed, 21 Oct 2015 07:28:00 GMT"), None),
+            (Some("+5"), None), (Some(""), None)] {
+            assert_eq!(classify(429, header), Outcome::Retry(expected.map(Duration::from_secs)));
+        }
+        assert_eq!(classify(201, Some("5")), Outcome::Delivered);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn tokens_headers_and_classification() {
         let dir = tempfile::tempdir().unwrap();
         let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
@@ -255,13 +288,13 @@ mod tests {
         }
         for (status, outcome) in [(200, Outcome::Delivered), (201, Outcome::Delivered),
             (299, Outcome::Delivered), (400, Outcome::Rejected), (403, Outcome::Rejected),
-            (404, Outcome::Gone), (408, Outcome::Retry), (410, Outcome::Gone),
-            (413, Outcome::Rejected), (429, Outcome::Retry), (500, Outcome::Retry)] {
-            assert_eq!(classify(status), outcome);
+            (404, Outcome::Gone), (408, Outcome::Retry(None)), (410, Outcome::Gone),
+            (413, Outcome::Rejected), (429, Outcome::Retry(None)), (500, Outcome::Retry(None))] {
+            assert_eq!(classify(status, None), outcome);
         }
         assert!(vapid.token("https://web.push.apple.com", "x", i64::MAX).is_err());
         assert_eq!(format!("{:?}", Urgency::High), "High");
-        assert_eq!(format!("{:?}", Outcome::Retry), "Retry");
+        assert_eq!(format!("{:?}", Outcome::Retry(None)), "Retry(None)");
         assert_eq!(format!("{:?}", Error::InvalidEndpoint), "InvalidEndpoint");
         assert!(!format!("{:?}", VapidError::InvalidKey).contains(&vapid.public_key));
     }

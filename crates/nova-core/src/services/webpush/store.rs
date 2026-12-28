@@ -1,14 +1,21 @@
 use super::Subscription;
 use crate::storage::Store;
-use std::{cell::RefCell, collections::HashSet, path::Path};
+use std::{cell::{Cell, RefCell}, collections::HashSet, path::Path};
 use crate::services::secrets::Secrets;
 
 pub struct PushStore<'a> {
     store: &'a Store,
     dir: &'a Path,
     logged: RefCell<HashSet<(String, Vec<u8>)>>,
+    local_failed: Cell<bool>,
+    #[cfg(test)] pub(super) local_logs: Cell<usize>,
 }
-pub struct StoredSubscription { pub node_id: String, pub sealed: Vec<u8>, pub subscription: Subscription }
+pub struct StoredSubscription {
+    pub node_id: String,
+    pub sealed: Vec<u8>,
+    pub subscription: Subscription,
+    pub vapid: Option<String>,
+}
 impl std::fmt::Debug for StoredSubscription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StoredSubscription { .. }")
@@ -16,12 +23,22 @@ impl std::fmt::Debug for StoredSubscription {
 }
 impl<'a> PushStore<'a> {
     pub fn new(store: &'a Store, dir: &'a Path) -> Self {
-        Self { store, dir, logged: RefCell::new(HashSet::new()) }
+        Self { store, dir, logged: RefCell::new(HashSet::new()), local_failed: Cell::new(false),
+            #[cfg(test)] local_logs: Cell::new(0) }
     }
-    pub fn set(&self, node_id: &str, value: &serde_json::Value, now: i64) -> Result<(), String> {
+    pub(super) fn local_error(&self) {
+        if !self.local_failed.replace(true) {
+            eprintln!("web push: subscriptions cannot be read");
+            #[cfg(test)] self.local_logs.set(self.local_logs.get() + 1);
+        }
+    }
+    pub(super) fn local_success(&self) { self.local_failed.set(false); }
+    pub fn set(&self, node_id: &str, value: &serde_json::Value, vapid_public_key: &str,
+        now: i64) -> Result<(), String> {
         Subscription::parse(value).map_err(|_| "invalid subscription".to_string())?;
         let normalized = serde_json::json!({"endpoint": value["endpoint"], "keys": {
-            "p256dh": value["keys"]["p256dh"], "auth": value["keys"]["auth"] }});
+            "p256dh": value["keys"]["p256dh"], "auth": value["keys"]["auth"] },
+            "vapid": vapid_public_key });
         let bytes = serde_json::to_vec(&normalized).map_err(|_| "invalid subscription")?;
         let secret = Secrets::load_for_store(self.dir, self.store)?;
         let sealed = secret.seal(&bytes, &aad(node_id))?;
@@ -37,9 +54,13 @@ impl<'a> PushStore<'a> {
             let opened = std::str::from_utf8(&sealed).ok()
                 .and_then(|s| secret.open(s, &aad(&node_id)).ok())
                 .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
-                .and_then(|v| Subscription::parse(&v).ok());
-            if let Some(subscription) = opened {
-                result.push(StoredSubscription { node_id, sealed, subscription });
+                .and_then(|v| {
+                    let subscription = Subscription::parse(&v).ok()?;
+                    let vapid = v.get("vapid").and_then(|v| v.as_str()).map(str::to_owned);
+                    Some((subscription, vapid))
+                });
+            if let Some((subscription, vapid)) = opened {
+                result.push(StoredSubscription { node_id, sealed, subscription, vapid });
             } else if self.logged.borrow_mut().insert((node_id, sealed)) {
                 eprintln!("web push: invalid sealed subscription skipped");
             }
@@ -78,12 +99,13 @@ mod tests {
             "p256dh": URL_SAFE_NO_PAD.encode(key.compute_public_key().unwrap().as_ref()),
             "auth": URL_SAFE_NO_PAD.encode([7;16]) }});
         let push = PushStore::new(&db, dir.path());
-        push.set("a", &data, 1).unwrap();
+        push.set("a", &data, "public-key", 1).unwrap();
         let rows = db.push_subscriptions().unwrap();
         assert!(!String::from_utf8_lossy(&rows[0].1).contains(endpoint));
         let opened = push.list().unwrap();
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].subscription.endpoint(), endpoint);
+        assert_eq!(opened[0].vapid.as_deref(), Some("public-key"));
         assert!(!format!("{:?}", opened[0]).contains(endpoint));
         db.set_push_subscription("b", &rows[0].1, 2).unwrap();
         assert_eq!(push.list().unwrap().len(), 1);

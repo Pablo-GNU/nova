@@ -10,6 +10,7 @@ pub struct Connector {
     config: Arc<rustls::ClientConfig>,
     #[cfg(test)] address: Option<std::net::SocketAddr>,
     #[cfg(test)] timeout: Duration,
+    #[cfg(test)] error: Option<SendError>,
 }
 
 impl Connector {
@@ -20,7 +21,7 @@ impl Connector {
             .with_safe_default_protocol_versions().map_err(|_| SendError::Connect)?
             .with_root_certificates(roots).with_no_client_auth();
         Ok(Self { config: Arc::new(config), #[cfg(test)] address: None,
-            #[cfg(test)] timeout: Duration::from_secs(10) })
+            #[cfg(test)] timeout: Duration::from_secs(10), #[cfg(test)] error: None })
     }
 }
 
@@ -30,13 +31,18 @@ impl std::fmt::Debug for Connector {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendError { InvalidRequest, Connect, Http, Timeout }
 
 struct Driver(tokio::task::JoinHandle<()>);
 impl Drop for Driver { fn drop(&mut self) { self.0.abort(); } }
 
-pub async fn send(request: Request, connector: &Connector) -> Result<u16, SendError> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sent { pub status: u16, pub retry_after: Option<String> }
+
+pub async fn send(request: Request, connector: &Connector) -> Result<Sent, SendError> {
+    #[cfg(test)]
+    if let Some(error) = &connector.error { return Err(error.clone()); }
     #[cfg(test)]
     let timeout = connector.timeout;
     #[cfg(not(test))]
@@ -48,26 +54,37 @@ pub async fn send(request: Request, connector: &Connector) -> Result<u16, SendEr
 pub async fn deliver(store: &super::PushStore<'_>, vapid: &super::Vapid, subject: &str,
     node_id: &str, plain: &[u8], ttl: u32, urgency: super::Urgency, now: i64,
     connector: &Connector) -> super::Outcome {
-    let rows = match store.list() { Ok(rows) => rows, Err(_) => return super::Outcome::Retry };
+    let rows = match store.list() {
+        Ok(rows) => rows,
+        Err(_) => { store.local_error(); return super::Outcome::Local; }
+    };
     let Some(row) = rows.into_iter().find(|row| row.node_id == node_id) else {
+        store.local_success();
         return super::Outcome::Rejected;
     };
-    let request = match super::request(&row.subscription, plain, vapid, subject, ttl, urgency, now) {
-        Ok(request) => request,
-        Err(_) => return super::Outcome::Rejected,
+    let outcome = if row.vapid.as_deref() != Some(vapid.public_key.as_str()) {
+        super::Outcome::Gone
+    } else {
+        let request = match super::request(&row.subscription, plain, vapid, subject, ttl,
+            urgency, now) {
+            Ok(request) => request,
+            Err(_) => { store.local_success(); return super::Outcome::Rejected; }
+        };
+        match send(request, connector).await {
+            Ok(sent) => super::classify(sent.status, sent.retry_after.as_deref()),
+            Err(SendError::InvalidRequest) => super::Outcome::Rejected,
+            Err(_) => super::Outcome::Retry(None),
+        }
     };
-    let status = match send(request, connector).await {
-        Ok(status) => status,
-        Err(_) => return super::Outcome::Retry,
-    };
-    let outcome = super::classify(status);
     if outcome == super::Outcome::Gone && store.delete(node_id, &row.sealed).is_err() {
-        return super::Outcome::Retry;
+        store.local_error();
+        return super::Outcome::Local;
     }
+    store.local_success();
     outcome
 }
 
-async fn send_inner(request: Request, connector: &Connector) -> Result<u16, SendError> {
+async fn send_inner(request: Request, connector: &Connector) -> Result<Sent, SendError> {
     let base = origin(&request.url).map_err(|_| SendError::InvalidRequest)?;
     let host = base.strip_prefix("https://").ok_or(SendError::InvalidRequest)?;
     let path = &request.url[base.len()..];
@@ -99,7 +116,14 @@ async fn send_inner(request: Request, connector: &Connector) -> Result<u16, Send
         .await.map_err(|_| SendError::Http)?;
     let _driver = Driver(tokio::spawn(async move { let _ = connection.await; }));
     let response = client.send_request(request).await.map_err(|_| SendError::Http)?;
-    Ok(response.status().as_u16())
+    let retry_after = response.headers().get(hyper::header::RETRY_AFTER).and_then(|header| {
+        let bytes = header.as_bytes();
+        if bytes.is_empty() || bytes.len() > 32 || !bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    });
+    Ok(Sent { status: response.status().as_u16(), retry_after })
 }
 
 #[cfg(test)]
@@ -115,8 +139,8 @@ mod tests {
     use tokio::{net::TcpListener, sync::oneshot};
     use tokio_rustls::{rustls, TlsAcceptor};
 
-    async fn server(status: u16, size: usize, gate: Option<oneshot::Receiver<()>>)
-        -> (Connector, oneshot::Receiver<Vec<u8>>) {
+    async fn server(status: u16, size: usize, gate: Option<oneshot::Receiver<()>>,
+        retry_after: Option<&'static str>) -> (Connector, oneshot::Receiver<Vec<u8>>) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["web.push.apple.com".into()]).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -161,16 +185,19 @@ mod tests {
                     } else {
                         Full::new(Bytes::from(vec![0; size])).boxed_unsync()
                     };
-                    Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(status)
-                        .header("location", "https://evil.example/")
-                        .body(response_body).unwrap())
+                    let mut response = hyper::Response::builder().status(status)
+                        .header("location", "https://evil.example/");
+                    if let Some(value) = retry_after {
+                        response = response.header("retry-after", value);
+                    }
+                    Ok::<_, std::convert::Infallible>(response.body(response_body).unwrap())
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(socket), service).await;
         });
         (Connector { config: Arc::new(config), address: Some(address),
-            timeout: Duration::from_secs(10) }, rx)
+            timeout: Duration::from_secs(10), error: None }, rx)
     }
 
     #[tokio::test]
@@ -192,6 +219,105 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_error_and_old_vapid_are_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','x','x','x','a','offline',1)", []).unwrap();
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = json!({"endpoint":"https://web.push.apple.com/abc?x=1", "keys": {
+            "p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+            "auth": B64.encode([7;16]) }, "vapid":"old-key"});
+        let store = super::super::PushStore::new(&db, dir.path());
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        let old_vapid = Vapid::load_or_create(&dir.path().join("old-vapid.key")).unwrap();
+        assert_ne!(vapid.public_key, old_vapid.public_key);
+        store.set("a", &data, &old_vapid.public_key, 1).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connector = Connector::new().unwrap();
+        connector.address = Some(listener.local_addr().unwrap());
+        let key = dir.path().join("secrets.key");
+        let saved = dir.path().join("saved.key");
+        std::fs::rename(&key, &saved).unwrap();
+        let outcome = deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
+            Urgency::High, 1, &connector).await;
+        assert_eq!(format!("{outcome:?}"), "Local");
+        assert_eq!(store.local_logs.get(), 1);
+        assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
+            Urgency::High, 1, &connector).await, webpush::Outcome::Local);
+        assert_eq!(store.local_logs.get(), 1);
+        std::fs::rename(&saved, &key).unwrap();
+        let outcome = deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
+            Urgency::High, 1, &connector).await;
+        assert_eq!(format!("{outcome:?}"), "Gone");
+        assert!(store.list().unwrap().is_empty());
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+        store.set("a", &data, &vapid.public_key, 1).unwrap();
+        std::fs::rename(&key, &saved).unwrap();
+        assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
+            Urgency::High, 1, &connector).await, webpush::Outcome::Local);
+        assert_eq!(store.local_logs.get(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_vapid_is_deleted_without_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','x','x','x','a','offline',1)", []).unwrap();
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = json!({"endpoint":"https://web.push.apple.com/abc?x=1", "keys": {
+            "p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+            "auth": B64.encode([7;16]) }});
+        let store = super::super::PushStore::new(&db, dir.path());
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        store.set("a", &data, &vapid.public_key, 1).unwrap();
+        let secrets = crate::services::secrets::Secrets::load_for_store(dir.path(), &db).unwrap();
+        let sealed = secrets.seal(&serde_json::to_vec(&data).unwrap(),
+            b"nova:webpush:subscription\0a").unwrap();
+        db.set_push_subscription("a", sealed.as_bytes(), 2).unwrap();
+        assert_eq!(store.list().unwrap()[0].vapid, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connector = Connector::new().unwrap();
+        connector.address = Some(listener.local_addr().unwrap());
+        assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
+            Urgency::High, 1, &connector).await, webpush::Outcome::Gone);
+        assert!(store.list().unwrap().is_empty());
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deliver_maps_send_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','x','x','x','a','offline',1)", []).unwrap();
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = json!({"endpoint":"https://web.push.apple.com/abc?x=1", "keys": {
+            "p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+            "auth": B64.encode([7;16]) }});
+        let store = super::super::PushStore::new(&db, dir.path());
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        store.set("a", &data, &vapid.public_key, 1).unwrap();
+        let mut connector = Connector::new().unwrap();
+        for (error, expected) in [(SendError::InvalidRequest, webpush::Outcome::Rejected),
+            (SendError::Connect, webpush::Outcome::Retry(None)),
+            (SendError::Http, webpush::Outcome::Retry(None)),
+            (SendError::Timeout, webpush::Outcome::Retry(None))] {
+            connector.error = Some(error);
+            assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"text", 42,
+                Urgency::High, 1, &connector).await, expected);
+            assert_eq!(store.list().unwrap().len(), 1);
+        }
+        assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", &[0; 3001], 42,
+            Urgency::High, 1, &connector).await, webpush::Outcome::Rejected);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn deliver_classifies_and_preserves_replacements() {
         let dir = tempfile::tempdir().unwrap();
@@ -205,24 +331,29 @@ mod tests {
         let store = super::super::PushStore::new(&db, dir.path());
         let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
         for (status, expected, remains) in [(201, webpush::Outcome::Delivered, true),
-            (429, webpush::Outcome::Retry, true), (500, webpush::Outcome::Retry, true),
+            (429, webpush::Outcome::Retry(None), true), (500, webpush::Outcome::Retry(None), true),
             (404, webpush::Outcome::Gone, false), (410, webpush::Outcome::Gone, false)] {
-            store.set("a", &data, 1).unwrap();
-            let (connector, body) = server(status, 1, None).await;
+            store.set("a", &data, &vapid.public_key, 1).unwrap();
+            let (connector, body) = server(status, 1, None, None).await;
             assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"private text", 42,
                 Urgency::High, 1, &connector).await, expected);
             body.await.unwrap();
             assert_eq!(!store.list().unwrap().is_empty(), remains);
         }
-        store.set("a", &data, 1).unwrap();
+        store.set("a", &data, &vapid.public_key, 1).unwrap();
+        let (connector, body) = server(429, 0, None, Some("5")).await;
+        assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"private text", 42,
+            Urgency::High, 1, &connector).await,
+            webpush::Outcome::Retry(Some(Duration::from_secs(5))));
+        body.await.unwrap();
         let old = store.list().unwrap().pop().unwrap().sealed;
         let (gate_tx, gate_rx) = oneshot::channel();
-        let (connector, body) = server(410, 1, Some(gate_rx)).await;
+        let (connector, body) = server(410, 1, Some(gate_rx), None).await;
         let send = deliver(&store, &vapid, "mailto:a@b", "a", b"private text", 42,
             Urgency::High, 1, &connector);
         let replace = async {
             body.await.unwrap();
-            store.set("a", &data, 2).unwrap();
+            store.set("a", &data, &vapid.public_key, 2).unwrap();
             gate_tx.send(()).unwrap();
         };
         let (outcome, ()) = tokio::join!(send, replace);
@@ -232,6 +363,7 @@ mod tests {
         assert_ne!(remaining[0].sealed, old);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn response_returns_without_waiting_for_unending_body() {
         let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
@@ -240,14 +372,38 @@ mod tests {
                 "auth": B64.encode([7;16])}})).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
-        let (mut connector, body) = server(201, usize::MAX, None).await;
+        let (mut connector, body) = server(201, usize::MAX, None, None).await;
         connector.timeout = Duration::from_millis(500);
         let req = webpush::request(&sub, b"private text", &vapid, "mailto:a@b", 42,
             Urgency::High, 1).unwrap();
-        assert_eq!(send(req, &connector).await, Ok(201));
+        assert_eq!(send(req, &connector).await, Ok(Sent { status: 201, retry_after: None }));
         body.await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn response_retry_after_header_is_bounded_ascii_digits() {
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let sub = Subscription::parse(&json!({"endpoint":"https://web.push.apple.com/abc?x=1",
+            "keys": {"p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+                "auth": B64.encode([7;16])}})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        for (header, expected) in [(None, None), (Some("5"), Some("5")),
+            (Some("00000000000000000000000000000001"), Some("00000000000000000000000000000001")),
+            (Some("000000000000000000000000000000001"), None), (Some("soon"), None),
+            (Some("Wed, 21 Oct 2015 07:28:00 GMT"), None)] {
+            let (connector, body) = server(429, 0, None, header).await;
+            let req = webpush::request(&sub, b"text", &vapid, "mailto:a@b", 42,
+                Urgency::High, 1).unwrap();
+            let result = send(req, &connector).await.unwrap();
+            assert_eq!(result.status, 429);
+            assert_eq!(result.retry_after.as_deref(), expected);
+            body.await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn tls_http_request_and_statuses() {
         let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
@@ -259,10 +415,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
         for (status, size) in [(201, 0), (404, 1), (410, 1), (429, 1), (500, 1), (302, 1), (201, 8192)] {
-            let (connector, body) = server(status, size, None).await;
+            let (connector, body) = server(status, size, None, None).await;
             let req = webpush::request(&sub, b"private text", &vapid, "mailto:a@b", 42,
                 Urgency::High, 1).unwrap();
-            assert_eq!(send(req, &connector).await.unwrap(), status);
+            assert_eq!(send(req, &connector).await.unwrap(), Sent { status, retry_after: None });
             let body = body.await.unwrap();
             let salt = body[..16].try_into().unwrap();
             let sender = &body[21..86];

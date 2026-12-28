@@ -6,7 +6,7 @@ use rand::SecureRandom;
 mod send;
 mod store;
 mod vapid;
-pub use send::{deliver, send, Connector, SendError};
+pub use send::{deliver, send, Connector, SendError, Sent};
 pub use store::{PushStore, StoredSubscription};
 pub use vapid::{classify, request, Outcome, Request, Subscription, Urgency, Vapid, VapidError};
 
