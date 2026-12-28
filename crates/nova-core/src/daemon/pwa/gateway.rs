@@ -98,6 +98,8 @@ impl Gateway {
         })
     }
 
+    pub(crate) fn sweep(&self) { self.devices.sweep(&self.store); }
+
     pub(crate) fn new_code(&self) -> Result<Code, getrandom::Error> {
         self.codes.create(Instant::now())
     }

@@ -15,7 +15,7 @@ pub use crate::services::pwa_cert::Store as PwaCertStore;
 pub use crate::services::pwa_issue::{IssueError, Issuer};
 mod door;
 #[cfg(unix)]
-mod gateway;
+pub(super) mod gateway;
 pub use door::{Backend, Channel, DoorTimeouts, FileBody, Frame, PairRefusal, Session};
 
 /// Parse a listener address restricted to the Tailscale IPv4 range.

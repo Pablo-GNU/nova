@@ -142,6 +142,43 @@ pub async fn start_with_pwa(
         Err(_) => eprintln!("pwa: invalid listen address or Tailscale name; disabled"),
         Ok(None) => (),
         Ok(Some(pwa)) => {
+            #[cfg(not(unix))]
+            {
+                let _ = pwa;
+                eprintln!("pwa: secure gateway unavailable; disabled");
+                return Ok(handle);
+            }
+            #[cfg(unix)]
+            let pwa = {
+                let bound = handle.bound_addrs.clone();
+                let shared = handle.shared.clone();
+                let pairing = handle.pairing.clone();
+                let desktop = handle.desktop.clone();
+                let presented = handle.presented.clone();
+                let dir = state_dir.clone();
+                let setup = tokio::task::spawn_blocking(move || {
+                    let leaf = presented.lock().map_err(|_| "certificate unavailable")?.clone();
+                    let address = gateway_address(&bound, &leaf)
+                        .ok_or("no reachable certificate-matched device listener")?;
+                    let revoke: super::pwa::gateway::Revoke = Arc::new(move |id| {
+                        super::operator::revoke_device(&shared, &pairing, &desktop, id, None)
+                            .unwrap_or(false)
+                    });
+                    let gateway = super::pwa::gateway::Gateway::new(
+                        &dir, presented, vec![address], revoke)?;
+                    gateway.sweep();
+                    Ok::<_, Error>(Arc::new(gateway))
+                }).await;
+                let gateway = match setup {
+                    Ok(Ok(gateway)) => gateway,
+                    _ => {
+                        eprintln!("pwa: could not prepare gateway; disabled");
+                        return Ok(handle);
+                    }
+                };
+                handle.gateway = Some(gateway.clone());
+                pwa.with_backend(gateway)
+            };
             match crate::services::webpush::Connector::new() {
                 Ok(connector) => {
                     let bell = crate::services::webpush::supervisor::Bell::for_dir(&state_dir);
@@ -176,10 +213,59 @@ pub async fn start_with_pwa(
     Ok(handle)
 }
 
+#[cfg(unix)]
+fn gateway_address(addresses: &[SocketAddr], leaf: &[u8]) -> Option<String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs, UdpSocket};
+    use x509_parser::{extensions::GeneralName, prelude::parse_x509_certificate};
+    let (rest, cert) = parse_x509_certificate(leaf).ok()?;
+    if !rest.is_empty() { return None; }
+    let names = cert.subject_alternative_name().ok()??;
+    let mut candidates = Vec::new();
+    for (index, listener) in addresses.iter().enumerate() {
+        for name in &names.value.general_names {
+            let (host, ips): (String, Vec<IpAddr>) = match name {
+                GeneralName::IPAddress(bytes) => {
+                    let ip = match *bytes {
+                        [a, b, c, d] => IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)),
+                        bytes if bytes.len() == 16 => {
+                            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?))
+                        }
+                        _ => continue,
+                    };
+                    (ip.to_string(), vec![ip])
+                }
+                GeneralName::DNSName(name) => {
+                    let Ok(resolved) = (*name, listener.port()).to_socket_addrs() else { continue };
+                    let ips: Vec<_> = resolved.map(|address| address.ip()).collect();
+                    if ips.is_empty() || ips.iter().any(|ip| ip.is_unspecified()
+                        || UdpSocket::bind(SocketAddr::new(*ip, 0)).is_err()) { continue; }
+                    ((*name).to_owned(), ips)
+                }
+                _ => continue,
+            };
+            for ip in ips {
+                if ip.is_unspecified() || listener.is_ipv4() != ip.is_ipv4()
+                    || (!listener.ip().is_unspecified() && listener.ip() != ip) {
+                    continue;
+                }
+                if UdpSocket::bind(SocketAddr::new(ip, 0)).is_err() { continue; }
+                let address = match name {
+                    GeneralName::IPAddress(_) => SocketAddr::new(ip, listener.port()).to_string(),
+                    _ => format!("{host}:{}", listener.port()),
+                };
+                candidates.push((!ip.is_loopback(), index, address));
+            }
+        }
+    }
+    candidates.into_iter().min_by_key(|(remote, index, _)| (*remote, *index))
+        .map(|(_, _, address)| address)
+}
+
 pub struct ServeHandle {
     pub local_addr: SocketAddr,
     /// Advertised addresses in configuration order; additional listeners may still be retrying.
     pub local_addrs: Vec<SocketAddr>,
+    bound_addrs: Vec<SocketAddr>,
     admin_addr: watch::Receiver<Option<SocketAddr>>,
     password_hash_hook: super::web::PasswordHashHook,
     brain_jobs_override: super::web::BrainJobsOverride,
@@ -191,6 +277,11 @@ pub struct ServeHandle {
     task: JoinHandle<()>,
     pwa_task: Option<JoinHandle<()>>,
     webpush_task: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    gateway: Option<Arc<super::pwa::gateway::Gateway>>,
+    pub(crate) presented: Arc<Mutex<Vec<u8>>>,
+    #[cfg(unix)]
+    pub(crate) pairing: Arc<super::operator::PairingState>,
     shared: Shared,
     brain: crate::brain::supervisor::BrainSupervisor,
     brain_override: Arc<Mutex<Option<crate::brain::client::BrainClient>>>,
@@ -213,6 +304,13 @@ pub struct Dispatched {
 }
 
 impl ServeHandle {
+    pub fn pwa_code(&self) -> Option<String> {
+        #[cfg(unix)]
+        { self.gateway.as_ref()?.new_code().ok().map(|code| code.to_string()) }
+        #[cfg(not(unix))]
+        { None }
+    }
+
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         *self.admin_addr.borrow()
     }
@@ -390,7 +488,14 @@ impl ServeHandle {
 
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
-        let pwa = async { if let Some(task) = self.pwa_task { let _ = task.await; } };
+        let pwa = async {
+            #[cfg(unix)]
+            let gateway = async { if let Some(gateway) = self.gateway { gateway.stop().await; } };
+            #[cfg(not(unix))]
+            let gateway = async {};
+            let listener = async { if let Some(task) = self.pwa_task { let _ = task.await; } };
+            tokio::join!(gateway, listener);
+        };
         let webpush = async { if let Some(task) = self.webpush_task { let _ = task.await; } };
         let core = async { let _ = self.task.await; };
         tokio::join!(core, pwa, webpush);
@@ -918,6 +1023,7 @@ async fn start_with_cert_options(
             Err(e) => { eprintln!("additional listener {addr} bind failed: {e}; retrying in background"); local_addrs.push(addr); pending.push(addr); }
         }
     }
+    let bound_addrs = listeners.iter().filter_map(|listener| listener.local_addr().ok()).collect();
     #[cfg(unix)]
     let (operator, brain_operator, operator_identity, brain_operator_identity) = {
         let ipc = config.state_dir.join("brain/ipc");
@@ -953,6 +1059,7 @@ async fn start_with_cert_options(
         }));
     }
     let presented = Arc::new(Mutex::new(loaded.der.clone()));
+    let handle_presented = presented.clone();
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
@@ -1003,6 +1110,8 @@ async fn start_with_cert_options(
     ) {
         server_cert_notice(&shared, loaded.not_after, cert_now, failed);
     }
+    #[cfg(unix)]
+    let handle_pairing = pairing.clone();
     let handle_shared = shared.clone();
     let check = shared.clone();
     let revocation = Arc::new(move |id: &nova_pki::ClientIdentity| {
@@ -1625,6 +1734,7 @@ async fn start_with_cert_options(
     Ok(ServeHandle {
         local_addr,
         local_addrs,
+        bound_addrs,
         admin_addr,
         password_hash_hook,
         brain_jobs_override: handle_brain_jobs_override,
@@ -1636,6 +1746,11 @@ async fn start_with_cert_options(
         task,
         pwa_task: None,
         webpush_task: None,
+        #[cfg(unix)]
+        gateway: None,
+        presented: handle_presented,
+        #[cfg(unix)]
+        pairing: handle_pairing,
         shared: handle_shared,
         brain,
         brain_override: handle_brain_override,
