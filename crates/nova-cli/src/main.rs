@@ -45,6 +45,8 @@ enum Command {
     /// Consultar o cambiar las credenciales de la web de administración
     #[command(after_help = "Para activarla: nova web password")]
     Web { #[command(subcommand)] command: WebCommand },
+    /// Obtener un código para vincular un iPhone
+    Pwa { #[command(subcommand)] command: PwaCommand },
     /// Manage approving devices and the trusted Home Assistant origin
     Approvals { #[command(subcommand)] command: ApprovalsCommand },
     /// Show or change the shared avatar style
@@ -157,6 +159,11 @@ enum WebCommand {
         #[arg(long)]
         user: Option<String>,
     },
+}
+#[derive(Subcommand)]
+enum PwaCommand {
+    /// Crear un código de vinculación de un solo uso
+    Code,
 }
 #[derive(Subcommand)]
 enum ApprovalsCommand {
@@ -384,6 +391,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let command = match command {
         Command::Web { command } => return web(&dir, command),
         Command::Approvals { command } => return approvals(&dir, command),
+        Command::Pwa { command } => return pwa(&dir, command),
         Command::Style { command } => return style(&dir, command),
         Command::Quiet { json, command } => return quiet(&dir, json, command),
         Command::McpRelay { server } => return mcp_relay(&dir, &server),
@@ -1487,6 +1495,31 @@ fn web(dir: &std::path::Path, command: WebCommand) -> Result<i32, Box<dyn std::e
         }
     }
     Ok(0)
+}
+
+#[cfg(unix)]
+fn pwa(dir: &std::path::Path, command: PwaCommand) -> Result<i32, Box<dyn std::error::Error>> {
+    use std::io::BufRead;
+    match command {
+        PwaCommand::Code => {
+            let request = serde_json::json!({"id":1,"op":"pwa.code"});
+            let mut operator = Operator::connect(dir, &request)?;
+            let mut line = String::new();
+            operator.reader.read_line(&mut line)?;
+            let response: serde_json::Value = serde_json::from_str(&line)?;
+            if response["id"] != 1 { return Err("operator response id mismatch".into()); }
+            if response["ok"] != true {
+                return Err(safe(response["error"]["message"].as_str()
+                    .unwrap_or("No se pudo obtener el código.")).into());
+            }
+            let code = response["code"].as_str().ok_or("invalid code response")?;
+            let origin = response["origin"].as_str().ok_or("invalid origin response")?;
+            stdoutln!("Código: {}", safe(code));
+            stdoutln!("Vale 10 minutos y un solo uso.");
+            stdoutln!("Escríbelo en Nova, en el iPhone: {}", safe(origin));
+            Ok(0)
+        }
+    }
 }
 
 #[cfg(unix)]

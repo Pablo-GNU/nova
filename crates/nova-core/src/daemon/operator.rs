@@ -18,6 +18,8 @@ pub enum Op {
     Desktop,
     Schedule,
     Approvals,
+    #[serde(rename = "pwa.code")]
+    PwaCode,
     #[serde(rename = "quiet.get")]
     QuietGet,
     #[serde(rename = "quiet.set")]
@@ -165,6 +167,14 @@ pub struct Response {
 }
 
 #[cfg(unix)]
+pub(crate) trait PwaCodes: Send + Sync {
+    fn create(&self) -> Option<String>;
+    fn cancel(&self);
+    fn remaining(&self) -> Option<std::time::Duration>;
+    fn origin(&self) -> &str;
+}
+
+#[cfg(unix)]
 pub(super) mod server {
     use crate::daemon::desktop_ops::{desktop_request, DesktopState};
     use super::*;
@@ -196,6 +206,7 @@ pub(super) mod server {
     }
 
     pub(crate) struct PairingState {
+        pub pwa: Mutex<Option<Arc<dyn PwaCodes>>>,
         pub store: Mutex<Store>,
         pub ca: nova_pki::Ca,
         pub state_dir: Option<std::path::PathBuf>,
@@ -382,7 +393,9 @@ pub(super) mod server {
                 Some("act") => matches!(value["request"]["type"].as_str(), Some("desktop.screenshot" | "desktop.pointer.move" | "desktop.pointer.click" | "desktop.pointer.scroll" | "desktop.key" | "desktop.type" | "desktop.launch" | "desktop.exec")),
                 _ => false,
             },
-            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk | Op::Speech | Op::Approvals | Op::WebStatus | Op::WebPassword) | None => false,
+            Some(Op::NodeAdd | Op::NodeApprove | Op::NodeRevoke | Op::Exec | Op::BrainAsk
+                | Op::Speech | Op::Approvals | Op::PwaCode | Op::WebStatus | Op::WebPassword)
+                | None => false,
         }
     }
 
@@ -741,6 +754,11 @@ pub(super) mod server {
                         });
                         let response=match result {Ok(mut data)=>{data["id"]=id;data["ok"]=serde_json::json!(true);data},Err(error)=>{if let Some(line)=secret_storage_log(op,&error) {eprintln!("{line}");} let message=match error {crate::storage::Error::InvalidState(s)=>s,_=>"Error de almacenamiento".into()};serde_json::json!({"id":id,"ok":false,"error":{"code":"invalid","message":message}})}};
                         let _=write_json(&mut writer,&response).await;
+                        break;
+                    }
+                    if op == Some(Op::PwaCode) {
+                        let result = pwa_code_request(&value, &shared, &pairing);
+                        let _ = write_json(&mut writer, &result).await;
                         break;
                     }
                     if op == Some(Op::Approvals) {
@@ -1143,6 +1161,7 @@ pub(super) mod server {
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(shared.lock().unwrap().0.get_setting("approvals.device.phone").unwrap().as_deref(), Some("0"));
         let pairing = PairingState {
+            pwa: Default::default(),
             store: Mutex::new(Store::open_in_memory().unwrap()),
             ca: nova_pki::Ca::generate(now()).unwrap(),
             state_dir: None,
@@ -1157,6 +1176,35 @@ pub(super) mod server {
         let response = respond(request, &shared, &pairing, &desktop).await;
         assert!(response.ok, "{:?}", response.error);
         assert_eq!(shared.lock().unwrap().0.get_node("phone").unwrap().status, NodeStatus::Revoked);
+    }
+
+    fn pwa_code_request(request: &Value, shared: &Shared, pairing: &PairingState) -> Value {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let fail = |code: &str, message: &str| {
+            serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":message}})
+        };
+        if request["actor"].as_str().unwrap_or("operator") != "operator" {
+            return fail("forbidden", "Solo el operador puede crear un código de vinculación.");
+        }
+        let slot = pairing.pwa.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(pwa) = slot.as_ref() else {
+            return fail("unavailable", "La PWA no está activada en este Nova.");
+        };
+        let Some(code) = pwa.create() else {
+            return fail("internal", "No se pudo crear el código de vinculación.");
+        };
+        let audit = storage::NewAuditEntry {
+            ts: now(), actor: "operator".into(), action: "pwa.code".into(),
+            target_node: None, params_json: "{}".into(), outcome: "ok".into(),
+        };
+        let written = shared.lock().map(|guard| guard.0.append_audit(&audit).is_ok())
+            .unwrap_or(false);
+        if !written {
+            pwa.cancel();
+            return fail("internal", "No se pudo registrar la auditoría.");
+        }
+        serde_json::json!({"id":id,"ok":true,"code":code,"expires_in":600,
+            "origin":pwa.origin()})
     }
 
     fn approvals_request(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {

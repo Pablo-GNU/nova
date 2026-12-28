@@ -126,6 +126,20 @@ pub async fn start_with_admin_error(
         admin, admin_error).await
 }
 
+#[cfg(unix)]
+struct PwaCodeAdapter {
+    gateway: Arc<super::pwa::gateway::Gateway>,
+    origin: String,
+}
+
+#[cfg(unix)]
+impl super::operator::PwaCodes for PwaCodeAdapter {
+    fn create(&self) -> Option<String> { self.gateway.new_code().ok().map(|c| c.to_string()) }
+    fn cancel(&self) { self.gateway.cancel_code(); }
+    fn remaining(&self) -> Option<Duration> { self.gateway.code_remaining() }
+    fn origin(&self) -> &str { &self.origin }
+}
+
 /// Start core with optional PWA settings; invalid settings disable only the PWA.
 pub async fn start_with_pwa(
     config: Config,
@@ -177,6 +191,9 @@ pub async fn start_with_pwa(
                     }
                 };
                 handle.gateway = Some(gateway.clone());
+                *handle.pairing.pwa.lock().unwrap_or_else(|error| error.into_inner()) =
+                    Some(Arc::new(PwaCodeAdapter { gateway: gateway.clone(),
+                        origin: pwa.origin() }));
                 pwa.with_backend(gateway)
             };
             match crate::services::webpush::Connector::new() {
@@ -190,6 +207,8 @@ pub async fn start_with_pwa(
                 Err(_) => eprintln!("web push: connector unavailable"),
             }
             let stop = handle.stop.subscribe();
+            #[cfg(unix)]
+            let pairing = handle.pairing.clone();
             handle.pwa_task = Some(tokio::spawn(async move {
                 let root = state_dir.join("pwa");
                 let name = pwa.name().to_owned();
@@ -207,6 +226,8 @@ pub async fn start_with_pwa(
                         Arc::new(now), Duration::from_secs(60), stop, issuer).await,
                     _ => eprintln!("pwa: could not prepare private state; disabled"),
                 }
+                #[cfg(unix)]
+                { *pairing.pwa.lock().unwrap_or_else(|error| error.into_inner()) = None; }
             }));
         }
     }
@@ -487,6 +508,8 @@ impl ServeHandle {
     }
 
     pub async fn shutdown(self) {
+        #[cfg(unix)]
+        { *self.pairing.pwa.lock().unwrap_or_else(|error| error.into_inner()) = None; }
         let _ = self.stop.send(true);
         let pwa = async {
             #[cfg(unix)]
@@ -1062,6 +1085,7 @@ async fn start_with_cert_options(
     let handle_presented = presented.clone();
     #[cfg(unix)]
     let pairing = Arc::new(super::operator::PairingState {
+        pwa: Default::default(),
         store: Mutex::new(Store::open(config.state_dir.join("core.db"))?),
         ca: nova_pki::Ca::load(&config.state_dir.join("ca"))?,
         state_dir: Some(config.state_dir.clone()),

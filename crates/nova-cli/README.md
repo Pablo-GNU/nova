@@ -1,5 +1,12 @@
 # nova CLI
 
+## Pair an iPhone
+
+Run `nova pwa code` on the core host to display a one-time code and the PWA address.
+Enter the code in Nova on the iPhone. It expires after 10 minutes or one use; requesting
+another code replaces it. The command fails if the PWA is disabled. Pairing does not grant
+approval permission. The code is not written to the audit log.
+
 ## Administration web credentials
 
 `nova web status` shows whether credentials are configured. `nova web password [--user NAME]`

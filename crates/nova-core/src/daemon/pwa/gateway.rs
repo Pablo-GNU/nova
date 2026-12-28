@@ -104,6 +104,12 @@ impl Gateway {
         self.codes.create(Instant::now())
     }
 
+    pub(crate) fn cancel_code(&self) { self.codes.cancel(); }
+
+    pub(crate) fn code_remaining(&self) -> Option<Duration> {
+        self.codes.status(Instant::now())
+    }
+
     fn node_lock(&self, node: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
         locks.retain(|_, lock| lock.strong_count() != 0);

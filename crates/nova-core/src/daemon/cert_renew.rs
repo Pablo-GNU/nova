@@ -56,6 +56,7 @@ mod tests {
         }).unwrap();
         let warning = crate::cert_expiry::reconcile(&store, now).unwrap().raised[0].id;
         let issuer = Arc::new(super::super::operator::PairingState {
+            pwa: Default::default(),
             store: Mutex::new(store), ca,
             state_dir: None,
             presented: None,
