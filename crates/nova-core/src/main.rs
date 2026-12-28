@@ -64,6 +64,9 @@ enum Command {
         /// Tailscale DNS name for the PWA
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         pwa_name: Option<String>,
+        /// Built PWA pages directory (or NOVA_PWA_PAGES)
+        #[arg(long, value_name = "DIR")]
+        pwa_pages: Option<PathBuf>,
         /// Seconds of inactivity before proactive announcements
         #[arg(long, default_value_t = 120)]
         announcement_idle_secs: u64,
@@ -251,6 +254,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             admin_listen,
             pwa_listen,
             pwa_name,
+            pwa_pages,
             announcement_idle_secs,
         } => {
             use nova_core::daemon::web::{AdminConfig, AdminLimits, AdminNet};
@@ -294,6 +298,18 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     nova_core::daemon::pwa::parse_settings(listen.as_deref(), name.as_deref())
                 })
             });
+            let pwa = pwa.map(|config| config.map(|config| {
+                let path = pwa_pages.or_else(|| std::env::var_os("NOVA_PWA_PAGES")
+                    .filter(|value| !value.is_empty()).map(PathBuf::from));
+                match path.map(|path| nova_core::daemon::pwa::Pages::load(&path)) {
+                    Some(Ok(pages)) => config.with_pages(std::sync::Arc::new(pages)),
+                    Some(Err(error)) => {
+                        eprintln!("pwa: cannot use pages: {error}");
+                        config
+                    }
+                    None => config,
+                }
+            }));
             let code = tokio::runtime::Runtime::new()?.block_on(async {
                 let mut server = nova_core::daemon::serve::start_with_pwa(
                     nova_core::daemon::serve::Config { state_dir, listen: listen[0] }, listen,

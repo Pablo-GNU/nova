@@ -5,6 +5,16 @@ pub struct Page { pub kind: &'static str, pub body: Bytes, pub etag: String }
 pub struct Pages { files: HashMap<String, Page> }
 #[derive(Debug)]
 pub enum PagesError { Missing, Unsafe(&'static str), Invalid(&'static str), Io }
+impl std::fmt::Display for PagesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "missing directory or file"),
+            Self::Unsafe(reason) => write!(f, "unsafe {reason}"),
+            Self::Invalid(reason) => write!(f, "invalid {reason}"),
+            Self::Io => write!(f, "I/O error"),
+        }
+    }
+}
 impl Pages {
     pub fn load(dir: &Path) -> Result<Self, PagesError> {
         #[cfg(unix)] { load_unix(dir) }

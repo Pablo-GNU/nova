@@ -42,6 +42,11 @@ impl Fixture {
     }
 
     async fn with_idle(idle: Duration) -> Self {
+        Self::with_pages(idle, None).await
+    }
+
+    async fn with_pages(idle: Duration, pages: Option<Arc<nova_core::daemon::pwa::Pages>>)
+        -> Self {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec![NAME.to_owned()]).unwrap()
             .self_signed(&key).unwrap();
@@ -58,8 +63,9 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(serve(listener, Arc::new(server),
-            PwaConfig::for_tests(addr, NAME).with_idle_for_tests(idle), rx));
+        let mut config = PwaConfig::for_tests(addr, NAME).with_idle_for_tests(idle);
+        if let Some(pages) = pages { config = config.with_pages(pages); }
+        let task = tokio::spawn(serve(listener, Arc::new(server), config, rx));
         Self { addr, client: Arc::new(client), stop, task }
     }
 
@@ -142,6 +148,74 @@ async fn files_and_errors() {
     }
     fixture.stop.send(true).unwrap();
     fixture.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn built_pages_are_public_and_conditional() {
+    use nova_core::daemon::pwa::Pages;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [("index.html", &b"built index"[..]), ("app.css", b"css"),
+        ("a.png", b"png"), ("unlisted.js", b"hidden")] {
+        std::fs::write(dir.path().join(name), body).unwrap();
+    }
+    std::fs::write(dir.path().join("files.json"), r#"[
+        {"path":"/index.html","file":"index.html","type":"text/html; charset=utf-8"},
+        {"path":"/app.css","file":"app.css","type":"text/css; charset=utf-8"},
+        {"path":"/a.png","file":"a.png","type":"image/png"}
+    ]"#).unwrap();
+    let pages = Arc::new(Pages::load(dir.path()).unwrap());
+    let fixture = Fixture::with_pages(Duration::from_secs(60), Some(pages)).await;
+    let host = format!("{NAME}:{}", fixture.addr.port());
+    for (path, kind, expected, cache) in [
+        ("/", "text/html; charset=utf-8", &b"built index"[..], "no-cache"),
+        ("/app.css", "text/css; charset=utf-8", &b"css"[..], "no-cache"),
+        ("/a.png", "image/png", &b"png"[..], "private, max-age=86400"),
+    ] {
+        let (head, body) = fixture.request("GET", path, &host, "Cookie: sid=anything\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, expected);
+        assert_eq!(header(&head, "content-type"), kind);
+        assert_eq!(header(&head, "cache-control"), cache);
+        let policy = header(&head, "content-security-policy");
+        assert_eq!(policy, format!("{}; frame-src 'self'", csp(&host)));
+        assert_eq!(header(&head, "x-content-type-options"), "nosniff");
+        assert_eq!(header(&head, "referrer-policy"), "no-referrer");
+        assert_eq!(header(&head, "cross-origin-opener-policy"), "same-origin");
+        assert_eq!(header(&head, "permissions-policy"),
+            "microphone=(self), camera=(), geolocation=()");
+        let tag = header(&head, "etag");
+        for condition in [tag.to_owned(), format!("W/{tag}"),
+            format!("\"other\", W/{tag}"), "*".to_owned()] {
+            let (response, body) = fixture.request("GET", path, &host,
+                &format!("If-None-Match: {condition}\r\n")).await;
+            assert!(response.starts_with("HTTP/1.1 304"), "{response}");
+            assert_eq!(header(&response, "content-security-policy"), policy);
+            assert_eq!(header(&response, "etag"), tag);
+            assert_eq!(header(&response, "cache-control"), cache);
+            assert!(body.is_empty());
+        }
+        let (head, body) = fixture.request("HEAD", path, &host, "").await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert_eq!(header(&head, "content-length"), expected.len().to_string());
+        assert!(body.is_empty());
+    }
+    let (missing, _) = fixture.request("GET", "/unlisted.js", &host, "").await;
+    assert!(missing.starts_with("HTTP/1.1 404"));
+    security_headers(&missing, &host);
+    let (fixed, body) = fixture.request("GET", "/sw.js", &host, "").await;
+    assert!(fixed.starts_with("HTTP/1.1 200"));
+    security_headers(&fixed, &host);
+    assert!(!body.is_empty());
+    fixture.stop.send(true).unwrap();
+    fixture.task.await.unwrap();
+    let placeholder = Fixture::new().await;
+    let host = format!("{NAME}:{}", placeholder.addr.port());
+    let (head, body) = placeholder.request("GET", "/", &host, "").await;
+    security_headers(&head, &host);
+    assert!(String::from_utf8(body).unwrap()
+        .contains("Nova está en marcha, pero faltan sus pantallas."));
+    placeholder.stop.send(true).unwrap();
+    placeholder.task.await.unwrap();
 }
 
 #[tokio::test]

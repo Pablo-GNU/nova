@@ -13,6 +13,8 @@ use tokio_rustls::{rustls, TlsAcceptor};
 
 pub use crate::services::pwa_cert::Store as PwaCertStore;
 pub use crate::services::pwa_issue::{IssueError, Issuer};
+pub use crate::services::pwa_pages::Pages;
+use crate::services::pwa_pages::Page;
 mod door;
 #[cfg(unix)]
 pub(super) mod gateway;
@@ -35,6 +37,7 @@ pub struct PwaConfig {
     loopback: bool,
     idle: Duration,
     backend: Option<Arc<dyn Backend>>,
+    pages: Option<Arc<Pages>>,
     timeouts: DoorTimeouts,
 }
 
@@ -47,7 +50,7 @@ impl PwaConfig {
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
         Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60), backend: None,
-            timeouts: DoorTimeouts::default() })
+            pages: None, timeouts: DoorTimeouts::default() })
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -64,7 +67,12 @@ impl PwaConfig {
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
         Self { listen, host, loopback: true, idle: Duration::from_secs(60), backend: None,
-            timeouts: DoorTimeouts::default() }
+            pages: None, timeouts: DoorTimeouts::default() }
+    }
+
+    pub fn with_pages(mut self, pages: Arc<Pages>) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
@@ -160,26 +168,61 @@ fn valid_host(request: &Request<Incoming>, host: &str) -> bool {
         && hosts.next().is_none()
 }
 
-fn respond(request: &Request<Incoming>, host: &str) -> Response<PwaBody> {
+// WebKit PDF rendering in a CSP sandbox has not been established.
+#[allow(dead_code)]
+pub(super) fn file_policy() -> &'static str {
+    "default-src 'none'; frame-ancestors 'self'"
+}
+
+fn matches_etag(request: &Request<Incoming>, etag: &str) -> bool {
+    request.headers().get_all(hyper::header::IF_NONE_MATCH).iter()
+        .filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(','))
+        .map(str::trim).any(|value| value == "*" || value.strip_prefix("W/")
+            .unwrap_or(value) == etag)
+}
+
+fn page_response(request: &Request<Incoming>, page: &Page, host: &str) -> Response<PwaBody> {
+    let unchanged = matches_etag(request, &page.etag);
+    let status = if unchanged { StatusCode::NOT_MODIFIED } else { StatusCode::OK };
+    let body = if unchanged || request.method() == Method::HEAD { Bytes::new() }
+        else { page.body.clone() };
+    let mut result = response(status, body, page.kind, host);
+    let headers = result.headers_mut();
+    let policy = format!("{}; frame-src 'self'", headers["content-security-policy"]
+        .to_str().unwrap());
+    headers.insert("content-security-policy", policy.parse().unwrap());
+    let cache = if page.kind.starts_with("image/") { "private, max-age=86400" }
+        else { "no-cache" };
+    headers.insert(hyper::header::CACHE_CONTROL, cache.parse().unwrap());
+    headers.insert(hyper::header::ETAG, page.etag.parse().unwrap());
+    if !unchanged {
+        headers.insert(hyper::header::CONTENT_LENGTH, page.body.len().to_string().parse().unwrap());
+    }
+    result
+}
+
+fn respond(request: &Request<Incoming>, host: &str, pages: Option<&Pages>) -> Response<PwaBody> {
     if !valid_host(request, host) {
         return response(StatusCode::MISDIRECTED_REQUEST, Bytes::new(), "text/plain", host);
     }
-    let Some(file) = FILES.iter().find(|file| file.path == request.uri().path()) else {
+    let path = request.uri().path();
+    let file = FILES.iter().find(|file| file.path == path && !(path == "/" && pages.is_some()));
+    let page = if file.is_none() { pages.and_then(|pages| pages.get(path)) } else { None };
+    if file.is_none() && page.is_none() {
         return response(StatusCode::NOT_FOUND, Bytes::new(), "text/plain", host);
-    };
+    }
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         let mut result = response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new(), "text/plain", host);
         result.headers_mut().insert(hyper::header::ALLOW,
             hyper::header::HeaderValue::from_static("GET, HEAD"));
         return result;
     }
+    if let Some(page) = page { return page_response(request, page, host); }
+    let file = file.unwrap();
     let digest = Sha256::digest(file.bytes);
     let etag = format!("\"{}\"", digest.iter().map(|b| format!("{b:02x}"))
         .collect::<String>());
-    let unchanged = request.headers().get_all(hyper::header::IF_NONE_MATCH).iter()
-        .filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(','))
-        .map(str::trim).any(|value| value == "*" || value.strip_prefix("W/")
-            .unwrap_or(value) == etag);
+    let unchanged = matches_etag(request, &etag);
     let status = if unchanged { StatusCode::NOT_MODIFIED } else { StatusCode::OK };
     let body = if unchanged || request.method() == Method::HEAD {
         Bytes::new()
@@ -398,6 +441,7 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
                 let acceptor = TlsAcceptor::from(tls.borrow().clone());
                 let host = config.host.clone();
                 let backend = config.backend.clone();
+                let pages = config.pages.clone();
                 let hub = hub.clone();
                 let idle = config.idle;
                 let mut connection_stop = stop.clone();
@@ -417,13 +461,14 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
                     let service = service_fn(move |request: Request<Incoming>| {
                         let host = host.clone();
                         let backend = backend.clone();
+                        let pages = pages.clone();
                         let hub = hub.clone();
                         let stop = service_stop.clone();
                         let permits = permits.clone();
                         async move {
                             let result = if request.uri().path().starts_with("/api/") {
                                 door::route(request, &host, backend, hub, stop, permits).await
-                            } else { respond(&request, &host) };
+                            } else { respond(&request, &host, pages.as_deref()) };
                             Ok::<_, Infallible>(result)
                         }
                     });
