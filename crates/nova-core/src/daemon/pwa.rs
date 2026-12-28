@@ -13,6 +13,8 @@ use tokio_rustls::{rustls, TlsAcceptor};
 
 pub use crate::services::pwa_cert::Store as PwaCertStore;
 pub use crate::services::pwa_issue::{IssueError, Issuer};
+mod door;
+pub use door::{Backend, Channel, Frame, PairRefusal, Session};
 
 /// Parse a listener address restricted to the Tailscale IPv4 range.
 pub fn parse_listen(value: &str) -> Result<SocketAddr, String> {
@@ -30,6 +32,7 @@ pub struct PwaConfig {
     host: String,
     loopback: bool,
     idle: Duration,
+    backend: Option<Arc<dyn Backend>>,
 }
 
 impl PwaConfig {
@@ -40,7 +43,7 @@ impl PwaConfig {
         }
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
-        Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60) })
+        Ok(Self { listen, host, loopback: false, idle: Duration::from_secs(60), backend: None })
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -52,7 +55,12 @@ impl PwaConfig {
         assert_eq!(listen.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let host = if listen.port() == 443 { name.to_owned() }
             else { format!("{name}:{}", listen.port()) };
-        Self { listen, host, loopback: true, idle: Duration::from_secs(60) }
+        Self { listen, host, loopback: true, idle: Duration::from_secs(60), backend: None }
+    }
+
+    pub fn with_backend(mut self, backend: Arc<dyn Backend>) -> Self {
+        self.backend = Some(backend);
+        self
     }
 
     #[doc(hidden)]
@@ -106,13 +114,14 @@ const FILES: &[StaticFile] = &[
         bytes: include_bytes!("../../pwa/apple-touch-icon.png") },
 ];
 
-fn response(status: StatusCode, body: Bytes, kind: &'static str) -> Response<Full<Bytes>> {
+fn response(status: StatusCode, body: Bytes, kind: &'static str, host: &str)
+    -> Response<Full<Bytes>> {
+    let csp = format!(concat!("default-src 'none'; script-src 'self'; style-src 'self'; ",
+        "img-src 'self' blob: data:; connect-src 'self' wss://{host}; manifest-src 'self'; ",
+        "worker-src 'self'; media-src 'self' blob:; form-action 'none'; ",
+        "base-uri 'none'; frame-ancestors 'none'"), host = host);
     Response::builder().status(status).header("content-type", kind)
-        .header("content-security-policy", concat!(
-            "default-src 'none'; script-src 'self'; style-src 'self'; ",
-            "img-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; ",
-            "worker-src 'self'; media-src 'self' blob:; form-action 'none'; ",
-            "base-uri 'none'; frame-ancestors 'none'"))
+        .header("content-security-policy", csp)
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
         .header("cross-origin-opener-policy", "same-origin")
@@ -127,17 +136,21 @@ fn host_matches(actual: &str, expected: &str) -> bool {
         && actual.strip_suffix(":443").is_some_and(|host| host.eq_ignore_ascii_case(expected))
 }
 
-fn respond(request: &Request<Incoming>, host: &str) -> Response<Full<Bytes>> {
+fn valid_host(request: &Request<Incoming>, host: &str) -> bool {
     let mut hosts = request.headers().get_all(hyper::header::HOST).iter();
-    if !hosts.next().and_then(|v| v.to_str().ok()).is_some_and(|v| host_matches(v, host))
-        || hosts.next().is_some() {
-        return response(StatusCode::MISDIRECTED_REQUEST, Bytes::new(), "text/plain");
+    hosts.next().and_then(|v| v.to_str().ok()).is_some_and(|v| host_matches(v, host))
+        && hosts.next().is_none()
+}
+
+fn respond(request: &Request<Incoming>, host: &str) -> Response<Full<Bytes>> {
+    if !valid_host(request, host) {
+        return response(StatusCode::MISDIRECTED_REQUEST, Bytes::new(), "text/plain", host);
     }
     let Some(file) = FILES.iter().find(|file| file.path == request.uri().path()) else {
-        return response(StatusCode::NOT_FOUND, Bytes::new(), "text/plain");
+        return response(StatusCode::NOT_FOUND, Bytes::new(), "text/plain", host);
     };
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        let mut result = response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new(), "text/plain");
+        let mut result = response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new(), "text/plain", host);
         result.headers_mut().insert(hyper::header::ALLOW,
             hyper::header::HeaderValue::from_static("GET, HEAD"));
         return result;
@@ -155,7 +168,7 @@ fn respond(request: &Request<Incoming>, host: &str) -> Response<Full<Bytes>> {
     } else {
         Bytes::from_static(file.bytes)
     };
-    let mut result = response(status, body, file.kind);
+    let mut result = response(status, body, file.kind, host);
     let headers = result.headers_mut();
     headers.insert(hyper::header::CACHE_CONTROL,
         hyper::header::HeaderValue::from_static("no-cache"));
@@ -266,7 +279,10 @@ fn certificate_log_state(category: &'static str, has_certificate: bool) -> (&'st
 }
 
 fn replace_issued(store: &PwaCertStore, pem: &[u8], now: i64) -> Result<(), IssueError> {
-    store.replace(pem, now).map(|_| ()).map_err(|_| IssueError::LocalStorage)
+    store.replace_classified(pem, now).map(|_| ()).map_err(|error| match error {
+        crate::services::pwa_cert::ReplaceError::Invalid(_) => IssueError::BadOutput,
+        crate::services::pwa_cert::ReplaceError::Storage(_) => IssueError::LocalStorage,
+    })
 }
 
 fn issue_problem(error: &IssueError) -> &'static str {
@@ -334,6 +350,7 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
     config: PwaConfig, mut stop: watch::Receiver<bool>) {
     if listener.local_addr().ok() != Some(config.listen) { return; }
     let mut connections = JoinSet::new();
+    let hub = Arc::new(door::Hub::new());
     let mut limits = ConnectionLimits::new();
     let mut last_accept_log: Option<Instant> = None;
     loop {
@@ -362,10 +379,12 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
                 let Some(permits) = limits.acquire(peer.ip()) else { continue };
                 let acceptor = TlsAcceptor::from(tls.borrow().clone());
                 let host = config.host.clone();
+                let backend = config.backend.clone();
+                let hub = hub.clone();
                 let idle = config.idle;
                 let mut connection_stop = stop.clone();
                 connections.spawn(async move {
-                    let _permits = permits;
+                    let permits = Arc::new(permits);
                     let stream = tokio::select! {
                         _ = wait_for_stop(&mut connection_stop) => return,
                         result = tokio::time::timeout(Duration::from_secs(10),
@@ -376,12 +395,22 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
                     };
                     let mut builder = hyper::server::conn::http1::Builder::new();
                     builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
+                    let service_stop = connection_stop.clone();
                     let service = service_fn(move |request: Request<Incoming>| {
-                        let result = respond(&request, &host);
-                        async move { Ok::<_, Infallible>(result) }
+                        let host = host.clone();
+                        let backend = backend.clone();
+                        let hub = hub.clone();
+                        let stop = service_stop.clone();
+                        let permits = permits.clone();
+                        async move {
+                            let result = if request.uri().path().starts_with("/api/") {
+                                door::route(request, &host, backend, hub, stop, permits).await
+                            } else { respond(&request, &host) };
+                            Ok::<_, Infallible>(result)
+                        }
                     });
                     let connection = builder.serve_connection(
-                        TokioIo::new(IdleStream::new(stream, idle)), service);
+                        TokioIo::new(IdleStream::new(stream, idle)), service).with_upgrades();
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => (),
@@ -397,8 +426,10 @@ async fn serve_with_tls(listener: TcpListener, tls: watch::Receiver<Arc<rustls::
     drop(listener);
     if tokio::time::timeout(Duration::from_millis(1900), async {
         while connections.join_next().await.is_some() {}
+        hub.finish().await;
     }).await.is_err() {
         connections.abort_all();
+        hub.abort().await;
         while connections.join_next().await.is_some() {}
     }
 }
@@ -560,11 +591,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_certificate_replace_is_local_storage() {
+    fn failed_certificate_replace_distinguishes_content_from_storage() {
         let tmp = tempfile::tempdir().unwrap();
         let store = PwaCertStore::new(tmp.path().join("cert"), "nova.example.ts.net").unwrap();
-        assert_eq!(replace_issued(&store, b"invalid", 0), Err(IssueError::LocalStorage));
+        assert_eq!(replace_issued(&store, b"invalid", 0), Err(IssueError::BadOutput));
         assert!(!tmp.path().join("cert/pwa.pem").exists());
+        let now = crate::daemon::serve::now();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["nova.example.ts.net".into()]).unwrap()
+            .self_signed(&key).unwrap();
+        let pem = format!("{}{}", cert.pem(), key.serialize_pem());
+        std::fs::create_dir(tmp.path().join("cert/pwa.pem")).unwrap();
+        assert_eq!(replace_issued(&store, pem.as_bytes(), now), Err(IssueError::LocalStorage));
+        assert!(tmp.path().join("cert/pwa.pem").is_dir());
     }
 
     #[test]

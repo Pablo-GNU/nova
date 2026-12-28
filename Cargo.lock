@@ -2017,6 +2017,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "webpki-roots",
  "x509-parser",
  "zeroize",

@@ -7,6 +7,8 @@ use x509_parser::extensions::GeneralName;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+pub(crate) enum ReplaceError { Invalid(Error), Storage(Error) }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Revision {
     modified: Option<std::time::SystemTime>,
@@ -107,10 +109,21 @@ impl Store {
     }
 
     pub fn replace(&self, pem: &[u8], now: i64) -> Result<Loaded, Error> {
-        if pem.len() > 65_536 { return Err("certificate material is too large".into()); }
-        let loaded = check(pem, &self.name, now)?;
-        nova_pki::write_secret(&self.dir.join("pwa.pem"), pem)?;
-        fs::File::open(&self.dir)?.sync_all()?;
+        self.replace_classified(pem, now).map_err(|error| match error {
+            ReplaceError::Invalid(error) | ReplaceError::Storage(error) => error,
+        })
+    }
+
+    pub(crate) fn replace_classified(&self, pem: &[u8], now: i64)
+        -> Result<Loaded, ReplaceError> {
+        if pem.len() > 65_536 {
+            return Err(ReplaceError::Invalid("certificate material is too large".into()));
+        }
+        let loaded = check(pem, &self.name, now).map_err(ReplaceError::Invalid)?;
+        nova_pki::write_secret(&self.dir.join("pwa.pem"), pem)
+            .map_err(|error| ReplaceError::Storage(error.into()))?;
+        fs::File::open(&self.dir).and_then(|dir| dir.sync_all())
+            .map_err(|error| ReplaceError::Storage(error.into()))?;
         Ok(loaded)
     }
 

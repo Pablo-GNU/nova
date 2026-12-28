@@ -6,9 +6,12 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, sync::watch};
 use tokio_rustls::{rustls, TlsConnector};
 
 const NAME: &str = "nova.example.ts.net";
-const CSP: &str = concat!("default-src 'none'; script-src 'self'; style-src 'self'; ",
-    "img-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; ",
-    "media-src 'self' blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+fn csp(host: &str) -> String {
+    format!(concat!("default-src 'none'; script-src 'self'; style-src 'self'; ",
+        "img-src 'self' blob: data:; connect-src 'self' wss://{host}; ",
+        "manifest-src 'self'; worker-src 'self'; media-src 'self' blob:; ",
+        "form-action 'none'; base-uri 'none'; frame-ancestors 'none'"), host = host)
+}
 
 #[test]
 fn listen_requires_tailnet_ipv4_and_nonzero_port() {
@@ -86,9 +89,10 @@ fn header<'a>(head: &'a str, name: &str) -> &'a str {
     }).unwrap_or_else(|| panic!("missing {name}: {head}"))
 }
 
-fn security_headers(head: &str) {
+fn security_headers(head: &str, host: &str) {
+    assert_eq!(header(head, "content-security-policy"), csp(host));
     for (key, value) in [
-        ("content-security-policy", CSP), ("x-content-type-options", "nosniff"),
+        ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"), ("cross-origin-opener-policy", "same-origin"),
         ("permissions-policy", "microphone=(self), camera=(), geolocation=()"),
     ] { assert_eq!(header(head, key), value); }
@@ -109,7 +113,7 @@ async fn files_and_errors() {
     ] {
         let (head, body) = fixture.request("GET", path, &host, "").await;
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        security_headers(&head);
+        security_headers(&head, &host);
         assert_eq!(header(&head, "content-type"), kind);
         assert_eq!(header(&head, "cache-control"), "no-cache");
         assert!(!body.is_empty());
@@ -117,12 +121,12 @@ async fn files_and_errors() {
         let (not_modified, body) = fixture.request("GET", path, &host,
             &format!("If-None-Match: {etag}\r\n")).await;
         assert!(not_modified.starts_with("HTTP/1.1 304"), "{not_modified}");
-        security_headers(&not_modified);
+        security_headers(&not_modified, &host);
         assert_eq!(header(&not_modified, "etag"), etag);
         assert!(body.is_empty());
         let (head, body) = fixture.request("HEAD", path, &host, "").await;
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        security_headers(&head);
+        security_headers(&head, &host);
         assert!(body.is_empty());
     }
     let (uppercase, _) = fixture.request("GET", "/", &host.to_ascii_uppercase(), "").await;
@@ -134,7 +138,7 @@ async fn files_and_errors() {
     ] {
         let (head, _) = fixture.request(method, path, host, "").await;
         assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
-        security_headers(&head);
+        security_headers(&head, &format!("{NAME}:{}", fixture.addr.port()));
     }
     fixture.stop.send(true).unwrap();
     fixture.task.await.unwrap();

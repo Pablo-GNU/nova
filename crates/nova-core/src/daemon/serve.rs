@@ -148,12 +148,12 @@ pub async fn start_with_pwa(
                 let name = pwa.name().to_owned();
                 let setup = tokio::task::spawn_blocking(move || {
                     let store = crate::services::pwa_cert::Store::new(root.clone(), &name)?;
-                    crate::services::pwa_issue::cleanup_stale(&root)?;
-                    let issuer = ["/usr/bin/tailscale", "/usr/local/bin/tailscale"].iter()
-                        .find_map(|path| crate::services::pwa_issue::Tailscale::new(
-                            PathBuf::from(path), root.clone()).ok())
-                        .map(|issuer| Arc::new(issuer) as Arc<dyn super::pwa::Issuer>);
-                    Ok::<_, Error>((store, issuer))
+                    if crate::services::pwa_issue::cleanup_stale(&root).is_err() {
+                        eprintln!("pwa: could not clean old issuer files; continuing");
+                    }
+                    let issuer = Arc::new(crate::services::pwa_issue::AutoTailscale(root))
+                        as Arc<dyn super::pwa::Issuer>;
+                    Ok::<_, Error>((store, Some(issuer)))
                 }).await;
                 match setup {
                     Ok(Ok((store, issuer))) => super::pwa::run_with_issuer(pwa, store,

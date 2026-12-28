@@ -114,6 +114,22 @@ pub(crate) fn cleanup_stale(root: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn cleanup_stale(_: &Path) -> io::Result<()> { Ok(()) }
 
+/// Resolve the executable anew for each issuance attempt.
+pub(crate) struct AutoTailscale(pub PathBuf);
+
+impl Issuer for AutoTailscale {
+    fn issue(&self, name: &str) -> Result<Vec<u8>, IssueError> {
+        self.issue_cancellable(name, &AtomicBool::new(false))
+    }
+
+    fn issue_cancellable(&self, name: &str, cancel: &AtomicBool) -> Result<Vec<u8>, IssueError> {
+        let issuer = ["/usr/bin/tailscale", "/usr/local/bin/tailscale"].iter()
+            .find_map(|path| Tailscale::new(PathBuf::from(path), self.0.clone()).ok())
+            .ok_or(IssueError::NotFound)?;
+        issuer.issue_cancellable(name, cancel)
+    }
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
