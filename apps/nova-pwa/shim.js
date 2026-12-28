@@ -20,6 +20,10 @@
     if (typeof fn === 'function') fn();
     else if (document.body) document.body.textContent = message;
   }
+  function failPending() {
+    for (const call of pending.values()) { clearTimeout(call.timer); call.reject('Sin conexión'); }
+    pending.clear();
+  }
   function send(call) {
     clearTimeout(call.timer);
     call.timer = null;
@@ -108,6 +112,7 @@
         if (!session.paired) { stopped = true; terminal('onUnpaired', 'Este dispositivo ya no está emparejado.'); return; }
         checkedSession = true;
       } catch (_) {
+        failPending();
         dispatch('conn-state', {state:'Sin conexión', reason:'Sin conexión'});
         const delay = delays[Math.min(attempt++, delays.length - 1)];
         retry = setTimeout(connect, delay * (0.8 + Math.random() * 0.4));
@@ -117,6 +122,7 @@
     if (stopped || socket) return;
     socket = new WebSocket((window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/api/socket', 'nova.pwa.1');
     const current = socket;
+    let receivedReady = false;
     socket.binaryType = 'arraybuffer';
     socket.onmessage = message => {
       if (socket !== current) return;
@@ -127,6 +133,7 @@
       let data;
       try { data = JSON.parse(message.data); } catch (_) { return; }
       if (data.event === 'ready') {
+        receivedReady = true;
         ready = true;
         attempt = 0;
         for (const call of pending.values()) if (!call.sent) send(call);
@@ -150,8 +157,8 @@
       if (socket !== current) return;
       ready = false;
       socket = null;
-      for (const call of pending.values()) { clearTimeout(call.timer); call.reject('Sin conexión'); }
-      pending.clear();
+      if (!receivedReady) checkedSession = false;
+      failPending();
       dispatch('conn-state', {state:'Sin conexión', reason:'Sin conexión'});
       if (event.code === 4000 || event.code === 4001) {
         stopped = true;
@@ -166,7 +173,20 @@
   function reconnect() { if (!ready && !stopped) connect(); }
   window.addEventListener('online', reconnect);
   window.addEventListener('pageshow', reconnect);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reconnect(); });
+  let hiddenAt = document.visibilityState === 'hidden' ? Date.now() : null;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') { hiddenAt = Date.now(); return; }
+    const stale = hiddenAt !== null && Date.now() - hiddenAt > 20000;
+    hiddenAt = null;
+    if (stale && socket) {
+      const old = socket;
+      socket = null; ready = false;
+      failPending();
+      dispatch('conn-state', {state:'Sin conexión', reason:'Sin conexión'});
+      old.close();
+    }
+    reconnect();
+  });
   window.__TAURI__ = {
     core: {invoke, convertFileSrc: id => '/api/file/' + encodeURIComponent(id)},
     event: {

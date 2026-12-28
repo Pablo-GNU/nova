@@ -12,16 +12,94 @@ async function setup(options = {}) {
     message(data) { this.onmessage({data: JSON.stringify(data)}); }
     binary(data) { this.onmessage({data}); }
     closeWith(code) { this.onclose({code}); }
+    close() { this.closed = true; this.readyState = 3; }
   }
   const listeners = {};
   const window = { location: {protocol:'https:', host:'nova.test'}, addEventListener(name, fn) { listeners[name] = fn; } };
   const elements = [];
   const document = { visibilityState:'visible', addEventListener(name, fn) { listeners[name] = fn; }, createElement(tag) { const el = {tag, style:{}, events:{}, addEventListener(name, fn) { this.events[name] = fn; }, click() { this.clicked = true; }}; elements.push(el); return el; } };
   if (options.onUnpaired) window.novaPwa = {onUnpaired:options.onUnpaired};
-  vm.runInNewContext(source, {window, document, WebSocket, fetch:options.fetch || (async () => ({ok:true, json:async () => ({paired:true})})), setTimeout, clearTimeout, Math, encodeURIComponent, Uint8Array, btoa: s => Buffer.from(s, 'binary').toString('base64')});
+  vm.runInNewContext(source, {window, document, WebSocket, fetch:options.fetch || (async () => ({ok:true, json:async () => ({paired:true})})), setTimeout:options.clock?.setTimeout || setTimeout, clearTimeout:options.clock?.clearTimeout || clearTimeout, Date:options.clock?.Date || Date, Math:options.math || Math, encodeURIComponent, Uint8Array, btoa: s => Buffer.from(s, 'binary').toString('base64')});
   await new Promise(resolve => setImmediate(resolve));
-  return {window, sockets, listeners, elements};
+  return {window, document, sockets, listeners, elements};
 }
+
+function fakeClock() {
+  let now = 0, id = 0;
+  const timers = new Map();
+  return {
+    Date: {now: () => now},
+    setTimeout(fn, delay) { const key = ++id; timers.set(key, {fn, at:now + delay}); return key; },
+    clearTimeout(key) { timers.delete(key); },
+    tick(ms) { const end = now + ms; for (;;) { const next = [...timers].filter(([,t]) => t.at <= end).sort((a,b) => a[1].at-b[1].at)[0]; if (!next) break; now = next[1].at; timers.delete(next[0]); next[1].fn(); } now = end; }
+  };
+}
+
+test('visible after long background replaces stale socket and rejects pending calls', async () => {
+  const clock = fakeClock();
+  const {window, document, sockets, listeners} = await setup({clock});
+  sockets[0].message({event:'ready', payload:{}});
+  document.visibilityState = 'hidden'; listeners.visibilitychange();
+  const pending = window.__TAURI__.core.invoke('chat_send');
+  clock.tick(20001);
+  document.visibilityState = 'visible'; listeners.visibilitychange();
+  await assert.rejects(pending, e => e === 'Sin conexión');
+  assert.equal(sockets[0].closed, true);
+  assert.equal(sockets.length, 2);
+  sockets[0].closeWith(1006);
+  sockets[1].message({event:'ready', payload:{}});
+  const next = window.__TAURI__.core.invoke('another');
+  assert.equal(sockets[1].sent.length, 1);
+  sockets[1].message({id:sockets[1].sent[0].id, ok:9});
+  assert.equal(await next, 9);
+});
+
+test('a pre-ready close rechecks pairing and session errors reject pending calls', async () => {
+  const clock = fakeClock(); let n = 0, unpaired = 0;
+  const {window, sockets, listeners} = await setup({clock, onUnpaired:() => unpaired++, fetch:async () => ({ok:true, json:async () => ({paired:++n === 1})})});
+  sockets[0].closeWith(1006);
+  listeners.online();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(n, 2); assert.equal(unpaired, 1); assert.equal(sockets.length, 1);
+  let rejectFetch;
+  const other = await setup({clock:fakeClock(), fetch:() => new Promise((_, reject) => { rejectFetch = reject; })});
+  const pending = other.window.__TAURI__.core.invoke('chat_send');
+  rejectFetch(Error('offline'));
+  await assert.rejects(pending, e => e === 'Sin conexión');
+});
+
+test('reconnect backoff steps and single active socket', async () => {
+  const clock = fakeClock(), math = Object.create(Math); math.random = () => 0.5;
+  const {sockets, listeners} = await setup({clock, math});
+  for (const [i, delay] of [500,1000,2000,5000,10000,10000].entries()) {
+    sockets[i].closeWith(1006);
+    clock.tick(delay - 1); assert.equal(sockets.length, i + 1);
+    clock.tick(1); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sockets.length, i + 2);
+    listeners.online(); listeners.pageshow(); assert.equal(sockets.length, i + 2);
+  }
+});
+
+test('picker cancel, focus timeout, and second-piece error', async () => {
+  const clock = fakeClock();
+  const {window, sockets, elements, listeners} = await setup({clock});
+  sockets[0].message({event:'ready', payload:{}});
+  let pending = window.__TAURI__.core.invoke('files_pick');
+  elements[0].events.cancel(); assert.equal((await pending).length, 0);
+  pending = window.__TAURI__.core.invoke('files_pick');
+  listeners.focus(); clock.tick(1000); assert.equal((await pending).length, 0);
+  const bytes = new Uint8Array(262145);
+  pending = window.__TAURI__.core.invoke('files_pick');
+  elements[2].files = [{name:'x',size:bytes.length,slice(a,b) { return {arrayBuffer:async () => bytes.slice(a,b).buffer}; }}];
+  elements[2].events.change();
+  const s = sockets[0]; s.message({id:s.sent[0].id,ok:{token:'t'}});
+  await new Promise(resolve => setImmediate(resolve));
+  s.message({id:s.sent[1].id,ok:null});
+  await new Promise(resolve => setImmediate(resolve));
+  s.message({id:s.sent[2].id,err:'falló'});
+  await assert.rejects(pending, e => e === 'falló');
+  assert.equal(s.sent.length, 3);
+});
 
 test('calls wait for ready, preserve order and propagate string errors', async () => {
   const {window, sockets} = await setup();
