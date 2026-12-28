@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-function setup({permission='default', installed=true, existing=null, fail=false, storage={}} = {}) {
+function setup({permission='default', installed=true, push=true, existing=null, fail=false, storage={}} = {}) {
   const calls=[], listeners={}, swListeners={}, elements=[];
   class Element { constructor(tag) { this.tag=tag; this.children=[]; this.listeners={}; this.hidden=false; elements.push(this); } append(...nodes){this.children.push(...nodes);} appendChild(n){this.append(n);} setAttribute(k,v){this[k]=v;} addEventListener(k,f){this.listeners[k]=f;} click(){this.listeners.click?.();} remove(){this.removed=true;} }
   const panel=new Element('panel'); const document={body:new Element('body'), visibilityState:'visible', createElement:t=>new Element(t), getElementById:id=>id==='settings-panel-general'?panel:null, addEventListener(){}};
@@ -12,6 +12,7 @@ function setup({permission='default', installed=true, existing=null, fail=false,
   const navigator={standalone:installed, serviceWorker:{register:async()=>{calls.push('register'); return registration;}, ready:Promise.resolve(registration), addEventListener:(n,f)=>swListeners[n]=f}, clearAppBadge:async()=>{}};
   const Notification={permission, requestPermission(){calls.push('permission'); return Promise.resolve(Notification.permission);}};
   const window={navigator, Notification, PushManager:function(){}, matchMedia:()=>({matches:false}), __TAURI__:{event:{listen:async(n,f)=>{listeners[n]=f;}},core:{invoke:async (cmd)=>{calls.push(cmd); if(cmd==='push_key') return 'AQID'; if(cmd==='push_subscribe' && fail) throw Error();}}}, addEventListener:(n,f)=>listeners[n]=f, dispatchEvent(){}};
+  if (!push) delete window.PushManager;
   const localStorage={getItem:k=>storage[k]||null,setItem:(k,v)=>storage[k]=v,removeItem:k=>delete storage[k]};
   vm.runInNewContext(readFileSync(new URL('../notify.js', import.meta.url),'utf8'), {window, navigator, document, Notification, localStorage, Uint8Array, atob:s=>Buffer.from(s,'base64').toString('binary'), CustomEvent:class{}});
   const flush=async()=>{for(let i=0;i<20;i++) await Promise.resolve();};
@@ -25,7 +26,12 @@ test('notification opens deep link without clicking the badge', async()=>{
   assert.deepEqual(urls,['nova://notifications']);
 });
 test('asks synchronously and enables in order', async()=>{const s=setup({permission:'granted'}); await s.flush(); s.button('Activar').click(); assert.equal(s.calls.at(-1),'permission'); await s.flush(); assert.deepEqual(s.calls.slice(-4),['permission','push_key','subscribe','push_subscribe']);});
-test('denied and default do not subscribe', async()=>{for(const permission of ['denied','default']) {const s=setup({permission}); await s.flush(); s.button('Activar').click(); await s.flush(); assert.ok(!s.calls.includes('subscribe'));}});
+test('default permission does not subscribe', async()=>{const s=setup(); await s.flush(); s.button('Activar').click(); await s.flush(); assert.ok(!s.calls.includes('subscribe'));});
+test('unavailable or blocked notifications hide the button and show guidance', async()=>{
+  for (const [options, message] of [[{installed:false}, 'Para recibir avisos, añade Nova a la pantalla de inicio.'], [{push:false}, 'Para recibir avisos, añade Nova a la pantalla de inicio.'], [{permission:'denied'}, 'Bloqueados: actívalos en Ajustes del iPhone, en Notificaciones, Nova.']]) {
+    const s=setup(options); await s.flush(); assert.equal(s.button('Activar').hidden,true); assert.ok(s.elements.some(e=>e.textContent===message));
+  }
+});
 test('other key is unsubscribed before subscribe',async()=>{const old={options:{applicationServerKey:new Uint8Array([9]).buffer},unsubscribe:async()=>{s.calls.push('old unsubscribe');},toJSON:()=>({})}; const s=setup({permission:'granted',existing:old}); await s.flush(); s.swListeners.message({data:{type:'nova-resubscribe'}}); await s.flush(); assert.ok(s.calls.includes('old unsubscribe')); assert.ok(s.calls.indexOf('old unsubscribe')<s.calls.indexOf('subscribe'));});
 test('failed core subscribe removes phone subscription',async()=>{const s=setup({permission:'granted',fail:true}); await s.flush(); s.button('Activar').click(); await s.flush(); assert.equal(s.calls.at(-1),'unsubscribe');});
 test('off removes core before phone',async()=>{let s; const old={options:{applicationServerKey:new Uint8Array([1,2,3]).buffer},toJSON:()=>({}),unsubscribe:async()=>s.calls.push('unsubscribe')}; s=setup({permission:'granted',existing:old}); await s.flush(); s.button('Desactivar').click(); await s.flush(); assert.deepEqual(s.calls.slice(-2),['push_unsubscribe','unsubscribe']);});

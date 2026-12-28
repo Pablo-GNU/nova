@@ -16,6 +16,7 @@
   registration.catch(() => {});
   function render(error) {
     button.textContent = active ? 'Desactivar' : 'Activar';
+    button.hidden = !supported || Notification.permission === 'denied';
     button.disabled = !supported || busy;
     status.textContent = !supported ? 'Para recibir avisos, añade Nova a la pantalla de inicio.' :
       Notification.permission === 'denied' ? 'Bloqueados: actívalos en Ajustes del iPhone, en Notificaciones, Nova.' :

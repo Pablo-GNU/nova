@@ -26,6 +26,41 @@ async function setup(options = {}) {
   return {window, document, sockets, listeners, elements, replaced};
 }
 
+async function uploadProgressSetup() {
+  const clock = fakeClock(), s = await setup({clock});
+  const nodes = [], box = {}, parent = {insertBefore(node) { this.node = node; }}; box.parentNode = parent;
+  s.document.getElementById = id => id === 'chat-form' ? box : null;
+  const original = s.document.createElement;
+  s.document.createElement = tag => {
+    if (tag === 'input') return original(tag);
+    const node = {tag, children:[], style:{}, attributes:{}, append(...items) { this.children.push(...items); }, setAttribute(k,v) { this.attributes[k] = String(v); }, remove() { this.removed = true; }};
+    nodes.push(node); return node;
+  };
+  vm.runInNewContext(await readFile(new URL('../progress.js', import.meta.url), 'utf8'), {window:s.window, document:s.document, setTimeout:clock.setTimeout, clearTimeout:clock.clearTimeout});
+  s.sockets[0].message({event:'ready',payload:{}});
+  return {...s, clock, nodes, parent};
+}
+for (const failed of [false, true]) test(`picker ${failed ? 'failure' : 'success'} reaches progress UI`, async () => {
+  const s = await uploadProgressSetup(), events = [];
+  await s.window.__TAURI__.event.listen('file-upload-progress', e => events.push({...e.payload}));
+  const result = s.window.__TAURI__.core.invoke('files_pick');
+  const rejected = failed ? assert.rejects(result, e => e === 'falló') : null;
+  const bytes = new Uint8Array([1, 2]);
+  s.elements[0].files = [{name:'foto.png', size:2, slice:() => ({arrayBuffer:async () => bytes.buffer})}]; s.elements[0].events.change();
+  const socket = s.sockets[0]; socket.message({id:socket.sent[0].id,ok:{token:'t'}});
+  await new Promise(resolve => setImmediate(resolve)); socket.message({id:socket.sent[1].id,ok:null});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(s.nodes.find(n => n.attributes.role === 'progressbar').attributes['aria-valuenow'], '100');
+  assert.ok(s.nodes.some(n => n.textContent === 'foto.png · 100%'));
+  socket.message(failed ? {id:socket.sent[2].id,err:'falló'} : {id:socket.sent[2].id,ok:{token:'t',name:'foto.png',size:2}});
+  if (failed) {
+    await rejected; assert.equal(events.at(-1).state, 'failed'); assert.ok(s.nodes.some(n => n.textContent === 'No se pudo subir foto.png.')); assert.notEqual(s.parent.node.removed,true);
+    s.clock.tick(4999); assert.notEqual(s.parent.node.removed,true); s.clock.tick(1); assert.equal(s.parent.node.removed,true);
+  } else {
+    assert.equal((await result)[0].name, 'foto.png'); assert.equal(events.at(-1).state, 'done'); assert.equal(s.parent.node.removed,true);
+  }
+  assert.deepEqual(events.at(-1), {name:'foto.png',sent:2,total:2,state:failed?'failed':'done'});
+});
 test('file opener uses a gesture-bound safe link and rejects without activation', async () => {
   const s = await setup(); s.window.navigator = {userActivation:{isActive:true}};
   await s.window.__TAURI__.opener.openPath('a/b');
