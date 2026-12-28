@@ -18,6 +18,8 @@ base64 = "=0.22.1"
 getrandom = "=0.4.4"
 clap = { version = "=4.5.60", features = ["derive"] }
 pem = "3"
+nova-control-bridge = { path = "../nova-control-bridge" }
+nova-control-core = { path = "../nova-control-core" }
 nova-proto = { path = "../nova-proto" }
 nova-pki = { path = "../nova-pki" }
 nova-pair = { path = "../nova-pair" }

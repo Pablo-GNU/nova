@@ -1998,6 +1998,8 @@ dependencies = [
  "libc",
  "mail-parser",
  "nova-client",
+ "nova-control-bridge",
+ "nova-control-core",
  "nova-link",
  "nova-pair",
  "nova-pki",
