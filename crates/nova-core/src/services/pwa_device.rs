@@ -10,7 +10,14 @@ thread_local! { static FAIL_STEP: std::cell::Cell<Option<&'static str>> = const 
 }; }
 
 #[cfg(test)]
+thread_local! { static KEY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    std::cell::RefCell::new(None); }
+
+#[cfg(test)]
 fn failpoint(step: &str) -> Result<(), PairError> {
+    if step == "key" {
+        KEY_HOOK.with(|hook| if let Some(hook) = hook.borrow_mut().take() { hook() });
+    }
     if FAIL_STEP.with(|value| value.get() == Some(step)) {
         return Err(std::io::Error::other("injected device failure").into());
     }
@@ -125,20 +132,23 @@ impl Devices {
             Ok(value) => value,
             Err(crate::daemon::init::Error::RenewalBusy) => return Err(PairError::Busy),
             Err(crate::daemon::init::Error::ReloadPending) => return Err(PairError::IssuerChanged),
-            Err(_) => return Err(PairError::IssuerUnavailable),
+            Err(error) => {
+                eprintln!("pwa device: issuer unavailable: {error}");
+                return Err(PairError::IssuerUnavailable);
+            }
         };
         let current = nova_pki::Ca::load(&self.state_dir.join("ca"))?;
         let confirmation = (issuer.cert_der() != current.cert_der())
             .then(|| nova_pki::sha384_hex(issuer.cert_der()));
-        let store = shared.lock().unwrap_or_else(|error| error.into_inner());
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         return Err(std::io::Error::other("secure device storage unavailable").into());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let (mut pending, dir_fd) = loop {
             let mut random = [0u8; 4];
             getrandom::fill(&mut random).map_err(|_| PairError::Random)?;
             let id = format!("pwa-{}", nova_pair::hex(&random));
-            match store.get_node(&id) {
+            let existing = shared.lock().unwrap_or_else(|error| error.into_inner()).get_node(&id);
+            match existing {
                 Ok(_) => continue,
                 Err(storage::Error::NotFound { .. }) => (),
                 Err(error) => return Err(error.into()),
@@ -156,9 +166,9 @@ impl Devices {
                 .map_err(std::io::Error::from)?;
             break (pending, dir);
         };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let id = pending.id.clone();
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let result = (|| {
             use std::os::fd::AsRawFd;
             let path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
@@ -194,6 +204,7 @@ impl Devices {
                 status: NodeStatus::Offline, bound_at: now, last_seen: None,
                 client_version: None, inventory_json: None,
             };
+            let store = shared.lock().unwrap_or_else(|error| error.into_inner());
             let session = store.transaction(|s| {
                 s.insert_node(&node)?;
                 s.insert_certificate(&Certificate {
@@ -217,7 +228,7 @@ impl Devices {
             })?;
             Ok(Paired { node_id: id.clone(), session })
         })();
-        #[cfg(unix)] {
+        #[cfg(target_os = "linux")] {
             if result.is_ok() { pending.keep = true; }
             drop(pending);
             drop(issuer_guard);
@@ -288,6 +299,7 @@ impl Devices {
     }
 
     pub fn sweep(&self, shared: &Mutex<Store>) -> usize {
+        let _pair_guard = self.pair_gate.lock().unwrap_or_else(|error| error.into_inner());
         let store = shared.lock().unwrap_or_else(|error| error.into_inner());
         #[cfg(unix)]
         let Ok(entries) = rustix::fs::Dir::read_from(&self.root_fd) else { return 0; };
@@ -305,7 +317,12 @@ impl Devices {
                 Err(storage::Error::NotFound { .. }) => true,
                 Err(_) => false,
             };
-            if inactive && self.remove(&id).is_ok() { removed += 1; }
+            if inactive {
+                match self.remove(&id) {
+                    Ok(()) => removed += 1,
+                    Err(error) => eprintln!("pwa device: sweep {id}: {error}"),
+                }
+            }
         }
         removed
     }
@@ -314,6 +331,59 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_releases_store_while_creating_identity() {
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        crate::daemon::init::init(&state, &["127.0.0.1".into()], now).unwrap();
+        let leaf = crate::daemon::server_cert::load(&state).unwrap().der;
+        let store = Arc::new(Mutex::new(Store::open(state.join("core.db")).unwrap()));
+        let probe = Arc::clone(&store);
+        KEY_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            assert!(probe.try_lock().is_ok(), "store locked while creating identity");
+        })));
+        let devices = Devices::new(&state).unwrap();
+        devices.pair(&store, &leaf, &["127.0.0.1:1234".into()], "phone", now).unwrap();
+    }
+
+    #[test]
+    fn sweep_waits_for_in_progress_pairing() {
+        use std::{sync::{mpsc, Arc}, time::Duration};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        crate::daemon::init::init(&state, &["127.0.0.1".into()], now).unwrap();
+        let leaf = crate::daemon::server_cert::load(&state).unwrap().der;
+        let store = Arc::new(Mutex::new(Store::open(state.join("core.db")).unwrap()));
+        let devices = Arc::new(Devices::new(&state).unwrap());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let pair_store = Arc::clone(&store);
+        let pair_devices = Arc::clone(&devices);
+        let pairing = std::thread::spawn(move || {
+            KEY_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })));
+            pair_devices.pair(&pair_store, &leaf, &["127.0.0.1:1234".into()], "phone", now)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sweep_store = Arc::clone(&store);
+        let sweep_devices = Arc::clone(&devices);
+        let (swept_tx, swept_rx) = mpsc::channel();
+        let sweeping = std::thread::spawn(move || {
+            swept_tx.send(sweep_devices.sweep(&sweep_store)).unwrap();
+        });
+        assert!(swept_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        release_tx.send(()).unwrap();
+        let paired = pairing.join().unwrap().unwrap();
+        assert_eq!(swept_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        sweeping.join().unwrap();
+        assert!(state.join("pwa/devices").join(paired.node_id).exists());
+    }
 
     #[test]
     fn failed_identity_stages_remove_uncommitted_state() {
