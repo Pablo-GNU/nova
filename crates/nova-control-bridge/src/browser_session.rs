@@ -67,7 +67,8 @@ impl Capture for NoCapture {
 }
 #[cfg(test)]
 async fn command_loop(commands: mpsc::Receiver<Incoming>, answer: Answer, dispatch: Dispatch) {
-    command_loop_with_voice(commands, answer, dispatch, Arc::new(NoCapture)).await;
+    command_loop_with_voice(commands, answer, dispatch, Arc::new(NoCapture),
+        tokio::sync::watch::channel(false).1).await;
 }
 
 #[derive(serde::Deserialize)]
@@ -83,8 +84,15 @@ async fn send_ready(answer: &Answer, dispatch: &Dispatch) -> Result<(), String> 
     Ok(())
 }
 
+async fn wait_abort(abort: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *abort.borrow_and_update() { return; }
+        if abort.changed().await.is_err() { std::future::pending::<()>().await; }
+    }
+}
+
 async fn command_loop_with_voice(mut commands: mpsc::Receiver<Incoming>, answer: Answer,
-    dispatch: Dispatch, capture: Arc<dyn Capture>) {
+    dispatch: Dispatch, capture: Arc<dyn Capture>, mut abort: tokio::sync::watch::Receiver<bool>) {
     use std::{collections::HashMap, sync::atomic::{AtomicBool, Ordering}};
     use tokio::{sync::Semaphore, task::JoinSet};
     let permits = Arc::new(Semaphore::new(32));
@@ -93,10 +101,12 @@ async fn command_loop_with_voice(mut commands: mpsc::Receiver<Incoming>, answer:
     let (voice, voice_rx) = mpsc::channel(256);
     let desync = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
-    let _worker = VoiceTask(tokio::spawn(voice_loop(voice_rx, answer.clone(), dispatch.clone(),
+    let mut worker = VoiceTask(tokio::spawn(voice_loop(voice_rx, answer.clone(), dispatch.clone(),
         capture, desync.clone(), cancel.clone())));
     loop {
         tokio::select! {
+            biased;
+            _ = wait_abort(&mut abort) => break,
             message = commands.recv() => {
                 let text = match message {
                     Some(Incoming::Binary(frame)) => {
@@ -117,8 +127,13 @@ async fn command_loop_with_voice(mut commands: mpsc::Receiver<Incoming>, answer:
                     let id = command.id;
                     let step = VoiceStep::Command { id, cmd: command.cmd,
                         args: Value::Object(command.args) };
-                    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),
-                        voice.send(step)).await, Ok(Ok(()))) {
+                    let sent = tokio::select! {
+                        biased;
+                        _ = wait_abort(&mut abort) => break,
+                        result = tokio::time::timeout(std::time::Duration::from_secs(2),
+                            voice.send(step)) => result,
+                    };
+                    if !matches!(sent, Ok(Ok(()))) {
                         if cancelling { cancel.store(false, Ordering::SeqCst); }
                         answer(serde_json::json!({"id":id,
                             "err":"Demasiadas órdenes a la vez"}).to_string());
@@ -154,6 +169,10 @@ async fn command_loop_with_voice(mut commands: mpsc::Receiver<Incoming>, answer:
             }
         }
     }
+    tasks.abort_all();
+    worker.0.abort();
+    while tasks.join_next().await.is_some() {}
+    let _ = (&mut worker.0).await;
 }
 
 async fn feed_frame(voice: &crate::browser_voice::BrowserVoice,
@@ -303,6 +322,7 @@ fn outgoing_value(items: &Vec<nova_control_core::OutgoingFile>) -> Value {
 pub async fn run(
     client: Arc<nova_control_core::ControlClient>, host: Arc<dyn crate::host::Host>,
     commands: mpsc::Receiver<Incoming>, answer: impl Fn(String) + Send + Sync + 'static,
+    mut abort: tokio::sync::watch::Receiver<bool>,
 ) {
     use crate::{conversations::OwnedSession, subscribe::{self, SubscriptionStarter}};
     let state = Arc::new(crate::host::Bridge::default());
@@ -319,7 +339,11 @@ pub async fn run(
             Box::pin(async move { crate::commands::dispatch(session, &command, &args).await })
         })
     };
-    if send_ready(&answer, &dispatch).await.is_err() { return; }
+    tokio::select! {
+        biased;
+        _ = wait_abort(&mut abort) => return,
+        result = send_ready(&answer, &dispatch) => if result.is_err() { return; },
+    }
 
     let changes = client.subscribe_attention();
     let desktop = client.subscribe_desktop();
@@ -357,8 +381,10 @@ pub async fn run(
     let sync = Arc::new(ConnectionAdapter(source));
     let capture = Arc::new(VoiceCapture { session: session.clone(), client: client.clone() });
     tokio::select! {
-        _ = crate::supervisor::run_connected(session.clone(), connection, sync, subscriptions) => (),
-        _ = command_loop_with_voice(commands, answer, dispatch, capture) => (),
+        biased;
+        _ = command_loop_with_voice(commands, answer, dispatch, capture, abort) => (),
+        _ = crate::supervisor::run_connected(session.clone(), connection, sync, subscriptions)
+            => (),
     }
     shutdown_voice(&session, &*client).await;
 }
@@ -373,6 +399,84 @@ mod tests {
     fn answers() -> (Answer, mpsc::UnboundedReceiver<Value>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Arc::new(move |text| { tx.send(serde_json::from_str(&text).unwrap()).unwrap(); }), rx)
+    }
+
+    #[tokio::test]
+    async fn revocation_discards_queued_commands() {
+        let (tx, rx) = mpsc::channel(400);
+        tx.send(Incoming::Text(json!({"id":0,"cmd":"test","args":{}}).to_string()))
+            .await.unwrap();
+        for id in 1..300 {
+            tx.send(Incoming::Text(json!({"id":id,"cmd":"voice_listen_start","args":{}})
+                .to_string())).await.unwrap();
+        }
+        drop(tx);
+        let count = Arc::new(AtomicUsize::new(0));
+        let called = count.clone();
+        let dispatch: Dispatch = Arc::new(move |_, _| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Value::Null) })
+        });
+        let (answer, _replies) = answers();
+        let (_abort, abort) = tokio::sync::watch::channel(true);
+        command_loop_with_voice(rx, answer, dispatch, Arc::new(NoCapture), abort).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn abort_stops_running_tasks_and_voice_before_queued_work() {
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+        }
+        struct Slow { entered: Arc<tokio::sync::Notify>, dropped: Arc<AtomicUsize> }
+        impl Capture for Slow {
+            fn feed(&self, _: Vec<u8>) -> CaptureFuture {
+                let entered = self.entered.clone();
+                let dropped = self.dropped.clone();
+                Box::pin(async move {
+                    let _guard = Dropped(dropped);
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                })
+            }
+            fn desync(&self) -> CaptureFuture { Box::pin(async {}) }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let voice_entered = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatch: Dispatch = {
+            let entered = entered.clone(); let dropped = dropped.clone(); let calls = calls.clone();
+            Arc::new(move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let entered = entered.clone(); let dropped = dropped.clone();
+                Box::pin(async move {
+                    let _guard = Dropped(dropped);
+                    entered.notify_one();
+                    std::future::pending().await
+                })
+            })
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let (answer, _replies) = answers();
+        let (signal, abort) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch, Arc::new(Slow {
+            entered: voice_entered.clone(), dropped: dropped.clone(),
+        }), abort));
+        tx.send(Incoming::Text(json!({"id":1,"cmd":"test","args":{}}).to_string()))
+            .await.unwrap();
+        tx.send(Incoming::Binary(vec![1])).await.unwrap();
+        timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+        timeout(Duration::from_secs(2), voice_entered.notified()).await.unwrap();
+        signal.send_replace(true);
+        let _ = tx.send(Incoming::Text(json!({"id":2,"cmd":"test","args":{}}).to_string()))
+            .await;
+        task.await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while dropped.load(Ordering::SeqCst) != 2 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -424,7 +528,7 @@ mod tests {
                 })
             };
             let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch,
-                Arc::new(Slow(voice, client))));
+                Arc::new(Slow(voice, client)), tokio::sync::watch::channel(false).1));
             for i in 0..200 {
                 let mut frame = vec![1, 7, 0, 0, 0];
                 for _ in 0..320 { frame.extend_from_slice(&(i as i16).to_le_bytes()); }
@@ -466,7 +570,7 @@ mod tests {
         let dispatch: Dispatch = Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
         let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch, Arc::new(Slow {
             entered: entered.clone(), release: release.clone(), desyncs: desyncs.clone(),
-        })));
+        }), tokio::sync::watch::channel(false).1));
         tx.send(Incoming::Binary(vec![1])).await.unwrap();
         timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
         for _ in 0..300 { tx.send(Incoming::Binary(vec![1])).await.unwrap(); }
@@ -502,7 +606,7 @@ mod tests {
         let dispatch: Dispatch = Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
         let task = tokio::spawn(command_loop_with_voice(rx, answer, dispatch, Arc::new(Slow {
             entered: entered.clone(), release: release.clone(), feeds: feeds.clone(),
-        })));
+        }), tokio::sync::watch::channel(false).1));
         tx.send(Incoming::Binary(vec![1])).await.unwrap();
         timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
         for _ in 0..100 { tx.send(Incoming::Binary(vec![1])).await.unwrap(); }

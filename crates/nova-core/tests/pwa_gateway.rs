@@ -228,6 +228,41 @@ async fn cleaned(fixture: &Fixture, node: &str) {
 }
 
 #[tokio::test]
+async fn revocation_interrupts_a_burst_of_commands_and_audio() {
+    let fixture = Fixture::new().await;
+    let cookie = fixture.pair().await;
+    let node = fixture.node(&cookie);
+    let mut socket = fixture.websocket(&cookie).await;
+    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    fixture.online(&node).await;
+    let (mut sink, mut stream) = socket.split();
+    let writer = tokio::spawn(async move {
+        for id in 0..500 {
+            let command = serde_json::json!({"id":id,"cmd":"voice_listen_start","args":{}});
+            if sink.send(Message::Text(command.to_string().into())).await.is_err() { break; }
+            if sink.send(Message::Binary(vec![0; 18].into())).await.is_err() { break; }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let result = fixture.operator(serde_json::json!({"id":1,"op":"node.revoke",
+        "node_id":node})).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let code = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => break u16::from(frame.code),
+                Some(Ok(_)) => (),
+                other => panic!("missing close frame: {other:?}"),
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(code, 4001);
+    writer.abort();
+    let _ = writer.await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn operator_revoke_closes_and_removes_device() {
     let fixture = Fixture::new().await;
     let cookie = fixture.pair().await;

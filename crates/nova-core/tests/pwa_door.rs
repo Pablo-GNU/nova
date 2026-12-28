@@ -46,12 +46,14 @@ impl Backend for Fake {
             "busy" => Err(PairRefusal::Busy), _ => Err(PairRefusal::WrongCode),
         } })
     }
-    fn resolve<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Session>> {
+    fn resolve<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<Session>, ()>> {
         Box::pin(async move {
             if token == "hang" { return futures_util::future::pending().await; }
+            if token == "resolve_error" { return Err(()); }
             let node_id = match token { "token_123" => "node", "token_456" => "other",
-                _ => return None };
-            Some(Session { node_id: node_id.into(), renewed: true })
+                "leave_hang" => "leave_hang", "leave_error" => "leave_error",
+                _ => return Ok(None) };
+            Ok(Some(Session { node_id: node_id.into(), renewed: true }))
         })
     }
     fn open<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Channel, ()>> {
@@ -106,9 +108,16 @@ impl Backend for Fake {
             Ok(Channel { to_gateway, from_gateway, closed })
         })
     }
-    fn leave<'a>(&'a self, _: &'a str) -> BoxFuture<'a, ()> { Box::pin(async {}) }
+    fn leave<'a>(&'a self, node: &'a str) -> BoxFuture<'a, Result<(), ()>> {
+        Box::pin(async move {
+            if node == "leave_hang" { return futures_util::future::pending().await; }
+            if node == "leave_error" { return Err(()); }
+            Ok(())
+        })
+    }
     fn file<'a>(&'a self, _: &'a str, id: &'a str) -> BoxFuture<'a, Option<FileBody>> {
         Box::pin(async move {
+            if id == "hang" { return futures_util::future::pending().await; }
             let mime = match id {
                 "image" => "image/png", "text" => "text/plain", "html" => "text/html",
                 "svg" => "image/svg+xml", "pdf" => "application/pdf", "held" => "audio/ogg",
@@ -356,7 +365,7 @@ async fn files_require_session_and_sanitize_types_and_names() {
 
 #[tokio::test]
 async fn file_stream_is_bounded_and_limits_four_per_node() {
-    let fixture = Fixture::new(true).await;
+    let fixture = Fixture::with_timeouts(true, DoorTimeouts::for_tests()).await;
     let cookie = format!("Cookie: {COOKIE}=token_123\r\n");
     let large = fixture.request("GET", "/api/file/large", &cookie, "").await;
     status(&large, 200);
@@ -365,7 +374,9 @@ async fn file_stream_is_bounded_and_limits_four_per_node() {
     assert_eq!(fixture.read_max.load(Ordering::SeqCst), 64 * 1024);
     let mut streams = Vec::new();
     for _ in 0..4 { streams.push(fixture.hold_file().await); }
-    status(&fixture.request("GET", "/api/file/held", &cookie, "").await, 404);
+    let busy = fixture.request("GET", "/api/file/held", &cookie, "").await;
+    status(&busy, 503);
+    assert_eq!(header(&busy, "retry-after"), Some("1"));
     let other_node = fixture.hold_file_for("token_456").await;
     let mut writer = fixture.held.lock().unwrap().remove(0);
     writer.write_all(b"example").await.unwrap();
@@ -377,6 +388,51 @@ async fn file_stream_is_bounded_and_limits_four_per_node() {
     drop(fifth);
     drop(other_node);
     drop(streams);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn idle_file_releases_slot_and_slow_backend_is_busy() {
+    let timeouts = DoorTimeouts::for_tests().with_file_idle_for_tests(Duration::from_millis(300));
+    let fixture = Fixture::with_timeouts(true, timeouts).await;
+    let mut streams = Vec::new();
+    for _ in 0..4 { streams.push(fixture.hold_file().await); }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let another = fixture.hold_file().await;
+    let cookie = format!("Cookie: {COOKIE}=token_123\r\n");
+    let result = fixture.request("GET", "/api/file/hang", &cookie, "").await;
+    status(&result, 503);
+    assert_eq!(header(&result, "retry-after"), Some("1"));
+    drop(another);
+    drop(streams);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn failed_resolution_is_busy_on_all_routes() {
+    let fixture = Fixture::with_timeouts(true, DoorTimeouts::for_tests()).await;
+    let headers = format!("Origin: {}\r\nCookie: {COOKIE}=resolve_error\r\n", fixture.origin());
+    for (method, path) in [("GET", "/api/session"), ("POST", "/api/leave"),
+        ("GET", "/api/file/image"), ("GET", "/api/socket")] {
+        let response = fixture.request(method, path, &headers, "").await;
+        status(&response, 503);
+        assert!(!response.to_ascii_lowercase().contains("set-cookie:"));
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn leave_backend_timeout_is_busy_and_keeps_cookie() {
+    let fixture = Fixture::with_timeouts(true, DoorTimeouts::for_tests()).await;
+    let headers = format!("Origin: {}\r\nCookie: {COOKIE}=leave_hang\r\n", fixture.origin());
+    let response = tokio::time::timeout(Duration::from_secs(3),
+        fixture.request("POST", "/api/leave", &headers, "")).await.expect("leave hung");
+    status(&response, 503);
+    assert!(!response.to_ascii_lowercase().contains("set-cookie:"));
+    let headers = format!("Origin: {}\r\nCookie: {COOKIE}=leave_error\r\n", fixture.origin());
+    let response = fixture.request("POST", "/api/leave", &headers, "").await;
+    status(&response, 503);
+    assert!(!response.to_ascii_lowercase().contains("set-cookie:"));
     fixture.finish().await;
 }
 

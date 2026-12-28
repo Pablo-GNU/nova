@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, sync::{Arc, Weak, atomic::{AtomicU64, Ordering}},
+use std::{collections::HashMap, io, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -15,9 +15,9 @@ use tokio_tungstenite::{tungstenite::{handshake::derive_accept_key,
 pub trait Backend: Send + Sync + 'static {
     fn pair<'a>(&'a self, code: &'a str, name: &'a str)
         -> BoxFuture<'a, Result<String, PairRefusal>>;
-    fn resolve<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<Session>>;
+    fn resolve<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<Session>, ()>>;
     fn open<'a>(&'a self, node_id: &'a str) -> BoxFuture<'a, Result<Channel, ()>>;
-    fn leave<'a>(&'a self, node_id: &'a str) -> BoxFuture<'a, ()>;
+    fn leave<'a>(&'a self, node_id: &'a str) -> BoxFuture<'a, Result<(), ()>>;
     fn file<'a>(&'a self, _node_id: &'a str, _id: &'a str) -> BoxFuture<'a, Option<FileBody>> {
         Box::pin(async { None })
     }
@@ -49,6 +49,8 @@ pub struct DoorTimeouts {
     body: Duration,
     pair: Duration,
     backend: Duration,
+    file_wait: Duration,
+    file_idle: Duration,
     pub(super) stop: Duration,
 }
 impl Default for DoorTimeouts {
@@ -56,6 +58,7 @@ impl Default for DoorTimeouts {
         Self { ping: Duration::from_secs(20), silence: Duration::from_secs(60),
             slow: Duration::from_secs(10), body: Duration::from_secs(10),
             pair: Duration::from_secs(30), backend: Duration::from_secs(10),
+            file_wait: Duration::from_secs(10), file_idle: Duration::from_secs(30),
             stop: Duration::from_millis(1900) }
     }
 }
@@ -65,7 +68,13 @@ impl DoorTimeouts {
         Self { ping: Duration::from_millis(50), silence: Duration::from_millis(250),
             slow: Duration::from_millis(200), body: Duration::from_millis(200),
             pair: Duration::from_millis(1100), backend: Duration::from_millis(1100),
+            file_wait: Duration::from_millis(200), file_idle: Duration::from_secs(30),
             stop: Duration::from_millis(1500) }
+    }
+    #[doc(hidden)]
+    pub fn with_file_idle_for_tests(mut self, idle: Duration) -> Self {
+        self.file_idle = idle;
+        self
     }
     #[doc(hidden)]
     pub fn with_silence_for_tests(mut self, silence: Duration) -> Self {
@@ -105,7 +114,8 @@ impl Hub {
             files.insert(node.to_owned(), Arc::downgrade(&slots));
             slots
         });
-        slots.try_acquire_owned().ok()
+        drop(files);
+        tokio::time::timeout(self.timeouts.file_wait, slots.acquire_owned()).await.ok()?.ok()
     }
     fn log_open_failure(&self) {
         let mut last = self.open_log.lock().unwrap_or_else(|error| error.into_inner());
@@ -155,7 +165,7 @@ fn cookie(request: &Request<Incoming>) -> Result<Option<&str>, ()> {
 async fn resolve(backend: &dyn Backend, token: &str, timeouts: DoorTimeouts)
     -> Result<Option<Session>, ()> {
     match tokio::time::timeout(timeouts.backend, backend.resolve(token)).await {
-        Ok(result) => Ok(result),
+        Ok(result) => result,
         Err(_) => { eprintln!("pwa: backend resolve timed out"); Err(()) }
     }
 }
@@ -298,18 +308,59 @@ fn file_name(name: &str) -> String {
     encoded
 }
 
-fn file_stream(file: FileBody, permit: OwnedSemaphorePermit) -> super::PwaBody {
-    let stream = futures_util::stream::try_unfold((file.reader, file.length, permit),
-        |(mut reader, remaining, permit)| async move {
-            if remaining == 0 { return Ok::<_, io::Error>(None); }
+fn file_stream(file: FileBody, permit: OwnedSemaphorePermit, idle: Duration) -> super::PwaBody {
+    type Chunk = (Result<hyper::body::Frame<Bytes>, io::Error>,
+        Option<tokio::sync::oneshot::Sender<()>>);
+    let (tx, rx) = mpsc::channel::<Chunk>(1);
+    let permit = Arc::new(std::sync::Mutex::new(Some(permit)));
+    let producer_permit = permit.clone();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let producer_timeout = timed_out.clone();
+    tokio::spawn(async move {
+        let mut reader = file.reader;
+        let mut remaining = file.length;
+        while remaining != 0 {
             let mut chunk = vec![0u8; remaining.min(64 * 1024) as usize];
-            let count = reader.read(&mut chunk).await?;
-            if count == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short file"));
-            }
+            let read = tokio::select! {
+                _ = tx.closed() => return,
+                read = tokio::time::timeout(idle, reader.read(&mut chunk)) => read,
+            };
+            let count = match read {
+                Ok(Ok(0)) => {
+                    let _ = tx.try_send((Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                        "short file")), None));
+                    return;
+                }
+                Ok(Ok(count)) => count,
+                Ok(Err(error)) => { let _ = tx.try_send((Err(error), None)); return; }
+                Err(_) => {
+                    producer_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let _ = tx.try_send((Err(io::Error::new(io::ErrorKind::TimedOut,
+                        "file read timed out")), None));
+                    return;
+                }
+            };
             chunk.truncate(count);
-            let frame = hyper::body::Frame::data(Bytes::from(chunk));
-            Ok(Some((frame, (reader, remaining - count as u64, permit))))
+            remaining -= count as u64;
+            let frame = Ok(hyper::body::Frame::data(Bytes::from(chunk)));
+            let (ack, received) = tokio::sync::oneshot::channel();
+            if !matches!(tokio::time::timeout(idle, tx.send((frame, Some(ack)))).await,
+                Ok(Ok(()))) || !matches!(tokio::time::timeout(idle, received).await, Ok(Ok(()))) {
+                producer_timeout.store(true, Ordering::Release);
+                producer_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                return;
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold((rx, permit, timed_out),
+        |(mut rx, permit, timed_out)| async move {
+            rx.recv().await.map(|(frame, ack)| {
+                let frame = if timed_out.load(Ordering::Acquire) {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "file write timed out"))
+                } else { frame };
+                if let Some(ack) = ack { let _ = ack.send(()); }
+                (frame, (rx, permit, timed_out))
+            })
         });
     StreamBody::new(stream).boxed_unsync()
 }
@@ -414,7 +465,10 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 Ok(None) => return json(StatusCode::UNAUTHORIZED, "{}", host),
                 Err(()) => return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host),
             };
-            backend.leave(&session.node_id).await;
+            if !matches!(tokio::time::timeout(hub.timeouts.backend,
+                backend.leave(&session.node_id)).await, Ok(Ok(()))) {
+                return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host);
+            }
             let mut result = json(StatusCode::OK, "{}", host);
             result.headers_mut().insert(header::SET_COOKIE, header::HeaderValue::from_static(CLEAR));
             result
@@ -436,10 +490,22 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 Err(()) => return json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host),
             };
             let Some(permit) = hub.file_permit(&session.node_id).await else {
-                return json(StatusCode::NOT_FOUND, "{}", host);
+                let mut busy = json(StatusCode::SERVICE_UNAVAILABLE, "{\"error\":\"busy\"}", host);
+                busy.headers_mut().insert(header::RETRY_AFTER,
+                    header::HeaderValue::from_static("1"));
+                return busy;
             };
-            let Some(file) = backend.file(&session.node_id, id).await else {
-                return json(StatusCode::NOT_FOUND, "{}", host);
+            let file = match tokio::time::timeout(hub.timeouts.backend,
+                backend.file(&session.node_id, id)).await {
+                Ok(Some(file)) => file,
+                Ok(None) => return json(StatusCode::NOT_FOUND, "{}", host),
+                Err(_) => {
+                    let mut busy = json(StatusCode::SERVICE_UNAVAILABLE,
+                        "{\"error\":\"busy\"}", host);
+                    busy.headers_mut().insert(header::RETRY_AFTER,
+                        header::HeaderValue::from_static("1"));
+                    return busy;
+                }
             };
             let mime = file_type(&file.mime);
             let force_download = request.uri().query().is_some_and(|query|
@@ -455,7 +521,7 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
                 header::HeaderValue::from_static("private, max-age=3600"));
             result.headers_mut().insert(header::CONTENT_DISPOSITION,
                 format!("{disposition}; filename*=UTF-8''{name}").parse().unwrap());
-            *result.body_mut() = file_stream(file, permit);
+            *result.body_mut() = file_stream(file, permit, hub.timeouts.file_idle);
             result
         }
         (_, path) if path.starts_with("/api/file/") => {
@@ -547,6 +613,21 @@ pub(super) async fn route(mut request: Request<Incoming>, host: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_file_consumer_releases_slot_and_does_not_receive_queued_data() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let file = FileBody { name: "test".into(), mime: "text/plain".into(), length: 7,
+            reader: Box::new(&b"example"[..]) };
+        let mut body = file_stream(file, permit, Duration::from_millis(50));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slots.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(body.frame().await.unwrap().is_err());
+    }
 
     #[test]
     fn open_failures_are_logged_at_most_once_a_minute() {

@@ -18,6 +18,28 @@ struct Live {
 
 type LiveMap = Arc<tokio::sync::Mutex<HashMap<String, Live>>>;
 
+struct PairGuard {
+    node: Option<String>,
+    token: String,
+    revoke: Revoke,
+    devices: Arc<Devices>,
+}
+impl Drop for PairGuard {
+    fn drop(&mut self) {
+        let Some(node) = self.node.take() else { return };
+        let revoke = self.revoke.clone();
+        let devices = self.devices.clone();
+        tokio::spawn(async move {
+            let id = node.clone();
+            if tokio::task::spawn_blocking(move || revoke(&id)).await.unwrap_or(false) {
+                cleanup(devices, node).await;
+            } else {
+                eprintln!("pwa gateway: abandoned device revocation failed");
+            }
+        });
+    }
+}
+
 async fn cleanup(devices: Arc<Devices>, node: String) {
     let result = tokio::task::spawn_blocking(move || {
         let identity = devices.remove(&node);
@@ -82,6 +104,8 @@ pub(crate) struct Gateway {
     locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     stopped: AtomicBool,
     next_id: AtomicU64,
+    #[cfg(test)]
+    check_errors: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Gateway {
@@ -95,6 +119,8 @@ impl Gateway {
             live: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             locks: Mutex::new(HashMap::new()), stopped: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
+            #[cfg(test)]
+            check_errors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -163,44 +189,69 @@ impl Gateway {
             }
         }
         let closed_signal = closed_tx.clone();
+        #[cfg(test)]
+        let check_errors = self.check_errors.clone();
         let task = tokio::spawn(async move {
           let revoked = {
             let (commands, incoming) = mpsc::channel(64);
             let answer = move |text| {
                 if out.try_send(Frame::Text(text)).is_err() { full.send_replace(true); }
             };
-            let session = browser_session::run(Arc::new(client), host, incoming, answer);
+            let (abort, abort_rx) = watch::channel(false);
+            let session = browser_session::run(Arc::new(client), host, incoming, answer, abort_rx);
             tokio::pin!(session);
             let mut check = tokio::time::interval(Duration::from_millis(500));
             let mut finished = false;
+            let mut failures = 0;
+            let mut pending = None;
             let revoked = loop {
                 tokio::select! {
-                    _ = &mut session => { finished = true; break false; },
-                    _ = wait_true(&mut stopped) => break *closed_tx.borrow(),
+                    biased;
+                    _ = wait_true(&mut stopped) => {
+                        abort.send_replace(true);
+                        break *closed_tx.borrow();
+                    }
                     _ = wait_true(&mut is_full) => break false,
-                    frame = from_page.recv() => match frame {
-                        Some(Frame::Text(text)) => {
-                            if commands.send(browser_session::Incoming::Text(text)).await.is_err() {
-                                break false;
-                            }
-                        }
-                        Some(Frame::Binary(bytes)) => {
-                            if commands.send(browser_session::Incoming::Binary(bytes.to_vec()))
-                                .await.is_err() { break false; }
-                        },
-                        None => break false,
-                    },
                     _ = check.tick() => {
                         let status = store.lock().ok()
                             .and_then(|store| store.get_node(&node_id).ok());
+                        #[cfg(test)]
+                        let status = if check_errors.try_update(Ordering::SeqCst,
+                            Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                            None
+                        } else { status };
                         match status {
                             Some(node) if node.status == crate::storage::NodeStatus::Revoked => {
+                                abort.send_replace(true);
                                 closed_tx.send_replace(true);
                                 break true;
                             }
-                            None => break false,
-                            _ => (),
+                            None => {
+                                failures += 1;
+                                if failures >= 3 {
+                                    eprintln!("pwa gateway: revocation checks failed");
+                                    abort.send_replace(true);
+                                    break false;
+                                }
+                            }
+                            _ => failures = 0,
                         }
+                    }
+                    _ = &mut session => { finished = true; break false; },
+                    permit = commands.reserve(), if pending.is_some() => {
+                        match permit {
+                            Ok(permit) => permit.send(pending.take().expect("pending frame")),
+                            Err(_) => break false,
+                        }
+                    }
+                    frame = from_page.recv(), if pending.is_none() => match frame {
+                        Some(Frame::Text(text)) => {
+                            pending = Some(browser_session::Incoming::Text(text));
+                        }
+                        Some(Frame::Binary(bytes)) => {
+                            pending = Some(browser_session::Incoming::Binary(bytes.to_vec()));
+                        }
+                        None => break false,
                     }
                 }
             };
@@ -243,10 +294,22 @@ impl Gateway {
         let presented = self.presented.lock().map_err(|_| PairRefusal::Busy)?.clone();
         let addrs = self.core_addrs.clone();
         let name = name.to_owned();
-        tokio::task::spawn_blocking(move || {
-            devices.pair(&store, &presented, &addrs, &name, crate::daemon::serve::now())
-                .map(|paired| paired.session.to_string()).map_err(|_| PairRefusal::Busy)
-        }).await.map_err(|_| PairRefusal::Busy)?
+        let revoke = self.revoke.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let worker_devices = devices.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                worker_devices.pair(&store, &presented, &addrs, &name,
+                    crate::daemon::serve::now()).map_err(|_| PairRefusal::Busy)
+            }).await.unwrap_or(Err(PairRefusal::Busy));
+            let result = result.map(|paired| PairGuard {
+                node: Some(paired.node_id), token: paired.session.to_string(), revoke, devices,
+            });
+            let _ = sender.send(result);
+        });
+        let mut paired = receiver.await.map_err(|_| PairRefusal::Busy)??;
+        paired.node.take();
+        Ok(std::mem::take(&mut paired.token))
     }
 }
 
@@ -256,7 +319,7 @@ impl Backend for Gateway {
         Box::pin(Gateway::pair(self, code, name))
     }
     fn resolve<'a>(&'a self, token: &'a str)
-        -> futures_util::future::BoxFuture<'a, Option<Session>> {
+        -> futures_util::future::BoxFuture<'a, Result<Option<Session>, ()>> {
         Box::pin(async move {
             let store = self.store.clone();
             let token = token.to_owned();
@@ -266,10 +329,10 @@ impl Backend for Gateway {
                     .map_err(|_| ())
             }).await;
             match result {
-                Ok(Ok(session)) => session.map(|session| Session {
+                Ok(Ok(session)) => Ok(session.map(|session| Session {
                     node_id: session.node_id, renewed: session.renewed,
-                }),
-                _ => { eprintln!("pwa gateway: session lookup failed"); None }
+                })),
+                _ => { eprintln!("pwa gateway: session lookup failed"); Err(()) }
             }
         })
     }
@@ -277,13 +340,14 @@ impl Backend for Gateway {
         -> futures_util::future::BoxFuture<'a, Result<Channel, ()>> {
         Box::pin(Gateway::open(self, node))
     }
-    fn leave<'a>(&'a self, node: &'a str) -> futures_util::future::BoxFuture<'a, ()> {
+    fn leave<'a>(&'a self, node: &'a str)
+        -> futures_util::future::BoxFuture<'a, Result<(), ()>> {
         Box::pin(async move {
-            if !crate::services::pwa_device::valid_id(node) { return; }
+            if !crate::services::pwa_device::valid_id(node) { return Err(()); }
             let lock = self.node_lock(node);
             let _guard = lock.lock().await;
             let status = self.store.lock().ok().and_then(|store| store.get_node(node).ok());
-            let Some(status) = status else { return; };
+            let Some(status) = status else { return Err(()); };
             let revoked = if status.status == crate::storage::NodeStatus::Revoked {
                 true
             } else {
@@ -291,13 +355,14 @@ impl Backend for Gateway {
                 let id = node.to_owned();
                 tokio::task::spawn_blocking(move || revoke(&id)).await.unwrap_or(false)
             };
-            if !revoked { eprintln!("pwa gateway: device revocation failed"); return; }
+            if !revoked { eprintln!("pwa gateway: device revocation failed"); return Err(()); }
             let current = { self.live.lock().await.remove(node) };
             if let Some(live) = current {
                 live.closed.send_replace(true);
                 end(live).await;
             }
             cleanup(self.devices.clone(), node.to_owned()).await;
+            Ok(())
         })
     }
 }
@@ -341,7 +406,7 @@ mod tests {
         async fn pair(&self) -> (String, String) {
             let code = self.gateway.new_code().unwrap().to_string();
             let token = Backend::pair(&*self.gateway, &code, "phone").await.unwrap();
-            let id = Backend::resolve(&*self.gateway, &token).await.unwrap().node_id;
+            let id = Backend::resolve(&*self.gateway, &token).await.unwrap().unwrap().node_id;
             (id, token)
         }
         async fn finish(self) {
@@ -349,6 +414,39 @@ mod tests {
             self.server.shutdown().await;
         }
     }
+    #[tokio::test]
+    async fn abandoned_pairing_revokes_late_device() {
+        let fixture = Fixture::new().await;
+        let code = fixture.gateway.new_code().unwrap().to_string();
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let store = fixture.gateway.store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        acquired.await.unwrap();
+        let gateway = fixture.gateway.clone();
+        let pair = tokio::spawn(async move { gateway.pair(&code, "abandoned").await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        pair.abort();
+        release.send(()).unwrap();
+        locker.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let store = Store::open(fixture.state.join("core.db")).unwrap();
+                let nodes = store.list_nodes().unwrap();
+                if let Some(node) = nodes.iter().find(|node| node.display_name == "abandoned") {
+                    if node.status == crate::storage::NodeStatus::Revoked
+                        && !fixture.state.join("pwa/devices").join(&node.id).exists() { break; }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("late device not revoked and cleaned");
+        fixture.finish().await;
+    }
+
     async fn ready(channel: &mut Channel) {
         let frame = tokio::time::timeout(Duration::from_secs(3), channel.from_gateway.recv())
             .await.unwrap().unwrap();
@@ -372,6 +470,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transient_revocation_check_errors_are_tolerated() {
+        let fixture = Fixture::new().await;
+        let (id, _) = fixture.pair().await;
+        let mut channel = Backend::open(&*fixture.gateway, &id).await.unwrap();
+        ready(&mut channel).await;
+        fixture.gateway.check_errors.store(1, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture.gateway.check_errors.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(fixture.gateway.live.lock().await.contains_key(&id));
+        fixture.gateway.check_errors.store(3, Ordering::SeqCst);
+        ended(&mut channel.closed, false).await;
+        assert_eq!(fixture.gateway.check_errors.load(Ordering::SeqCst), 0);
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
     async fn host_audio_uses_binary_encoding_and_signals_full() {
         use nova_control_bridge::browser_voice::{encode, BrowserAudio};
         let (out, mut rx) = mpsc::channel(1);
@@ -392,10 +510,10 @@ mod tests {
     async fn resolve_valid_invalid_and_after_leave() {
         let fixture = Fixture::new().await;
         let (id, token) = fixture.pair().await;
-        assert_eq!(Backend::resolve(&*fixture.gateway, &token).await.unwrap().node_id, id);
-        assert!(Backend::resolve(&*fixture.gateway, "garbage").await.is_none());
-        Backend::leave(&*fixture.gateway, &id).await;
-        assert!(Backend::resolve(&*fixture.gateway, &token).await.is_none());
+        assert_eq!(Backend::resolve(&*fixture.gateway, &token).await.unwrap().unwrap().node_id, id);
+        assert!(Backend::resolve(&*fixture.gateway, "garbage").await.unwrap().is_none());
+        Backend::leave(&*fixture.gateway, &id).await.unwrap();
+        assert!(Backend::resolve(&*fixture.gateway, &token).await.unwrap().is_none());
         fixture.finish().await;
     }
 
@@ -405,13 +523,13 @@ mod tests {
         let (id, _) = fixture.pair().await;
         let mut channel = Backend::open(&*fixture.gateway, &id).await.unwrap();
         ready(&mut channel).await;
-        Backend::leave(&*fixture.gateway, &id).await;
+        Backend::leave(&*fixture.gateway, &id).await.unwrap();
         ended(&mut channel.closed, true).await;
         assert_eq!(fixture.gateway.store.lock().unwrap().get_node(&id).unwrap().status,
             crate::storage::NodeStatus::Revoked);
         assert!(!fixture.state.join("pwa/devices").join(&id).exists());
         assert!(!fixture.state.join("pwa/files").join(&id).exists());
-        Backend::leave(&*fixture.gateway, &id).await;
+        Backend::leave(&*fixture.gateway, &id).await.unwrap();
         assert_eq!(*fixture.calls.lock().unwrap(), vec![id]);
         fixture.finish().await;
     }
@@ -485,7 +603,7 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("keep"), b"safe").unwrap();
         symlink(&outside, parent.join(&id)).unwrap();
-        Backend::leave(&*fixture.gateway, &id).await;
+        Backend::leave(&*fixture.gateway, &id).await.unwrap();
         assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"safe");
         fixture.finish().await;
     }
@@ -537,8 +655,8 @@ mod tests {
         let code = gateway.new_code().unwrap().to_string();
         assert_eq!(gateway.pair("bad", "phone").await, Err(PairRefusal::WrongCode));
         let token = gateway.pair(&code, "phone").await.unwrap();
-        assert!(Backend::resolve(&gateway, "garbage").await.is_none());
-        let resolved = Backend::resolve(&gateway, &token).await.expect("valid session");
+        assert!(Backend::resolve(&gateway, "garbage").await.unwrap().is_none());
+        let resolved = Backend::resolve(&gateway, &token).await.unwrap().expect("valid session");
         assert_eq!(gateway.pair(&code, "phone").await, Err(PairRefusal::NoCode));
         let store = gateway.store.lock().unwrap();
         let session = crate::services::pwa_auth::resolve(&store, &token, now).unwrap().unwrap();
