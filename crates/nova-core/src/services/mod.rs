@@ -21,6 +21,7 @@ pub mod provider_login;
 pub mod mail;
 pub mod mail_net;
 pub mod mcp_probe;
+pub mod pwa_cert;
 pub mod quiet;
 pub mod restart;
 pub mod schedule;
