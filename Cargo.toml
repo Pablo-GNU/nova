@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/nova-proto", "crates/nova-core", "crates/nova-pki", "crates/nova-link", "crates/nova-pair", "crates/nova-client", "crates/nova-cli", "crates/nova-control-core", "crates/nova-control-app"]
+members = [
+    "crates/nova-proto", "crates/nova-core", "crates/nova-pki", "crates/nova-link",
+    "crates/nova-pair", "crates/nova-client", "crates/nova-cli", "crates/nova-control-core",
+    "crates/nova-control-app", "crates/nova-control-bridge",
+]
 
 [workspace.package]
 edition = "2021"

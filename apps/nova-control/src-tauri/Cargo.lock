@@ -2393,6 +2393,7 @@ dependencies = [
  "futures-util",
  "libc",
  "nova-control-app",
+ "nova-control-bridge",
  "nova-control-core",
  "objc2",
  "objc2-avf-audio",
@@ -2418,6 +2419,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "nova-control-bridge"
+version = "0.1.0"
 
 [[package]]
 name = "nova-control-core"

@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+use nova_control_bridge::{quiet, transcript};
 use nova_control_core::{ChatEvent, ConnState, ControlClient, Platform};
 use serde_json::{json, Value};
 use std::{
@@ -547,7 +548,7 @@ pub struct Bridge {
     next_chat: AtomicU64,
     next_file: AtomicU64,
     picked_files: Mutex<PickedFiles>,
-    quiet: Mutex<super::quiet::QuietNow>,
+    quiet: Mutex<quiet::QuietNow>,
     presence: Mutex<(Instant, Option<u64>)>,
     pairing_foreground: tokio::sync::Notify,
 }
@@ -560,7 +561,7 @@ struct Chats {
     resolved: HashSet<i64>,
     in_flight: HashSet<i64>,
     version: u64,
-    choices: super::transcript::Choices,
+    choices: transcript::Choices,
     retained_pushes: Vec<Value>,
     history: Vec<Value>,
     conversation_id: Option<String>,
@@ -569,7 +570,7 @@ struct Chats {
     history_watermark: Option<u64>,
     included_local: HashSet<u64>,
     conversation_uncertain: bool,
-    gate: super::transcript::Gate,
+    gate: transcript::Gate,
 }
 impl Chats {
     fn add_event_messages(&self, value: &mut Value) {
@@ -721,7 +722,7 @@ impl Default for Bridge {
             next_chat: AtomicU64::new(1),
             next_file: AtomicU64::new(1),
             picked_files: Mutex::new(PickedFiles::default()),
-            quiet: Mutex::new(super::quiet::QuietNow::default()),
+            quiet: Mutex::new(quiet::QuietNow::default()),
             presence: Mutex::new((Instant::now(), None)),
             pairing_foreground: tokio::sync::Notify::new(),
         }
@@ -1095,9 +1096,9 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
                                 .title("Nova")
                                 .body(&item.title);
                             let result = match plan {
-                                super::quiet::Plan::Show => Some(builder.show()),
-                                super::quiet::Plan::ShowSilent => Some(builder.silent().show()),
-                                super::quiet::Plan::Hold => None,
+                                quiet::Plan::Show => Some(builder.show()),
+                                quiet::Plan::ShowSilent => Some(builder.silent().show()),
+                                quiet::Plan::Hold => None,
                             };
                             if let Some(Err(error)) = result {
                                 eprintln!("No se pudo mostrar la notificación: {error}");
