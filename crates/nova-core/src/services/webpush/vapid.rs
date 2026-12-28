@@ -9,7 +9,7 @@ impl fmt::Debug for Subscription {
 }
 
 // Only DNS names are accepted, avoiding URL authority parsing ambiguities and host lookalikes.
-fn origin(endpoint: &str) -> Result<&str, Error> {
+pub(super) fn origin(endpoint: &str) -> Result<&str, Error> {
     if endpoint.len() > 1024 || !endpoint.bytes().all(|c| (0x21..=0x7e).contains(&c))
         || endpoint.contains(['#', '\\']) {
         return Err(Error::InvalidEndpoint);

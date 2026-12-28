@@ -11,7 +11,7 @@ impl Secrets {
         Self::load_for_store_inner(dir, store, true)
     }
     fn load_for_store_inner(dir: &Path, store: &crate::storage::Store, vault: bool) -> Result<Self, String> {
-        let saved: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts) OR EXISTS(SELECT 1 FROM mcp_servers WHERE env_json <> '{}' OR headers_json <> '{}') OR EXISTS(SELECT 1 FROM secrets)", [], |r| r.get(0)).map_err(|e| if vault { "Error leyendo secretos".into() } else { e.to_string() })?;
+        let saved: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM email_accounts) OR EXISTS(SELECT 1 FROM mcp_servers WHERE env_json <> '{}' OR headers_json <> '{}') OR EXISTS(SELECT 1 FROM secrets) OR EXISTS(SELECT 1 FROM push_subscriptions)", [], |r| r.get(0)).map_err(|e| if vault { "Error leyendo secretos".into() } else { e.to_string() })?;
         Self::load_inner(dir, saved, vault)
     }
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -92,6 +92,18 @@ impl Secrets {
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[cfg(unix)]
+    #[test]
+    fn push_subscription_prevents_recreating_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        store.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('p','p','x','x','x','p','offline',1)", []).unwrap();
+        store.set_push_subscription("p", b"sealed", 1).unwrap();
+        assert!(Secrets::load_for_store(dir.path(), &store).is_err());
+        assert!(!dir.path().join("secrets.key").exists());
+    }
 
     #[cfg(unix)]
     #[test]

@@ -236,7 +236,8 @@ fn migration_16_preserves_existing_file_transfer() {
     let old_db = Connection::open(&old).unwrap();
     for (name, sql) in schema {
         if matches!(name.as_str(), "secrets" | "pending_secret_proposals" | "pending_actions"
-            | "trust_confirmations" | "trust_confirmation_revoke") { continue; }
+            | "trust_confirmations" | "trust_confirmation_revoke" | "push_subscriptions"
+            | "push_subscription_revoke") { continue; }
         let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
@@ -262,7 +263,9 @@ fn pending_action_migrates_v18_and_claims_once() {
     let old_db = Connection::open(&old).unwrap();
     for (name, sql) in schema {
         if !matches!(name.as_str(), "pending_actions" | "trust_confirmations"
-            | "trust_confirmation_revoke") { old_db.execute_batch(&sql).unwrap(); }
+            | "trust_confirmation_revoke" | "push_subscriptions" | "push_subscription_revoke") {
+            old_db.execute_batch(&sql).unwrap();
+        }
     }
     old_db.execute("INSERT INTO settings(key,value) VALUES ('keep','value')", []).unwrap();
     old_db.pragma_update(None, "user_version", 18).unwrap();
@@ -283,10 +286,54 @@ fn pending_action_migrates_v18_and_claims_once() {
 }
 
 #[test]
+fn push_schema_fresh_and_migrates_v20() {
+    let (_dir, path) = file_db();
+    let store = Store::open(&path).unwrap();
+    store.insert_node(&node("keep")).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 21);
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM push_subscriptions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    db.execute_batch("DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions; \
+        PRAGMA user_version=20;").unwrap();
+    drop(db);
+    let migrated = Store::open(&path).unwrap();
+    assert_eq!(migrated.schema_version().unwrap(), 21);
+    assert_eq!(migrated.get_node("keep").unwrap().id, "keep");
+    assert!(migrated.push_subscriptions().unwrap().is_empty());
+}
+
+#[test]
+fn push_subscriptions_replace_conditional_delete_revoke_and_cascade() {
+    let store = mem();
+    store.insert_node(&node("a")).unwrap();
+    store.insert_node(&node("b")).unwrap();
+    store.set_push_subscription("a", b"old", 1).unwrap();
+    store.set_push_subscription("a", b"new", 2).unwrap();
+    store.set_push_subscription("b", b"other", 3).unwrap();
+    assert_eq!(store.push_subscriptions().unwrap(), vec![
+        ("a".into(), b"new".to_vec(), 2), ("b".into(), b"other".to_vec(), 3)]);
+    assert!(!store.delete_push_subscription("a", b"old").unwrap());
+    assert_eq!(store.push_subscriptions().unwrap().len(), 2);
+    assert!(store.delete_push_subscription("a", b"new").unwrap());
+    store.set_push_subscription("a", b"again", 4).unwrap();
+    store.set_node_status("a", NodeStatus::Revoked).unwrap();
+    assert!(store.set_push_subscription("a", b"refused", 5).is_err());
+    assert_eq!(store.push_subscriptions().unwrap().len(), 1);
+    store.delete_node("b").unwrap();
+    assert!(store.push_subscriptions().unwrap().is_empty());
+    store.set_node_status("a", NodeStatus::Offline).unwrap();
+    assert!(store.push_subscriptions().unwrap().is_empty());
+    assert!(store.set_push_subscription("missing", b"x", 1).is_err());
+}
+
+#[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 20);
+    assert_eq!(SCHEMA_VERSION, 21);
 }
 
 #[test]

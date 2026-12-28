@@ -1,0 +1,282 @@
+use super::{vapid::origin, Request};
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use std::{sync::Arc, time::Duration};
+use tokio::net::TcpStream;
+use tokio_rustls::{rustls, TlsConnector};
+
+pub struct Connector {
+    config: Arc<rustls::ClientConfig>,
+    #[cfg(test)] address: Option<std::net::SocketAddr>,
+    #[cfg(test)] timeout: Duration,
+}
+
+impl Connector {
+    pub fn new() -> Result<Self, SendError> {
+        let provider = rustls::crypto::ring::default_provider();
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions().map_err(|_| SendError::Connect)?
+            .with_root_certificates(roots).with_no_client_auth();
+        Ok(Self { config: Arc::new(config), #[cfg(test)] address: None,
+            #[cfg(test)] timeout: Duration::from_secs(10) })
+    }
+}
+
+impl std::fmt::Debug for Connector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connector { .. }")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError { InvalidRequest, Connect, Http, Timeout }
+
+struct Driver(tokio::task::JoinHandle<()>);
+impl Drop for Driver { fn drop(&mut self) { self.0.abort(); } }
+
+pub async fn send(request: Request, connector: &Connector) -> Result<u16, SendError> {
+    #[cfg(test)]
+    let timeout = connector.timeout;
+    #[cfg(not(test))]
+    let timeout = Duration::from_secs(10);
+    tokio::time::timeout(timeout, send_inner(request, connector)).await
+        .map_err(|_| SendError::Timeout)?
+}
+
+pub async fn deliver(store: &super::PushStore<'_>, vapid: &super::Vapid, subject: &str,
+    node_id: &str, plain: &[u8], ttl: u32, urgency: super::Urgency, now: i64,
+    connector: &Connector) -> super::Outcome {
+    let rows = match store.list() { Ok(rows) => rows, Err(_) => return super::Outcome::Retry };
+    let Some(row) = rows.into_iter().find(|row| row.node_id == node_id) else {
+        return super::Outcome::Rejected;
+    };
+    let request = match super::request(&row.subscription, plain, vapid, subject, ttl, urgency, now) {
+        Ok(request) => request,
+        Err(_) => return super::Outcome::Rejected,
+    };
+    let status = match send(request, connector).await {
+        Ok(status) => status,
+        Err(_) => return super::Outcome::Retry,
+    };
+    let outcome = super::classify(status);
+    if outcome == super::Outcome::Gone && store.delete(node_id, &row.sealed).is_err() {
+        return super::Outcome::Retry;
+    }
+    outcome
+}
+
+async fn send_inner(request: Request, connector: &Connector) -> Result<u16, SendError> {
+    let base = origin(&request.url).map_err(|_| SendError::InvalidRequest)?;
+    let host = base.strip_prefix("https://").ok_or(SendError::InvalidRequest)?;
+    let path = &request.url[base.len()..];
+    let path = if path.is_empty() { "/".to_owned() } else if path.starts_with('?') {
+        format!("/{path}")
+    } else { path.to_owned() };
+    let mut builder = hyper::Request::builder().method(hyper::Method::POST).uri(path)
+        .header(hyper::header::HOST, host);
+    for (name, value) in request.headers {
+        if ["host", "content-length", "transfer-encoding", "connection"]
+            .iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
+            return Err(SendError::InvalidRequest);
+        }
+        builder = builder.header(name, value);
+    }
+    let request = builder.body(Full::new(Bytes::from(request.body)))
+        .map_err(|_| SendError::InvalidRequest)?;
+    #[cfg(test)]
+    let stream = if let Some(address) = connector.address {
+        TcpStream::connect(address).await
+    } else { TcpStream::connect((host, 443)).await }.map_err(|_| SendError::Connect)?;
+    #[cfg(not(test))]
+    let stream = TcpStream::connect((host, 443)).await.map_err(|_| SendError::Connect)?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| SendError::InvalidRequest)?;
+    let stream = TlsConnector::from(connector.config.clone()).connect(name, stream).await
+        .map_err(|_| SendError::Connect)?;
+    let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await.map_err(|_| SendError::Http)?;
+    let _driver = Driver(tokio::spawn(async move { let _ = connection.await; }));
+    let response = client.send_request(request).await.map_err(|_| SendError::Http)?;
+    Ok(response.status().as_u16())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::webpush::{self, Receiver, Subscription, Urgency, Vapid};
+    use aws_lc_rs::{aead, agreement};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use http_body_util::{BodyExt, Full, StreamBody};
+    use hyper::{body::Bytes, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_rustls::{rustls, TlsAcceptor};
+
+    async fn server(status: u16, size: usize, gate: Option<oneshot::Receiver<()>>)
+        -> (Connector, oneshot::Receiver<Vec<u8>>) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["web.push.apple.com".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots)
+            .with_no_client_auth();
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], signing_key.into()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let socket = TlsAcceptor::from(Arc::new(tls)).accept(socket).await.unwrap();
+            let tx = std::sync::Mutex::new(Some(tx));
+            let gate = std::sync::Mutex::new(gate);
+            let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let tx = tx.lock().unwrap().take().unwrap();
+                let gate = gate.lock().unwrap().take();
+                async move {
+                    assert_eq!(request.method(), hyper::Method::POST);
+                    assert_eq!(request.uri().to_string(), "/abc?x=1");
+                    assert_eq!(request.headers()["host"], "web.push.apple.com");
+                    assert_eq!(request.headers()["content-encoding"], "aes128gcm");
+                    assert_eq!(request.headers()["content-type"], "application/octet-stream");
+                    assert_eq!(request.headers()["ttl"], "42");
+                    assert_eq!(request.headers()["urgency"], "high");
+                    assert!(request.headers()["authorization"].to_str().unwrap().starts_with("vapid t="));
+                    let body = request.into_body().collect().await.unwrap().to_bytes().to_vec();
+                    tx.send(body).unwrap();
+                    if let Some(gate) = gate { let _ = gate.await; }
+                    let response_body = if size == usize::MAX {
+                        let stream = futures_util::stream::unfold((), |()| async {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Some((Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
+                                Bytes::from_static(b"x"))), ()))
+                        });
+                        StreamBody::new(stream).boxed_unsync()
+                    } else {
+                        Full::new(Bytes::from(vec![0; size])).boxed_unsync()
+                    };
+                    Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(status)
+                        .header("location", "https://evil.example/")
+                        .body(response_body).unwrap())
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service).await;
+        });
+        (Connector { config: Arc::new(config), address: Some(address),
+            timeout: Duration::from_secs(10) }, rx)
+    }
+
+    #[tokio::test]
+    async fn times_out_and_errors_are_redacted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connector = Connector::new().unwrap();
+        connector.address = Some(listener.local_addr().unwrap());
+        connector.timeout = Duration::from_millis(30);
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let req = Request { url: "https://web.push.apple.com/private".into(),
+            headers: vec![], body: b"secret text".to_vec() };
+        let error = send(req, &connector).await.unwrap_err();
+        assert_eq!(error, SendError::Timeout);
+        assert!(!format!("{error:?} {connector:?}").contains("private"));
+        assert!(!format!("{error:?} {connector:?}").contains("secret text"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_classifies_and_preserves_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Store::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO nodes(id,display_name,os,user,host,fingerprint,status,bound_at)
+            VALUES('a','a','x','x','x','a','offline',1)", []).unwrap();
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let data = json!({"endpoint":"https://web.push.apple.com/abc?x=1", "keys": {
+            "p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+            "auth": B64.encode([7;16]) }});
+        let store = super::super::PushStore::new(&db, dir.path());
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        for (status, expected, remains) in [(201, webpush::Outcome::Delivered, true),
+            (429, webpush::Outcome::Retry, true), (500, webpush::Outcome::Retry, true),
+            (404, webpush::Outcome::Gone, false), (410, webpush::Outcome::Gone, false)] {
+            store.set("a", &data, 1).unwrap();
+            let (connector, body) = server(status, 1, None).await;
+            assert_eq!(deliver(&store, &vapid, "mailto:a@b", "a", b"private text", 42,
+                Urgency::High, 1, &connector).await, expected);
+            body.await.unwrap();
+            assert_eq!(!store.list().unwrap().is_empty(), remains);
+        }
+        store.set("a", &data, 1).unwrap();
+        let old = store.list().unwrap().pop().unwrap().sealed;
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let (connector, body) = server(410, 1, Some(gate_rx)).await;
+        let send = deliver(&store, &vapid, "mailto:a@b", "a", b"private text", 42,
+            Urgency::High, 1, &connector);
+        let replace = async {
+            body.await.unwrap();
+            store.set("a", &data, 2).unwrap();
+            gate_tx.send(()).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(send, replace);
+        assert_eq!(outcome, webpush::Outcome::Gone);
+        let remaining = store.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_ne!(remaining[0].sealed, old);
+    }
+
+    #[tokio::test]
+    async fn response_returns_without_waiting_for_unending_body() {
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let sub = Subscription::parse(&json!({"endpoint":"https://web.push.apple.com/abc?x=1",
+            "keys": {"p256dh": B64.encode(private.compute_public_key().unwrap().as_ref()),
+                "auth": B64.encode([7;16])}})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        let (mut connector, body) = server(201, usize::MAX, None).await;
+        connector.timeout = Duration::from_millis(500);
+        let req = webpush::request(&sub, b"private text", &vapid, "mailto:a@b", 42,
+            Urgency::High, 1).unwrap();
+        assert_eq!(send(req, &connector).await, Ok(201));
+        body.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_http_request_and_statuses() {
+        let private = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
+        let public = B64.encode(private.compute_public_key().unwrap().as_ref());
+        let auth = B64.encode([7;16]);
+        let receiver = Receiver::new(&public, &auth).unwrap();
+        let sub = Subscription::parse(&json!({"endpoint":"https://web.push.apple.com/abc?x=1",
+            "keys":{"p256dh":public,"auth":auth}})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vapid = Vapid::load_or_create(&dir.path().join("vapid.key")).unwrap();
+        for (status, size) in [(201, 0), (404, 1), (410, 1), (429, 1), (500, 1), (302, 1), (201, 8192)] {
+            let (connector, body) = server(status, size, None).await;
+            let req = webpush::request(&sub, b"private text", &vapid, "mailto:a@b", 42,
+                Urgency::High, 1).unwrap();
+            assert_eq!(send(req, &connector).await.unwrap(), status);
+            let body = body.await.unwrap();
+            let salt = body[..16].try_into().unwrap();
+            let sender = &body[21..86];
+            let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, sender);
+            agreement::agree(&private, &peer, (), |shared| {
+                let (key, nonce) = webpush::keys(&receiver, &salt, sender, shared).unwrap();
+                let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM,
+                    &key).unwrap());
+                let mut ciphertext = body[86..].to_vec();
+                let plain = key.open_in_place(aead::Nonce::assume_unique_for_key(nonce),
+                    aead::Aad::empty(), &mut ciphertext).unwrap();
+                assert!(plain.starts_with(b"private text\x02"));
+                Ok(())
+            }).unwrap();
+        }
+    }
+}

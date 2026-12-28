@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -103,6 +103,13 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER trust_confirmation_revoke AFTER UPDATE OF status ON nodes
     WHEN NEW.status = 'revoked'
     BEGIN DELETE FROM trust_confirmations WHERE node_id = NEW.id; END;",
+    "CREATE TABLE push_subscriptions (
+        node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+        sealed BLOB NOT NULL, created_at INTEGER NOT NULL
+    );
+    CREATE TRIGGER push_subscription_revoke AFTER UPDATE OF status ON nodes
+    WHEN NEW.status = 'revoked'
+    BEGIN DELETE FROM push_subscriptions WHERE node_id = NEW.id; END;",
 ];
 
 const MIGRATION_1: &str = "
@@ -1109,6 +1116,32 @@ impl Store {
         self.guard_write()?;
         let n = self.conn.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
         expect_one(n, "node", id)
+    }
+
+    /// Replaces the subscription of a non-revoked node.
+    pub fn set_push_subscription(&self, node_id: &str, sealed: &[u8], at: i64) -> Result<()> {
+        self.guard_write()?;
+        let n = self.conn.execute(
+            "INSERT INTO push_subscriptions(node_id,sealed,created_at)
+             SELECT id,?2,?3 FROM nodes WHERE id=?1 AND status <> 'revoked'
+             ON CONFLICT(node_id) DO UPDATE SET sealed=excluded.sealed, created_at=excluded.created_at",
+            params![node_id, sealed, at],
+        )?;
+        expect_one(n, "node", node_id)
+    }
+
+    pub fn push_subscriptions(&self) -> Result<Vec<(String, Vec<u8>, i64)>> {
+        collect(&self.conn,
+            "SELECT p.node_id,p.sealed,p.created_at FROM push_subscriptions p
+             JOIN nodes n ON n.id=p.node_id WHERE n.status <> 'revoked' ORDER BY p.node_id",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    }
+
+    /// Removes only the version that was sent; a replacement is preserved.
+    pub fn delete_push_subscription(&self, node_id: &str, sealed: &[u8]) -> Result<bool> {
+        self.guard_write()?;
+        Ok(self.conn.execute("DELETE FROM push_subscriptions WHERE node_id=?1 AND sealed=?2",
+            params![node_id, sealed])? == 1)
     }
 
     // ---------- pending nodes ----------
