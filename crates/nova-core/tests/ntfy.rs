@@ -779,6 +779,44 @@ async fn enrichment_waits_then_uses_summary_or_fallback() {
 }
 
 #[tokio::test]
+async fn exact_notice_wire_format_for_question_failure_and_completion() {
+    const CHILD: &str = "NOVA_TEST_NTFY_WIRE_FORMAT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exact_notice_wire_format_for_question_failure_and_completion"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("NOVA_NTFY_URL", format!("http://{}", listener.local_addr().unwrap()));
+    std::env::set_var("NOVA_NTFY_TOPIC", "nova-private");
+    std::env::set_var("NOVA_NTFY_TOKEN", "test-token");
+    let tmp = tempfile::tempdir().unwrap();
+    for (kind, priority, tags) in [("needs_you", "high", "question"),
+        ("failed", "default", "x"), ("finished", "default", "white_check_mark")] {
+        let dir = tmp.path().join(kind);
+        init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
+        let store = Store::open(dir.join("core.db")).unwrap();
+        let detail = "á".repeat(301);
+        store.upsert_attention(&item(kind, kind, &detail)).unwrap();
+        let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() })
+            .await.unwrap();
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await.unwrap().unwrap();
+        let request = read_request(&mut socket).await;
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(headers.lines().any(|line| line == "title: nova · homelab"));
+        assert!(headers.lines().any(|line| line == format!("priority: {priority}")));
+        assert!(headers.lines().any(|line| line == format!("tags: {tags}")));
+        assert_eq!(body, "á".repeat(300));
+        respond(&mut socket, b"HTTP/1.1 200 OK\r\n\r\n").await;
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn unconfigured_does_not_publish() {
     if std::env::var_os("NOVA_TEST_NTFY_OFF_CHILD").is_none() {
         let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "unconfigured_does_not_publish", "--nocapture"]).env("NOVA_TEST_NTFY_OFF_CHILD", "1").env_remove("NOVA_NTFY_URL").env_remove("NOVA_NTFY_TOPIC").env_remove("NOVA_NTFY_TOKEN").output().unwrap();

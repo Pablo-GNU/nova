@@ -5,6 +5,7 @@ pub(crate) mod announcer;
 pub mod attachment_retention;
 pub mod attention;
 pub mod attention_voice;
+pub(crate) mod notice_engine;
 pub(crate) mod ntfy;
 pub(crate) mod terminal_notices;
 pub mod brain;
