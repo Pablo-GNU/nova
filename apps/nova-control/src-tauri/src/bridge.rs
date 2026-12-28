@@ -1,6 +1,5 @@
 use futures_util::StreamExt;
 use nova_control_bridge::{
-    chats::UNCERTAIN_REASON,
     host::{Host, HostKind, Session, WindowState},
     files::{contained_file, copy_sent_image, is_partial_name, prune_previews},
     quiet,
@@ -321,7 +320,7 @@ pub async fn settings_set_voice(app: tauri::AppHandle, enabled: bool) -> Result<
     Ok(())
 }
 
-pub use nova_control_bridge::host::Bridge;
+pub type Bridge = Arc<nova_control_bridge::host::Bridge>;
 
 struct TauriHost(tauri::AppHandle);
 impl Host for TauriHost {
@@ -795,43 +794,19 @@ fn notify_brain_refetch(app: &tauri::AppHandle) {
     // The UI refetches options and reports availability itself.
     let _ = app.emit("brain-model-changed", json!({}));
 }
-fn resync_backoff(attempt: usize) -> Option<u64> {
-    // Three attempts: start immediately, then wait 250 ms and 1 s; no 4 s wait.
-    [0, 250, 1000].get(attempt).copied()
+#[cfg(test)]
+use nova_control_bridge::conversations::resync_backoff;
+
+fn owned_session(app: &tauri::AppHandle) -> Arc<nova_control_bridge::conversations::OwnedSession> {
+    Arc::new(nova_control_bridge::conversations::OwnedSession {
+        state: app.state::<Bridge>().inner().clone(),
+        host: Arc::new(TauriHost(app.clone())),
+        runtime: tokio::runtime::Handle::current(),
+    })
 }
+
 async fn resync_conversation(app: &tauri::AppHandle, client: &ControlClient) {
-    let revision = {
-        let state = app.state::<Bridge>();
-        let chats = state.chats.lock().unwrap();
-        if chats.mutation_in_progress { return; }
-        chats.conversation_revision
-    };
-    for attempt in 0..3 {
-        let delay = resync_backoff(attempt).unwrap();
-        if delay > 0 { tokio::time::sleep(std::time::Duration::from_millis(delay)).await; }
-        {
-            let state = app.state::<Bridge>();
-            let chats = state.chats.lock().unwrap();
-            if chats.mutation_in_progress || chats.conversation_revision != revision { return; }
-        }
-        let result = client.conversation_history().await.map(|history| json!(history)).map_err(|error| error.to_string());
-        let state = app.state::<Bridge>();
-        let mut chats = state.chats.lock().unwrap();
-        if chats.mutation_in_progress || chats.conversation_revision != revision { return; }
-        let result = result.and_then(|history| chats.apply_history(&history));
-        match result {
-            Ok(()) => {
-                let _ = app.emit("conversation-sync", json!({"version":chats.version}));
-                let _ = app.emit("conversation-uncertain", json!({"uncertain":false}));
-                return;
-            }
-            Err(error) => eprintln!("conversation history resync attempt {} failed: {}", attempt + 1, error),
-        }
-        if attempt == 2 {
-            chats.conversation_uncertain = true;
-            let _ = app.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
-        }
-    }
+    nova_control_bridge::conversations::resync_conversation(&owned_session(app), client).await;
 }
 #[cfg(mobile)]
 static MOBILE_PENDING: AtomicU64 = AtomicU64::new(0);
@@ -975,45 +950,9 @@ pub async fn conversation_list(
         .map_err(|error| error.to_string())
 }
 
-struct MutationGuard<'a> {
-    bridge: &'a Bridge,
-    app: tauri::AppHandle,
-    client: Arc<ControlClient>,
-}
-impl Drop for MutationGuard<'_> {
-    fn drop(&mut self) {
-        {
-            let mut chats = self.bridge.chats.lock().unwrap();
-            chats.mutation_in_progress = false;
-            chats.gate.finish_mutation();
-        }
-        let app = self.app.clone();
-        let client = self.client.clone();
-        tauri::async_runtime::spawn(async move { resync_conversation(&app, &client).await; });
-    }
-}
-
 async fn conversation_mutation(app: tauri::AppHandle, id: Option<String>) -> Result<Value, String> {
     let client = client(&app)?;
-    let state = app.state::<Bridge>();
-    {
-        let mut chats = state.chats.lock().unwrap();
-        if !chats.begin_conversation() {
-            return Err("Hay una conversación en curso".into());
-        }
-        let _ = app.emit("conversation-uncertain", json!({"uncertain":true, "reason":UNCERTAIN_REASON}));
-    }
-    let _guard = MutationGuard { bridge: &state, app: app.clone(), client: client.clone() };
-    let switched = id.is_some();
-    let mut result = match id {
-        Some(id) => client.conversation_switch(id).await,
-        None => client.conversation_new().await,
-    }.map_err(|error| format!("{UNCERTAIN_REASON} ({error})"))?;
-    let mut chats = state.chats.lock().unwrap();
-    chats.apply_conversation(&mut result, switched)
-        .map_err(|error| format!("{UNCERTAIN_REASON} ({error})"))?;
-    let _ = app.emit("conversation-uncertain", json!({"uncertain":false}));
-    Ok(result)
+    nova_control_bridge::conversations::conversation_mutation(owned_session(&app), client, id).await
 }
 
 #[tauri::command]

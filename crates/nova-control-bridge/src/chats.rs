@@ -76,34 +76,6 @@ impl Chats {
         }
         messages
     }
-    pub fn apply_conversation(&mut self, result: &mut Value, switched: bool) -> Result<(), String> {
-        let history = if switched {
-            let items = result.get("messages").and_then(Value::as_array)
-                .ok_or_else(|| "La conversación no incluye historial".to_string())?;
-            items.iter().map(|message| {
-                let role = message.get("role").and_then(Value::as_str)
-                    .filter(|role| *role == "user" || *role == "assistant")
-                    .ok_or_else(|| "Historial de conversación inválido".to_string())?;
-                let text = message.get("text").and_then(Value::as_str)
-                    .ok_or_else(|| "Historial de conversación inválido".to_string())?;
-                Ok(json!({"role":role, "origin":"history", "text":text, "lines":[]}))
-            }).collect::<Result<Vec<_>, String>>()?
-        } else {
-            Vec::new()
-        };
-        for (id, turn) in &self.turns.turns {
-            if turn.local && !turn.finished { self.included_local.insert(*id); }
-        }
-        self.reset_transcript();
-        self.history = history;
-        self.conversation_id = result.get("id").and_then(Value::as_str).map(str::to_owned);
-        self.conversation_revision += 1;
-        self.history_watermark = None;
-        result["messages"] = self.messages();
-        result["transcript_version"] = json!(self.version);
-        self.conversation_uncertain = false;
-        Ok(())
-    }
     pub fn apply_changed(&mut self, value: &Value) -> Result<(), String> {
         let mut result = value.clone();
         self.apply_conversation(&mut result, true)

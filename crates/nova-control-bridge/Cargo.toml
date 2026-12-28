@@ -9,4 +9,7 @@ publish.workspace = true
 nova-control-app = { path = "../nova-control-app" }
 nova-control-core = { path = "../nova-control-core" }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
