@@ -24,6 +24,7 @@ pub mod mail_net;
 pub mod mcp_probe;
 pub mod pwa_auth;
 pub mod pwa_cert;
+pub mod pwa_device;
 pub mod pwa_issue;
 pub mod quiet;
 pub mod restart;

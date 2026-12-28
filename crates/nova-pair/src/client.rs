@@ -1004,6 +1004,15 @@ impl PairingClient {
         Err(PairError::Protocol("too many messages".into()))
     }
 
+    /// For core's own gateway: issue and bind without a network or announcement.
+    /// The signed bundle passes the same checks and publication as ordinary pairing.
+    pub fn bind_in_process(&self, nonce: &str,
+        issue: impl FnOnce(&[u8]) -> Result<SignedBundle, PairError>) -> Result<(), PairError> {
+        let key = self.0.guts.lock().unwrap_or_else(|e| e.into_inner()).key.clone();
+        let signed = issue(&key.csr_der()?)?;
+        self.bind(&signed, nonce, &key)
+    }
+
     /// Verifies, then publishes the pin as a *new* file under the directory gate and lock. An
     /// existing pin (made by any handle or process) is never replaced.
     fn bind(
@@ -1135,6 +1144,32 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::Instant;
+
+    #[test]
+    fn in_process_binding_checks_nonce_and_persists_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PairingClient::open(dir.path(), App::Control, ClientInfo {
+            name: "phone".into(), os: "ios".into(), user: "pwa".into(),
+        }).unwrap();
+        let now = crate::now();
+        let ca = nova_pki::Ca::generate(now).unwrap();
+        let make = |csr: &[u8], nonce: &str| {
+            let cert = ca.issue_client(csr, "pwa-12345678", nova_pki::Role::Control, now)
+                .unwrap();
+            crate::Bundle {
+                node_id: "pwa-12345678".into(), role: "control".into(), nonce: nonce.into(),
+                core_addrs: vec!["127.0.0.1:1234".into()],
+                ca_cert: crate::hex(ca.cert_der()), client_cert: crate::hex(&cert.der),
+            }.sign(&ca).unwrap()
+        };
+        assert!(client.bind_in_process("right", |csr| Ok(make(csr, "wrong"))).is_err());
+        assert!(client.bound_credentials().unwrap().is_none());
+        client.bind_in_process("right", |csr| Ok(make(csr, "right"))).unwrap();
+        assert_eq!(client.bound_credentials().unwrap().unwrap().node_id, "pwa-12345678");
+        assert!(client.bind_in_process("right", |csr| Ok(make(csr, "right"))).is_err());
+        drop(client);
+        assert_eq!(PairingClient::inspect(dir.path(), App::Control).unwrap().state, State::Bound);
+    }
 
     #[test]
     fn directory_lock_waits_for_brief_external_owner() {

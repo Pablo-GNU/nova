@@ -4,6 +4,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+pub use crate::services::pwa_device::Devices as PwaDevices;
+
 use nova_pair::{Announcement, Bundle, Dialed, PairError};
 use nova_pki::{Ca, IssuedCert};
 
