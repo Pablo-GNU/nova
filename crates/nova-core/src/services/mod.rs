@@ -26,6 +26,8 @@ pub mod pwa_auth;
 pub mod pwa_cert;
 pub mod pwa_device;
 pub mod pwa_issue;
+#[allow(dead_code)] // Pages will be connected to the PWA listener later.
+pub mod pwa_pages;
 pub mod quiet;
 pub mod restart;
 pub mod schedule;
