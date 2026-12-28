@@ -25,6 +25,7 @@ impl PushDestination {
 
 impl Destination for PushDestination {
     fn prefix(&self) -> &str { &self.prefix }
+    fn skip_old_on_start(&self) -> bool { false }
     fn quiet(&self, store: &Store, now: chrono::DateTime<chrono_tz::Tz>) -> bool {
         crate::daemon::quiet_ops::is_quiet(store, &self.node_id, now)
     }

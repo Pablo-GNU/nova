@@ -58,7 +58,9 @@ impl<'a> PushStore<'a> {
         let secret = Secrets::load_for_store(self.dir, self.store)?;
         let sealed = secret.seal(&bytes, &aad(node_id))?;
         self.store.set_push_subscription(node_id, sealed.as_bytes(), now)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        super::supervisor::Bell::for_dir(self.dir).ring();
+        Ok(())
     }
     pub fn list(&self) -> Result<Vec<StoredSubscription>, String> {
         let rows = self.store.push_subscriptions().map_err(|e| e.to_string())?;
@@ -83,7 +85,10 @@ impl<'a> PushStore<'a> {
         Ok(result)
     }
     pub fn delete(&self, node_id: &str, sealed: &[u8]) -> Result<bool, String> {
-        self.store.delete_push_subscription(node_id, sealed).map_err(|e| e.to_string())
+        let deleted = self.store.delete_push_subscription(node_id, sealed)
+            .map_err(|e| e.to_string())?;
+        if deleted { super::supervisor::Bell::for_dir(self.dir).ring(); }
+        Ok(deleted)
     }
 }
 

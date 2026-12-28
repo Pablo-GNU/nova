@@ -12,6 +12,7 @@ pub(crate) enum Sent { Done, Failed }
 pub(crate) trait Destination: Send + Sync + 'static {
     fn prefix(&self) -> &str;
     fn quiet(&self, store: &Store, now: chrono::DateTime<chrono_tz::Tz>) -> bool;
+    fn skip_old_on_start(&self) -> bool { true }
     fn send(&self, notice: Notice) -> impl Future<Output = Sent> + Send;
 }
 
@@ -54,7 +55,7 @@ fn plan(quiet: bool, item: &Attention) -> Plan {
 
 pub(crate) fn event_key(item: &Attention) -> String { event_key_for(item, "ntfy") }
 
-fn event_key_for(item: &Attention, prefix: &str) -> String {
+pub(crate) fn event_key_for(item: &Attention, prefix: &str) -> String {
     let identity = item.question_id.as_ref().filter(|_| item.kind == "needs_you").map(|q| format!("q{}", q.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())).unwrap_or_else(|| format!("s{}", item.since));
     format!("{prefix}.sent.{}.{}.{}", item.id, item.kind, identity)
 }
@@ -176,7 +177,8 @@ pub(crate) async fn run<D: Destination>(shared: Shared, destination: Arc<D>, mut
                     },
                     Err(e) => { eprintln!("{prefix} lock: {e}"); continue; }
                 };
-                if initial && !was_held && item.created_at < now - 600 {
+                if initial && destination.skip_old_on_start() && !was_held
+                    && item.created_at < now - 600 {
                     match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(&key, "1") { eprintln!("{prefix} save old marker: {e}"); }, Err(e) => eprintln!("{prefix} lock: {e}") }
                     continue;
                 }

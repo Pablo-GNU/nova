@@ -6,6 +6,7 @@ use rand::SecureRandom;
 pub(crate) mod notify;
 mod send;
 mod store;
+pub(crate) mod supervisor;
 mod vapid;
 pub use send::{deliver, send, Connector, SendError, Sent};
 pub use store::{PushStore, StoredSubscription};

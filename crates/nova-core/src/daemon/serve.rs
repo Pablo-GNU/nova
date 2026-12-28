@@ -1448,6 +1448,15 @@ async fn start_with_cert_options(
         ));
         tasks.spawn(attention_feed(shared.clone(), item_tx, shutdown.clone()));
         tasks.spawn(crate::services::ntfy::run(shared.clone(), shutdown.clone()));
+        match crate::services::webpush::Connector::new() {
+            Ok(connector) => {
+                let dir = config.state_dir.clone();
+                let bell = crate::services::webpush::supervisor::Bell::for_dir(&dir);
+                tasks.spawn(crate::services::webpush::supervisor::run(shared.clone(), dir,
+                    "https://nova.invalid".into(), bell, Arc::new(connector), shutdown.clone()));
+            }
+            Err(_) => eprintln!("web push: connector unavailable"),
+        }
         tasks.spawn(crate::services::terminal_notices::run(shared.clone(), shutdown.clone()));
         let http_requests = Arc::new(tokio::sync::Semaphore::new(8));
         #[cfg(unix)]
