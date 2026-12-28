@@ -6,6 +6,47 @@ async function load() {
   const source = fs.readFileSync(path.join(__dirname, '..', 'devices.js'), 'utf8');
   return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 }
+test('PWA code lifecycle clears secrets, expires and cancels', async () => {
+  const { createDevices } = await load();
+  let clock = 0;
+  let tick;
+  let available = null;
+  let devices = [];
+  let view;
+  let cancelled = 0;
+  const api = {
+    devices: async () => ({ status: 200, data: { devices, pwa: available } }),
+    pwaCode: async () => ({ status: 200, data: { code: 'ABCDE-FGHJK', expires_in: 600,
+      origin: 'https://nova.example:443' } }),
+    pwaCancel: async () => { cancelled++; return { status: 204 }; }
+  };
+  const flow = createDevices({ api, render: value => { view = value; },
+    now: () => new Date(clock), setTimer: callback => { tick = callback; return 1; },
+    clearTimer: () => {}, csrf: () => 'token' });
+  await flow.start();
+  assert.equal(view.pwa, null);
+  available = { origin: 'https://nova.example:443', code_expires_in: null };
+  await flow.start();
+  assert.ok(view.pwa);
+  await flow.beginPwa();
+  assert.equal(view.pwaCode, 'ABCDE-FGHJK');
+  devices = [{ id: 'phone', name: 'iPhone', revoked: false }];
+  await flow.start();
+  assert.equal(view.pwaNotice, 'Dispositivo vinculado: iPhone.');
+  clock = 19000; tick();
+  assert.equal(view.pwaCountdown, '9:41');
+  clock = 600000; tick();
+  assert.equal(view.pwaCode, null);
+  assert.equal(view.pwaExpired, true);
+  await flow.beginPwa();
+  await flow.cancelPwa();
+  assert.equal(cancelled, 1);
+  assert.equal(view.pwaCode, null);
+  await flow.beginPwa();
+  flow.closePwa();
+  assert.equal(view.pwaCode, null);
+});
+
 test('device flow: list, removal, pairing and single-flight requests', async () => {
   const { createDevices } = await load();
   const calls = [];

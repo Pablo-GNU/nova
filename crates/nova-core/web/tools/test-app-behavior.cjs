@@ -121,6 +121,33 @@ function harness(hash, search = '') {
     flush, fire };
 }
 
+test('iPhone pairing panel is conditional and clears the code on close', async () => {
+  const off = harness('#dispositivos');
+  await off.flush();
+  assert.ok(!off.nodes.page.querySelectorAll('button')
+    .some(button => button.textContent === 'Vincular iPhone'));
+  const h = harness('#dispositivos');
+  h.data['/api/devices'] = { devices: [], pwa: { origin: 'https://nova.example:443',
+    code_expires_in: null } };
+  h.data['/api/devices/pwa/code'] = { code: 'ABCDE-FGHJK', expires_in: 600,
+    origin: 'https://nova.example:443' };
+  await h.flush();
+  const button = h.nodes.page.querySelectorAll('button')
+    .find(item => item.textContent === 'Vincular iPhone');
+  assert.ok(button);
+  button.listeners.click();
+  await h.flush();
+  const panel = h.nodes.page.children[0];
+  const text = panel.children.map(child => child.textContent);
+  assert.ok(text.includes('ABCDE-FGHJK'));
+  assert.ok(text.includes('Abre Nova en el iPhone y escribe este código.'));
+  assert.ok(text.includes('Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con ' +
+    'nova approvals allow.'));
+  assert.ok(text.includes('https://nova.example:443'));
+  panel.children.find(child => child.textContent === 'Cerrar').listeners.click();
+  assert.ok(!h.nodes.page.querySelectorAll('p').some(node => node.textContent === 'ABCDE-FGHJK'));
+});
+
 test('titles follow navigation and return to sign-in on logout or expiry', async () => {
   const h = harness('#inicio');
   await h.flush();

@@ -280,6 +280,10 @@ enum WebOperation {
     #[cfg(unix)]
     Revoke,
     #[cfg(unix)]
+    PwaCode,
+    #[cfg(unix)]
+    PwaCancel,
+    #[cfg(unix)]
     PairStart,
     #[cfg(unix)]
     PairConfirm,
@@ -324,6 +328,8 @@ impl WebOperation {
             Self::ProviderLogout => Some("web.provider.logout"),
             Self::Providers => None,
             Self::Revoke => Some("web.revoke"),
+            Self::PwaCode => Some("web.pwa_code"),
+            Self::PwaCancel => Some("web.pwa_code_cancel"),
             Self::PairStart => Some("web.pair.start"),
             Self::PairConfirm => Some("web.pair.confirm"),
             Self::PairCancel => Some("web.pair.cancel"),
@@ -345,7 +351,7 @@ impl WebOperation {
             #[cfg(unix)]
             Self::PairConfirm => &[Op::NodeApprove],
             #[cfg(unix)]
-            Self::PairCancel => &[],
+            Self::PairCancel | Self::PwaCode | Self::PwaCancel => &[],
             #[cfg(unix)]
             Self::BrainJob | Self::Restart | Self::Providers | Self::ProviderLogin
                 | Self::ProviderAnswer | Self::ProviderCancel | Self::ProviderLogout => &[],
@@ -405,6 +411,12 @@ const WEB_ROUTES: &[WebRoute] = &[
         writes: true },
     #[cfg(unix)]
     WebRoute { method: "POST", path: "/api/devices/remove", operation: WebOperation::Revoke,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pwa/code", operation: WebOperation::PwaCode,
+        writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/devices/pwa/cancel", operation: WebOperation::PwaCancel,
         writes: true },
     #[cfg(unix)]
     WebRoute { method: "POST", path: "/api/devices/pair", operation: WebOperation::PairStart,
@@ -1266,6 +1278,35 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             }
         }
         #[cfg(unix)]
+        Some(WebOperation::PwaCode) => {
+            let user = change_user.expect("validated change session");
+            let result = super::operator::create_pwa_code(&state.pairing, || {
+                audit_web_count(&state.shared, "web.pwa_code", "ok", peer, Some(&user),
+                    false, None)
+            });
+            match result {
+                Ok((code, origin)) => json(StatusCode::OK,
+                    serde_json::json!({"code":code,"expires_in":600,"origin":origin})),
+                Err((kind, message)) => json(StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({"error":kind,"message":message})),
+            }
+        }
+        #[cfg(unix)]
+        Some(WebOperation::PwaCancel) => {
+            let user = change_user.expect("validated change session");
+            let slot = state.pairing.pwa.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(pwa) = slot.as_ref() else {
+                return json(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
+                    "error":"unavailable", "message":"La PWA no está activada en este Nova."}));
+            };
+            if !audit_web_count(&state.shared, "web.pwa_code_cancel", "ok", peer, Some(&user),
+                false, None) {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+            }
+            pwa.cancel();
+            respond(StatusCode::NO_CONTENT, "", "application/json")
+        }
+        #[cfg(unix)]
         Some(WebOperation::Revoke) => {
             let user = change_user.expect("validated change session");
             let fields = change_input.as_ref().and_then(|input| {
@@ -1530,7 +1571,15 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                     "revoked": node.status == crate::storage::NodeStatus::Revoked,
                 })
             }).collect();
-            json(StatusCode::OK, serde_json::json!({"devices": devices}))
+            drop(guard);
+            #[cfg(unix)]
+            let pwa = state.pairing.pwa.lock().ok().and_then(|slot| slot.as_ref().map(|pwa| {
+                serde_json::json!({"origin":pwa.origin(),
+                    "code_expires_in":pwa.remaining().map(|left| left.as_secs())})
+            }));
+            #[cfg(not(unix))]
+            let pwa: Option<serde_json::Value> = None;
+            json(StatusCode::OK, serde_json::json!({"devices": devices, "pwa":pwa}))
         }
         Some(WebOperation::Session) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()

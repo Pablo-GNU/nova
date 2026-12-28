@@ -52,6 +52,7 @@ const controller = createLogin({
     if (signedIn && !wasSignedIn) navigate();
     if (!signedIn && wasSignedIn) {
       poller.pause(); clearTimeout(deviceTimer); deviceRouteActive = false;
+      deviceFlow.closePwa();
       restartFlow.stop(); restartActive = false; activityActive = false;
       clearTimeout(providerTimer); providerActive = false;
       providerFlow.reset();
@@ -165,6 +166,7 @@ function renderBrain(data) {
 }
 let deviceTimer;
 let deviceView;
+let pwaSignature = '';
 let pairAddress = '';
 let deviceRouteActive = false;
 const deviceFlow = createDevices({ api, csrf: () => controller.getCsrf(),
@@ -183,11 +185,20 @@ function renderDevices(view) {
   deviceView = view.state;
   if (view.state === 'list') pairAddress = '';
   const page = byId('page');
+  const signature = JSON.stringify([!!view.pwaCode, view.pwaRevision, view.pwaExpired,
+    view.pwaNotice, view.pwa?.origin]);
+  if (!changed && view.state === 'pwa-code' && signature === pwaSignature) {
+    const countdown = byId('pwa-countdown');
+    if (countdown) countdown.textContent = `Caduca en ${view.pwaCountdown}`;
+    return;
+  }
+  pwaSignature = signature;
   const focused = !changed && page.contains(document.activeElement) ?
     [...page.querySelectorAll('button')].indexOf(document.activeElement) : -1;
   page.replaceChildren(); page.classList.remove('offline');
   speech(view.message);
   if (view.state === 'list') {
+    if (view.pwa) page.append(deviceButton('Vincular iPhone', () => deviceFlow.beginPwa()));
     page.append(deviceButton('Vincular un equipo', () => deviceFlow.beginPair()));
     for (const device of view.devices) {
       const row = element('section', '', 'scene-card device-row');
@@ -209,6 +220,23 @@ function renderDevices(view) {
         deviceFlow.start();
       }
     }, 10000);
+  } else if (view.state === 'pwa-code') {
+    const row = card('Vincular iPhone', 'Abre Nova en el iPhone y escribe este código.');
+    if (view.pwaCode) {
+      const countdown = element('p', `Caduca en ${view.pwaCountdown}`);
+      countdown.id = 'pwa-countdown';
+      row.append(element('p', view.pwaCode, 'pwa-code'), countdown);
+    } else if (view.pwaExpired) {
+      row.append(element('p', 'El código ha caducado.'),
+        deviceButton('Crear otro', () => deviceFlow.beginPwa()));
+    }
+    row.append(element('p', view.pwa?.origin || '', 'pwa-origin'),
+      element('p', 'Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con ' +
+        'nova approvals allow.'));
+    if (view.pwaNotice) row.append(element('p', view.pwaNotice));
+    row.append(deviceButton('Cancelar código', () => deviceFlow.cancelPwa()),
+      deviceButton('Cerrar', () => deviceFlow.closePwa()));
+    page.append(row);
   } else if (view.state === 'confirm-remove') {
     const row = card(`¿Quitar ${view.selected.name}?`,
       'Dejará de poder conectarse y habrá que vincularlo otra vez.');
@@ -455,7 +483,11 @@ function refresh() {
     }
     return;
   }
-  deviceRouteActive = false; clearTimeout(deviceTimer);
+  if (deviceRouteActive) {
+    deviceRouteActive = false;
+    deviceFlow.closePwa();
+  }
+  clearTimeout(deviceTimer);
   if (current !== 'actividad') activityActive = false;
   if (current !== 'reiniciar' && restartActive) { restartFlow.stop(); restartActive = false; }
   if (current === 'actividad') {

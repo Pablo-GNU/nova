@@ -1,17 +1,46 @@
 export function createDevices({ api, render, now = () => new Date(), csrf = () => null,
-  expire = () => {} }) {
+  expire = () => {}, setTimer = setInterval, clearTimer = clearInterval }) {
   let state = 'list';
   let devices = [];
   let selected;
   let pair;
   let busy = false;
   let retryAction;
+  let pwa = null;
+  let pwaCode = null;
+  let pwaDeadline = 0;
+  let pwaExpired = false;
+  let pwaNotice = '';
+  let timer;
+  let generation = 0;
+  let pwaRevision = 0;
+  let ticks = 0;
+  const clearCode = () => {
+    pwaCode = null;
+    if (timer !== undefined) clearTimer(timer);
+    timer = undefined;
+  };
   const show = (next, message) => {
     state = next;
-    render({ state, devices, selected, pair, message: message || deviceMessage(devices), now: now() });
+    const left = Math.max(0, Math.ceil((pwaDeadline - now().getTime()) / 1000));
+    const pwaCountdown = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+    render({ state, devices, selected, pair, pwa, pwaCode, pwaRevision, pwaCountdown,
+      pwaExpired, pwaNotice,
+      message: message || deviceMessage(devices), now: now() });
+  };
+  const tick = () => {
+    if (pwaCode && now().getTime() >= pwaDeadline) {
+      pwaCode = null;
+      pwaExpired = true;
+    }
+    if (state === 'pwa-code') {
+      show('pwa-code');
+      if (++ticks % 10 === 0) start();
+    }
   };
   const problem = detail => ({ title: 'No ha salido bien.', detail });
   const offline = action => {
+    clearCode();
     retryAction = action;
     show('error', { title: 'No puedo hablar con Nova.', detail: 'Comprueba la conexión.' });
   };
@@ -20,7 +49,7 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
     busy = true;
     try {
       const result = await action();
-      if (result.status === 401) return expire();
+      if (result.status === 401) { clearCode(); return expire(); }
       onResult(result);
     } catch { offline(retry); }
     finally { busy = false; }
@@ -28,13 +57,54 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
   async function start() {
     await run(() => api.devices(), result => {
       if (result.status !== 200 || !Array.isArray(result.data?.devices)) return offline(start);
+      const previous = new Set(devices.map(device => device.id));
+      const added = state === 'pwa-code' && result.data.devices.find(device =>
+        !previous.has(device.id) && !device.revoked);
+      if (added) pwaNotice = `Dispositivo vinculado: ${added.name}.`;
       devices = result.data.devices;
-      show('list');
+      pwa = result.data.pwa || null;
+      show(state === 'pwa-code' ? 'pwa-code' : 'list');
     }, start);
   }
   return {
     start,
     getState: () => state,
+    async beginPwa() {
+      if (busy || !pwa || !['list', 'pwa-code'].includes(state)) return;
+      const current = generation;
+      await run(() => api.pwaCode(csrf()), result => {
+        if (current !== generation) return;
+        if (result.status !== 200 || typeof result.data?.code !== 'string') {
+          return offline(start);
+        }
+        clearCode();
+        pwaCode = result.data.code;
+        pwaRevision++;
+        pwa = { ...pwa, origin: result.data.origin };
+        pwaDeadline = now().getTime() + result.data.expires_in * 1000;
+        pwaExpired = false;
+        pwaNotice = '';
+        ticks = 0;
+        show('pwa-code');
+        timer = setTimer(tick, 1000);
+      });
+    },
+    async cancelPwa() {
+      if (busy || state !== 'pwa-code') return;
+      await run(() => api.pwaCancel(csrf()), result => {
+        if (result.status !== 204) return offline(start);
+        clearCode();
+        pwaExpired = false;
+        show('list');
+      });
+    },
+    closePwa() {
+      generation++;
+      clearCode();
+      pwaExpired = false;
+      pwaNotice = '';
+      show('list');
+    },
     remove(id) {
       if (busy || state !== 'list') return;
       selected = devices.find(device => device.id === id);

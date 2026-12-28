@@ -12,8 +12,8 @@ Specs: odd/tasks/pwa.md S2, S4, S6 and decisions D1 to D3. The gateway runs insi
 
 ## The code
 
-- Made by `nova pwa code` on the core host. Administration-web support is planned;
-  pairing a device there does not make it an approver (admin-web S7).
+- Made by `nova pwa code` on the core host or by «Vincular iPhone» on the administration
+  devices page. Pairing there does not make the device an approver (admin-web S7).
 - 10 characters of the alphabet 23456789ABCDEFGHJKMNPQRSTVWXYZ (49 bits), shown as XXXXX-XXXXX. Compared in constant time; only its hash is in memory; it is lost when core restarts.
 - One live code; a new one replaces it. Valid for 10 minutes and for one use. Five wrong tries, counted for all peers together, end it. Then the user makes another one.
 - It is typed inside the installed app: iOS does not share the storage of Safari with it.

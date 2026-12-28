@@ -1186,25 +1186,30 @@ pub(super) mod server {
         if request["actor"].as_str().unwrap_or("operator") != "operator" {
             return fail("forbidden", "Solo el operador puede crear un código de vinculación.");
         }
-        let slot = pairing.pwa.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(pwa) = slot.as_ref() else {
-            return fail("unavailable", "La PWA no está activada en este Nova.");
-        };
-        let Some(code) = pwa.create() else {
-            return fail("internal", "No se pudo crear el código de vinculación.");
-        };
-        let audit = storage::NewAuditEntry {
-            ts: now(), actor: "operator".into(), action: "pwa.code".into(),
-            target_node: None, params_json: "{}".into(), outcome: "ok".into(),
-        };
-        let written = shared.lock().map(|guard| guard.0.append_audit(&audit).is_ok())
-            .unwrap_or(false);
-        if !written {
-            pwa.cancel();
-            return fail("internal", "No se pudo registrar la auditoría.");
+        let result = create_pwa_code(pairing, || {
+            let audit = storage::NewAuditEntry {
+                ts: now(), actor: "operator".into(), action: "pwa.code".into(),
+                target_node: None, params_json: "{}".into(), outcome: "ok".into(),
+            };
+            shared.lock().map(|guard| guard.0.append_audit(&audit).is_ok()).unwrap_or(false)
+        });
+        match result {
+            Ok((code, origin)) => serde_json::json!({"id":id,"ok":true,"code":code,
+                "expires_in":600,"origin":origin}),
+            Err((kind, message)) => fail(kind, message),
         }
-        serde_json::json!({"id":id,"ok":true,"code":code,"expires_in":600,
-            "origin":pwa.origin()})
+    }
+
+    pub(crate) fn create_pwa_code(pairing: &PairingState, audit: impl FnOnce() -> bool)
+        -> Result<(String, String), (&'static str, &'static str)> {
+        let slot = pairing.pwa.lock().unwrap_or_else(|error| error.into_inner());
+        let pwa = slot.as_ref().ok_or(("unavailable", "La PWA no está activada en este Nova."))?;
+        let code = pwa.create().ok_or(("internal", "No se pudo crear el código de vinculación."))?;
+        if !audit() {
+            pwa.cancel();
+            return Err(("internal", "No se pudo registrar la auditoría."));
+        }
+        Ok((code, pwa.origin().to_owned()))
     }
 
     fn approvals_request(request: &Value, shared: &Shared, desktop: &Arc<Mutex<DesktopState>>) -> Value {
@@ -2379,6 +2384,7 @@ pub(super) mod server {
     }
 }
 #[cfg(unix)]
-pub(super) use server::{bind, connection, revoke_device, Access, PairingState, PairSlot};
+pub(super) use server::{bind, connection, create_pwa_code, revoke_device, Access, PairingState,
+    PairSlot};
 #[cfg(unix)]
 pub(super) use super::desktop_ops::{desktop_answer, desktop_attention_answer, desktop_expiry_worker, desktop_stop, DesktopState};

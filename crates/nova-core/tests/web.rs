@@ -109,6 +109,132 @@ async fn request(address: std::net::SocketAddr, method: &str, path: &str, header
     (head, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
 
+async fn web_pwa_pair(address: std::net::SocketAddr, code: &str) -> (String, String) {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
+    let stream = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(address).await { break stream; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("nova.example.ts.net").unwrap(), stream).await.unwrap();
+    let body = serde_json::json!({"code":code,"name":"iPhone"}).to_string();
+    let request = format!("POST /api/pair HTTP/1.1\r\nHost: nova.example.ts.net:{}\r\n\
+        Origin: https://nova.example.ts.net:{}\r\nContent-Type: application/json\r\n\
+        Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        address.port(), address.port(), body.len());
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut bytes)).await.unwrap()
+        .unwrap();
+    let response = String::from_utf8(bytes).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (head.to_owned(), body.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_pwa_code_protections_and_lifecycle() {
+    use nova_core::daemon::{pwa::{PwaCertStore, PwaConfig}, serve::AnnouncementConfig};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    init::init(&dir, &["127.0.0.1".into()], now).unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let admin = AdminConfig { listen, net: AdminNet::for_listen(listen),
+        limits: AdminLimits::default() };
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pwa_address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["nova.example.ts.net".into()]).unwrap()
+        .self_signed(&key).unwrap();
+    PwaCertStore::new(dir.join("pwa"), "nova.example.ts.net").unwrap()
+        .replace(format!("{}{}", cert.pem(), key.serialize_pem()).as_bytes(), now).unwrap();
+    let pwa = PwaConfig::for_tests(pwa_address, "nova.example.ts.net");
+    let server = serve::start_with_pwa(Config { state_dir: dir.clone(), listen }, vec![listen],
+        Some(admin), AnnouncementConfig::default(), None, Ok(Some(pwa))).await.unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    set_password(tmp.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let base = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    let no_csrf = auth.lines().filter(|line| !line.starts_with("X-Nova-CSRF:"))
+        .map(|line| format!("{line}\r\n")).collect::<String>();
+    let wrong = auth.replace(&format!("https://{address}"), "https://foreign.invalid");
+    for path in ["/api/devices/pwa/code", "/api/devices/pwa/cancel"] {
+        for (headers, status) in [(&base, 401), (&no_csrf, 403), (&wrong, 403)] {
+            let (head, _) = request(address, "POST", path, headers, "{}").await;
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
+        }
+    }
+    let (_, before) = request(address, "GET", "/api/devices", &no_csrf, "").await;
+    assert_eq!(before["pwa"]["origin"], format!("https://nova.example.ts.net:{}",
+        pwa_address.port()));
+    assert!(before["pwa"]["code_expires_in"].is_null());
+    let (head, created) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {created}");
+    assert!(head.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert_eq!(created["expires_in"], 600);
+    let code = created["code"].as_str().unwrap();
+    let (_, listed) = request(address, "GET", "/api/devices", &no_csrf, "").await;
+    assert!(listed["pwa"]["code_expires_in"].as_u64().unwrap() > 0);
+    assert!(!listed.to_string().contains(code));
+    let (head, _) = web_pwa_pair(pwa_address, code).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (_, paired) = request(address, "GET", "/api/devices", &no_csrf, "").await;
+    let phone = paired["devices"].as_array().unwrap().iter()
+        .find(|device| device["name"] == "iPhone").unwrap();
+    assert_eq!(phone["approver"], false);
+    let (_, next) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
+    let cancelled = next["code"].as_str().unwrap();
+    let (head, _) = request(address, "POST", "/api/devices/pwa/cancel", &auth, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    let (_, after) = request(address, "GET", "/api/devices", &no_csrf, "").await;
+    assert!(after["pwa"]["code_expires_in"].is_null());
+    let (head, body) = web_pwa_pair(pwa_address, cancelled).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(body.contains("no_code"), "{body}");
+    let (_, live) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
+    let live_code = live["code"].as_str().unwrap();
+    rusqlite::Connection::open(dir.join("core.db")).unwrap().execute_batch(
+        "CREATE TRIGGER reject_web_pwa BEFORE INSERT ON audit_log \
+         WHEN NEW.action = 'web.pwa_code' BEGIN SELECT RAISE(FAIL, 'audit failure'); END;")
+        .unwrap();
+    let (head, failure) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert!(failure.get("code").is_none());
+    let (head, body) = web_pwa_pair(pwa_address, live_code).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(body.contains("no_code"), "{body}");
+    let rows = store.list_audit().unwrap();
+    for action in ["web.pwa_code", "web.pwa_code_cancel"] {
+        let row = rows.iter().find(|row| row.action == action && row.outcome == "ok").unwrap();
+        assert_eq!(row.actor, "web:admin");
+        assert!(!format!("{row:?}").contains(code));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_pwa_code_off() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (auth, _) = pairing_login(address).await;
+    let (_, devices) = request(address, "GET", "/api/devices", &auth, "").await;
+    assert!(devices.get("pwa").unwrap().is_null());
+    let (head, value) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(value["message"], "La PWA no está activada en este Nova.");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn post_bodies_reject_unknown_fields_and_non_objects() {
     use nova_core::brain_jobs::BrainJobs;
@@ -1485,7 +1611,7 @@ async fn devices_are_authenticated_and_do_not_expose_private_fields() {
     assert_eq!(body, serde_json::json!({"devices":[{
         "id":"maple", "name":"Maple", "kind":"node", "parent":null,
         "online":false, "last_seen":2, "approver":false, "revoked":false
-    }]}));
+    }], "pwa":null}));
     server.shutdown().await;
 }
 

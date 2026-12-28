@@ -43,6 +43,9 @@ h2[tabindex="-1"]:focus{outline:none}
 .device-row h2{min-width:0}.device-state{font-size:13px;font-weight:800;text-align:right}
 .device-row p{align-self:center}.scene-card .device-remove{margin:0;align-self:center}
 .device-hint{color:var(--paper);font-size:13px;font-weight:700}
+.scene-card .pwa-code{font:800 clamp(22px,6vw,32px)/1.4 monospace;
+  user-select:all;overflow-wrap:anywhere}
+.scene-card .pwa-origin{overflow-wrap:anywhere;user-select:all}
 .activity-day{color:var(--paper);font-size:17px;margin:4px 0 0}
 .provider-link{display:inline-flex;align-items:center;min-height:44px;color:var(--ink);font-weight:800;overflow-wrap:anywhere}
 @media (min-width: 701px){
