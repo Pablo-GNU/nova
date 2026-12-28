@@ -9,6 +9,35 @@ pub enum BrowserAudio {
     End { id: u32, cancelled: bool },
 }
 
+pub fn encode(frame: &BrowserAudio) -> Vec<u8> {
+    let id = match frame {
+        BrowserAudio::Start { id, .. } | BrowserAudio::Pcm { id, .. } |
+        BrowserAudio::End { id, .. } => *id,
+    };
+    let mut result = vec![2];
+    result.extend_from_slice(&id.to_le_bytes());
+    match frame {
+        BrowserAudio::Start { rate, .. } => {
+            result.push(0);
+            result.extend_from_slice(&rate.to_le_bytes());
+        }
+        BrowserAudio::Pcm { bytes, last, .. } => {
+            result.extend_from_slice(&[1, u8::from(*last)]);
+            result.extend_from_slice(bytes);
+        }
+        BrowserAudio::End { cancelled, .. } => {
+            result.extend_from_slice(&[2, u8::from(*cancelled)]);
+        }
+    }
+    result
+}
+pub fn decode_capture(frame: &[u8]) -> Option<(u32, &[u8])> {
+    if frame.len() < 7 || frame.len() > 64 * 1024 || frame[0] != 1 ||
+        (frame.len() - 5) % 2 != 0 { return None; }
+    let id = u32::from_le_bytes(frame[1..5].try_into().ok()?);
+    Some((id, &frame[5..]))
+}
+
 pub trait VoiceClient: Send + Sync + 'static {
     fn listen_start(&self) -> BoxFuture<'_, Result<u32, String>>;
     fn send(&self, stream: u32, seq: u32, pcm: Vec<i16>, last: bool)
@@ -379,6 +408,28 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[test]
+    fn encode_table_to_bytes() {
+        for (frame, bytes) in [
+            (BrowserAudio::Start { id: 0x01020304, rate: 16000 },
+                vec![2, 4, 3, 2, 1, 0, 128, 62, 0, 0]),
+            (BrowserAudio::Pcm { id: 2, bytes: vec![0x34, 0x12], last: true },
+                vec![2, 2, 0, 0, 0, 1, 1, 0x34, 0x12]),
+            (BrowserAudio::End { id: 3, cancelled: false }, vec![2, 3, 0, 0, 0, 2, 0]),
+            (BrowserAudio::End { id: 3, cancelled: true }, vec![2, 3, 0, 0, 0, 2, 1]),
+        ] { assert_eq!(encode(&frame), bytes); }
+    }
+    #[test]
+    fn decode_capture_table() {
+        assert_eq!(decode_capture(&[1, 4, 3, 2, 1, 0x34, 0x12]),
+            Some((0x01020304, &[0x34, 0x12][..])));
+        for bytes in [&[][..], &[2, 0, 0, 0, 0, 1, 0], &[1, 0, 0, 0, 0],
+            &[1, 0, 0, 0, 0, 1]] { assert_eq!(decode_capture(bytes), None); }
+        let mut max = vec![0; 65536]; max[0] = 1;
+        assert!(decode_capture(&max).is_none()); // odd sample byte count
+        max.push(0); assert!(decode_capture(&max).is_none());
+        max.pop(); max.pop(); assert!(decode_capture(&max).is_some());
+    }
     #[derive(Default)]
     struct Fake(Mutex<Vec<(u32, u32, Vec<i16>, bool)>>);
     impl VoiceClient for Fake {
