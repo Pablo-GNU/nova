@@ -91,7 +91,11 @@
     if (Notification.permission !== 'granted') return;
     try {
       const sub = await (await registration).pushManager.getSubscription();
-      if (sub) { await invoke('push_subscribe', {subscription: sub.toJSON()}); active = true; render(); }
+      if (sub) {
+        active = true; render();
+        await invoke('push_subscribe', {subscription: sub.toJSON()});
+        try { localStorage.setItem('nova-notify-enabled', '1'); } catch (_) { /* Storage is optional. */ }
+      }
       else {
         let enabled = false;
         try { enabled = localStorage.getItem('nova-notify-enabled') === '1'; } catch (_) { /* Storage is optional. */ }
@@ -101,7 +105,7 @@
           finally { busy = false; button.disabled = !supported; }
         }
       }
-    } catch (_) { active = false; render(true); }
+    } catch (_) { firstReady = false; render(true); }
   });
   if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', event => {
     if (event.data?.type === 'nova-open') {

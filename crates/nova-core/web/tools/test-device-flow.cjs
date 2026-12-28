@@ -47,6 +47,16 @@ test('PWA code lifecycle clears secrets, expires and cancels', async () => {
   assert.equal(view.pwaCode, null);
 });
 
+test('closing PWA does not reset unrelated device flows', async () => {
+  const { createDevices } = await load();
+  let view;
+  const flow = createDevices({ api: { devices: async () => ({ status: 200,
+    data: { devices: [{ id: '1', name: 'PC' }] } }) }, render: value => { view = value; } });
+  await flow.start(); flow.remove('1'); flow.closePwa();
+  assert.equal(view.state, 'confirm-remove');
+  flow.back(); flow.beginPair(); flow.closePwa();
+  assert.equal(view.state, 'pair-address');
+});
 test('device flow: list, removal, pairing and single-flight requests', async () => {
   const { createDevices } = await load();
   const calls = [];

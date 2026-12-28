@@ -100,6 +100,7 @@ export function createDevices({ api, render, now = () => new Date(), csrf = () =
     },
     closePwa() {
       generation++;
+      if (state !== 'pwa-code') return;
       clearCode();
       pwaExpired = false;
       pwaNotice = '';
