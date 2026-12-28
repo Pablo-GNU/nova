@@ -129,6 +129,13 @@ async fn next_json(socket: &mut Socket) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
+async fn next_ready(socket: &mut Socket) -> serde_json::Value {
+    let pairing = next_json(socket).await;
+    assert_eq!(pairing["event"], "pairing");
+    assert_eq!(pairing["payload"]["active"], false);
+    next_json(socket).await
+}
+
 async fn command(socket: &mut Socket, id: u64, name: &str, args: serde_json::Value)
     -> serde_json::Value {
     socket.send(Message::Text(serde_json::json!({"id":id,"cmd":name,"args":args})
@@ -147,7 +154,7 @@ async fn received_file_is_available_only_to_its_live_session() {
     let cookie = fixture.pair().await;
     let node = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     std::fs::write(fixture.state.join("pwa/files").join(&node).join("test.pdf"), b"pdf bytes")
         .unwrap();
     let list = command(&mut socket, 1, "files_received", serde_json::json!({})).await;
@@ -168,7 +175,7 @@ async fn received_file_is_available_only_to_its_live_session() {
     assert!(downloaded.contains("content-disposition: attachment"));
     let other = fixture.pair().await;
     let mut other_socket = fixture.websocket(&other).await;
-    assert_eq!(next_json(&mut other_socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut other_socket).await["event"], "ready");
     let response = fixture.request("GET", &path, &format!("Cookie: {other}\r\n"), "").await;
     assert!(response.starts_with("HTTP/1.1 404"), "{response}");
     drop(socket);
@@ -189,7 +196,7 @@ async fn push_key_and_invalid_subscription_use_real_gateway() {
     let cookie = fixture.pair().await;
     let node = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     let key = command(&mut socket, 1, "push_key", serde_json::json!({})).await;
     assert!(key["ok"].as_str().is_some_and(|key| !key.is_empty()), "{key}");
     let invalid = command(&mut socket, 2, "push_subscribe",
@@ -231,7 +238,7 @@ async fn pairing_emits_a_dismissible_link_notice() {
     let first = fixture.pair().await;
     let first_id = fixture.node(&first);
     let mut observer = fixture.websocket(&first).await;
-    assert_eq!(next_json(&mut observer).await["event"], "ready");
+    assert_eq!(next_ready(&mut observer).await["event"], "ready");
     fixture.online(&first_id).await;
     assert!(command(&mut observer, 1, "attention_list", serde_json::json!({})).await
         .get("ok").is_some());
@@ -278,9 +285,10 @@ async fn pairing_session_socket_and_snapshot() {
     assert!(session.starts_with("HTTP/1.1 200"), "{session}");
     assert!(session.contains("\"paired\":true"), "{session}");
     let mut socket = fixture.websocket(&cookie).await;
-    let ready = next_json(&mut socket).await;
+    let ready = next_ready(&mut socket).await;
     assert_eq!(ready["event"], "ready");
     assert!(ready["payload"]["messages"].is_array());
+    assert_eq!(ready["payload"]["pairing"]["active"], false);
     socket.send(Message::Text(serde_json::json!({"id":1,"cmd":"bridge_snapshot","args":{}})
         .to_string().into())).await.unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(3), async {
@@ -290,6 +298,26 @@ async fn pairing_session_socket_and_snapshot() {
         }
     }).await.unwrap();
     assert!(reply["ok"]["messages"].is_array());
+    assert_eq!(reply["ok"]["pairing"]["active"], false);
+    socket.close(None).await.unwrap();
+    drop(socket);
+    let mut socket = fixture.websocket(&cookie).await;
+    let ready = next_ready(&mut socket).await;
+    assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["payload"]["pairing"]["active"], false);
+    let connection = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = next_json(&mut socket).await;
+            if event["event"] == "conn-state" { break event; }
+        }
+    }).await.unwrap();
+    assert!(connection["payload"]["state"].is_string());
+    let reply = command(&mut socket, 2, "bridge_snapshot", serde_json::json!({})).await;
+    let contract: Vec<String> = serde_json::from_str(include_str!(
+        "../../../apps/nova-pwa/test/start-screen.json")).unwrap();
+    for key in contract { assert!(reply["ok"].get(&key).is_some(), "missing {key}: {reply}"); }
+    assert_eq!(reply["ok"]["pairing"]["active"], false);
+    assert!(reply["ok"]["conn-state"]["state"].is_string());
     drop(socket);
     fixture.finish().await;
 }
@@ -316,7 +344,7 @@ async fn approval_requires_permission_on_new_session() {
     let cookie = fixture.pair().await;
     let id = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&id).await;
     let denied = answer_after_connect(&mut socket, 1).await;
     assert!(denied["err"].as_str().unwrap().contains("Apruébalo en el móvil o en el PC"),
@@ -326,7 +354,7 @@ async fn approval_requires_permission_on_new_session() {
     assert_eq!(allowed["ok"], true, "{allowed}");
     drop(socket);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&id).await;
     let result = answer_after_connect(&mut socket, 100).await;
     assert!(result["err"].is_string(), "{result}");
@@ -362,7 +390,7 @@ async fn revocation_interrupts_a_burst_of_commands_and_audio() {
     let cookie = fixture.pair().await;
     let node = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&node).await;
     let (mut sink, mut stream) = socket.split();
     let writer = tokio::spawn(async move {
@@ -397,7 +425,7 @@ async fn operator_revoke_closes_and_removes_device() {
     let cookie = fixture.pair().await;
     let node = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&node).await;
     let result = fixture.operator(serde_json::json!({"id":1,"op":"node.revoke",
         "node_id":node})).await;
@@ -416,7 +444,7 @@ async fn leave_revokes_audits_and_closes() {
     let cookie = fixture.pair().await;
     let node = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     let response = fixture.request("POST", "/api/leave", &format!(
         "Origin: {}\r\nCookie: {cookie}\r\n", fixture.origin()), "").await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -436,11 +464,11 @@ async fn reopening_keeps_same_device() {
     let cookie = fixture.pair().await;
     let id = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     socket.close(None).await.unwrap();
     drop(socket);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     let store = nova_core::storage::Store::open(fixture.state.join("core.db")).unwrap();
     let nodes = store.list_nodes().unwrap();
     assert_eq!(nodes.len(), 1);
@@ -458,8 +486,8 @@ async fn revoking_one_device_does_not_close_the_other() {
     let first_id = fixture.node(&first);
     let mut a = fixture.websocket(&first).await;
     let mut b = fixture.websocket(&second).await;
-    assert_eq!(next_json(&mut a).await["event"], "ready");
-    assert_eq!(next_json(&mut b).await["event"], "ready");
+    assert_eq!(next_ready(&mut a).await["event"], "ready");
+    assert_eq!(next_ready(&mut b).await["event"], "ready");
     let result = fixture.operator(serde_json::json!({"id":1,"op":"node.revoke",
         "node_id":first_id})).await;
     assert_eq!(result["ok"], true, "{result}");
@@ -476,7 +504,7 @@ async fn shutdown_closes_page_and_cookie_survives_restart() {
     let cookie = fixture.pair().await;
     let node = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&node).await;
     let Fixture { _tmp, state, addr, client, core } = fixture;
     let listen = core.local_addr;
@@ -490,7 +518,7 @@ async fn shutdown_closes_page_and_cookie_survives_restart() {
         .await;
     assert!(response.contains("\"paired\":true"), "{response}");
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     drop(socket);
     fixture.finish().await;
 }
@@ -501,7 +529,7 @@ async fn loopback_listener_with_dns_only_certificate_connects() {
     let cookie = fixture.pair().await;
     let id = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&id).await;
     let reply = command(&mut socket, 1, "attention_list", serde_json::json!({})).await;
     assert!(reply.get("ok").is_some(), "{reply}");
@@ -515,7 +543,7 @@ async fn wildcard_device_listener_uses_reachable_loopback() {
     let cookie = fixture.pair().await;
     let id = fixture.node(&cookie);
     let mut socket = fixture.websocket(&cookie).await;
-    assert_eq!(next_json(&mut socket).await["event"], "ready");
+    assert_eq!(next_ready(&mut socket).await["event"], "ready");
     fixture.online(&id).await;
     let reply = command(&mut socket, 1, "attention_list", serde_json::json!({})).await;
     assert!(reply.get("ok").is_some(), "{reply}");

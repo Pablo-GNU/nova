@@ -331,6 +331,8 @@ pub async fn run(
         state, host, runtime: tokio::runtime::Handle::current(),
     });
     let _close = SessionClose(session.clone());
+    crate::host::Session { state: &session.state, host: &*session.host }
+        .publish("pairing", serde_json::json!({"active":false}));
     let answer: Answer = Arc::new(answer);
     let dispatch: Dispatch = {
         let session = session.clone();
