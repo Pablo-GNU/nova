@@ -37,7 +37,7 @@
     if (!sub) sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: key});
     try { await invoke('push_subscribe', {subscription: sub.toJSON()}); }
     catch (error) { await sub.unsubscribe(); throw error; }
-    active = true;
+    active = true; render();
     try { localStorage.setItem('nova-notify-enabled', '1'); } catch (_) { /* Storage is optional. */ }
   }
   function activate() {

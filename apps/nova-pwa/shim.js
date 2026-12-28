@@ -100,16 +100,22 @@
         try {
           const result = [];
           for (const file of input.files || []) {
+            let sent = 0;
+            const progress = state => dispatch('file-upload-progress', {name:file.name, sent, total:file.size, state});
+            progress('uploading');
+            try {
             const {token} = await invoke('begin_upload', {name:file.name, size:file.size});
             for (let offset = 0; offset < file.size; offset += 262144) {
               const bytes = new Uint8Array(await file.slice(offset, offset + 262144).arrayBuffer());
               let binary = '';
               for (const byte of bytes) binary += String.fromCharCode(byte);
               await invoke('append_upload', {token, offset, data:btoa(binary)});
-              dispatch('file-upload-progress', {name:file.name, sent:offset + bytes.length, total:file.size});
+              sent = offset + bytes.length; progress('uploading');
             }
             const uploaded = await invoke('finish_upload', {token});
             result.push({token:uploaded.token, name:uploaded.name, size:uploaded.size});
+            progress('done');
+            } catch (error) { progress('failed'); throw error; }
           }
           resolve(result);
         } catch (error) { reject(String(error)); }
@@ -272,7 +278,12 @@
       },
       async emit(name, payload) { dispatch(name, payload); }
     },
-    opener: {openPath: id => window.open('/api/file/' + encodeURIComponent(id), '_blank', 'noopener')},
+    opener: {openPath: id => {
+      if (window.navigator?.userActivation && !window.navigator.userActivation.isActive) return Promise.reject('No se pudo abrir el archivo. Usa Guardar.');
+      const link = document.createElement('a');
+      link.href = '/api/file/' + encodeURIComponent(id); link.target = '_blank'; link.rel = 'noopener';
+      link.click(); return Promise.resolve();
+    }},
     deepLink: {
       async onOpenUrl(handler) {
         deepLinkHandlers.add(handler);

@@ -10,7 +10,7 @@ function setup(windows = [], badgeError = false) {
     navigator: { setAppBadge: async n => { badges.push(n); if (badgeError) throw Error(); } },
     registration: { showNotification: async (...args) => shown.push(args) },
     clients: { claim: async () => {}, matchAll: async () => windows, openWindow: async path => opened.push(path) } };
-  vm.runInNewContext(readFileSync('crates/nova-core/pwa/sw.js', 'utf8'), { self, URL });
+  vm.runInNewContext(readFileSync(new URL('../../../crates/nova-core/pwa/sw.js', import.meta.url), 'utf8'), { self, URL });
   async function fire(name, fields = {}) { let promise; handlers[name]({ ...fields, waitUntil(p) { promise = p; } }); assert.ok(promise && typeof promise.then === 'function'); await promise; }
   return { fire, shown, badges, opened };
 }

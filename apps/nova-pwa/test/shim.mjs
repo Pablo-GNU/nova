@@ -26,6 +26,14 @@ async function setup(options = {}) {
   return {window, document, sockets, listeners, elements, replaced};
 }
 
+test('file opener uses a gesture-bound safe link and rejects without activation', async () => {
+  const s = await setup(); s.window.navigator = {userActivation:{isActive:true}};
+  await s.window.__TAURI__.opener.openPath('a/b');
+  assert.equal(s.elements[0].href, '/api/file/a%2Fb'); assert.equal(s.elements[0].target, '_blank'); assert.equal(s.elements[0].rel, 'noopener'); assert.equal(s.elements[0].clicked, true);
+  assert.equal(s.window.__TAURI__.core.convertFileSrc('a/b'), '/api/file/a%2Fb');
+  s.window.navigator.userActivation.isActive = false;
+  await assert.rejects(s.window.__TAURI__.opener.openPath('a/b'), e => e === 'No se pudo abrir el archivo. Usa Guardar.');
+});
 test('deep links validate, queue, unlisten and consume the initial URL once', async () => {
   const s = await setup({url:'https://nova.test/?keep=1&open=nova%3A%2F%2Fnotifications#part'});
   assert.equal((await s.window.__TAURI__.deepLink.getCurrent())[0], 'nova://notifications');
@@ -338,7 +346,7 @@ test('picker clicks synchronously and uploads chunks in order', async () => {
   socket.message({id:finish.id, ok:{token:'t', name:'a.txt', size:bytes.length}});
   const picked = await result;
   assert.equal(picked[0].token, 't');
-  assert.deepEqual(progress, [262144,262145]);
+  assert.deepEqual(progress, [0,262144,262145,262145]);
 });
 
 test('unpaired session calls hook before any socket', async () => {
