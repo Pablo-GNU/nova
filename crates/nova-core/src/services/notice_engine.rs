@@ -5,7 +5,7 @@ use tokio::{sync::watch, task::JoinSet};
 
 pub(crate) struct Notice {
     pub id: i64, pub kind: String, pub node: String, pub title: String,
-    pub body: String, pub silent: bool, pub identity: String,
+    pub body: String, pub silent: bool, pub identity: String, pub permission: bool,
 }
 
 pub(crate) enum Sent { Done, Failed }
@@ -25,7 +25,7 @@ fn notice(item: &Attention, silent: bool, identity: &str) -> Notice {
     };
     Notice { id: item.id, kind: item.kind.clone(), node: item.node.clone(),
         title: item.title.clone(), body: text.chars().take(300).collect(), silent,
-        identity: identity.to_owned() }
+        identity: identity.to_owned(), permission: is_permission(item) }
 }
 
 fn is_permission(item: &Attention) -> bool {
@@ -266,7 +266,7 @@ async fn publish_summary<D: Destination>(
             result = tokio::time::timeout(Duration::from_secs(5),
                 destination.send(Notice { id: 0, kind: "summary".into(), node: "Nova".into(),
                     title: "Nova".into(), body: body.clone(), silent: false,
-                    identity: format!("{prefix}.summary") })) => result,
+                    identity: format!("{prefix}.summary"), permission: false })) => result,
         };
         if matches!(result, Ok(Sent::Done)) {
             let Ok(guard) = shared.lock() else { return Outcome::Failed };
