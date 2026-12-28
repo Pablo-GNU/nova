@@ -90,7 +90,7 @@ fn private_directory(parent: &impl std::os::fd::AsFd, name: &str)
     Ok(dir)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 12 && id.starts_with("pwa-")
         && id.as_bytes()[4..].iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
@@ -298,6 +298,48 @@ impl Devices {
         Err(std::io::Error::other("secure device removal unavailable on this platform").into())
     }
 
+    #[cfg(unix)]
+    fn files_root(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        use rustix::fs::{self, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let state = fs::open(&self.state_dir, flags, Mode::empty())?;
+        let pwa = fs::openat(&state, "pwa", flags, Mode::empty())?;
+        Ok(fs::openat(&pwa, "files", flags, Mode::empty())?)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_files(&self, id: &str) -> std::io::Result<()> {
+        use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
+        use std::{ffi::OsStr, os::{fd::AsFd, unix::ffi::OsStrExt}};
+        fn remove_tree(parent: &impl AsFd, name: &OsStr, depth: usize) -> std::io::Result<()> {
+            if depth > 64 { return Err(std::io::Error::other("directory depth exceeded")); }
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let dir = match fs::openat(parent, name, flags, Mode::empty()) {
+                Ok(dir) => dir,
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                    return fs::unlinkat(parent, name, AtFlags::empty()).map_err(Into::into);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for entry in Dir::read_from(&dir)? {
+                let entry = entry?;
+                let bytes = entry.file_name().to_bytes();
+                if bytes != b"." && bytes != b".." {
+                    remove_tree(&dir, OsStr::from_bytes(bytes), depth + 1)?;
+                }
+            }
+            fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(Into::into)
+        }
+        if !valid_id(id) { return Err(std::io::Error::other("invalid device id")); }
+        let root = match self.files_root() {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        remove_tree(&root, OsStr::new(id), 0)
+    }
+
     pub fn sweep(&self, shared: &Mutex<Store>) -> usize {
         let _pair_guard = self.pair_gate.lock().unwrap_or_else(|error| error.into_inner());
         let store = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -324,6 +366,25 @@ impl Devices {
                 }
             }
         }
+        #[cfg(unix)]
+        if let Ok(root) = self.files_root() {
+            if let Ok(entries) = rustix::fs::Dir::read_from(&root) {
+                for entry in entries.flatten() {
+                    let Ok(id) = entry.file_name().to_str() else { continue; };
+                    if !valid_id(id) { continue; }
+                    let inactive = match store.get_node(id) {
+                        Ok(node) => node.status == NodeStatus::Revoked,
+                        Err(storage::Error::NotFound { .. }) => true,
+                        Err(_) => false,
+                    };
+                    if inactive {
+                        if let Err(error) = self.remove_files(id) {
+                            eprintln!("pwa device: sweep files {id}: {error}");
+                        }
+                    }
+                }
+            }
+        }
         removed
     }
 }
@@ -331,6 +392,26 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_removes_files_even_after_identity_was_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("core");
+        let now = chrono::Utc::now().timestamp();
+        crate::daemon::init::init(&state, &["127.0.0.1".into()], now).unwrap();
+        let leaf = crate::daemon::server_cert::load(&state).unwrap().der;
+        let store = Mutex::new(Store::open(state.join("core.db")).unwrap());
+        let devices = Devices::new(&state).unwrap();
+        let paired = devices.pair(&store, &leaf, &["127.0.0.1:1234".into()], "phone", now)
+            .unwrap();
+        let files = state.join("pwa/files").join(&paired.node_id);
+        std::fs::create_dir_all(files.join("nested")).unwrap();
+        std::fs::write(files.join("nested/file"), b"content").unwrap();
+        store.lock().unwrap().set_node_status(&paired.node_id, NodeStatus::Revoked).unwrap();
+        devices.remove(&paired.node_id).unwrap();
+        devices.sweep(&store);
+        assert!(!files.exists());
+    }
 
     #[test]
     fn pairing_releases_store_while_creating_identity() {
