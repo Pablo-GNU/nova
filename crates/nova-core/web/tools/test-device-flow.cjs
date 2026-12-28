@@ -47,6 +47,30 @@ test('PWA code lifecycle clears secrets, expires and cancels', async () => {
   assert.equal(view.pwaCode, null);
 });
 
+test('PWA polls preserve offline code, detect ended codes and allow cancellation', async () => {
+  const { createDevices } = await load();
+  for (const added of [false, true]) {
+    let tick, view, response = { status: 200, data: { devices: [], pwa: { code_expires_in: 30 } } };
+    let resolve, cancels = 0, cleared = 0;
+    const api = { devices: () => typeof response === 'function' ? response() : Promise.resolve(response),
+      pwaCode: async () => ({ status: 200, data: { code: 'CODE', expires_in: 600 } }),
+      pwaCancel: async () => { cancels++; return { status: 204 }; } };
+    const flow = createDevices({ api, render: v => { view = v; }, setTimer: f => { tick = f; return 1; },
+      clearTimer: () => { cleared++; } });
+    const poll = async () => { for (let i = 0; i < 10; i++) tick(); for (let i = 0; i < 5; i++) await Promise.resolve(); };
+    await flow.start(); await flow.beginPwa();
+    response = () => Promise.reject(Error('offline')); await poll();
+    assert.equal(view.state, 'pwa-code'); assert.equal(view.pwaCode, 'CODE'); assert.equal(view.pwaOffline, true);
+    response = { status: 200, data: { devices: added ? [{ id: '1', name: 'iPhone' }] : [], pwa: { code_expires_in: null } } };
+    await poll(); assert.equal(view.pwaCode, null); assert.equal(view.pwaGone, !added);
+    if (added) assert.equal(view.pwaNotice, 'Dispositivo vinculado: iPhone.');
+    assert.ok(cleared); await flow.beginPwa();
+    response = () => new Promise(r => { resolve = r; }); await poll(); await flow.cancelPwa();
+    assert.equal(cancels, 1); assert.equal(view.state, 'list');
+    resolve({ status: 200, data: { devices: [], pwa: null } }); await Promise.resolve(); await Promise.resolve();
+    assert.equal(view.state, 'list');
+  }
+});
 test('closing PWA does not reset unrelated device flows', async () => {
   const { createDevices } = await load();
   let view;

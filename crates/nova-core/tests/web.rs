@@ -201,6 +201,19 @@ async fn web_pwa_code_protections_and_lifecycle() {
     let (_, live) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
     let live_code = live["code"].as_str().unwrap();
     rusqlite::Connection::open(dir.join("core.db")).unwrap().execute_batch(
+        "CREATE TRIGGER reject_pwa_cancel BEFORE INSERT ON audit_log \
+         WHEN NEW.action = 'web.pwa_code_cancel' BEGIN SELECT RAISE(FAIL, 'audit failure'); END;")
+        .unwrap();
+    let (head, _) = request(address, "POST", "/api/devices/pwa/cancel", &auth, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    let (_, after) = request(address, "GET", "/api/devices", &no_csrf, "").await;
+    assert!(after["pwa"]["code_expires_in"].is_null());
+    let (head, body) = web_pwa_pair(pwa_address, live_code).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(body.contains("no_code"), "{body}");
+    let (_, live) = request(address, "POST", "/api/devices/pwa/code", &auth, "{}").await;
+    let live_code = live["code"].as_str().unwrap();
+    rusqlite::Connection::open(dir.join("core.db")).unwrap().execute_batch(
         "CREATE TRIGGER reject_web_pwa BEFORE INSERT ON audit_log \
          WHEN NEW.action = 'web.pwa_code' BEGIN SELECT RAISE(FAIL, 'audit failure'); END;")
         .unwrap();

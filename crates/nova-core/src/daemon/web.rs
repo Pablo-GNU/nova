@@ -1299,11 +1299,11 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 return json(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
                     "error":"unavailable", "message":"La PWA no está activada en este Nova."}));
             };
+            pwa.cancel();
             if !audit_web_count(&state.shared, "web.pwa_code_cancel", "ok", peer, Some(&user),
                 false, None) {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
             }
-            pwa.cancel();
             respond(StatusCode::NO_CONTENT, "", "application/json")
         }
         #[cfg(unix)]

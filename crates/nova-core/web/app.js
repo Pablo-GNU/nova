@@ -186,7 +186,7 @@ function renderDevices(view) {
   if (view.state === 'list') pairAddress = '';
   const page = byId('page');
   const signature = JSON.stringify([!!view.pwaCode, view.pwaRevision, view.pwaExpired,
-    view.pwaNotice, view.pwa?.origin]);
+    view.pwaNotice, view.pwaOffline, view.pwaGone, view.pwa?.origin]);
   if (!changed && view.state === 'pwa-code' && signature === pwaSignature) {
     const countdown = byId('pwa-countdown');
     if (countdown) countdown.textContent = `Caduca en ${view.pwaCountdown}`;
@@ -226,6 +226,9 @@ function renderDevices(view) {
       const countdown = element('p', `Caduca en ${view.pwaCountdown}`);
       countdown.id = 'pwa-countdown';
       row.append(element('p', view.pwaCode, 'pwa-code'), countdown);
+    } else if (view.pwaGone) {
+      row.append(element('p', 'El código ya no es válido.'),
+        deviceButton('Crear otro', () => deviceFlow.beginPwa()));
     } else if (view.pwaExpired) {
       row.append(element('p', 'El código ha caducado.'),
         deviceButton('Crear otro', () => deviceFlow.beginPwa()));
@@ -234,6 +237,7 @@ function renderDevices(view) {
       element('p', 'Un dispositivo nuevo no puede aprobar nada hasta que lo permitas con ' +
         'nova approvals allow.'));
     if (view.pwaNotice) row.append(element('p', view.pwaNotice));
+    if (view.pwaOffline) row.append(element('p', 'Sin conexión con Nova'));
     row.append(deviceButton('Cancelar código', () => deviceFlow.cancelPwa()),
       deviceButton('Cerrar', () => deviceFlow.closePwa()));
     page.append(row);

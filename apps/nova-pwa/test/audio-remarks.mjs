@@ -78,6 +78,21 @@ test('second capture waits for pending first start and its cancel', async () => 
   assert.equal(h.media.length,2); assert.deepEqual(h.calls,['voice_listen_start']); h.ids[0].resolve(1); await first; await h.tick();
   assert.deepEqual(h.calls,['voice_listen_start','voice_listen_cancel','voice_listen_start']); h.ids[1].resolve(2); await second; await h.voice.cancel();
 });
+test('a hung start releases the next capture after five seconds and ignores a late id', async () => {
+  const h=harness(); const first=prepared(h); await h.tick(); const second=prepared(h); await h.tick();
+  assert.equal(h.ids.length,1); h.timers.shift()(); await h.tick();
+  assert.equal(h.ids.length,2); h.ids[1].resolve(2); await second;
+  h.ids[0].resolve(1); await first; await h.tick();
+  assert.deepEqual(h.calls,['voice_listen_start','voice_listen_start']);
+  await h.voice.cancel(); allStopped(h);
+});
+test('late timed-out start is cancelled when the newer start is rejected', async () => {
+  const h=harness(); const first=prepared(h); await h.tick(); const second=prepared(h); await h.tick();
+  h.timers.shift()(); await h.tick(); h.ids[1].reject('Ya hay una grabación en curso.');
+  await assert.rejects(second, e => e === 'Ya hay una grabación en curso.');
+  h.ids[0].resolve(1); await first;
+  assert.deepEqual(h.calls,['voice_listen_start','voice_listen_start','voice_listen_cancel']);
+});
 test('replaced context remains open until all playback sources finish', async () => {
   const h=harness(); playStart(h); await h.tick(); playPcm(h); playPcm(h,1,true);
   h.contexts[0].state='suspended'; const tone=h.window.novaPwa.testTone(); await h.tick(); h.timers.shift()(); await tone;

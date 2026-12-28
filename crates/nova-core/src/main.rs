@@ -107,9 +107,26 @@ async fn finish_serve(code: i32, shutdown: impl std::future::Future<Output = ()>
     shutdown.await;
     code
 }
+fn pages_warning(enabled: bool, path: Option<&std::path::Path>, error: Option<&str>)
+    -> Option<String> {
+    let path = path?;
+    if !enabled { Some("pwa: pages set but the PWA is off".into()) }
+    else { error.map(|error| format!("pwa: cannot use pages {}: {error}", path.display())) }
+}
+
 #[cfg(test)]
 mod listen_tests {
     use super::*;
+
+    #[test]
+    fn pages_warnings_include_disabled_and_load_directory() {
+        let path = std::path::Path::new("missing-pages");
+        assert_eq!(pages_warning(false, Some(path), None).as_deref(),
+            Some("pwa: pages set but the PWA is off"));
+        assert_eq!(pages_warning(true, Some(path), Some("bad")).as_deref(),
+            Some("pwa: cannot use pages missing-pages: bad"));
+        assert_eq!(pages_warning(true, None, None), None);
+    }
 
     #[tokio::test]
     async fn serve_exit_code_follows_orderly_shutdown() {
@@ -298,16 +315,24 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     nova_core::daemon::pwa::parse_settings(listen.as_deref(), name.as_deref())
                 })
             });
+            let path = pwa_pages.or_else(|| std::env::var_os("NOVA_PWA_PAGES")
+                .filter(|value| !value.is_empty()).map(PathBuf::from));
+            if matches!(&pwa, Ok(None)) {
+                if let Some(warning) = pages_warning(false, path.as_deref(), None) {
+                    eprintln!("{warning}");
+                }
+            }
             let pwa = pwa.map(|config| config.map(|config| {
-                let path = pwa_pages.or_else(|| std::env::var_os("NOVA_PWA_PAGES")
-                    .filter(|value| !value.is_empty()).map(PathBuf::from));
-                match path.map(|path| nova_core::daemon::pwa::Pages::load(&path)) {
-                    Some(Ok(pages)) => config.with_pages(std::sync::Arc::new(pages)),
-                    Some(Err(error)) => {
-                        eprintln!("pwa: cannot use pages: {error}");
+                let Some(path) = path.as_deref() else { return config };
+                match nova_core::daemon::pwa::Pages::load(path) {
+                    Ok(pages) => config.with_pages(std::sync::Arc::new(pages)),
+                    Err(error) => {
+                        if let Some(warning) = pages_warning(true, Some(path),
+                            Some(&error.to_string())) {
+                            eprintln!("{warning}");
+                        }
                         config
                     }
-                    None => config,
                 }
             }));
             let code = tokio::runtime::Runtime::new()?.block_on(async {

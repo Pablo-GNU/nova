@@ -66,7 +66,8 @@
 
   let context = null, current = null, token = 0, diagnostic = null;
   const modules = new WeakMap(), captures = new Set(), users = new Map(), retired = new WeakSet();
-  let startGate = Promise.resolve();
+  let startGate = Promise.resolve(), gateOwner = null, latestStart = 0, newestStarted = 0;
+  const pendingStarts = new Map();
   function hold(ctx) { users.set(ctx, (users.get(ctx) || 0) + 1); }
   function letGo(ctx) {
     const n = (users.get(ctx) || 1) - 1;
@@ -161,16 +162,36 @@
       source.connect(node); node.connect(gain); gain.connect(ctx.destination);
       for (const track of cap.tracks) track.onended = () => { void finish(cap, 'cancel').catch(() => {}); };
     } catch (e) { drop(cap); throw errorText(e); }
-    const previous = startGate;
+    const previous = startGate, owner = gateOwner;
     const finished = new Promise(resolve => { cap.unlock = resolve; });
     startGate = previous.then(() => finished);
+    gateOwner = cap;
+    let timeout;
+    if (owner && !owner.ended) timeout = setTimeout(() => {
+      owner.timedOut = true; drop(owner);
+    }, 5000);
     await previous;
+    if (timeout !== undefined) clearTimeout(timeout);
     if (cap.ended || cap.released) { drop(cap); return; }
+    const serial = ++latestStart;
     let id;
-    try { id = await cap.call('voice_listen_start'); }
-    catch (e) { drop(cap); throw e; }
+    try {
+      const pending = Promise.resolve(cap.call('voice_listen_start'));
+      pendingStarts.set(serial, pending);
+      try { id = await pending; newestStarted = Math.max(newestStarted, serial); }
+      finally { pendingStarts.delete(serial); }
+    } catch (e) { drop(cap); throw e; }
     cap.id = id;
-    if (cap.ended) return;
+    if (cap.ended) {
+      if (cap.timedOut) {
+        let newer;
+        while ((newer = [...pendingStarts].filter(([n]) => n > serial)).length) {
+          await Promise.allSettled(newer.map(([, pending]) => pending));
+        }
+        if (newestStarted === serial) await cap.call('voice_listen_cancel');
+      }
+      return;
+    }
     if (cap.released === 'cancel') cap.kept = [];
     else flush(cap, !!cap.released);
     if (cap.released) await end(cap);
@@ -215,7 +236,7 @@
   }
   function stop() { return current ? finish(current, 'stop') : Promise.resolve(); }
   function cancel() { return current ? finish(current, 'cancel') : Promise.resolve(); }
-  function reset() { for (const cap of captures) drop(cap); startGate = Promise.resolve(); if (diagnostic) drop(diagnostic); dropPlayback(playing); }
+  function reset() { for (const cap of captures) drop(cap); startGate = Promise.resolve(); gateOwner = null; if (diagnostic) drop(diagnostic); dropPlayback(playing); }
   async function testMicrophone() {
     if (current || diagnostic) throw 'Termina de hablar antes de probar el micrófono.';
     const cap = diagnostic = {tracks: [], nodes: [], ended: false};

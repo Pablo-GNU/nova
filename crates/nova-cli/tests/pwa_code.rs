@@ -54,7 +54,10 @@ async fn real_core_code() {
         .unwrap().as_secs() as i64;
     init::init(&state, &["127.0.0.1".into()], now).unwrap();
     let listen = "127.0.0.1:0".parse().unwrap();
-    let pwa = PwaConfig::for_tests("127.0.0.1:12345".parse().unwrap(), "nova.example.ts.net");
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pwa_address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let pwa = PwaConfig::for_tests(pwa_address, "nova.example.ts.net");
     let core = serve::start_with_pwa(Config { state_dir: state.clone(), listen }, vec![listen],
         None, AnnouncementConfig::default(), None, Ok(Some(pwa))).await.unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_nova"))
@@ -68,7 +71,8 @@ async fn real_core_code() {
     assert_eq!(code.len(), 11);
     assert_eq!(code.as_bytes()[5], b'-');
     assert_eq!(lines[1], "Vale 10 minutos y un solo uso.");
-    assert_eq!(lines[2], "Escríbelo en Nova, en el iPhone: https://nova.example.ts.net:12345");
+    assert_eq!(lines[2], format!("Escríbelo en Nova, en el iPhone: https://nova.example.ts.net:{}",
+        pwa_address.port()));
     core.shutdown().await;
 }
 
