@@ -8,7 +8,7 @@ int main(void)
 {
     ui_canvas c;
     ui_canvas_init(&c, pixels);
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 20; i++) {
         settings_view v = {.volume = 70, .muted = i == 2,
             .network_name = i == 3 ?
                 "Una red con un nombre extraordinariamente largo para comprobar el recorte" :
@@ -21,6 +21,14 @@ int main(void)
             v.style_failed = 0;
             v.quiet_supported = state != 2;
             v.quiet = state == 1;
+        }
+        if (i >= 10) {
+            v.gentleman = (i - 10) % 2;
+            v.tailscale = (settings_tailscale)((i - 10) / 2);
+            v.tailscale_ip = "100.64.0.8";
+            v.tailscale_name = "nova-terminal.tail123456.ts.net.";
+            v.quiet_supported = 1;
+            v.quiet = 0;
         }
         settings_view_draw(&c, &v);
         for (size_t j = 0; j < 320 * 480; j++) {

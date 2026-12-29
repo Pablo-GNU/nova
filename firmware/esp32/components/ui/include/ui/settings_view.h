@@ -9,6 +9,11 @@ typedef enum {
     SETTINGS_HIT_QUIET
 } settings_hit;
 
+typedef enum {
+    SETTINGS_TAILSCALE_UNAVAILABLE, SETTINGS_TAILSCALE_OFF, SETTINGS_TAILSCALE_CONNECTING,
+    SETTINGS_TAILSCALE_LOGIN, SETTINGS_TAILSCALE_CONNECTED
+} settings_tailscale;
+
 typedef struct {
     unsigned volume;
     int muted;
@@ -19,6 +24,9 @@ typedef struct {
     int quiet;
     int quiet_supported;
     int quiet_failed;
+    settings_tailscale tailscale;
+    const char *tailscale_ip;
+    const char *tailscale_name;
 } settings_view;
 
 void settings_view_draw(ui_canvas *canvas, const settings_view *view);

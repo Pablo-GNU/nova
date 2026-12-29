@@ -5,6 +5,8 @@
 #include <stdio.h>
 
 static uint16_t pixels[320 * 480];
+static const char *idle_date;
+static int idle_away;
 
 static int frame(int gentleman, comic_screen screen, uint64_t now_ms, const char *body,
                  int first_line)
@@ -18,6 +20,11 @@ static int frame(int gentleman, comic_screen screen, uint64_t now_ms, const char
     view.level = 3;
     view.body = body;
     view.first_line = first_line;
+    view.away = idle_away;
+    if (screen == COMIC_IDLE && idle_date) {
+        view.time = "14:56";
+        view.date = idle_date;
+    }
     if (screen == COMIC_NIGHT) {
         view.time = "12:34";
         view.date = "Viernes, 25 de diciembre";
@@ -89,6 +96,16 @@ int main(void)
         if (frame(i % 2, COMIC_SPEAKING, 200, reply, first)) {
             return 1;
         }
+    }
+    for (int gentle = 0; gentle < 2; gentle++) {
+        for (int d = 0; d < 2; d++) {
+            idle_date = d ? "Viernes, 25 de diciembre" : "Hoy";
+            if (frame(gentle, COMIC_IDLE, 0, NULL, 0)) return 1;
+        }
+    }
+    idle_away = 1;
+    for (int gentle = 0; gentle < 2; gentle++) {
+        if (frame(gentle, COMIC_IDLE, 0, NULL, 0)) return 1;
     }
     return 0;
 }

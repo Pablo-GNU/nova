@@ -9,9 +9,9 @@
 
 static uint16_t pixels[320 * 480];
 static const uint64_t expected[] = {
-    UINT64_C(0xfd748c6733f3215b), /* voice-0-0-0 */
-    UINT64_C(0xfd748c6733f3215b), /* voice-0-0-200 */
-    UINT64_C(0xfd748c6733f3215b), /* voice-0-0-934 */
+    UINT64_C(0xed76f9b564857f33), /* voice-0-0-0 */
+    UINT64_C(0xed76f9b564857f33), /* voice-0-0-200 */
+    UINT64_C(0xed76f9b564857f33), /* voice-0-0-934 */
     UINT64_C(0x9b4628dbb436395e), /* voice-0-1-0 */
     UINT64_C(0x9b4628dbb436395e), /* voice-0-1-200 */
     UINT64_C(0x9b4628dbb436395e), /* voice-0-1-934 */
@@ -42,9 +42,9 @@ static const uint64_t expected[] = {
     UINT64_C(0x2bbaccfc1224e2b9), /* night-hood-0 */
     UINT64_C(0x2bbaccfc1224e2b9), /* night-hood-200 */
     UINT64_C(0x2bbaccfc1224e2b9), /* night-hood-934 */
-    UINT64_C(0x838fe978faf6d33f), /* voice-1-0-0 */
-    UINT64_C(0x838fe978faf6d33f), /* voice-1-0-200 */
-    UINT64_C(0x838fe978faf6d33f), /* voice-1-0-934 */
+    UINT64_C(0x1ce678f006e6e7bf), /* voice-1-0-0 */
+    UINT64_C(0x1ce678f006e6e7bf), /* voice-1-0-200 */
+    UINT64_C(0x1ce678f006e6e7bf), /* voice-1-0-934 */
     UINT64_C(0x5c83e10fca8804cd), /* voice-1-1-0 */
     UINT64_C(0x5c83e10fca8804cd), /* voice-1-1-200 */
     UINT64_C(0x5c83e10fca8804cd), /* voice-1-1-934 */
@@ -77,8 +77,8 @@ static const uint64_t expected[] = {
     UINT64_C(0x2bbaccfc1224e2b9), /* night-gentle-934 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-1 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-2 */
-    UINT64_C(0x240e55239d0c2c68), /* settings-0 */
-    UINT64_C(0xa15415dc0e839d86), /* settings-1 */
+    UINT64_C(0x8c93f81eaa9a06c7), /* settings-0 */
+    UINT64_C(0xa2050e14411a6f5c), /* settings-1 */
     UINT64_C(0x1a7cf320f4e4da08), /* wifi-list */
     UINT64_C(0xcdd5a6e3fe6def6f), /* wifi-password */
     UINT64_C(0xee0167f31d945cac), /* pairing */

@@ -321,8 +321,93 @@ static void night_spacing_test(void)
     assert(date_top - clock_bottom - 1 >= 14);
 }
 
+static void idle_center_test(void)
+{
+    static uint16_t actual[320 * 480], expected[320 * 480];
+    const char *times[] = {NULL, "12:34", "08:01", "23:59"};
+    const char *dates[] = {NULL, "Hoy", "Viernes, 25 de diciembre", "Lunes, 1 de enero"};
+    for (int theme = 0; theme < 2; theme++) {
+        const comic_theme *t = theme ? &comic_theme_gentle : &comic_theme_hood;
+        for (int i = 0; i < 4; i++) {
+            ui_canvas a, b;
+            ui_canvas_init(&a, actual); ui_canvas_init(&b, expected);
+            comic_view v = {.screen = COMIC_IDLE, .gentleman = theme,
+                            .time = times[i], .date = dates[i]};
+            comic_view_draw(&a, &v, 0);
+            const char *lines[] = {"NOVA · EN CASA", times[i] ? times[i] : "--:--",
+                                   dates[i] ? dates[i] : ""};
+            const comic_font *fonts[] = {&comic_font_label, &comic_font_clock, &comic_font_body};
+            int clock_shift = 0;
+            for (int line = 0; line < 3; line++) {
+                if (!*lines[line]) continue;
+                ui_rect(&b, 0, 0, 320, 100, t->paper);
+                comic_text_center(&b, 15, 0, 290, fonts[line], lines[line], t->ink);
+                int left = 320, right = -1;
+                for (int y = 0; y < 100; y++) for (int x = 15; x < 305; x++) {
+                    if (expected[y * 320 + x] != t->paper) {
+                        if (x < left) left = x;
+                        if (x > right) right = x;
+                    }
+                }
+                assert(left < 320 && right >= 0);
+                int delta = 319 - left - right;
+                if (line == 1 && (delta > 2 || delta < -2))
+                    clock_shift = delta >= 0 ? (delta + 1) / 2 : (delta - 1) / 2;
+                if (line != 1) assert(delta >= -2 && delta <= 2);
+                assert(delta - 2 * (line == 1 ? clock_shift : 0) >= -2 &&
+                       delta - 2 * (line == 1 ? clock_shift : 0) <= 2);
+            }
+            comic_bubble(&b, t, 15, 56, 290, 128, 183, 0);
+            comic_text_center(&b, 15, 71, 290, &comic_font_label, "NOVA · EN CASA", t->ink);
+            comic_text_center(&b, 15 + clock_shift, 75, 290, &comic_font_clock,
+                              times[i] ? times[i] : "--:--", t->ink);
+            comic_text_center(&b, 15, 152, 290, &comic_font_body,
+                              dates[i] ? dates[i] : "", t->ink);
+            for (int y = 61; y < 179; y++) {
+                if (memcmp(actual + y * 320 + 20, expected + y * 320 + 20,
+                           280 * sizeof(uint16_t)) != 0) {
+                    fprintf(stderr, "idle mismatch %d y %d shift %d\n", i, y, clock_shift);
+                    assert(0);
+                }
+            }
+        }
+    }
+}
+
+static void away_label_test(void)
+{
+    static uint16_t home[320 * 480], away[320 * 480], reference[320 * 480];
+    ui_canvas a, b, r;
+    ui_canvas_init(&a, home); ui_canvas_init(&b, away); ui_canvas_init(&r, reference);
+    for (int gentle = 0; gentle < 2; gentle++) {
+        const comic_theme *t = gentle ? &comic_theme_gentle : &comic_theme_hood;
+        for (int screen = COMIC_IDLE; screen <= COMIC_NIGHT; screen++) {
+            for (int muted = 0; muted < 2; muted++) {
+                comic_view v = {.screen = (comic_screen)screen, .gentleman = gentle,
+                                .muted = muted, .time = "14:56", .date = "Hoy"};
+                comic_view_draw(&a, &v, 0);
+                v.away = 1;
+                comic_view_draw(&b, &v, 0);
+                if (screen != COMIC_IDLE) {
+                    assert(memcmp(home, away, sizeof(home)) == 0);
+                    continue;
+                }
+                memcpy(reference, home, sizeof(home));
+                int y = muted ? 92 : 56;
+                ui_rect(&r, 20, y + 9, 280, 20, t->paper);
+                comic_text_center(&r, 15, y + 15, 290, &comic_font_label,
+                                  "NOVA · FUERA DE CASA", t->ink);
+                assert(memcmp(reference, away, sizeof(away)) == 0);
+                assert(memcmp(home, away, sizeof(home)) != 0);
+            }
+        }
+    }
+}
+
 int main(void)
 {
+    away_label_test();
+    idle_center_test();
     night_spacing_test();
     night_brightness_test();
     scroll_test();
