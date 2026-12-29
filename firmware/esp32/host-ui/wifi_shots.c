@@ -37,6 +37,39 @@ int main(int argc, char **argv)
     };
     wifi_setup s;
     wifi_setup_init(&s);
+    if (argc == 2 && (!strcmp(argv[1], "saved-hood") || !strcmp(argv[1], "saved-gentle"))) {
+        gentleman = !strcmp(argv[1], "saved-gentle");
+        wifi_setup_start(&s);
+        wifi_saved saved[2] = {
+            {.ssid = "Casa", .ssid_len = 4, .secured = 1},
+            {.ssid = "Red lejana", .ssid_len = 10, .secured = 1}
+        };
+        wifi_ap aps[3] = {
+            {.ssid = "Casa", .ssid_len = 4, .rssi = -42, .security = WIFI_SECURED},
+            {.ssid = "Taller", .ssid_len = 6, .rssi = -55, .security = WIFI_SECURED},
+            {.ssid = "No compatible", .ssid_len = 13, .rssi = -70, .security = WIFI_UNSUPPORTED}
+        };
+        wifi_setup_set_saved(&s, saved, 2);
+        wifi_setup_scan_result(&s, aps, 3);
+        if (!frame(&s)) return 1;
+        memset(s.aps[0].ssid, 'W', 30);
+        s.aps[0].ssid[30] = 0xc3; s.aps[0].ssid[31] = 0xb1;
+        s.aps[0].ssid_len = 32;
+        if (!frame(&s)) return 1;
+        wifi_rect r;
+        wifi_action a;
+        wifi_setup_row_forget_rect(&s, 0, &r);
+        wifi_setup_touch(&s, WIFI_DOWN, r.x + 2, r.y + 2, &a);
+        if (!frame(&s)) return 1;
+        wifi_setup_touch(&s, WIFI_UP, r.x + 2, r.y + 2, &a);
+        if (!frame(&s)) return 1;
+        wifi_setup_forget_failed(&s);
+        if (!frame(&s)) return 1;
+        s.screen = WIFI_CONNECTING;
+        s.automatic = 1;
+        name(&s, "Casa");
+        return frame(&s) ? 0 : 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "gentle")) {
         gentleman = 1;
         s.screen = WIFI_LIST;

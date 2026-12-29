@@ -11,7 +11,15 @@ See the [printable terminal case](../hardware/esp32-case/README.md) for printing
 3. Compare the entire displayed fingerprint with the CLI output. Only if they match, run `nova node approve DEVICE_ID --fingerprint FINGERPRINT` using the returned ID and fingerprint.
 4. Accept the paired screen. Pairing is distinct from authority to approve actions: see [voice approvals](voice-approvals.md). You can change Wi-Fi from the board.
 
-The private key is generated on the board. Flash is unencrypted: physical access can expose the key and Wi-Fi password. Revoke a lost board; do not burn eFuses without an explicit decision.
+The private key is generated on the board. Flash is unencrypted: physical access can expose the key and Wi-Fi passwords. Revoke a lost board; do not burn eFuses without an explicit decision.
+
+## Wi-Fi networks
+
+The board remembers up to eight networks after successful connections. At boot and after a connection loss it tries the most recently used first, then scans and tries visible saved networks strongest first. If none are visible, it tries the saved networks in turn for hidden networks. It retries with an increasing delay if necessary.
+
+Open Wi-Fi setup from the offline or settings screen, or touch **Elegir otra red** during the initial connection. Touch a saved network to connect; enter a new password if the saved one is rejected. Out-of-range saved networks are also listed. Touch **Olvidar** and confirm to remove one; forgetting the connected network does not disconnect it. Captive portals are not supported.
+
+Passwords remain in unencrypted flash until forgotten. NVS does not immediately wipe old copies, so flash may retain previous password data even after a network is forgotten.
 
 ## Talk and listen
 

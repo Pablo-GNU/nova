@@ -71,6 +71,29 @@ static void preserve_setup(void)
     wifi_networks_wipe(&n);
 }
 
+static void test_forget_online_close(void)
+{
+    wifi_networks n = {0};
+    wifi_credentials a = cred('a');
+    net_policy p;
+    assert(wifi_networks_add(&n, &a));
+    net_policy_init(&p, &n);
+    net_policy_boot(&p);
+    uint32_t g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_success(&p, g, 0));
+    net_policy_open_setup(&p);
+    assert(p.setup_online);
+    assert(net_policy_forget(&p, a.ssid, a.ssid_len));
+    assert(!p.has_saved && p.state == NET_SETUP && p.setup_online);
+    assert(!net_policy_close(&p) && p.state == NET_CONNECTED && !p.has_saved);
+    assert(!net_policy_success(&p, g, 1));
+    assert(!p.networks.count);
+    assert(net_policy_failure(&p, g, 100));
+    assert(p.state == NET_SETUP && !p.has_saved && !p.networks.count);
+    net_policy_wipe(&p);
+    wifi_networks_wipe(&n);
+}
+
 static void test_fast_drop_and_open_twin(void)
 {
     wifi_networks n = {0};
@@ -118,6 +141,7 @@ static void test_fast_drop_and_open_twin(void)
 
 int main(void)
 {
+    test_forget_online_close();
     test_fast_drop_and_open_twin();
     preserve_setup();
     wifi_networks n = {0};
@@ -132,6 +156,11 @@ int main(void)
     uint8_t name[32];
     size_t name_len = 0;
     assert(net_policy_ssid_count(&p) == 3);
+    assert(net_policy_saved_secured(&p, 0) == 1);
+    p.networks.items[1].password[0] = 0;
+    assert(net_policy_saved_secured(&p, 1) == 0);
+    assert(net_policy_saved_secured(&p, 3) == 0);
+    p.networks.items[1] = b;
     assert(net_policy_ssid_at(&p, 0, name, &name_len) && name_len == 1 && name[0] == 'c');
     assert(!net_policy_ssid_at(&p, 3, name, &name_len));
     net_policy_boot(&p);

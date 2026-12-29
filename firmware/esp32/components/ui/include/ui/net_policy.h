@@ -26,6 +26,7 @@ uint32_t net_policy_connect(net_policy *p, const wifi_credentials *credentials);
 uint32_t net_policy_connect_saved(net_policy *p, const uint8_t *ssid, size_t len);
 int net_policy_forget(net_policy *p, const uint8_t *ssid, size_t len);
 size_t net_policy_ssid_count(const net_policy *p);
+int net_policy_saved_secured(const net_policy *p, size_t index);
 int net_policy_ssid_at(const net_policy *p, size_t index, uint8_t ssid[32], size_t *len);
 uint32_t net_policy_close(net_policy *p);
 int net_policy_success(net_policy *p, uint32_t generation, uint64_t now_ms);

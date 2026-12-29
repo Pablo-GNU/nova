@@ -132,6 +132,26 @@ static void run_policy(app_state *app)
     }
 }
 
+static void open_setup(app_state *app, uint64_t now);
+
+static void refresh_saved(app_state *app)
+{
+    wifi_saved saved[WIFI_SAVED_LIMIT] = {0};
+    size_t count = net_policy_ssid_count(&app->policy);
+    if (count > WIFI_SAVED_LIMIT) count = WIFI_SAVED_LIMIT;
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = 0;
+        if (net_policy_ssid_at(&app->policy, i, saved[n].ssid, &len)) {
+            saved[n].ssid_len = (uint8_t)len;
+            saved[n].secured = (uint8_t)net_policy_saved_secured(&app->policy, i);
+            n++;
+        }
+    }
+    wifi_setup_set_saved(&app->setup, saved, n);
+    wifi_setup_set_allow_close(&app->setup, app->policy.setup_online || app->policy.has_saved);
+}
+
 static void dispatch(app_state *app, wifi_action *action, uint64_t now)
 {
     if (action->kind == WIFI_ACT_SCAN) {
@@ -149,13 +169,35 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
             run_policy(app);
         }
         wipe(&credentials, sizeof credentials);
+    } else if (action->kind == WIFI_ACT_CONNECT_SAVED) {
+        uint32_t generation = net_policy_connect_saved(&app->policy, action->ssid, action->ssid_len);
+        if (generation) {
+            set_network(app, 0, 0, now);
+            run_policy(app);
+        } else {
+            app->setup.screen = WIFI_LIST;
+            refresh_saved(app);
+        }
+    } else if (action->kind == WIFI_ACT_FORGET) {
+        static wifi_networks candidate;
+        candidate = app->policy.networks;
+        int removed = wifi_networks_remove(&candidate, action->ssid, action->ssid_len);
+        store_save_result result = removed ? store_save_networks(&candidate) : STORE_NOT_SAVED;
+        wifi_networks_wipe(&candidate);
+        if (result == STORE_SAVED && net_policy_forget(&app->policy, action->ssid, action->ssid_len)) {
+            refresh_saved(app);
+        } else {
+            wifi_setup_forget_failed(&app->setup);
+        }
+    } else if (action->kind == WIFI_ACT_OPEN_SETUP) {
+        open_setup(app, now);
     } else if (action->kind == WIFI_ACT_CLOSE) {
         app->setup_visible = 0;
         app->test_hidden = 0;
         if (app->policy.state == NET_SETUP) {
             (void)net_policy_close(&app->policy);
             run_policy(app);
-            if (!app->policy.has_saved) app->setup_visible = 1;
+            if (app->policy.state == NET_SETUP) app->setup_visible = 1;
         }
         wifi_setup_wipe(&app->setup);
     }
@@ -171,7 +213,9 @@ static void open_setup(app_state *app, uint64_t now)
     net_policy_open_setup(&app->policy);
     wifi_setup_init(&app->setup);
     app->setup_visible = 1;
-    wifi_action action = wifi_setup_start_allow_close(&app->setup, app->policy.has_saved);
+    wifi_action action = wifi_setup_start_allow_close(&app->setup,
+        app->policy.setup_online || app->policy.has_saved);
+    refresh_saved(app);
     dispatch(app, &action, now);
 }
 
@@ -197,6 +241,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
             memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);
             app->network_name[app->policy.saved.ssid_len] = 0;
             if (setup_attempt) {
+                if (app->setup_visible) refresh_saved(app);
                 wifi_setup_connected(&app->setup);
             } else {
                 app->setup_visible = 0;
@@ -208,6 +253,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
             set_network(app, 0, 0, now);
             if (setup_attempt) wifi_setup_failed(&app->setup, event->error);
             else if (app->policy.state != NET_SETUP) app->setup_visible = 0;
+            if (app->setup_visible && app->policy.state == NET_SETUP) refresh_saved(app);
         }
     }
     run_policy(app);
@@ -583,6 +629,7 @@ static void initialize_app(app_state *app, uint64_t now)
         run_policy(app);
         app->setup_visible = 1;
         app->setup.screen = WIFI_CONNECTING;
+        app->setup.automatic = 1;
         app->setup.ssid_len = app->policy.saved.ssid_len;
         memcpy(app->setup.ssid, app->policy.saved.ssid, app->setup.ssid_len);
     } else {

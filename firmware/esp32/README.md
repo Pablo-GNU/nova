@@ -12,6 +12,23 @@ Build the synthetic wake measurement with `NOVA_WAKE_SELFTEST=ON bash
 firmware/esp32/build.sh`. The task logs feature and inference timings, reference
 agreement and memory use; it does not record audio. A normal build omits it.
 
+## Wi-Fi networks
+
+The board saves up to eight networks after successful connections. At boot and after a
+connection loss it tries the most recently used first, then scans and tries visible
+saved networks strongest first; if none are visible it tries saved networks in turn
+for hidden networks. Failed cycles retry with increasing delay.
+
+Open Wi-Fi setup from settings or the offline screen, or select **Elegir otra red**
+during the initial connection. Touch a saved network to connect without re-entering
+its password; if the password is rejected, retry to enter a replacement. Saved
+out-of-range networks are listed too. Touch **Olvidar** and confirm to remove one;
+forgetting the connected network does not disconnect it. Captive portals are not
+supported.
+
+Passwords stay in unencrypted flash until forgotten. NVS does not immediately wipe
+old copies, so flash may retain password data after a network is forgotten.
+
 ## CPU and radio power policy
 
 With `CONFIG_NOVA_POWER_SAVE=y`, a connected idle board whose screen is off or showing

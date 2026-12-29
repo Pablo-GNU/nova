@@ -94,6 +94,11 @@ size_t net_policy_ssid_count(const net_policy *p)
     return p ? p->networks.count : 0;
 }
 
+int net_policy_saved_secured(const net_policy *p, size_t i)
+{
+    return p && i < p->networks.count && p->networks.items[i].password[0] != 0;
+}
+
 int net_policy_ssid_at(const net_policy *p, size_t i, uint8_t s[32], size_t *len)
 {
     if (!p || !s || !len || i >= p->networks.count) return 0;

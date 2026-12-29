@@ -357,9 +357,63 @@ static void test_power_cuts(void)
     power_cut(&before, &after);
     assert(!wifi_networks_find(&after, (const uint8_t *)"a", 1));
 }
+static void test_forget_save_results(void)
+{
+    wifi_credentials a = credential('a', "secret-a");
+    wifi_credentials b = credential('b', "secret-b");
+    wifi_networks original = {0}, loaded = {0}, reduced, after = {0};
+    assert(wifi_networks_add(&original, &b));
+    assert(wifi_networks_add(&original, &a));
+    reset(); raw_list(&original); raw_legacy(&a);
+    assert(store_load_networks(&loaded));
+    reduced = loaded;
+    assert(wifi_networks_remove(&reduced, (const uint8_t *)"a", 1));
+    assert(store_save_networks(&reduced) == 1);
+    assert_loaded(&reduced);
+
+    reset(); raw_list(&original); raw_legacy(&a);
+    fail_list_read = 1;
+    assert(store_load_networks(&loaded));
+    reduced = loaded;
+    assert(wifi_networks_remove(&reduced, (const uint8_t *)"a", 1));
+    assert(store_save_networks(&reduced) == 2);
+    /* The caller retains the original network; a later save cancels pending removal. */
+    assert(store_save_networks(&loaded) == 2);
+    fail_list_read = 0;
+    assert(store_save_networks(&loaded) == 1);
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    assert(wifi_networks_find(&after, (const uint8_t *)"b", 1));
+    reduced = after;
+    assert(wifi_networks_remove(&reduced, (const uint8_t *)"a", 1));
+    assert(store_save_networks(&reduced) == 1);
+    assert_loaded(&reduced);
+
+    reset(); raw_list(&original); raw_legacy(&a);
+    fail_list_read = 1;
+    assert(store_load_networks(&loaded));
+    reduced = loaded;
+    assert(wifi_networks_remove(&reduced, (const uint8_t *)"a", 1));
+    assert(store_save_networks(&reduced) == 2);
+    fail_list_read = 0;
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    assert(wifi_networks_find(&after, (const uint8_t *)"b", 1));
+    reduced = after;
+    assert(wifi_networks_remove(&reduced, (const uint8_t *)"a", 1));
+    fail_open = 1;
+    assert(store_save_networks(&reduced) == 0);
+    fail_open = 0;
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    wifi_networks_wipe(&original); wifi_networks_wipe(&loaded);
+    wifi_networks_wipe(&reduced); wifi_networks_wipe(&after);
+}
+
 int main(void)
 {
     assert(store_init());
+    test_forget_save_results();
     test_load_and_migration();
     test_read_error_recovery();
     test_forget_cuts();

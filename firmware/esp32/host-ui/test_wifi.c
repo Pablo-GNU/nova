@@ -236,8 +236,10 @@ static void test_sort_and_merge(void)
 {
     wifi_setup s;
     wifi_ap a[4] = {
-        {{'a'}, 1, -40, WIFI_OPEN}, {{'a'}, 1, -20, WIFI_SECURED},
-        {{'a'}, 1, -60, WIFI_SECURED}, {{0}, 0, -1, WIFI_OPEN}
+        {.ssid = {'a'}, .ssid_len = 1, .rssi = -40, .security = WIFI_OPEN},
+        {.ssid = {'a'}, .ssid_len = 1, .rssi = -20, .security = WIFI_SECURED},
+        {.ssid = {'a'}, .ssid_len = 1, .rssi = -60, .security = WIFI_SECURED},
+        {.rssi = -1, .security = WIFI_OPEN}
     };
     wifi_setup_init(&s);
     assert(wifi_setup_start(&s).kind == WIFI_ACT_SCAN);
@@ -332,7 +334,7 @@ static void test_network_choices_and_cancel(void)
     wifi_setup s;
     wifi_rect r;
     wifi_action a;
-    wifi_ap ap = {{0xff, 'x'}, 2, -20, WIFI_UNSUPPORTED};
+    wifi_ap ap = {.ssid = {0xff, 'x'}, .ssid_len = 2, .rssi = -20, .security = WIFI_UNSUPPORTED};
     wifi_setup_init(&s);
     wifi_setup_scan_result(&s, &ap, 1);
     wifi_setup_row_rect(&s, 0, &r);
@@ -367,7 +369,7 @@ static void test_error_and_wiping(void)
     wifi_setup s;
     wifi_action a;
     wifi_rect r;
-    wifi_ap ap = {{'x'}, 1, -20, WIFI_SECURED};
+    wifi_ap ap = {.ssid = {'x'}, .ssid_len = 1, .rssi = -20, .security = WIFI_SECURED};
     wifi_setup_init(&s);
     wifi_setup_start(&s);
     for (int e = 0; e < 4; e++) {

@@ -30,3 +30,18 @@ png = (b"\x89PNG\r\n\x1a\n" +
 path = pathlib.Path("build/wifi-comic-sheet.png")
 path.write_bytes(png)
 print(path)
+
+for theme in ("hood", "gentle"):
+    data = subprocess.run(["build/wifi_shots", f"saved-{theme}"], check=True,
+                          stdout=subprocess.PIPE).stdout
+    if len(data) != 6 * size:
+        raise ValueError("unexpected saved Wi-Fi image size")
+    for i, label in enumerate(("list", "long", "pressed", "confirm", "failure", "automatic")):
+        frame = data[i * size:(i + 1) * size]
+        rows = [b"\0" + frame[y * 960:(y + 1) * 960] for y in range(480)]
+        png = (b"\x89PNG\r\n\x1a\n" +
+               chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 480, 8, 2, 0, 0, 0)) +
+               chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+        path = pathlib.Path(f"build/wifi-saved-{theme}-{label}.png")
+        path.write_bytes(png)
+        print(path.resolve())

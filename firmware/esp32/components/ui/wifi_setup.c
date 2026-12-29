@@ -36,6 +36,9 @@ wifi_action wifi_setup_start(wifi_setup *s)
     s->show_password = 0;
     s->ssid_len = 0;
     s->count = 0;
+    s->scan_count = 0;
+    s->saved_attempt = 0;
+    s->automatic = 0;
     s->scroll = 0;
     s->down = 0;
     s->screen = WIFI_SEARCHING;
@@ -58,6 +61,66 @@ static void clamp(wifi_setup *s)
 {
     if (s->scroll < 0) s->scroll = 0;
     if (s->scroll > wifi_setup_scroll_max(s)) s->scroll = wifi_setup_scroll_max(s);
+}
+
+static void rebuild_rows(wifi_setup *s)
+{
+    s->count = s->scan_count;
+    memcpy(s->aps, s->scan, s->scan_count * sizeof s->aps[0]);
+    for (size_t i = 0; i < s->count; i++) {
+        s->aps[i].saved = 0;
+        s->aps[i].in_range = 1;
+    }
+    for (size_t i = 0; i < s->saved_count; i++) {
+        const wifi_saved *v = &s->saved[i];
+        int found = 0;
+        for (size_t j = 0; j < s->scan_count; j++) {
+            wifi_ap *a = &s->aps[j];
+            if (a->ssid_len == v->ssid_len && !memcmp(a->ssid, v->ssid, v->ssid_len) &&
+                a->security == (v->secured ? WIFI_SECURED : WIFI_OPEN)) {
+                a->saved = 1;
+                found = 1;
+            }
+        }
+        if (!found) {
+            wifi_ap *a = &s->aps[s->count++];
+            memset(a, 0, sizeof *a);
+            memcpy(a->ssid, v->ssid, v->ssid_len);
+            a->ssid_len = v->ssid_len;
+            a->security = v->secured ? WIFI_SECURED : WIFI_OPEN;
+            a->saved = 1;
+        }
+    }
+    clamp(s);
+}
+
+void wifi_setup_set_saved(wifi_setup *s, const wifi_saved *saved, size_t count)
+{
+    wifi_saved copy[WIFI_SAVED_LIMIT];
+    size_t n = 0;
+    for (size_t i = 0; saved && i < count && n < WIFI_SAVED_LIMIT; i++) {
+        if (saved[i].ssid_len && saved[i].ssid_len <= 32) copy[n++] = saved[i];
+    }
+    if (n) memcpy(s->saved, copy, n * sizeof copy[0]);
+    s->saved_count = n;
+    rebuild_rows(s);
+    if (s->screen == WIFI_FORGET) {
+        s->screen = WIFI_LIST;
+        s->down = 0;
+    }
+}
+
+void wifi_setup_set_allow_close(wifi_setup *s, int allow)
+{
+    s->allow_close = !!allow;
+}
+
+void wifi_setup_forget_failed(wifi_setup *s)
+{
+    if (s->screen == WIFI_FORGET) {
+        s->screen = WIFI_FORGET_FAILED;
+        s->down = 0;
+    }
 }
 
 void wifi_setup_scan_result(wifi_setup *s, const wifi_ap *aps, size_t count)
@@ -90,15 +153,18 @@ void wifi_setup_scan_result(wifi_setup *s, const wifi_ap *aps, size_t count)
             s->aps[q] = v;
         }
     }
+    s->scan_count = s->count;
+    memcpy(s->scan, s->aps, s->count * sizeof s->scan[0]);
+    rebuild_rows(s);
     s->screen = WIFI_LIST;
-    clamp(s);
 }
 
 void wifi_setup_scan_failed(wifi_setup *s)
 {
     if (s->screen == WIFI_SEARCHING) {
-        s->count = 0;
+        s->scan_count = 0;
         s->scroll = 0;
+        rebuild_rows(s);
         s->screen = WIFI_LIST;
         s->down = 0;
     }
@@ -174,6 +240,14 @@ int wifi_setup_row_rect(const wifi_setup *s, size_t row, wifi_rect *r)
     return 1;
 }
 
+int wifi_setup_row_forget_rect(const wifi_setup *s, size_t row, wifi_rect *r)
+{
+    wifi_rect v;
+    if (row >= s->count || !s->aps[row].saved || !wifi_setup_row_rect(s, row, &v)) return 0;
+    *r = (wifi_rect){232, v.y + 6, 80, 44};
+    return 1;
+}
+
 int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
 {
     wifi_rect v = {0, 0, 0, 0};
@@ -191,8 +265,8 @@ int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
         v = (wifi_rect){230, 48, 90, 48};
         break;
     case WIFI_BUTTON_CANCEL:
-        ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME;
-        v = (wifi_rect){0, 332, 160, 48};
+        ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME || s->screen == WIFI_FORGET;
+        v = s->screen == WIFI_FORGET ? (wifi_rect){0, 248, 160, 56} : (wifi_rect){0, 332, 160, 48};
         break;
     case WIFI_BUTTON_CONFIRM:
         ok = s->screen == WIFI_PASSWORD || s->screen == WIFI_NAME;
@@ -210,8 +284,16 @@ int wifi_setup_button_rect(const wifi_setup *s, wifi_button b, wifi_rect *r)
         ok = s->screen == WIFI_LIST && s->allow_close;
         v = (wifi_rect){0, 0, 88, 56};
         break;
+    case WIFI_BUTTON_FORGET:
+        ok = s->screen == WIFI_FORGET;
+        v = (wifi_rect){160, 248, 160, 56};
+        break;
+    case WIFI_BUTTON_OTHER_NETWORK:
+        ok = s->screen == WIFI_CONNECTING && s->automatic;
+        v = (wifi_rect){0, 400, 320, 56};
+        break;
     case WIFI_BUTTON_CONTINUE:
-        ok = s->screen == WIFI_CONNECTED;
+        ok = s->screen == WIFI_CONNECTED || s->screen == WIFI_FORGET_FAILED;
         v = (wifi_rect){0, 200, 320, 56};
         break;
     default: return 0;
@@ -318,9 +400,12 @@ static int hit(const wifi_setup *s, int x, int y)
     if (s->screen == WIFI_LIST && x >= 0 && x < 320 && y >= 56 && y < 424) {
         if (!s->count) return y >= 112 && y < 168 ? 100 : 0;
         int row = (y - 56 + s->scroll) / 56;
-        if (row <= (int)s->count) return 100 + row;
+        if (row <= (int)s->count) {
+            if (wifi_setup_row_forget_rect(s, (size_t)row, &r) && inside(r, x, y)) return 300 + row;
+            return 100 + row;
+        }
     }
-    for (int b = 0; b <= WIFI_BUTTON_CLOSE; b++) {
+    for (int b = 0; b <= WIFI_BUTTON_OTHER_NETWORK; b++) {
         if (b != WIFI_BUTTON_OTHER && wifi_setup_button_rect(s, (wifi_button)b, &r) &&
             inside(r, x, y)) return 1 + b;
     }
@@ -346,12 +431,29 @@ int wifi_setup_row_pressed(const wifi_setup *s, size_t i)
     return s->down && !s->dragged && s->pressed == 100 + (int)i;
 }
 
+int wifi_setup_row_forget_pressed(const wifi_setup *s, size_t row)
+{
+    return s->down && !s->dragged && s->pressed == 300 + (int)row;
+}
+
+static void connect_saved(wifi_setup *s, wifi_action *out)
+{
+    *out = action(WIFI_ACT_CONNECT_SAVED);
+    out->ssid_len = s->ssid_len;
+    memcpy(out->ssid, s->ssid, s->ssid_len);
+    s->saved_attempt = 1;
+    s->automatic = 0;
+    s->screen = WIFI_CONNECTING;
+}
+
 static void connect(wifi_setup *s, wifi_action *out)
 {
     *out = action(WIFI_ACT_CONNECT);
     out->ssid_len = s->ssid_len;
     memcpy(out->ssid, s->ssid, s->ssid_len);
     memcpy(out->password, s->password, sizeof out->password);
+    s->saved_attempt = 0;
+    s->automatic = 0;
     s->screen = WIFI_CONNECTING;
 }
 
@@ -428,7 +530,8 @@ static void choose_row(wifi_setup *s, size_t row, wifi_action *out)
         s->page = 0;
         s->caps_lock = 0;
         s->letter_page = 0;
-        if (s->secured) s->screen = WIFI_PASSWORD;
+        if (s->aps[row].saved) connect_saved(s, out);
+        else if (s->secured) s->screen = WIFI_PASSWORD;
         else connect(s, out);
     }
 }
@@ -448,7 +551,8 @@ void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_
     if (!s->down) return;
     int64_t dx = (int64_t)x - s->down_x;
     int64_t dy = (int64_t)y - s->down_y;
-    int row_press = s->screen == WIFI_LIST && s->pressed >= 100 && s->pressed < 200;
+    int row_press = s->screen == WIFI_LIST &&
+        ((s->pressed >= 100 && s->pressed < 200) || (s->pressed >= 300 && s->pressed < 400));
     if (row_press && (dx > 10 || dx < -10 || dy > 10 || dy < -10)) s->dragged = 1;
     if (row_press && s->dragged) {
         int64_t v = (int64_t)s->scroll + s->last_y - (int64_t)y;
@@ -459,6 +563,16 @@ void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_
     s->down = 0;
     int h = hit(s, x, y);
     if (s->dragged || h != s->pressed || !h) return;
+    if (h >= 300) {
+        size_t row = (size_t)(h - 300);
+        if (row < s->count && s->aps[row].saved) {
+            secret_clear(s);
+            s->ssid_len = s->aps[row].ssid_len;
+            memcpy(s->ssid, s->aps[row].ssid, s->ssid_len);
+            s->screen = WIFI_FORGET;
+        }
+        return;
+    }
     if (h >= 200) {
         use_key(s, (size_t)(h - 200));
         return;
@@ -468,8 +582,10 @@ void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_
         return;
     }
     switch (h - 1) {
-    case WIFI_BUTTON_RESCAN:
     case WIFI_BUTTON_CANCEL:
+        if (s->screen == WIFI_FORGET) { s->screen = WIFI_LIST; break; }
+        /* fall through */
+    case WIFI_BUTTON_RESCAN:
     case WIFI_BUTTON_CHOOSE:
         *out = wifi_setup_start(s);
         break;
@@ -489,11 +605,23 @@ void wifi_setup_touch(wifi_setup *s, wifi_touch_phase phase, int x, int y, wifi_
         }
         break;
     case WIFI_BUTTON_RETRY:
-        if (s->secured || s->password_len) s->screen = WIFI_PASSWORD;
+        if (s->saved_attempt && s->error != WIFI_BAD_PASSWORD) connect_saved(s, out);
+        else if (s->saved_attempt) { secret_clear(s); s->show_password = 0; s->screen = WIFI_PASSWORD; }
+        else if (s->secured || s->password_len) s->screen = WIFI_PASSWORD;
         else connect(s, out);
         break;
-    case WIFI_BUTTON_CLOSE:
+    case WIFI_BUTTON_FORGET:
+        *out = action(WIFI_ACT_FORGET);
+        out->ssid_len = s->ssid_len;
+        memcpy(out->ssid, s->ssid, s->ssid_len);
+        break;
+    case WIFI_BUTTON_OTHER_NETWORK:
+        *out = action(WIFI_ACT_OPEN_SETUP);
+        break;
     case WIFI_BUTTON_CONTINUE:
+        if (s->screen == WIFI_FORGET_FAILED) { s->screen = WIFI_LIST; break; }
+        /* fall through */
+    case WIFI_BUTTON_CLOSE:
         *out = action(WIFI_ACT_CLOSE);
         break;
     default: break;

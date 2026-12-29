@@ -6,7 +6,8 @@
 /* Unavailable storage is treated as empty and is never erased automatically. */
 int store_init(void);
 int store_load_networks(wifi_networks *out);
-int store_save_networks(const wifi_networks *networks);
+typedef enum { STORE_NOT_SAVED = 0, STORE_SAVED = 1, STORE_SAVED_LATEST = 2 } store_save_result;
+store_save_result store_save_networks(const wifi_networks *networks);
 int store_load_volume(unsigned *volume);
 int store_save_volume(unsigned volume);
 int store_load_muted(int *muted);

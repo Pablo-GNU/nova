@@ -51,6 +51,23 @@ static void list(ui_canvas *c, const wifi_setup *s, const comic_theme *t)
             const wifi_ap *ap = &s->aps[i];
             char name[129];
             ui_name_text(name, ap->ssid, ap->ssid_len);
+            if (ap->saved) {
+                wifi_rect f;
+                comic_text_box(c, 19, r.y + 5, 177, 1, &comic_font_body, name, t->ink);
+                comic_text(c, 19, r.y + 29, 180, &comic_font_label,
+                           ap->in_range ? "Guardada" : "Fuera de alcance", t->ink);
+                if (ap->in_range) {
+                    int level = ap->rssi >= -55 ? 4 : ap->rssi >= -67 ? 3 : ap->rssi >= -78 ? 2 : 1;
+                    const comic_icon *icons[] = {&comic_icon_wifi0, &comic_icon_wifi1,
+                        &comic_icon_wifi2, &comic_icon_wifi3, &comic_icon_wifi4};
+                    comic_icon_draw(c, 202, r.y + 16, icons[level], t->ink);
+                }
+                if (wifi_setup_row_forget_rect(s, i, &f)) {
+                    comic_button(c, t, f.x + 5, f.y + 4, f.w - 13, f.h - 11, "Olvidar",
+                                 COMIC_BUTTON, wifi_setup_row_forget_pressed(s, i));
+                }
+                continue;
+            }
             comic_text_box(c, 19, r.y + (ap->security == WIFI_UNSUPPORTED ? 7 : 16),
                            218, 1, &comic_font_body, name, t->ink);
             if (ap->security == WIFI_UNSUPPORTED) {
@@ -228,11 +245,27 @@ void wifi_view_draw_themed(ui_canvas *c, const wifi_setup *s, unsigned tick, int
         break;
     case WIFI_CONNECTING:
         progress(c, t, "Conectando a", name, tick, gentleman);
+        button(c, s, t, WIFI_BUTTON_OTHER_NETWORK, "Elegir otra red", 1);
         break;
     case WIFI_CONNECTED:
         header(c, t, "Conectado");
         comic_bubble(c, t, 15, 70, 290, 100, 160, 0);
         comic_text_center(c, 30, 104, 260, &comic_font_title, name, t->ink);
+        button(c, s, t, WIFI_BUTTON_CONTINUE, "Continuar", 1);
+        break;
+    case WIFI_FORGET:
+        header(c, t, "Olvidar red");
+        comic_bubble(c, t, 15, 65, 290, 105, 160, 0);
+        comic_text_box(c, 32, 83, 256, 1, &comic_font_body, name, t->ink);
+        comic_text_center(c, 25, 117, 270, &comic_font_title, "¿Olvidar esta red?", t->ink);
+        button(c, s, t, WIFI_BUTTON_CANCEL, "Cancelar", 1);
+        button(c, s, t, WIFI_BUTTON_FORGET, "Olvidar", 1);
+        break;
+    case WIFI_FORGET_FAILED:
+        header(c, t, "Olvidar red");
+        comic_burst(c, t, 15, 65, 290, 100);
+        comic_text_box(c, 35, 91, 250, 2, &comic_font_title,
+                       "No se ha podido olvidar la red", t->ink);
         button(c, s, t, WIFI_BUTTON_CONTINUE, "Continuar", 1);
         break;
     case WIFI_ERROR: {

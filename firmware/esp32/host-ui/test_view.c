@@ -1,4 +1,5 @@
 #include "ui/wifi_view.h"
+#include "ui/comic_draw.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -170,8 +171,66 @@ static void test_key_pressed_rectangle(void)
     }
 }
 
+static void glyphs(const comic_font *font, const char *text)
+{
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p) {
+        unsigned cp = *p++;
+        if (cp >= 0xc0) { cp = ((cp & 31) << 6) | (*p++ & 63); }
+        int found = 0;
+        for (unsigned i = 0; i < font->count; i++) found |= font->glyphs[i].codepoint == cp;
+        assert(found);
+    }
+}
+
+static void test_saved_views(void)
+{
+    wifi_setup s;
+    wifi_action a;
+    wifi_rect r;
+    wifi_setup_init(&s);
+    glyphs(&comic_font_title, "Olvidar red¿Olvidar esta red?No se ha podido olvidar la red");
+    glyphs(&comic_font_label, "GuardadaFuera de alcance");
+    glyphs(&comic_font_key, "OlvidarCancelarContinuarElegir otra red");
+    s.screen = WIFI_LIST;
+    s.count = 1;
+    memset(s.aps[0].ssid, 'W', 32);
+    s.aps[0].ssid_len = 32;
+    s.aps[0].security = WIFI_SECURED;
+    s.aps[0].saved = 1;
+    s.aps[0].in_range = 1;
+    draw_copy(&s, first);
+    assert(wifi_setup_row_forget_rect(&s, 0, &r));
+    wifi_setup_touch(&s, WIFI_DOWN, r.x + 2, r.y + 2, &a);
+    draw_copy(&s, second);
+    int changes = 0;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        if (first[y * W + x] != second[y * W + x]) {
+            assert(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+            changes++;
+        }
+    }
+    assert(changes);
+    s.down = 0;
+    s.aps[0].in_range = 0;
+    draw_copy(&s, second);
+    assert(memcmp(first, second, sizeof first));
+    s.screen = WIFI_FORGET;
+    draw_copy(&s, first);
+    s.screen = WIFI_FORGET_FAILED;
+    draw_copy(&s, second);
+    assert(memcmp(first, second, sizeof first));
+    s.screen = WIFI_CONNECTING;
+    s.automatic = 0;
+    draw_copy(&s, first);
+    s.automatic = 1;
+    draw_copy(&s, second);
+    assert(memcmp(first, second, sizeof first));
+}
+
 int main(void)
 {
+    test_saved_views();
     test_screens_and_names();
     test_list_clipping();
     test_hidden_password();

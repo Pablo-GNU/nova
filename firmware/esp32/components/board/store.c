@@ -132,7 +132,7 @@ static int records_match(const wifi_networks *networks)
     return equal;
 }
 
-static int save_networks(const wifi_networks *networks)
+static store_save_result save_networks(const wifi_networks *networks)
 {
     if (!available || !networks || networks->count > WIFI_NETWORKS_LIMIT) return 0;
     if (load_uncertain) {
@@ -222,13 +222,14 @@ static int save_networks(const wifi_networks *networks)
         wifi_networks_wipe(&pending_removed);
     }
     wifi_networks_wipe(&merge_buffer);
-    return error == ESP_OK;
+    return error != ESP_OK ? STORE_NOT_SAVED :
+        write_list ? STORE_SAVED : STORE_SAVED_LATEST;
 }
 
-int store_save_networks(const wifi_networks *networks)
+store_save_result store_save_networks(const wifi_networks *networks)
 {
-    int saved = save_networks(networks);
-    if (!saved) ESP_LOGW("store", "Could not save credentials");
+    store_save_result saved = save_networks(networks);
+    if (saved != STORE_SAVED) ESP_LOGW("store", "Could not save complete network list");
     return saved;
 }
 

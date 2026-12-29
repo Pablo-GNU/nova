@@ -4,21 +4,27 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define WIFI_SAVED_LIMIT 8
+
+typedef struct { uint8_t ssid[32]; uint8_t ssid_len; uint8_t secured; } wifi_saved;
+
 typedef struct {
     uint8_t ssid[32];
     uint8_t ssid_len;
     int8_t rssi;
     enum { WIFI_OPEN, WIFI_SECURED, WIFI_UNSUPPORTED } security;
+    uint8_t saved, in_range;
 } wifi_ap;
 
 typedef enum {
     WIFI_SEARCHING, WIFI_LIST, WIFI_NAME, WIFI_PASSWORD,
-    WIFI_CONNECTING, WIFI_CONNECTED, WIFI_ERROR
+    WIFI_CONNECTING, WIFI_CONNECTED, WIFI_ERROR, WIFI_FORGET, WIFI_FORGET_FAILED
 } wifi_screen;
 typedef enum { WIFI_BAD_PASSWORD, WIFI_NOT_FOUND, WIFI_NO_ADDRESS, WIFI_TIMEOUT } wifi_error;
 typedef enum { WIFI_DOWN, WIFI_MOVE, WIFI_UP } wifi_touch_phase;
 typedef struct {
-    enum { WIFI_ACT_NONE, WIFI_ACT_SCAN, WIFI_ACT_CONNECT, WIFI_ACT_CLOSE } kind;
+    enum { WIFI_ACT_NONE, WIFI_ACT_SCAN, WIFI_ACT_CONNECT, WIFI_ACT_CLOSE,
+           WIFI_ACT_CONNECT_SAVED, WIFI_ACT_FORGET, WIFI_ACT_OPEN_SETUP } kind;
     uint8_t ssid[32];
     uint8_t ssid_len;
     char password[64];
@@ -27,7 +33,7 @@ typedef struct { int x, y, w, h; } wifi_rect;
 typedef enum {
     WIFI_BUTTON_RESCAN, WIFI_BUTTON_OTHER, WIFI_BUTTON_SHOW, WIFI_BUTTON_CANCEL,
     WIFI_BUTTON_CONFIRM, WIFI_BUTTON_RETRY, WIFI_BUTTON_CHOOSE, WIFI_BUTTON_CONTINUE,
-    WIFI_BUTTON_CLOSE
+    WIFI_BUTTON_CLOSE, WIFI_BUTTON_FORGET, WIFI_BUTTON_OTHER_NETWORK
 } wifi_button;
 typedef enum {
     WIFI_KEY_CHAR, WIFI_KEY_SHIFT, WIFI_KEY_MODE, WIFI_KEY_SPACE, WIFI_KEY_DELETE, WIFI_KEY_EXTRA
@@ -45,13 +51,15 @@ typedef enum {
 typedef struct {
     wifi_screen screen;
     wifi_error error;
-    wifi_ap aps[32];
-    size_t count;
+    wifi_ap aps[32 + WIFI_SAVED_LIMIT];
+    wifi_ap scan[32];
+    wifi_saved saved[WIFI_SAVED_LIMIT];
+    size_t count, scan_count, saved_count;
     int scroll;
     uint8_t ssid[32], ssid_len;
     char password[64];
     uint8_t password_len;
-    int secured, show_password, allow_close;
+    int secured, show_password, allow_close, automatic, saved_attempt;
     unsigned page;
     unsigned caps_lock;
     unsigned letter_page;
@@ -61,6 +69,11 @@ typedef struct {
 void wifi_setup_init(wifi_setup *s);
 wifi_action wifi_setup_start(wifi_setup *s);
 wifi_action wifi_setup_start_allow_close(wifi_setup *s, int allow_close);
+void wifi_setup_set_saved(wifi_setup *s, const wifi_saved *saved, size_t count);
+void wifi_setup_set_allow_close(wifi_setup *s, int allow);
+void wifi_setup_forget_failed(wifi_setup *s);
+int wifi_setup_row_forget_rect(const wifi_setup *s, size_t row, wifi_rect *rect);
+int wifi_setup_row_forget_pressed(const wifi_setup *s, size_t row);
 void wifi_setup_scan_result(wifi_setup *s, const wifi_ap *aps, size_t count);
 void wifi_setup_scan_failed(wifi_setup *s);
 void wifi_setup_connected(wifi_setup *s);
