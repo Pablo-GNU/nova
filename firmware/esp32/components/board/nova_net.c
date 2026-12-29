@@ -23,6 +23,10 @@
 #include "identity.h"
 #include "renew_store.h"
 #include "trust_cache.h"
+#include "tailscale.h"
+#if NOVA_TAILSCALE
+#include "microlink.h"
+#endif
 #include "lwip/inet.h"
 #include "lwip/tcp.h"
 #include "nova/identity.h"
@@ -50,6 +54,8 @@ static char host_name[BOUND_MAX_TEXT + 1];
 static uint16_t port;
 static size_t next_address;
 static size_t attempted_address;
+static size_t address_count;
+static int addresses_logged;
 static int socket_fd = -1;
 
 typedef struct {
@@ -333,6 +339,27 @@ static int select_address(const char *address)
     return 0;
 }
 
+static int is_tunnel_address(const char *address)
+{
+    const char *colon = strchr(address, ':');
+    size_t len = colon ? (size_t)(colon - address) : 0;
+    char host[16];
+    struct in_addr parsed;
+    if (!len || len >= sizeof(host)) return 0;
+    memcpy(host, address, len);
+    host[len] = 0;
+    return inet_pton(AF_INET, host, &parsed) == 1 && (ntohl(parsed.s_addr) & 0xffc00000u) == 0x64400000u;
+}
+
+static void log_addresses(size_t count)
+{
+    if (addresses_logged) return;
+    unsigned tunnel_count = 0;
+    for (size_t i = 0; i < count; ++i) tunnel_count += is_tunnel_address(addresses[i]);
+    ESP_LOGI("nova-net", "stored core addresses=%u tunnel=%u", (unsigned)count, tunnel_count);
+    addresses_logged = 1;
+}
+
 static int certificate_dates(bound_slice certificate, int64_t *before, int64_t *after)
 {
     DecodedCert *cert = heap_caps_malloc(sizeof(*cert), PSRAM);
@@ -389,6 +416,8 @@ static int credentials(void *ctx, nova_link_credentials *out)
                 goto fallback;
             }
         }
+        address_count = bundle->core_addrs_count;
+        log_addresses(address_count);
         size_t index = next_address % bundle->core_addrs_count;
         attempted_address = index;
         next_address = (index + 1) % bundle->core_addrs_count;
@@ -454,6 +483,8 @@ direct:
             goto fail;
         }
     }
+    address_count = record.count;
+    log_addresses(address_count);
     size_t index = next_address % record.count;
     attempted_address = index;
     next_address = (index + 1) % record.count;
@@ -544,6 +575,30 @@ static int connect_address(const struct addrinfo *address, uint64_t start, uint3
     if (fd < 0) {
         return -1;
     }
+    if (address->ai_family == AF_INET) {
+        uint32_t dest = ntohl(((const struct sockaddr_in *)address->ai_addr)->sin_addr.s_addr);
+        if ((dest & 0xffc00000u) == 0x64400000u) {
+#if NOVA_TAILSCALE
+            microlink_t *ml = NULL;
+            while (ticks_ms(NULL) - start < timeout_ms) {
+                ml = tailscale_handle();
+                if (ml && microlink_is_connected(ml)) break;
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            uint64_t elapsed = ticks_ms(NULL) - start;
+            if (!ml || !microlink_is_connected(ml) || elapsed >= timeout_ms ||
+                microlink_prepare_tcp(ml, dest, timeout_ms - (uint32_t)elapsed) != ESP_OK) { close(fd); return -1; }
+            struct sockaddr_in source = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(microlink_get_vpn_ip(ml)) };
+            struct ifreq iface = {0};
+            if (!source.sin_addr.s_addr || microlink_netif_name(ml, iface.ifr_name, sizeof(iface.ifr_name)) != ESP_OK ||
+                setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &iface, sizeof(iface)) ||
+                bind(fd, (struct sockaddr *)&source, sizeof(source))) { close(fd); return -1; }
+#else
+            close(fd); return -1;
+#endif
+        }
+    }
+    if (ticks_ms(NULL) - start >= timeout_ms) { close(fd); return -1; }
     int enabled = 1;
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
@@ -596,16 +651,31 @@ static int open_socket(void *ctx, const char *host, uint32_t timeout_ms, nova_se
         return -1;
     }
     int fd = -1;
+    int tunnel = 0;
     for (struct addrinfo *address = results; address; address = address->ai_next) {
-        fd = connect_address(address, start, timeout_ms);
+        uint32_t dial_timeout = timeout_ms;
+        if (address->ai_family == AF_INET) {
+            uint32_t ip = ntohl(((const struct sockaddr_in *)address->ai_addr)->sin_addr.s_addr);
+            tunnel = (ip & 0xffc00000u) == 0x64400000u;
+#if NOVA_TAILSCALE
+            int have_tunnel = 0;
+            for (size_t i = 0; i < address_count; ++i) {
+                if (is_tunnel_address(addresses[i])) have_tunnel = 1;
+            }
+            if (have_tunnel && ((ip & 0xff000000u) == 0x0a000000u || (ip & 0xfff00000u) == 0xac100000u || (ip & 0xffff0000u) == 0xc0a80000u) && dial_timeout > 5000) dial_timeout = 5000;
+#endif
+        }
+        fd = connect_address(address, start, dial_timeout);
         if (fd >= 0) {
             break;
         }
     }
     freeaddrinfo(results);
     if (fd < 0) {
+        tailscale_path(-1);
         return -1;
     }
+    tailscale_path(tunnel);
     socket_fd = fd;
     *io = (nova_session_io){receive_data, send_data, now, ticks_ms, wait_socket, NULL};
     return 0;
@@ -618,6 +688,7 @@ static void close_socket(void *ctx, nova_session_io *io)
     if (socket_fd >= 0) {
         close(socket_fd);
         socket_fd = -1;
+        tailscale_path(-1);
     }
 }
 

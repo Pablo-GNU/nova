@@ -2,5 +2,10 @@
 /odd/
 /design/
 /target
+/firmware/esp32/build-off/
+/firmware/esp32/sdkconfig.on
+/firmware/esp32/sdkconfig.off
+/firmware/esp32/sdkconfig.on.old
+/firmware/esp32/sdkconfig.off.old
 /apps/nova-control/src-tauri/target/
 /apps/nova-control/src-tauri/gen/

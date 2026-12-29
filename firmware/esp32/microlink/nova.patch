@@ -1,0 +1,547 @@
+diff --git a/components/microlink/Kconfig b/components/microlink/Kconfig
+index 71ee2ad..be87e66 100644
+--- a/components/microlink/Kconfig
++++ b/components/microlink/Kconfig
+@@ -87,7 +87,7 @@ menu "MicroLink V2 Configuration"
+     config ML_NVS_MAX_PEERS
+         int "Maximum cached peers in NVS"
+         default 64
+-        range 16 1024
++        range 8 1024
+         help
+             Maximum number of peers stored in the NVS flash cache. Peers are
+             persisted across reboots so DISCO probing can start immediately
+diff --git a/components/microlink/include/microlink.h b/components/microlink/include/microlink.h
+index 92ac2c9..88af11c 100644
+--- a/components/microlink/include/microlink.h
++++ b/components/microlink/include/microlink.h
+@@ -77,6 +77,16 @@ typedef struct {
+     const char *advertise_routes;
+ } microlink_config_t;
+ 
++/* Spike diagnostics: unused stack in bytes, or -1 if a task has exited. */
++typedef struct {
++    int net_io, derp_tx, coord, wg_mgr;
++} microlink_stack_watermarks_t;
++void microlink_stack_watermarks(microlink_t *ml, microlink_stack_watermarks_t *out);
++
++/* Request and wait for a WireGuard peer before an application-bound socket. */
++esp_err_t microlink_prepare_tcp(microlink_t *ml, uint32_t dest_ip, uint32_t timeout_ms);
++esp_err_t microlink_netif_name(microlink_t *ml, char *out, size_t out_len);
++
+ /* Peer info (read-only snapshot) */
+ typedef struct {
+     uint32_t vpn_ip;
+@@ -109,6 +119,14 @@ typedef enum {
+     ML_STATE_NEEDS_LOGIN,
+ } microlink_state_t;
+ 
++/* Copied atomically for display; self_name is the control-plane Node.Name. */
++typedef struct {
++    microlink_state_t state;
++    uint32_t vpn_ip;
++    char self_name[256];
++} microlink_snapshot_t;
++void microlink_get_snapshot(const microlink_t *ml, microlink_snapshot_t *out);
++
+ /* Longest login URL microlink_get_auth_url() can return, with the NUL */
+ #define MICROLINK_AUTH_URL_MAX 256
+ 
+diff --git a/components/microlink/include/microlink_internal.h b/components/microlink/include/microlink_internal.h
+index 6639ef3..8682137 100644
+--- a/components/microlink/include/microlink_internal.h
++++ b/components/microlink/include/microlink_internal.h
+@@ -63,19 +63,19 @@ extern "C" {
+ #endif
+ 
+ #define ML_TASK_NET_IO_STACK    (8 * 1024)
+-#define ML_TASK_NET_IO_PRIO     7
++#define ML_TASK_NET_IO_PRIO     3
+ #define ML_TASK_NET_IO_CORE     0
+ 
+-#define ML_TASK_DERP_TX_STACK   (14 * 1024)
+-#define ML_TASK_DERP_TX_PRIO    5
++#define ML_TASK_DERP_TX_STACK   (9 * 1024)
++#define ML_TASK_DERP_TX_PRIO    2
+ #define ML_TASK_DERP_TX_CORE    0
+ 
+ #define ML_TASK_COORD_STACK     (12 * 1024)
+-#define ML_TASK_COORD_PRIO      5
++#define ML_TASK_COORD_PRIO      2
+ #define ML_TASK_COORD_CORE      ML_TASK_APP_CORE
+ 
+ #define ML_TASK_WG_MGR_STACK    (8 * 1024)
+-#define ML_TASK_WG_MGR_PRIO     7
++#define ML_TASK_WG_MGR_PRIO     3
+ #define ML_TASK_WG_MGR_CORE     ML_TASK_APP_CORE
+ 
+ // Was a bare `configMAX_PRIORITIES - 2` literal at the ml_udp.c call
+@@ -495,6 +495,7 @@ struct microlink_s {
+     /* State (atomic reads from any task, writes only from coord) */
+     volatile microlink_state_t state;
+     volatile uint32_t vpn_ip;
++    char self_dns_name[256];
+     uint8_t vpn_ip6[16];                /* our tailnet IPv6 address, if has_vpn_ip6 */
+     volatile bool has_vpn_ip6;
+ 
+@@ -722,6 +723,9 @@ static inline void ml_wg_mgr_wake(microlink_t *ml) {
+ /* True if wg_mgr last saw a usable WireGuard session to vpn_ip. Reads the
+  * table wg_mgr publishes (wg_session_up_ip), so it is safe from any task;
+  * the answer may be up to ~100 ms old. */
++void ml_set_state(microlink_t *ml, microlink_state_t state);
++void ml_set_vpn_ip(microlink_t *ml, uint32_t ip);
++void ml_set_self_name(microlink_t *ml, const char *name);
+ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
+ /* Queue ML_PEER_REQ_HANDSHAKE / ML_PEER_REQ_CMM_ALL for the wg_mgr task.
+  * Non-blocking and safe from any task. Application-facing code must use
+diff --git a/components/microlink/src/microlink.c b/components/microlink/src/microlink.c
+index 3dce3a1..be7088c 100644
+--- a/components/microlink/src/microlink.c
++++ b/components/microlink/src/microlink.c
+@@ -196,6 +196,37 @@ esp_err_t microlink_factory_reset(void) {
+ #define ML_MAX_ORPHANS      4
+ static microlink_t *s_orphans[ML_MAX_ORPHANS];
+ static portMUX_TYPE s_orphan_mux = portMUX_INITIALIZER_UNLOCKED;
++static portMUX_TYPE s_stack_mux = portMUX_INITIALIZER_UNLOCKED;
++static portMUX_TYPE s_snapshot_mux = portMUX_INITIALIZER_UNLOCKED;
++
++void ml_set_state(microlink_t *ml, microlink_state_t state) {
++    portENTER_CRITICAL(&s_snapshot_mux);
++    ml->state = state;
++    portEXIT_CRITICAL(&s_snapshot_mux);
++}
++
++void ml_set_vpn_ip(microlink_t *ml, uint32_t ip) {
++    portENTER_CRITICAL(&s_snapshot_mux);
++    ml->vpn_ip = ip;
++    portEXIT_CRITICAL(&s_snapshot_mux);
++}
++
++void ml_set_self_name(microlink_t *ml, const char *name) {
++    size_t n = strnlen(name, sizeof(ml->self_dns_name));
++    portENTER_CRITICAL(&s_snapshot_mux);
++    if (n < sizeof(ml->self_dns_name)) memcpy(ml->self_dns_name, name, n + 1);
++    else ml->self_dns_name[0] = 0;
++    portEXIT_CRITICAL(&s_snapshot_mux);
++}
++
++void microlink_get_snapshot(const microlink_t *ml, microlink_snapshot_t *out) {
++    if (!ml || !out) return;
++    portENTER_CRITICAL(&s_snapshot_mux);
++    out->state = microlink_get_state(ml);
++    out->vpn_ip = microlink_get_vpn_ip(ml);
++    memcpy(out->self_name, ml->self_dns_name, sizeof(out->self_name));
++    portEXIT_CRITICAL(&s_snapshot_mux);
++}
+ 
+ /* Contexts allocated and not yet freed (including parked ones). The peer
+  * NVS cache is process-wide and is closed when the last one goes. */
+@@ -213,14 +244,17 @@ bool ml_shutdown_requested(const microlink_t *ml) {
+ 
+ void ml_task_exit(microlink_t *ml, uint32_t task_bit) {
+     if (ml) {
++        portENTER_CRITICAL(&s_stack_mux);
+         if (task_bit & ML_TASK_BIT_NET_IO)  ml->net_io_task = NULL;
+         if (task_bit & ML_TASK_BIT_DERP_TX) ml->derp_tx_task = NULL;
+         if (task_bit & ML_TASK_BIT_COORD)   ml->coord_task = NULL;
+         if (task_bit & ML_TASK_BIT_WG_MGR)  ml->wg_mgr_task = NULL;
++        portEXIT_CRITICAL(&s_stack_mux);
+         /* From here on ml may be freed by another task at any moment. */
+         __atomic_fetch_and(&ml->tasks_alive, ~task_bit, __ATOMIC_RELEASE);
+     }
+-    vTaskDelete(NULL);
++    if (task_bit == ML_TASK_BIT_NET_IO) vTaskDeleteWithCaps(NULL);
++    else vTaskDelete(NULL);
+     for (;;) { vTaskDelay(portMAX_DELAY); }  /* not reached */
+ }
+ 
+@@ -306,7 +340,8 @@ static void ml_release_run_resources(microlink_t *ml) {
+      * start when the NVS cache is non-empty. */
+     memset(ml->peers, 0, sizeof(ml->peers));
+     ml->peer_count = 0;
+-    ml->vpn_ip = 0;
++    ml_set_vpn_ip(ml, 0);
++    ml_set_self_name(ml, "");
+     ml->derp.connected = false;
+     ml->disco_local_port = 0;
+     ml->stun_public_ip = 0;
+@@ -335,7 +370,7 @@ static void ml_release(microlink_t *ml) {
+     if (ml->wg_rx_queue)       { vQueueDelete(ml->wg_rx_queue);       ml->wg_rx_queue = NULL; }
+     if (ml->stun_rx_queue)     { vQueueDelete(ml->stun_rx_queue);     ml->stun_rx_queue = NULL; }
+     if (ml->coord_cmd_queue)   { vQueueDelete(ml->coord_cmd_queue);   ml->coord_cmd_queue = NULL; }
+-    if (ml->peer_update_queue) { vQueueDelete(ml->peer_update_queue); ml->peer_update_queue = NULL; }
++    if (ml->peer_update_queue) { vQueueDeleteWithCaps(ml->peer_update_queue); ml->peer_update_queue = NULL; }
+     if (ml->wg_wake)           { vSemaphoreDelete(ml->wg_wake);       ml->wg_wake = NULL; }
+     if (ml->derp_wake_fd >= 0) { close(ml->derp_wake_fd);             ml->derp_wake_fd = -1; }
+     if (ml->events)            { vEventGroupDelete(ml->events);       ml->events = NULL; }
+@@ -508,7 +543,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
+         ESP_LOGI(TAG, "Advertising route %s", cidr);
+     }
+ 
+-    ml->state = ML_STATE_IDLE;
++    ml_set_state(ml, ML_STATE_IDLE);
+     ml->coord_sock = -1;
+     ml->disco_sock4 = -1;
+     ml->disco_sock6 = -1;
+@@ -622,7 +657,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
+     ml->wg_rx_queue = xQueueCreate(ML_WG_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
+     ml->stun_rx_queue = xQueueCreate(ML_STUN_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
+     ml->coord_cmd_queue = xQueueCreate(ML_COORD_CMD_QUEUE_DEPTH, sizeof(ml_coord_cmd_t));
+-    ml->peer_update_queue = xQueueCreate(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *));
++    ml->peer_update_queue = xQueueCreateWithCaps(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+     ml->wg_wake = xSemaphoreCreateBinary();
+ 
+     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
+@@ -662,7 +697,8 @@ esp_err_t microlink_start(microlink_t *ml) {
+ 
+     /* First boot of an OTA-updated firmware: arm its rollback timer */
+     ml_ota_check_pending();
+-    ml->state = ML_STATE_WIFI_WAIT;
++    ml_set_state(ml, ML_STATE_WIFI_WAIT);
++    if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
+ 
+     /* Set WiFi TX power if configured */
+     if (ml->config.wifi_tx_power_dbm > 0) {
+@@ -747,8 +783,13 @@ skip_bsd_socket:
+ 
+     for (size_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++) {
+         __atomic_fetch_or(&ml->tasks_alive, tasks[i].bit, __ATOMIC_RELEASE);
+-        if (xTaskCreatePinnedToCore(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
+-                                    tasks[i].prio, handles[i], tasks[i].core) != pdPASS) {
++        BaseType_t created = tasks[i].bit == ML_TASK_BIT_NET_IO ?
++            xTaskCreatePinnedToCoreWithCaps(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
++                                           tasks[i].prio, handles[i], tasks[i].core,
++                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) :
++            xTaskCreatePinnedToCore(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
++                                    tasks[i].prio, handles[i], tasks[i].core);
++        if (created != pdPASS) {
+             __atomic_fetch_and(&ml->tasks_alive, ~tasks[i].bit, __ATOMIC_RELEASE);
+             *handles[i] = NULL;
+             ESP_LOGE(TAG, "Failed to create %s task (free internal=%u psram=%u); rolling back",
+@@ -922,7 +963,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
+ 
+     int join_ms = (int)((esp_timer_get_time() - t_start) / 1000);
+     ML_HEAP_TRACE("stop: tasks joined");
+-    ml->state = ML_STATE_IDLE;
++    ml_set_state(ml, ML_STATE_IDLE);
+ 
+     if (alive) {
+         /* Releasing anything now would pull it out from under a live task.
+@@ -937,7 +978,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
+     ml_release_run_resources(ml);
+     ML_HEAP_TRACE("stop: run resources freed");
+     ml->started = false;
+-    ml->state = ML_STATE_IDLE;
++    ml_set_state(ml, ML_STATE_IDLE);
+     ESP_LOGI(TAG, "Stopped (all tasks exited in %d ms)", join_ms);
+     return ESP_OK;
+ }
+@@ -973,6 +1014,16 @@ void microlink_destroy(microlink_t *ml) {
+  * State Queries
+  * ========================================================================== */
+ 
++void microlink_stack_watermarks(microlink_t *ml, microlink_stack_watermarks_t *out) {
++    if (!ml || !out) return;
++    portENTER_CRITICAL(&s_stack_mux);
++    out->net_io = ml->net_io_task ? (int)uxTaskGetStackHighWaterMark(ml->net_io_task) : -1;
++    out->derp_tx = ml->derp_tx_task ? (int)uxTaskGetStackHighWaterMark(ml->derp_tx_task) : -1;
++    out->coord = ml->coord_task ? (int)uxTaskGetStackHighWaterMark(ml->coord_task) : -1;
++    out->wg_mgr = ml->wg_mgr_task ? (int)uxTaskGetStackHighWaterMark(ml->wg_mgr_task) : -1;
++    portEXIT_CRITICAL(&s_stack_mux);
++}
++
+ microlink_state_t microlink_get_state(const microlink_t *ml) {
+     return ml ? ml->state : ML_STATE_IDLE;
+ }
+diff --git a/components/microlink/src/ml_coord.c b/components/microlink/src/ml_coord.c
+index 8ac0635..e28751b 100644
+--- a/components/microlink/src/ml_coord.c
++++ b/components/microlink/src/ml_coord.c
+@@ -1404,7 +1404,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
+             if (addr) {
+                 unsigned a, b, c, d;
+                 if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+-                    ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
++                    ml_set_vpn_ip(ml, (a << 24) | (b << 16) | (c << 8) | d);
+                     char ip_str[16];
+                     microlink_ip_to_str(ml->vpn_ip, ip_str);
+                     ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
+@@ -1849,6 +1849,11 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
+     return count;
+ }
+ 
++static void capture_self_name(microlink_t *ml, const cJSON *node) {
++    const cJSON *name = cJSON_GetObjectItemCaseSensitive(node, "Name");
++    if (cJSON_IsString(name) && name->valuestring) ml_set_self_name(ml, name->valuestring);
++}
++
+ /* Ingest the self-node info (VPN IP / HomeDERP / KeyExpiry / Expired) from
+  * a MapResponse. Shared parser called from both paths — the Stream=false
+  * one-shot fetch and the streaming_map_fetch initial netmap (extracted from
+@@ -1856,6 +1861,7 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
+ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
+     cJSON *node = cJSON_GetObjectItem(map_json, "Node");
+     if (!node) return;
++    capture_self_name(ml, node);
+ 
+     /* Extract VPN IP if not already set */
+     if (ml->vpn_ip == 0) {
+@@ -1866,7 +1872,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
+             if (addr) {
+                 unsigned a, b, c, d;
+                 if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+-                    ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
++                    ml_set_vpn_ip(ml, (a << 24) | (b << 16) | (c << 8) | d);
+                     char ip_str[16];
+                     microlink_ip_to_str(ml->vpn_ip, ip_str);
+                     ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
+@@ -2506,6 +2512,7 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
+     /* Update VPN IP if present */
+     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
+     if (node) {
++        capture_self_name(ml, node);
+         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
+         if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
+         if (addresses && cJSON_GetArraySize(addresses) > 0) {
+@@ -2515,7 +2522,7 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
+                 if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+                     uint32_t new_ip = (a << 24) | (b << 16) | (c << 8) | d;
+                     if (new_ip != ml->vpn_ip) {
+-                        ml->vpn_ip = new_ip;
++                        ml_set_vpn_ip(ml, new_ip);
+                         ESP_LOGI(TAG, "VPN IP updated via long-poll");
+                     }
+                 }
+@@ -3028,13 +3035,15 @@ void ml_coord_task(void *arg) {
+             case ML_CMD_CONNECT:
+                 if (state == COORD_IDLE) {
+                     state = COORD_STUN_PROBE;
+-                    ml->state = ML_STATE_CONNECTING;
++                    ml_set_state(ml, ML_STATE_CONNECTING);
++                    if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
+                 }
+                 break;
+             case ML_CMD_DISCONNECT:
+                 coord_close_conn(ml);
+                 state = COORD_IDLE;
+-                ml->state = ML_STATE_IDLE;
++                ml_set_state(ml, ML_STATE_IDLE);
++                if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
+                 break;
+             case ML_CMD_FORCE_RECONNECT:
+                 state = COORD_RECONNECTING;
+@@ -3094,7 +3103,10 @@ void ml_coord_task(void *arg) {
+ 
+         case COORD_NOISE_HANDSHAKE:
+             /* Keep NEEDS_LOGIN visible while the Followup is repeated */
+-            if (ml->state != ML_STATE_NEEDS_LOGIN) ml->state = ML_STATE_REGISTERING;
++            if (ml->state != ML_STATE_NEEDS_LOGIN && ml->state != ML_STATE_REGISTERING) {
++                ml_set_state(ml, ML_STATE_REGISTERING);
++                if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
++            }
+             if (do_noise_handshake(ml, &noise) < 0) {
+                 ESP_LOGE(TAG, "Noise handshake failed");
+                 coord_close_conn(ml);
+@@ -3130,7 +3142,7 @@ void ml_coord_task(void *arg) {
+                         ESP_LOGW(TAG, "Login required: open the URL from "
+                                       "microlink_get_auth_url() to add this device");
+                         ESP_LOGD(TAG, "Login URL: %s", ml->auth_url);
+-                        ml->state = ML_STATE_NEEDS_LOGIN;
++                        ml_set_state(ml, ML_STATE_NEEDS_LOGIN);
+                         if (ml->state_cb) {
+                             ml->state_cb(ml, ML_STATE_NEEDS_LOGIN, ml->state_cb_data);
+                         }
+@@ -3154,7 +3166,7 @@ void ml_coord_task(void *arg) {
+                          * failing. Notify the host (its "re-login" prompt) and
+                          * jump to maximum backoff — the loop keeps running in
+                          * case the key is re-enabled server-side. */
+-                        ml->state = ML_STATE_AUTH_FAILED;
++                        ml_set_state(ml, ML_STATE_AUTH_FAILED);
+                         if (ml->state_cb) {
+                             ml->state_cb(ml, ML_STATE_AUTH_FAILED, ml->state_cb_data);
+                         }
+@@ -3252,7 +3264,7 @@ void ml_coord_task(void *arg) {
+             }
+ 
+             state = COORD_LONG_POLL;
+-            ml->state = ML_STATE_CONNECTED;
++            ml_set_state(ml, ML_STATE_CONNECTED);
+             reconnect_attempts = 0;
+             ml_ota_confirm();
+             last_activity_ms = ml_get_time_ms();
+@@ -3514,7 +3526,7 @@ void ml_coord_task(void *arg) {
+                 if (ml->state != ML_STATE_RECONNECTING &&
+                     ml->state != ML_STATE_AUTH_FAILED &&
+                     ml->state != ML_STATE_NEEDS_LOGIN) {
+-                    ml->state = ML_STATE_RECONNECTING;
++                    ml_set_state(ml, ML_STATE_RECONNECTING);
+                     if (ml->state_cb) {
+                         ml->state_cb(ml, ML_STATE_RECONNECTING, ml->state_cb_data);
+                     }
+@@ -3525,7 +3537,8 @@ void ml_coord_task(void *arg) {
+                 if (xQueueReceive(ml->coord_cmd_queue, &wake_cmd, pdMS_TO_TICKS(backoff_ms)) == pdTRUE) {
+                     if (wake_cmd == ML_CMD_DISCONNECT) {
+                         state = COORD_IDLE;
+-                        ml->state = ML_STATE_IDLE;
++                        ml_set_state(ml, ML_STATE_IDLE);
++                        if (ml->state_cb) ml->state_cb(ml, ml->state, ml->state_cb_data);
+                         break;
+                     }
+                 }
+diff --git a/components/microlink/src/ml_derp.c b/components/microlink/src/ml_derp.c
+index 1ae0cf0..99561a0 100644
+--- a/components/microlink/src/ml_derp.c
++++ b/components/microlink/src/ml_derp.c
+@@ -273,7 +273,7 @@ static int derp_send_packet(microlink_t *ml, const uint8_t *dest_key,
+                               const uint8_t *data, size_t len) {
+     /* SendPacket frame: 32-byte dest key + payload */
+     size_t frame_len = 32 + len;
+-    uint8_t *frame = malloc(frame_len);
++    uint8_t *frame = ml_psram_malloc(frame_len);
+     if (!frame) return -1;
+ 
+     memcpy(frame, dest_key, 32);
+@@ -468,7 +468,7 @@ static int poll_derp_read(microlink_t *ml) {
+     }
+     if (frame_type == DERP_FRAME_RECV_PACKET) {
+         memcpy(src_key, buf, 32);
+-        payload = malloc(len - 32);
++        payload = ml_psram_malloc(len - 32);
+         if (payload) {
+             memcpy(payload, buf + 32, len - 32);
+             payload_len = len - 32;
+@@ -556,7 +556,7 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
+                               const uint8_t *data, size_t len) {
+     if (!ml || !dest_key || !data || len == 0) return ESP_ERR_INVALID_ARG;
+ 
+-    uint8_t *pkt_data = malloc(len);
++    uint8_t *pkt_data = ml_psram_malloc(len);
+     if (!pkt_data) return ESP_ERR_NO_MEM;
+     memcpy(pkt_data, data, len);
+ 
+diff --git a/components/microlink/src/ml_net_io.c b/components/microlink/src/ml_net_io.c
+index 94238ac..84a1c44 100644
+--- a/components/microlink/src/ml_net_io.c
++++ b/components/microlink/src/ml_net_io.c
+@@ -164,7 +164,7 @@ void ml_net_io_task(void *arg) {
+                                     MSG_DONTWAIT,
+                                     (struct sockaddr *)&src_addr, &addr_len);
+                 if (n <= 0) break;
+-                uint8_t *pkt_data = malloc(n);
++                uint8_t *pkt_data = ml_psram_malloc(n);
+                 if (!pkt_data) break;
+                 memcpy(pkt_data, udp_buf, n);
+                 uint32_t src_ip = ntohl(src_addr.sin_addr.s_addr);
+@@ -180,7 +180,7 @@ void ml_net_io_task(void *arg) {
+             int n = ml_recvfrom(ml->stun_sock, udp_buf, sizeof(udp_buf), 0,
+                              (struct sockaddr *)&src_addr, &addr_len);
+             if (n > 0) {
+-                uint8_t *pkt_data = malloc(n);
++                uint8_t *pkt_data = ml_psram_malloc(n);
+                 if (pkt_data) {
+                     memcpy(pkt_data, udp_buf, n);
+                     ml_rx_packet_t pkt = {
+@@ -204,7 +204,7 @@ void ml_net_io_task(void *arg) {
+             int n = ml_recvfrom(ml->stun_sock6, udp_buf, sizeof(udp_buf), 0,
+                              (struct sockaddr *)&src_addr6, &addr_len);
+             if (n > 0) {
+-                uint8_t *pkt_data = malloc(n);
++                uint8_t *pkt_data = ml_psram_malloc(n);
+                 if (pkt_data) {
+                     memcpy(pkt_data, udp_buf, n);
+                     ml_rx_packet_t pkt = {
+diff --git a/components/microlink/src/ml_tcp.c b/components/microlink/src/ml_tcp.c
+index 10a9082..e846849 100644
+--- a/components/microlink/src/ml_tcp.c
++++ b/components/microlink/src/ml_tcp.c
+@@ -32,6 +32,31 @@ static void tcp_request_handshake(microlink_t *ml, uint32_t dest_ip) {
+     }
+ }
+ 
++esp_err_t microlink_netif_name(microlink_t *ml, char *out, size_t out_len) {
++    if (!ml || !out || !out_len || !ml->wg_netif) return ESP_ERR_INVALID_STATE;
++    struct netif *n = ml->wg_netif;
++    int len = snprintf(out, out_len, "%c%c%u", n->name[0], n->name[1], (unsigned)n->num);
++    return len < 0 || (size_t)len >= out_len ? ESP_ERR_INVALID_SIZE : ESP_OK;
++}
++
++esp_err_t microlink_prepare_tcp(microlink_t *ml, uint32_t dest_ip, uint32_t timeout_ms) {
++    if (!ml || !dest_ip || !timeout_ms || !microlink_is_connected(ml)) return ESP_ERR_INVALID_STATE;
++    int64_t start = esp_timer_get_time();
++    int64_t next_request = 0;
++    for (;;) {
++        if (!microlink_is_connected(ml)) return ESP_ERR_INVALID_STATE;
++        if (ml_wg_mgr_peer_is_up(ml, dest_ip)) return ESP_OK;
++        int64_t elapsed = (esp_timer_get_time() - start) / 1000;
++        if (elapsed >= timeout_ms) return ESP_ERR_TIMEOUT;
++        if (elapsed >= next_request) {
++            tcp_request_handshake(ml, dest_ip);
++            next_request = elapsed + 5000;
++        }
++        uint32_t remaining = timeout_ms - (uint32_t)elapsed;
++        vTaskDelay(pdMS_TO_TICKS(remaining < 100 ? remaining : 100) ?: 1);
++    }
++}
++
+ /* ============================================================================
+  * Internal Types
+  * ========================================================================== */
+diff --git a/components/microlink/src/ml_wg_mgr.c b/components/microlink/src/ml_wg_mgr.c
+index 1d7cea6..158f6af 100644
+--- a/components/microlink/src/ml_wg_mgr.c
++++ b/components/microlink/src/ml_wg_mgr.c
+@@ -339,12 +339,39 @@ typedef struct {
+     bool napt_failed;
+     bool ip6;           /* exit node: tailnet IPv6 address + NAT66 */
+     uint8_t ip6addr[16];
++    struct netif saved;
++    bool added;
+ } wg_netif_up_ctx_t;
+ 
++/* netif_add resets these fields before its init callback. Preserve the
++ * already initialized WireGuard device while letting lwIP assign its unique
++ * interface index and register it through the ordinary API. */
++static err_t wg_netif_adopt(struct netif *netif) {
++    wg_netif_up_ctx_t *ctx = netif->state;
++    netif->state = ctx->saved.state;
++    netif->output = ctx->saved.output;
++#if LWIP_IPV6
++    netif->output_ip6 = ctx->saved.output_ip6;
++#endif
++    netif->mtu = ctx->saved.mtu;
++    netif->flags = ctx->saved.flags;
++    return ERR_OK;
++}
++
+ static void wg_netif_bring_up_in_tcpip(void *arg) {
+     wg_netif_up_ctx_t *ctx = (wg_netif_up_ctx_t *)arg;
+-    ctx->netif->next = netif_list;
+-    netif_list = ctx->netif;
++    ctx->saved = *ctx->netif;
++    /* Register with zero addresses: ESP-IDF's global IPv4 callback treats
++     * state as esp_netif_t. Set our addresses directly after registration,
++     * as the original WireGuard integration did, to avoid that callback. */
++    if (!netif_add(ctx->netif, NULL, NULL, NULL, ctx, wg_netif_adopt, tcpip_input)) {
++        xSemaphoreGive(ctx->done);
++        return;
++    }
++    ip_addr_copy(ctx->netif->ip_addr, ctx->saved.ip_addr);
++    ip_addr_copy(ctx->netif->netmask, ctx->saved.netmask);
++    ip_addr_copy(ctx->netif->gw, ctx->saved.gw);
++    ctx->added = true;
+     netif_set_up(ctx->netif);
+     netif_set_link_up(ctx->netif);
+ #if IP_NAPT
+@@ -663,6 +690,12 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
+         }
+         xSemaphoreTake(ctx.done, portMAX_DELAY);
+         vSemaphoreDelete(ctx.done);
++        if (!ctx.added) {
++            ESP_LOGE(TAG, "Could not register WireGuard netif");
++            wg_free_unlinked_device(netif);
++            free(netif);
++            return ESP_FAIL;
++        }
+         if (ctx.napt_failed) {
+             /* Forwarding without SNAT would send tailnet source addresses
+              * onto the LAN: stop advertising the routes instead, which also

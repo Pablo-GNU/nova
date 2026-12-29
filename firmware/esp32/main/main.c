@@ -17,6 +17,7 @@
 #include "pair_alloc.h"
 #include "pair_service.h"
 #include "store.h"
+#include "tailscale.h"
 #include "touch.h"
 #include "wifi.h"
 #include "ui/boot_button.h"
@@ -78,6 +79,7 @@ typedef struct {
     settings_hit settings_pressed;
     uint64_t settings_activity;
     char network_name[33];
+    tailscale_status tailscale;
     char reply[NOVA_SERVICE_TEXT_SIZE];
     char transcript[NOVA_SERVICE_TEXT_SIZE];
     char clock_text[6];
@@ -111,7 +113,7 @@ static void set_network(app_state *app, int up, uint32_t ip, uint64_t now)
         nova_service_network(up);
     }
     screen_policy_network(&app->screen, up, generation);
-    if (up) app->network_started_ms = now;
+    if (up) { app->network_started_ms = now; tailscale_network_up(); }
     else memset(&app->pairing, 0, sizeof app->pairing);
 }
 
@@ -242,6 +244,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
             app->network_save_pending =
                 store_save_networks(&app->policy.networks) == STORE_NOT_SAVED;
             app->network_save_at = now;
+            tailscale_log(app->network_save_pending ? "wifi_save_failed" : "wifi_saved");
             memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);
             app->network_name[app->policy.saved.ssid_len] = 0;
             if (setup_attempt) {
@@ -393,6 +396,7 @@ static comic_view current_comic_view(const app_state *app, uint64_t now)
     view.level = (app->voice_info.level * 3 + 99) / 100;
     view.first_line = app->first_line;
     view.pressed = app->comic_pressed == COMIC_HIT_ACTION;
+    view.away = app->voice_info.link_state == NOVA_LINK_CONNECTED && tailscale_using_tunnel();
     if (status.screen == COMIC_SPEAKING) {
         view.body = app->reply[0] ? app->reply : "";
     } else if (status.screen == COMIC_LISTENING || status.screen == COMIC_FOLLOW_UP) {
@@ -530,6 +534,9 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
         view.quiet_supported = app->voice_info.quiet_supported;
         view.quiet_failed = app->voice_info.quiet_failed;
         view.pressed = app->settings_pressed;
+        view.tailscale = app->tailscale.state;
+        view.tailscale_ip = app->tailscale.ip;
+        view.tailscale_name = app->tailscale.name;
         settings_view_draw(canvas, &view);
     } else if (voice_visible(app, screen) && !test_visible(app)) {
         comic_view view = current_comic_view(app, now);
@@ -824,8 +831,10 @@ static void ui_task(void *arg)
     uint64_t anim_flush_us = 0;
     settings_view last_settings = {0};
     char last_settings_network[33] = {0};
+    static tailscale_status last_tailscale;
     int settings_drawn = 0;
     comic_screen previous_comic = COMIC_OFFLINE;
+    int previous_away = 0;
     screen_choice last_screen = SCREEN_WIFI;
     audio_test_state last_test = AUDIO_TEST_IDLE;
     uint64_t error_at = 0;
@@ -987,10 +996,11 @@ static void ui_task(void *arg)
         int comic_visible = voice_visible(&app, current) && !test_visible(&app) &&
             !app.settings_visible;
         comic_view comic = current_comic_view(&app, now);
-        if (comic_visible && comic.screen != previous_comic) {
+        if (comic_visible && (comic.screen != previous_comic || comic.away != previous_away)) {
             dirty = 1;
         }
         previous_comic = comic.screen;
+        previous_away = comic.away;
         if (current != last_screen) dirty = 1;
         last_screen = current;
         if (now_us - animation_at >= 125000) {
@@ -1008,6 +1018,7 @@ static void ui_task(void *arg)
         }
         if (now_us - heap_at >= 60000000) {
             heap_at = now_us;
+            tailscale_log("periodic");
             level_ms[level] += now - level_at;
             level_at = now;
             ESP_LOGI(TAG, "screen seconds on=%u dim=%u off=%u",
@@ -1033,6 +1044,7 @@ static void ui_task(void *arg)
             dirty = 0;
         }
         if (level == SCREEN_ON && app.settings_visible) {
+            tailscale_get(&app.tailscale);
             int changed = !settings_drawn || last_settings.volume != app.volume ||
                 last_settings.muted != app.muted || last_settings.gentleman != app.gentleman ||
                 last_settings.style_failed != app.voice_info.style_failed ||
@@ -1040,6 +1052,9 @@ static void ui_task(void *arg)
                 last_settings.quiet_supported != app.voice_info.quiet_supported ||
                 last_settings.quiet_failed != app.voice_info.quiet_failed ||
                 last_settings.pressed != app.settings_pressed ||
+                last_tailscale.state != app.tailscale.state ||
+                strcmp(last_tailscale.ip, app.tailscale.ip) ||
+                strcmp(last_tailscale.name, app.tailscale.name) ||
                 strcmp(last_settings_network, app.network_name);
             dirty = dirty || changed;
         } else {
@@ -1056,6 +1071,7 @@ static void ui_task(void *arg)
                 last_settings.quiet_failed = app.voice_info.quiet_failed;
                 last_settings.pressed = app.settings_pressed;
                 memcpy(last_settings_network, app.network_name, sizeof last_settings_network);
+                last_tailscale = app.tailscale;
                 settings_drawn = 1;
             }
             int64_t started = esp_timer_get_time();
