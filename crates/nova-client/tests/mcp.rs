@@ -52,7 +52,7 @@ async fn desktop_tools_forward_to_fake_daemon() {
         assert_eq!(init["protocolVersion"], "2025-06-18");
         let list = request(&mut input, &mut output, 2, "tools/list", json!({})).await;
         let names: Vec<_> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close", "desktop_steps"]);
+        assert_eq!(names, ["desktop_nodes", "desktop_open", "desktop_wait", "desktop_screenshot", "desktop_click", "desktop_move", "desktop_scroll", "desktop_key", "desktop_type", "desktop_launch", "desktop_exec", "desktop_close", "desktop_steps"]);
         let steps = list["tools"].as_array().unwrap().iter()
             .find(|tool| tool["name"] == "desktop_steps").unwrap();
         assert!(steps["description"].as_str().unwrap().contains("unverified window"));
@@ -124,6 +124,58 @@ async fn desktop_tools_forward_to_fake_daemon() {
             assert_eq!(invalid["isError"], true);
             assert_eq!(invalid["content"][0]["text"], message);
         }
+        fake.await.unwrap();
+        drop(input);
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_nodes_schema_forwarding_and_missing_node_hint() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("desktop.sock")).unwrap();
+        let fake = tokio::spawn(async move {
+            for (op, args, reply) in [
+                ("nodes", json!({}), json!({"ok":true,"result":{"nodes":[{"id":"win-desktop","os":null,"online":false}]}})),
+                ("open", json!({"node":"missing","controller":"agent — test"}), json!({"ok":false,"error":{"code":"not_found","message":"node not found: missing"}})),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"caller":"agent","op":op,"args":args}));
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_nova-client"))
+            .args(["--state-dir", dir.path().to_str().unwrap(), "mcp", "--caller", "agent"])
+            .env("HOME", dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        async fn request(input: &mut tokio::process::ChildStdin, output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>, id: u64, method: &str, params: Value) -> Value {
+            input.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(response["id"], id);
+            response["result"].clone()
+        }
+        let list = request(&mut input, &mut output, 1, "tools/list", json!({})).await;
+        let nodes = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == "desktop_nodes").unwrap();
+        assert_eq!(nodes["inputSchema"], json!({"type":"object","properties":{},"required":[],"additionalProperties":false}));
+        let open = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == "desktop_open").unwrap();
+        assert!(open["description"].as_str().unwrap().contains("desktop_nodes"));
+        assert!(open["description"].as_str().unwrap().contains("core"));
+        assert!(open["inputSchema"]["properties"]["node"]["description"].as_str().unwrap().contains("desktop_nodes"));
+        let invalid = request(&mut input, &mut output, 2, "tools/call", json!({"name":"desktop_nodes","arguments":{"extra":true}})).await;
+        assert_eq!(invalid["isError"], true);
+        assert_eq!(invalid["content"][0]["text"], "unknown argument: extra");
+        let nodes = request(&mut input, &mut output, 3, "tools/call", json!({"name":"desktop_nodes","arguments":{}})).await;
+        assert_eq!(nodes["structuredContent"], json!({"nodes":[{"id":"win-desktop","os":null,"online":false}]}));
+        let missing = request(&mut input, &mut output, 4, "tools/call", json!({"name":"desktop_open","arguments":{"node":"missing","purpose":"test"}})).await;
+        assert_eq!(missing["isError"], true);
+        assert_eq!(missing["content"][0]["text"], "not_found: node not found: missing; call desktop_nodes to discover node IDs");
         fake.await.unwrap();
         drop(input);
         let result = child.wait_with_output().await.unwrap();

@@ -236,6 +236,54 @@ async fn late_desktop_is_announced_by_the_real_client() {
 }
 
 #[tokio::test]
+async fn node_desktop_nodes_are_read_only_and_filtered() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (tmp, store, server, _control) = chat_fixture().await;
+        let mut caller = add_test_node(&tmp, &store, &server, "node-b", nova_proto::PROTOCOL_MINOR, false).await;
+        let template = store.get_node("node-b").unwrap();
+        for (id, status, inventory) in [
+            ("win-desktop", NodeStatus::Offline, Some(json!({"os":"Windows","os_version":"11"}).to_string())),
+            ("win-desktop/wsl", NodeStatus::Offline, None),
+            ("revoked", NodeStatus::Revoked, None),
+        ] {
+            let mut node = template.clone();
+            node.id = id.into(); node.status = status; node.inventory_json = inventory;
+            if id.contains('/') { node.parent_id = Some("win-desktop".into()); }
+            store.insert_node(&node).unwrap();
+        }
+        store.insert_pending(&nova_core::storage::PendingNode {
+            id: "pending".into(), parent_id: None, name: "pending".into(), address: "pending".into(),
+            pairing_endpoint: "pending".into(), inventory_json: None, os: "linux".into(), user: "agent".into(),
+            fingerprint: "pending".into(), app: nova_core::storage::App::Client, role: None,
+            source: nova_core::storage::PendingSource::Manual, first_seen: 1, expires_at: i64::MAX,
+        }, 1).unwrap();
+        let before = store.list_audit().unwrap().len();
+        caller.send(&node_desktop_request("bad-nodes", "nodes", json!({"extra":true}))).await.unwrap();
+        let invalid = loop { if let Event::Message(e) = caller.next().await.unwrap() {
+            if let Message::NodeDesktopResult(r) = e.message { if r.call_id == "bad-nodes" { break r; } }
+        }};
+        assert_eq!(invalid.error.unwrap(), json!({"code":"invalid","message":"nodes requires empty arguments"}));
+        caller.send(&node_desktop_request("nodes", "nodes", json!({}))).await.unwrap();
+        let reply = loop { if let Event::Message(e) = caller.next().await.unwrap() {
+            if let Message::NodeDesktopResult(r) = e.message { if r.call_id == "nodes" { break r; } }
+            else { panic!("expected node desktop result"); }
+        }};
+        assert!(reply.ok);
+        assert_eq!(reply.result.unwrap(), json!({"nodes":[
+            {"id":"node-b","os":null,"online":true},
+            {"id":"win-desktop","os":"Windows 11","online":false},
+            {"id":"win-desktop/wsl","os":null,"online":false}
+        ]}));
+        assert_eq!(store.list_audit().unwrap().len(), before);
+        let list = desktop_call(&tmp.path().join("state/operator.sock"), json!({"id":1,"op":"desktop","action":"list"})).await;
+        assert!(list["pending"].as_array().unwrap().is_empty());
+        assert!(list["sessions"].as_array().unwrap().is_empty());
+        server.shutdown().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn node_desktop_open_act_and_transport_rejects_answer() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -1834,6 +1882,17 @@ async fn desktop_open_rejects_unknown_node() {
     assert_eq!(reply["id"], 99);
     assert_eq!(reply["ok"], false);
     assert_eq!(reply["error"]["code"], "not_found");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_missing_node_has_no_desktop_nodes_hint_for_other_callers() {
+    let (tmp, _store, server, _control) = chat_fixture().await;
+    for actor in ["mcp", "operator"] {
+        let request = serde_json::json!({"id":99,"op":"desktop","action":"open","actor":actor,"node":"missing","controller":"test"});
+        let reply = desktop_call(&tmp.path().join("state/operator.sock"), request).await;
+        assert_eq!(reply["error"], serde_json::json!({"code":"not_found","message":"node not found: missing"}));
+    }
     server.shutdown().await;
 }
 

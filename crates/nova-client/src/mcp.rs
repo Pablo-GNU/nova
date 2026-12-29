@@ -33,14 +33,15 @@ fn error(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn tools() -> Value {
-    let node = json!({"type":"string","description":"Node ID, including child IDs such as win-desktop/wsl."});
+    let node = json!({"type":"string","description":"Node ID from desktop_nodes, including child IDs such as win-desktop/wsl."});
     let token = json!({"type":"string","description":"Token returned by desktop_open or desktop_wait."});
     let string = json!({"type":"string"});
     let integer = json!({"type":"integer"});
     let strings = json!({"type":"array","items":{"type":"string"}});
     let mut list = Vec::new();
     for (name, description, properties, required) in [
-        ("desktop_open", "Request human confirmation. If queued, use desktop_wait with the returned ticket; otherwise use the returned token.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
+        ("desktop_nodes", "List approved nodes and their operating system and online status.", json!({}), json!([])),
+        ("desktop_open", "Call desktop_nodes first if the node name is unknown; the core itself is not a node. Request human confirmation. If queued, use desktop_wait with the returned ticket; otherwise use the returned token.", json!({"node":node,"purpose":string}), json!(["node","purpose"])),
         ("desktop_wait", "Wait up to 10 minutes for a queued desktop request; call again with the same ticket if still queued.", json!({"ticket":string}), json!(["ticket"])),
         ("desktop_screenshot", "Capture the screen as a PNG or JPEG image.", json!({"node":node,"token":token,"max_dim":{"type":"integer","minimum":1},"display":{"type":"integer","minimum":0}}), json!(["node","token"])),
         ("desktop_click", "Move to coordinates and click; the two actions are not atomic.", json!({"node":node,"token":token,"x":integer,"y":integer,"button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":10}}), json!(["node","token","x","y"])),
@@ -387,6 +388,7 @@ fn desktop_steps_with_deadlines(dir: &Path, args: &Value, caller: &str, limit: D
 fn check_desktop(name: &str, args: &Value) -> Result<(), String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let (required, optional): (&[&str], &[&str]) = match name {
+        "desktop_nodes" => (&[], &[]),
         "desktop_open" => (&["node", "purpose"], &[]),
         "desktop_wait" => (&["ticket"], &[]),
         "desktop_close" => (&["node", "token"], &[]),
@@ -450,6 +452,7 @@ fn desktop_call_bounded(dir: &Path, name: &str, args: &Value, caller: &str,
     let args = args.as_object().unwrap();
     let node = args.get("node").unwrap_or(&Value::Null);
     let (op, payload) = match name {
+        "desktop_nodes" => ("nodes", json!({})),
         "desktop_open" => {
             let clean: String = args["purpose"].as_str().unwrap().chars().filter(|c| !c.is_control()).collect();
             let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -480,8 +483,12 @@ fn desktop_call_bounded(dir: &Path, name: &str, args: &Value, caller: &str,
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|d| d.is_zero()) { return Err("time limit reached".into()); }
         ipc_call(dir, caller, op, payload.clone(), remaining)
-            .map_err(|error| bounded_ipc_error(error,
-                deadline.is_some() && name != "desktop_screenshot"))?
+            .map_err(|error| {
+                let error = bounded_ipc_error(error, deadline.is_some() && name != "desktop_screenshot");
+                if name == "desktop_open" && error.starts_with("not_found: node not found: ") {
+                    format!("{error}; call desktop_nodes to discover node IDs")
+                } else { error }
+            })?
     };
     if name == "desktop_click" {
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));

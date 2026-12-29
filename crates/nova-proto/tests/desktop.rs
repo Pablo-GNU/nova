@@ -8,6 +8,7 @@ fn envelope(kind: &str, payload: serde_json::Value) -> Envelope {
 #[test]
 fn desktop_round_trips() {
     for (kind, payload) in [
+        ("node.desktop.call", json!({"call_id":"nodes","caller":"agent","op":"nodes","args":{}})),
         ("node.desktop.call", json!({"call_id":"c1","caller":"gentle-shell n","op":"open","args":{"node":"n","controller":"test"}})),
         ("node.desktop.call", json!({"call_id":"c2","caller":"gentle-shell n","op":"wait","args":{"ticket":"t"}})),
         ("node.desktop.call", json!({"call_id":"c3","caller":"gentle-shell n","op":"act","args":{"node":"n","token":"t","request":{"type":"desktop.type","payload":{"text":"hi"}}}})),

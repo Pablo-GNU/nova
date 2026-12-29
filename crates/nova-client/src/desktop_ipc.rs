@@ -11,6 +11,7 @@ const TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Time allowed for a single call, excluding the transport grace period.
 pub fn call_timeout(op: &str, args: &Value) -> Duration {
+    if op == "nodes" { return Duration::from_secs(5); }
     if op == "wait" { return Duration::from_secs(120); }
     if op == "act" && args["request"]["type"] == "desktop.exec" {
         let seconds = args["request"]["payload"]["request"]["timeout_secs"].as_u64().filter(|n| (1..=3600).contains(n)).unwrap_or(60);
@@ -149,6 +150,7 @@ async fn forward(request: Request, node: &str, outbound: mpsc::Sender<Envelope>,
     if aws_lc_rs::rand::fill(&mut random).is_err() { return failure("internal", "call id generation failed"); }
     let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let timeout = call_timeout(&request.op, &request.args);
+    let nodes = request.op == "nodes";
     let call = NodeDesktopCall { call_id: id.clone(), caller: request.caller, op: request.op, args: request.args };
     let envelope = Envelope::new(id.clone(), node, None, Message::NodeDesktopCall(call));
     if envelope.refusal().is_some() { return failure("invalid", "invalid desktop IPC request"); }
@@ -168,6 +170,7 @@ async fn forward(request: Request, node: &str, outbound: mpsc::Sender<Envelope>,
         Ok(Ok(result)) if result.ok => json!({"ok":true,"result":result.result}),
         Ok(Ok(result)) => json!({"ok":false,"error":result.error}),
         Ok(Err(_)) => failure("offline", "core disconnected"),
+        Err(_) if nodes => failure("timeout", "core did not answer; it may need an update"),
         Err(_) => failure("timeout", "desktop call timed out"),
     }
 }
@@ -185,6 +188,20 @@ mod tests {
         assert_eq!(call_timeout("act", &exec(Value::Null)), Duration::from_secs(75));
         assert_eq!(call_timeout("act", &json!({"request":{"type":"desktop.screenshot"}})), Duration::from_secs(150));
         assert_eq!(call_timeout("open", &json!({})), Duration::from_secs(150));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn nodes_reports_an_old_core_timeout() {
+        let (outbound, mut calls) = mpsc::channel(1);
+        let (_online, state) = watch_channel();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let request = Request { caller: "agent".into(), op: "nodes".into(), args: json!({}) };
+        let task = tokio::spawn(forward(request, "node", outbound, state, pending.clone()));
+        assert!(matches!(calls.recv().await.unwrap().message, Message::NodeDesktopCall(_)));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(task.await.unwrap(), json!({"ok":false,"error":{"code":"timeout","message":"core did not answer; it may need an update"}}));
+        assert!(pending.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]

@@ -4195,8 +4195,29 @@ fn node_desktop_reply(node: &str, call_id: String, result: Result<serde_json::Va
 #[cfg(unix)]
 async fn node_desktop_call(node: String, call: nova_proto::NodeDesktopCall, shared: Shared, desktop: Arc<Mutex<super::operator::DesktopState>>, mut shutdown: watch::Receiver<bool>) -> Envelope {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    if !matches!(call.op.as_str(), "open" | "wait" | "act" | "close" | "dequeue") {
+    if !matches!(call.op.as_str(), "open" | "wait" | "act" | "close" | "dequeue" | "nodes") {
         return node_desktop_reply(&node, call.call_id, Err(serde_json::json!({"code":"forbidden","message":"desktop operation forbidden"})));
+    }
+    if call.op == "nodes" {
+        if call.args.as_object().is_none_or(|args| !args.is_empty()) {
+            return node_desktop_reply(&node, call.call_id, Err(serde_json::json!({"code":"invalid","message":"nodes requires empty arguments"})));
+        }
+        let result = shared.lock().ok().and_then(|guard| guard.0.list_nodes().ok()).map(|rows| {
+            let mut rows: Vec<_> = rows.into_iter()
+                .filter(|n| n.role == storage::Role::Node && n.status != storage::NodeStatus::Revoked)
+                .map(|n| {
+                    let os = n.inventory_json.as_deref().and_then(|text| {
+                        let inventory: serde_json::Value = serde_json::from_str(text).ok()?;
+                        let os = inventory.get("os")?.as_str()?;
+                        let version = inventory.get("os_version").and_then(serde_json::Value::as_str).unwrap_or("");
+                        Some(if version.is_empty() { os.to_owned() } else { format!("{os} {version}") })
+                    });
+                    serde_json::json!({"id":n.id,"os":os,"online":n.status == storage::NodeStatus::Online})
+                }).collect();
+            rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            serde_json::json!({"nodes":rows})
+        }).ok_or_else(|| serde_json::json!({"code":"internal","message":"node list unavailable"}));
+        return node_desktop_reply(&node, call.call_id, result);
     }
     let fail = || serde_json::json!({"code":"internal","message":"desktop request interrupted"});
     let mut args = call.args.as_object().cloned().unwrap_or_default();
