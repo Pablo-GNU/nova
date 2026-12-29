@@ -154,6 +154,7 @@ static store_save_result save_networks(const wifi_networks *networks)
     int match = records_match(networks);
     if (match > 0) return 1;
     int write_list = 1;
+    int write_legacy = 1;
     if (load_uncertain) {
         wifi_networks_wipe(&merge_buffer);
         nvs_handle_t reader;
@@ -162,17 +163,18 @@ static store_save_result save_networks(const wifi_networks *networks)
             size_t length = sizeof networks_blob;
             error = nvs_get_blob(reader, "networks", networks_blob, &length);
             if (error == ESP_OK) (void)wifi_networks_decode(&merge_buffer, networks_blob, length);
-            if (readable_or_damaged(error)) {
-                uint8_t legacy_blob[WIFI_CREDENTIAL_BLOB_SIZE] = {0};
-                wifi_credentials legacy = {0};
-                size_t legacy_length = sizeof legacy_blob;
-                if (nvs_get_blob(reader, "credentials", legacy_blob, &legacy_length) == ESP_OK &&
-                    wifi_credentials_decode(&legacy, legacy_blob, legacy_length))
-                    (void)wifi_networks_merge(&merge_buffer, &legacy);
-                clear(&legacy, sizeof legacy);
-                clear(legacy_blob, sizeof legacy_blob);
-            }
+            uint8_t legacy_blob[WIFI_CREDENTIAL_BLOB_SIZE] = {0};
+            wifi_credentials legacy = {0};
+            size_t legacy_length = sizeof legacy_blob;
+            esp_err_t legacy_error = nvs_get_blob(reader, "credentials", legacy_blob, &legacy_length);
+            if (legacy_error == ESP_OK && wifi_credentials_decode(&legacy, legacy_blob, legacy_length))
+                (void)wifi_networks_merge(&merge_buffer, &legacy);
+            if (!readable_or_damaged(legacy_error)) write_legacy = 0;
+            clear(&legacy, sizeof legacy);
+            clear(legacy_blob, sizeof legacy_blob);
             nvs_close(reader);
+        } else if (error != ESP_ERR_NVS_NOT_FOUND) {
+            write_legacy = 0;
         }
         clear(networks_blob, sizeof networks_blob);
         if (!readable_or_damaged(error)) {
@@ -192,6 +194,10 @@ static store_save_result save_networks(const wifi_networks *networks)
             networks = &merge_buffer;
         }
     }
+    if (!write_list && !write_legacy) {
+        wifi_networks_wipe(&merge_buffer);
+        return STORE_NOT_SAVED;
+    }
     if (write_list && !wifi_networks_encode(networks, networks_blob, sizeof networks_blob)) {
         wifi_networks_wipe(&merge_buffer);
         return 0;
@@ -207,8 +213,10 @@ static store_save_result save_networks(const wifi_networks *networks)
     esp_err_t error = nvs_open("wifi", NVS_READWRITE, &handle);
     if (error == ESP_OK) {
         /* Legacy first: after a power cut, boot merge recovers the newest network. */
-        error = networks->count ? nvs_set_blob(handle, "credentials", legacy, sizeof legacy) : nvs_erase_key(handle, "credentials");
-        if (!networks->count && error == ESP_ERR_NVS_NOT_FOUND) error = ESP_OK;
+        if (write_legacy) {
+            error = networks->count ? nvs_set_blob(handle, "credentials", legacy, sizeof legacy) : nvs_erase_key(handle, "credentials");
+            if (!networks->count && error == ESP_ERR_NVS_NOT_FOUND) error = ESP_OK;
+        }
         if (error == ESP_OK && write_list) error = nvs_set_blob(handle, "networks", networks_blob, sizeof networks_blob);
         if (error == ESP_OK) error = nvs_commit(handle);
         nvs_close(handle);
@@ -219,11 +227,11 @@ static store_save_result save_networks(const wifi_networks *networks)
         wifi_networks_wipe(&checkpoint);
         checkpoint = merge_buffer;
         strip_passwords(&checkpoint);
-        wifi_networks_wipe(&pending_removed);
+        if (write_legacy) wifi_networks_wipe(&pending_removed);
     }
     wifi_networks_wipe(&merge_buffer);
     return error != ESP_OK ? STORE_NOT_SAVED :
-        write_list ? STORE_SAVED : STORE_SAVED_LATEST;
+        !write_list ? STORE_SAVED_LATEST : !write_legacy ? STORE_SAVED_LIST : STORE_SAVED;
 }
 
 store_save_result store_save_networks(const wifi_networks *networks)
@@ -231,6 +239,22 @@ store_save_result store_save_networks(const wifi_networks *networks)
     store_save_result saved = save_networks(networks);
     if (saved != STORE_SAVED) ESP_LOGW("store", "Could not save complete network list");
     return saved;
+}
+
+int store_forget_network(const wifi_networks *current, const uint8_t *ssid, size_t len)
+{
+    static wifi_networks candidate;
+    if (!current) return 0;
+    candidate = *current;
+    int removed = wifi_networks_remove(&candidate, ssid, len);
+    store_save_result result = removed ? store_save_networks(&candidate) : STORE_NOT_SAVED;
+    wifi_networks_wipe(&candidate);
+    if (removed && result != STORE_SAVED) {
+        store_save_result restored = store_save_networks(current);
+        if (restored == STORE_NOT_SAVED || restored == STORE_SAVED_LIST)
+            ESP_LOGW("store", "Could not restore retained credentials");
+    }
+    return removed && result == STORE_SAVED;
 }
 
 int store_load_volume(unsigned *volume)

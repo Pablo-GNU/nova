@@ -179,12 +179,8 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
             refresh_saved(app);
         }
     } else if (action->kind == WIFI_ACT_FORGET) {
-        static wifi_networks candidate;
-        candidate = app->policy.networks;
-        int removed = wifi_networks_remove(&candidate, action->ssid, action->ssid_len);
-        store_save_result result = removed ? store_save_networks(&candidate) : STORE_NOT_SAVED;
-        wifi_networks_wipe(&candidate);
-        if (result == STORE_SAVED && net_policy_forget(&app->policy, action->ssid, action->ssid_len)) {
+        if (store_forget_network(&app->policy.networks, action->ssid, action->ssid_len) &&
+            net_policy_forget(&app->policy, action->ssid, action->ssid_len)) {
             refresh_saved(app);
         } else {
             wifi_setup_forget_failed(&app->setup);

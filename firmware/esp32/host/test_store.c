@@ -20,6 +20,7 @@ static int fail_open;
 static int fail_open_read;
 static int fail_read;
 static int fail_list_read;
+static int fail_legacy_read;
 
 static record *lookup(const char *key)
 {
@@ -47,7 +48,8 @@ void nvs_close(nvs_handle_t handle)
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *out, size_t *len)
 {
     assert(handle == 1);
-    if (fail_read || (fail_list_read && !strcmp(key, "networks"))) return 99;
+    if (fail_read || (fail_list_read && !strcmp(key, "networks")) ||
+        (fail_legacy_read && !strcmp(key, "credentials"))) return 99;
     record *r = lookup(key);
     if (!r->present || *len < r->len) return ESP_ERR_NVS_NOT_FOUND;
     memcpy(out, r->bytes, r->len);
@@ -114,6 +116,7 @@ static void reset(void)
     memset(&legacy_record, 0, sizeof legacy_record);
     memset(&list_record, 0, sizeof list_record);
     writes = commits = cut_after = fail_open = fail_open_read = fail_read = fail_list_read = 0;
+    fail_legacy_read = 0;
 }
 static wifi_credentials credential(char name, const char *password)
 {
@@ -410,9 +413,64 @@ static void test_forget_save_results(void)
     wifi_networks_wipe(&reduced); wifi_networks_wipe(&after);
 }
 
+static void test_unreadable_legacy_preserved(void)
+{
+    reset();
+    wifi_credentials a = credential('a', "old"), b = credential('b', "new");
+    wifi_networks loaded = {0}, after = {0};
+    raw_legacy(&a);
+    fail_legacy_read = 1;
+    assert(!store_load_networks(&loaded));
+    assert(wifi_networks_add(&loaded, &b));
+    assert(store_save_networks(&loaded) == 3);
+    fail_legacy_read = 0;
+    assert(store_load_networks(&after));
+    assert(after.count == 2 && after.items[0].ssid[0] == 'a');
+    assert(wifi_networks_find(&after, (const uint8_t *)"b", 1));
+    wifi_networks both = after;
+    reset(); raw_list(&both); raw_legacy(&a);
+    fail_legacy_read = 1;
+    assert(store_load_networks(&loaded));
+    assert(!store_forget_network(&loaded, (const uint8_t *)"a", 1));
+    fail_legacy_read = 0;
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    assert(wifi_networks_find(&after, (const uint8_t *)"b", 1));
+    wifi_networks_wipe(&both);
+    wifi_networks_wipe(&loaded); wifi_networks_wipe(&after);
+}
+
+static void test_forget_restore(void)
+{
+    wifi_credentials a = credential('a', "old"), b = credential('b', "next");
+    wifi_networks all = {0}, loaded = {0}, after = {0};
+    assert(wifi_networks_add(&all, &b));
+    assert(wifi_networks_add(&all, &a));
+    for (int extra = 0; extra < 2; extra++) {
+        reset(); raw_list(&all); raw_legacy(&a);
+        fail_list_read = 1;
+        assert(store_load_networks(&loaded));
+        if (extra) assert(wifi_networks_add(&loaded, &b));
+        if (extra) assert(wifi_networks_add(&loaded, &a));
+        assert(!store_forget_network(&loaded, (const uint8_t *)"a", 1));
+        assert(store_load_networks(&after));
+        assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    }
+    reset(); raw_list(&all); raw_legacy(&a);
+    assert(store_load_networks(&loaded));
+    cut_after = writes + 2;
+    assert(!store_forget_network(&loaded, (const uint8_t *)"a", 1));
+    fail_list_read = 1;
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    wifi_networks_wipe(&all); wifi_networks_wipe(&loaded); wifi_networks_wipe(&after);
+}
+
 int main(void)
 {
     assert(store_init());
+    test_unreadable_legacy_preserved();
+    test_forget_restore();
     test_forget_save_results();
     test_load_and_migration();
     test_read_error_recovery();
