@@ -6,6 +6,7 @@
 #include "nova_quiet_sync.h"
 
 #include <stdatomic.h>
+#include "esp_attr.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -35,8 +36,8 @@
 static nova_link *link;
 static nova_voice *voice;
 static SemaphoreHandle_t snapshot_lock;
-static nova_service_info snapshot;
-static nova_service_info published;
+static EXT_RAM_BSS_ATTR nova_service_info snapshot;
+static EXT_RAM_BSS_ATTR nova_service_info published;
 static TaskHandle_t task;
 static atomic_uint mic_level;
 static atomic_int style_pending;
@@ -44,9 +45,9 @@ static atomic_int style_connected;
 static atomic_int style_failed;
 static int style_known;
 static int style_gentleman;
-static nova_msg_t style_message;
-static nova_quiet_config quiet;
-static nova_quiet_config quiet_next;
+static EXT_RAM_BSS_ATTR nova_msg_t style_message;
+static EXT_RAM_BSS_ATTR nova_quiet_config quiet;
+static EXT_RAM_BSS_ATTR nova_quiet_config quiet_next;
 static uint64_t quiet_stored_revision;
 static int quiet_stored;
 static nova_quiet_sync quiet_sync;
@@ -67,8 +68,8 @@ static uint64_t press_time;
 static int press_pending;
 static int press_allowed;
 static char node_id[NOVA_ID_SIZE];
-static char last_transcript[NOVA_TEXT_SIZE];
-static char last_reply[NOVA_TEXT_SIZE];
+static EXT_RAM_BSS_ATTR char last_transcript[NOVA_TEXT_SIZE];
+static EXT_RAM_BSS_ATTR char last_reply[NOVA_TEXT_SIZE];
 static int (*load_credentials)(void *, nova_link_credentials *);
 static void (*release_credentials)(void *, nova_link_credentials *);
 static int suppress_audio;

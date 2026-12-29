@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_event.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -32,9 +33,9 @@ static QueueHandle_t commands;
 static QueueHandle_t events;
 static esp_netif_t *station;
 static portMUX_TYPE scan_lock = portMUX_INITIALIZER_UNLOCKED;
-static wifi_ap scan_results[SCAN_LIMIT];
+static EXT_RAM_BSS_ATTR wifi_ap scan_results[SCAN_LIMIT];
 static size_t scan_count;
-static wifi_ap_record_t records[SCAN_LIMIT];
+static EXT_RAM_BSS_ATTR wifi_ap_record_t records[SCAN_LIMIT];
 static radio_state state;
 static int associated;
 static int scanning_online;

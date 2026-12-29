@@ -1,6 +1,7 @@
 #include "store.h"
 #include <string.h>
 #include "esp_log.h"
+#include "esp_attr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -14,12 +15,12 @@ typedef struct {
 } stored_state;
 
 static int available, unreadable;
-static stored_state stored;
+static EXT_RAM_BSS_ATTR stored_state stored;
 /* A failed load can hide saved networks from the policy for the whole session.
  * Keep recovered extras until observed, forgotten, evicted, or the next load. */
-static wifi_networks known, extras, effective_buffer, final_buffer, candidate;
-static uint8_t list_blob[WIFI_NETWORKS_BLOB_SIZE];
-static uint8_t legacy_blob[WIFI_CREDENTIAL_BLOB_SIZE];
+static EXT_RAM_BSS_ATTR wifi_networks known, extras, effective_buffer, final_buffer, candidate;
+static EXT_RAM_BSS_ATTR uint8_t list_blob[WIFI_NETWORKS_BLOB_SIZE];
+static EXT_RAM_BSS_ATTR uint8_t legacy_blob[WIFI_CREDENTIAL_BLOB_SIZE];
 
 static void clear(void *data, size_t size)
 {
@@ -336,7 +337,7 @@ int store_save_style(int gentleman)
 
 int store_load_quiet(nova_quiet_config *config)
 {
-    static uint8_t blob[NOVA_QUIET_ENCODED_MAX];
+    static EXT_RAM_BSS_ATTR uint8_t blob[NOVA_QUIET_ENCODED_MAX];
     if (!available || !config) {
         return 0;
     }
@@ -352,7 +353,7 @@ int store_load_quiet(nova_quiet_config *config)
 
 int store_save_quiet(const nova_quiet_config *config)
 {
-    static uint8_t blob[NOVA_QUIET_ENCODED_MAX];
+    static EXT_RAM_BSS_ATTR uint8_t blob[NOVA_QUIET_ENCODED_MAX];
     if (!available || !config) {
         return 0;
     }

@@ -23,6 +23,7 @@
 #include "identity.h"
 #include "renew_store.h"
 #include "trust_cache.h"
+#include "esp_attr.h"
 #include "tailscale.h"
 #if NOVA_TAILSCALE
 #include "microlink.h"
@@ -49,7 +50,7 @@ static uint8_t *trust_data;
 static size_t trust_len;
 static nova_session_anchor session_anchors[NOVA_SESSION_MAX_ANCHORS];
 static char node[BOUND_MAX_TEXT + 1];
-static char addresses[BOUND_MAX_ADDRS][BOUND_MAX_TEXT + 1];
+static EXT_RAM_BSS_ATTR char addresses[BOUND_MAX_ADDRS][BOUND_MAX_TEXT + 1];
 static char host_name[BOUND_MAX_TEXT + 1];
 static uint16_t port;
 static size_t next_address;

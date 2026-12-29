@@ -2,6 +2,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -108,12 +109,14 @@ static void wipe(void *data, size_t size)
 
 static void set_network(app_state *app, int up, uint32_t ip, uint64_t now)
 {
+    if (up) tailscale_network_up();
+    else tailscale_network_down();
     uint32_t generation = pair_service_network(up, ip);
     if (service_started) {
         nova_service_network(up);
     }
     screen_policy_network(&app->screen, up, generation);
-    if (up) { app->network_started_ms = now; tailscale_network_up(); }
+    if (up) app->network_started_ms = now;
     else memset(&app->pairing, 0, sizeof app->pairing);
 }
 
@@ -226,7 +229,7 @@ static void open_setup(app_state *app, uint64_t now)
 static void network_event(app_state *app, const net_event *event, uint64_t now)
 {
     if (event->kind == NET_EVENT_SCAN) {
-        static wifi_ap aps[40];
+        static EXT_RAM_BSS_ATTR wifi_ap aps[40];
         if (event->generation & NET_SCAN_AUTO) {
             if (app->policy.state == NET_SCANNING &&
                 event->generation == (app->policy.generation | NET_SCAN_AUTO)) {
@@ -812,7 +815,7 @@ static void ui_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    static app_state app;
+    static EXT_RAM_BSS_ATTR app_state app;
     initialize_app(&app, (uint64_t)esp_timer_get_time() / 1000);
     ui_canvas canvas;
     ui_canvas_init(&canvas, pixels);
@@ -848,6 +851,7 @@ static void ui_task(void *arg)
     for (;;) {
         int64_t now_us = esp_timer_get_time();
         uint64_t now = (uint64_t)now_us / 1000;
+        if (app.screen.network) tailscale_network_up();
         app.test_state = audio_test_status();
         if (update_voice(&app, now)) dirty = 1;
         net_event network;

@@ -11,18 +11,18 @@ case "$mode" in ON) dir=build; config="$PWD/sdkconfig.on"; bash microlink/fetch.
 if [[ ! -e "$config" ]]; then
     if [[ -e sdkconfig ]]; then cp sdkconfig "$config"; else cp sdkconfig.defaults "$config"; fi
 fi
-if [[ "$mode" == ON ]]; then
-    python - "$config" sdkconfig.tailscale <<'PY'
+python - "$config" "$mode" sdkconfig.tailscale <<'PY'
 import re, sys
-config, overlay = sys.argv[1:]
-with open(overlay) as f: extra = f.read()
+config, mode, overlay = sys.argv[1:]
+extra = 'CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y\n'
+if mode == 'ON':
+    with open(overlay) as f: extra += f.read()
 names = set(re.findall(r'^(?:# )?(CONFIG_[A-Za-z0-9_]+)(?:=| is not set)', extra, re.M))
 with open(config) as f: lines = f.readlines()
 with open(config, 'w') as f:
     f.writelines(line for line in lines if not any(line.startswith(n + '=') or line.startswith('# ' + n + ' is not set') for n in names))
     f.write('\n' + extra)
 PY
-fi
 vendor_args=()
 if [[ -n "${NOVA_WAKE_VENDOR:-}" ]]; then vendor_args+=("-DNOVA_WAKE_VENDOR=$NOVA_WAKE_VENDOR"); fi
 idf.py -B "$dir" -D SDKCONFIG="$config" -D NOVA_TAILSCALE="$mode" -DNOVA_RENEW_NOW="${NOVA_RENEW_NOW:-OFF}" -DNOVA_WAKE_SELFTEST="${NOVA_WAKE_SELFTEST:-OFF}" "${vendor_args[@]}" reconfigure
