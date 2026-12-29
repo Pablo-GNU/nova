@@ -48,6 +48,7 @@ uint32_t net_policy_boot(net_policy *p)
 void net_policy_open_setup(net_policy *p)
 {
     p->setup_online = p->state == NET_CONNECTED;
+    p->backoff_seconds = 1;
     if (!p->setup_online) advance(p);
     clear(&p->pending, sizeof p->pending);
     p->setup_attempt = 0;
@@ -114,7 +115,7 @@ uint32_t net_policy_close(net_policy *p)
     return connect_first(p);
 }
 
-int net_policy_success(net_policy *p, uint32_t generation)
+int net_policy_success(net_policy *p, uint32_t generation, uint64_t now_ms)
 {
     if (!generation || p->generation != generation || p->state != NET_CONNECTING) return 0;
     if (p->setup_attempt) {
@@ -126,7 +127,7 @@ int net_policy_success(net_policy *p, uint32_t generation)
     p->has_saved = 1;
     p->state = NET_CONNECTED;
     p->action = NET_ACTION_NONE;
-    p->backoff_seconds = 1;
+    p->connected_at_ms = now_ms;
     return 1;
 }
 
@@ -150,7 +151,13 @@ int net_policy_failure(net_policy *p, uint32_t generation, uint64_t now)
     }
     if (p->state != NET_CONNECTING && p->state != NET_CONNECTED) return 0;
     if (p->state == NET_CONNECTED) {
-        connect_first(p);
+        if (!p->has_saved) connect_first(p);
+        else if (now >= p->connected_at_ms && now - p->connected_at_ms >= 30000) {
+            p->backoff_seconds = 1;
+            connect_first(p);
+        } else {
+            wait_retry(p, now);
+        }
         return 1;
     }
     if (p->setup_attempt) {
@@ -178,20 +185,25 @@ int net_policy_failure(net_policy *p, uint32_t generation, uint64_t now)
 
 uint32_t net_policy_tick(net_policy *p, uint64_t now)
 {
+    if (p->state == NET_CONNECTED && now >= p->connected_at_ms &&
+        now - p->connected_at_ms >= 30000) p->backoff_seconds = 1;
     return p->state == NET_WAITING && now >= p->retry_at_ms ? connect_first(p) : 0;
 }
 
 int net_policy_scan_result(net_policy *p, uint32_t generation, const wifi_ap *aps,
                            size_t count, uint64_t now)
 {
-    (void)now;
     if (p->state != NET_SCANNING || generation != (p->generation | NET_SCAN_AUTO)) return 0;
     int strength[WIFI_NETWORKS_LIMIT];
+    int reject_open[WIFI_NETWORKS_LIMIT] = {0};
     p->candidate_count = p->candidate_next = 0;
     for (size_t i = 0; i < p->networks.count; i++) {
         int best = -999;
         for (size_t j = 0; aps && j < count; j++) {
             const wifi_credentials *c = &p->networks.items[i];
+            if (c->ssid_len == aps[j].ssid_len &&
+                !memcmp(c->ssid, aps[j].ssid, c->ssid_len) && c->password[0] &&
+                aps[j].security == WIFI_OPEN) reject_open[i] = 1;
             if (c->ssid_len != aps[j].ssid_len || memcmp(c->ssid, aps[j].ssid, c->ssid_len) ||
                 (c->password[0] && aps[j].security != WIFI_SECURED) ||
                 (!c->password[0] && aps[j].security != WIFI_OPEN)) continue;
@@ -209,12 +221,11 @@ int net_policy_scan_result(net_policy *p, uint32_t generation, const wifi_ap *ap
     }
     if (!p->candidate_count) {
         for (size_t i = 0; i < p->networks.count; i++) {
-            p->candidates[p->candidate_count++] = (uint8_t)i;
+            if (!reject_open[i]) p->candidates[p->candidate_count++] = (uint8_t)i;
         }
     }
     if (!p->candidate_count) {
-        p->state = NET_SETUP;
-        p->action = NET_ACTION_NONE;
+        wait_retry(p, now);
         return 1;
     }
     p->after_scan = 1;

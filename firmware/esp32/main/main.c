@@ -191,7 +191,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
         }
     } else if (event->kind == NET_EVENT_CONNECTED) {
         int setup_attempt = app->policy.setup_attempt;
-        if (net_policy_success(&app->policy, event->generation)) {
+        if (net_policy_success(&app->policy, event->generation, now)) {
             set_network(app, 1, event->ipv4, now);
             (void)store_save_networks(&app->policy.networks);
             memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);

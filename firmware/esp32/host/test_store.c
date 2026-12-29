@@ -1,4 +1,5 @@
 #include "store.h"
+#include "ui/net_policy.h"
 #include "nvs.h"
 #include <assert.h>
 #include <stdio.h>
@@ -16,7 +17,9 @@ static int writes;
 static int commits;
 static int cut_after;
 static int fail_open;
+static int fail_open_read;
 static int fail_read;
+static int fail_list_read;
 
 static record *lookup(const char *key)
 {
@@ -32,9 +35,8 @@ esp_err_t nvs_flash_init(void)
 }
 esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *out)
 {
-    (void)mode;
     assert(!strcmp(name, "wifi"));
-    if (fail_open) return 99;
+    if (fail_open || (fail_open_read && mode == NVS_READONLY)) return 99;
     *out = 1;
     return ESP_OK;
 }
@@ -45,7 +47,7 @@ void nvs_close(nvs_handle_t handle)
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *out, size_t *len)
 {
     assert(handle == 1);
-    if (fail_read) return 99;
+    if (fail_read || (fail_list_read && !strcmp(key, "networks"))) return 99;
     record *r = lookup(key);
     if (!r->present || *len < r->len) return ESP_ERR_NVS_NOT_FOUND;
     memcpy(out, r->bytes, r->len);
@@ -111,7 +113,7 @@ static void reset(void)
 {
     memset(&legacy_record, 0, sizeof legacy_record);
     memset(&list_record, 0, sizeof list_record);
-    writes = commits = cut_after = fail_open = fail_read = 0;
+    writes = commits = cut_after = fail_open = fail_open_read = fail_read = fail_list_read = 0;
 }
 static wifi_credentials credential(char name, const char *password)
 {
@@ -182,14 +184,142 @@ static void test_load_and_migration(void)
     assert_loaded(&only_b);
     writes = commits = 0;
     fail_read = 1;
-    assert(!store_save_networks(&two));
-    assert(writes == 0 && commits == 0);
+    assert(store_save_networks(&two));
+    assert(writes == 2 && commits == 1);
     fail_read = 0;
     fail_open = 1;
     writes = commits = 0;
     assert(!store_save_networks(&two));
     assert(writes == 0 && commits == 0);
 }
+static void test_read_error_recovery(void)
+{
+    reset();
+    wifi_credentials a = credential('a', "a");
+    wifi_credentials b = credential('b', "b");
+    wifi_credentials c = credential('c', "c");
+    wifi_networks original = {0};
+    assert(wifi_networks_add(&original, &c));
+    assert(wifi_networks_add(&original, &a));
+    raw_list(&original);
+    raw_legacy(&a);
+    fail_list_read = 1;
+    wifi_networks loaded = {0};
+    assert(store_load_networks(&loaded));
+    assert(loaded.count == 1);
+    assert(wifi_networks_add(&loaded, &b));
+    assert(store_save_networks(&loaded));
+    assert(writes == 1);
+    fail_list_read = 0;
+    wifi_networks expected = original;
+    assert(wifi_networks_add(&expected, &b));
+    assert_loaded(&expected);
+    wifi_networks_wipe(&loaded);
+    wifi_networks_wipe(&expected);
+    reset();
+    raw_list(&original);
+    raw_legacy(&a);
+    fail_list_read = 1;
+    assert(store_load_networks(&loaded));
+    assert(wifi_networks_add(&loaded, &b));
+    fail_list_read = 0;
+    assert(store_save_networks(&loaded));
+    assert(wifi_networks_remove(&loaded, (const uint8_t *)"b", 1));
+    fail_list_read = 1;
+    assert(store_save_networks(&loaded));
+    fail_list_read = 0;
+    assert(store_save_networks(&loaded));
+    assert_loaded(&original);
+    wifi_networks_wipe(&loaded);
+    reset();
+    raw_list(&original);
+    raw_legacy(&a);
+    fail_open_read = 1;
+    assert(!store_load_networks(&loaded));
+    assert(wifi_networks_add(&loaded, &b));
+    fail_open_read = 0;
+    assert(store_save_networks(&loaded));
+    expected = original;
+    assert(wifi_networks_add(&expected, &b));
+    assert_loaded(&expected);
+    wifi_networks_wipe(&loaded);
+    wifi_networks_wipe(&expected);
+    reset();
+    raw_legacy(&a);
+    fail_open_read = 1;
+    assert(!store_load_networks(&loaded));
+    assert(wifi_networks_add(&loaded, &b));
+    fail_open_read = 0;
+    assert(store_save_networks(&loaded));
+    wifi_networks migrated = {0};
+    assert(wifi_networks_add(&migrated, &a));
+    assert(wifi_networks_add(&migrated, &b));
+    assert_loaded(&migrated);
+    wifi_networks_wipe(&migrated);
+    wifi_networks_wipe(&loaded);
+    reset();
+    raw_list(&original);
+    raw_legacy(&a);
+    fail_list_read = 1;
+    assert(store_load_networks(&loaded));
+    net_policy p;
+    net_policy_init(&p, &loaded);
+    assert(net_policy_forget(&p, (const uint8_t *)"a", 1));
+    assert(wifi_networks_add(&p.networks, &b));
+    fail_list_read = 0;
+    assert(store_save_networks(&p.networks));
+    wifi_networks wanted = {0};
+    assert(wifi_networks_add(&wanted, &c));
+    assert(wifi_networks_add(&wanted, &b));
+    assert_loaded(&wanted);
+    net_policy_wipe(&p);
+    wifi_networks_wipe(&wanted);
+    wifi_networks_wipe(&loaded);
+    wifi_networks_wipe(&original);
+}
+
+static void test_forget_cuts(void)
+{
+    wifi_credentials a = credential('a', "a");
+    wifi_credentials b = credential('b', "b");
+    wifi_networks original = {0};
+    assert(wifi_networks_add(&original, &a));
+    assert(wifi_networks_add(&original, &b));
+    for (int cut = 1; cut <= 2; cut++) {
+        reset();
+        raw_list(&original);
+        raw_legacy(&b);
+        wifi_networks loaded = {0};
+        assert(store_load_networks(&loaded));
+        net_policy p;
+        net_policy_init(&p, &loaded);
+        assert(net_policy_forget(&p, (const uint8_t *)"a", 1));
+        cut_after = cut;
+        assert(!store_save_networks(&p.networks));
+        cut_after = 0;
+        wifi_networks after = {0};
+        assert(store_load_networks(&after));
+        assert(wifi_networks_find(&after, (const uint8_t *)"b", 1));
+        net_policy_wipe(&p);
+        wifi_networks_wipe(&loaded);
+        wifi_networks_wipe(&after);
+    }
+    reset();
+    raw_list(&original);
+    raw_legacy(&b);
+    wifi_networks loaded = {0};
+    assert(store_load_networks(&loaded));
+    net_policy p;
+    net_policy_init(&p, &loaded);
+    assert(net_policy_forget(&p, (const uint8_t *)"a", 1));
+    assert(net_policy_forget(&p, (const uint8_t *)"b", 1));
+    assert(store_save_networks(&p.networks));
+    assert_loaded(&p.networks);
+    net_policy_wipe(&p);
+    wifi_networks_wipe(&loaded);
+    wifi_networks_wipe(&original);
+}
+
 static void power_cut(const wifi_networks *before, const wifi_networks *after)
 {
     for (int cut = 1; cut <= 2; cut++) {
@@ -231,6 +361,8 @@ int main(void)
 {
     assert(store_init());
     test_load_and_migration();
+    test_read_error_recovery();
+    test_forget_cuts();
     test_power_cuts();
     puts("wifi store: PASS");
     return 0;

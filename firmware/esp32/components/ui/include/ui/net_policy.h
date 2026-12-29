@@ -13,6 +13,7 @@ typedef struct {
     uint32_t generation;
     unsigned backoff_seconds;
     uint64_t retry_at_ms;
+    uint64_t connected_at_ms;
     uint8_t candidates[WIFI_NETWORKS_LIMIT];
     size_t candidate_count, candidate_next;
     int after_scan;
@@ -27,7 +28,7 @@ int net_policy_forget(net_policy *p, const uint8_t *ssid, size_t len);
 size_t net_policy_ssid_count(const net_policy *p);
 int net_policy_ssid_at(const net_policy *p, size_t index, uint8_t ssid[32], size_t *len);
 uint32_t net_policy_close(net_policy *p);
-int net_policy_success(net_policy *p, uint32_t generation);
+int net_policy_success(net_policy *p, uint32_t generation, uint64_t now_ms);
 int net_policy_failure(net_policy *p, uint32_t generation, uint64_t now_ms);
 uint32_t net_policy_tick(net_policy *p, uint64_t now_ms);
 int net_policy_scan_result(net_policy *p, uint32_t generation, const wifi_ap *aps, size_t count, uint64_t now_ms);

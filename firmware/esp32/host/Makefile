@@ -221,7 +221,7 @@ build/test_turn_report: test_turn_report.c ../components/board/turn_report.c
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/board -I../components/nova/include $(filter %.c,$^) -o $@
 
-build/test_store: test_store.c ../components/board/store.c ../components/ui/wifi_networks.c ../components/ui/wifi_portable.c
+build/test_store: test_store.c ../components/board/store.c ../components/ui/net_policy.c ../components/ui/wifi_networks.c ../components/ui/wifi_portable.c
 	mkdir -p build
 	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/ui/include -I../components/nova/include $^ -o $@
 
