@@ -1,6 +1,7 @@
 #include "ui/pair_policy.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 int main(void)
 {
     static const struct { int key, bound; pair_load_decision expected; } cases[] = {
@@ -22,6 +23,13 @@ int main(void)
         assert(pair_policy_result(outcomes[i].value, 0) == outcomes[i].expected);
         assert(pair_policy_result(outcomes[i].value, 1) == PAIR_OUT_LISTEN);
     }
+    char name[15];
+    assert(pair_device_name(name, sizeof name, 0xa3, 0x10, "1F:2E 8899"));
+    assert(strcmp(name, "nova-a310-1f2e") == 0);
+    assert(pair_device_name(name, sizeof name, 0, 0xff, "abcdef"));
+    assert(strcmp(name, "nova-00ff-abcd") == 0);
+    assert(!pair_device_name(name, sizeof name - 1, 0, 0, "1234"));
+    assert(!pair_device_name(name, sizeof name, 0, 0, "1:2 3"));
     puts("pair policy: PASS");
     return 0;
 }

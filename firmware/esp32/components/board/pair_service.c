@@ -141,8 +141,8 @@ static int make_name(pair_event *event)
 {
     uint8_t mac[6];
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) return 0;
-    int n = snprintf(event->name, sizeof event->name, "nova-esp-%02x%02x", mac[4], mac[5]);
-    return n > 0 && (size_t)n < sizeof event->name;
+    return pair_device_name(event->name, sizeof event->name, mac[4], mac[5],
+                            event->fingerprint);
 }
 
 static int set_address(pair_event *event, uint32_t ipv4)
@@ -307,7 +307,10 @@ static pair_event_error listen_loop(service_state *s, int *bound_in_boot, int bo
     if (fd4 < 0) return PAIR_ERROR_NETWORK;
     s->event.paired_in_boot = *bound_in_boot;
     if (bound) publish(s, PAIR_EVENT_BOUND, PAIR_ERROR_NONE);
-    else publish(s, PAIR_EVENT_READY, PAIR_ERROR_NONE);
+    else {
+        ESP_LOGI("pair", "ready name=%s fingerprint=%s", s->event.name, s->event.fingerprint);
+        publish(s, PAIR_EVENT_READY, PAIR_ERROR_NONE);
+    }
     pair_event_error error = PAIR_ERROR_NONE;
     while (online(s->version)) {
         int ready = accept_ready(fd4, s->version) ? fd4 : -1;
@@ -365,7 +368,7 @@ static pair_event_error run_online(uint32_t version, uint32_t ip, int *bound_in_
     service_state s = {0};
     s.version = version;
     s.fd = -1;
-    if (!make_name(&s.event) || !set_address(&s.event, ip)) return PAIR_ERROR_RESOURCE;
+    if (!set_address(&s.event, ip)) return PAIR_ERROR_RESOURCE;
     publish(&s, PAIR_EVENT_PREPARING, PAIR_ERROR_NONE);
     board_clock_start();
     while (online(version) && !board_clock_valid()) vTaskDelay(pdMS_TO_TICKS(100));
@@ -391,6 +394,8 @@ static pair_event_error run_online(uint32_t version, uint32_t ip, int *bound_in_
     int loaded = load_records(&s, &bound);
     crypto_unlock();
     if (!loaded) goto done;
+    error = PAIR_ERROR_RESOURCE;
+    if (!make_name(&s.event)) goto done;
     if (!online(version)) {
         error = PAIR_ERROR_NONE;
         goto done;

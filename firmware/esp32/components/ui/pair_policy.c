@@ -1,4 +1,20 @@
 #include "ui/pair_policy.h"
+#include <stdio.h>
+
+int pair_device_name(char *out, size_t size, uint8_t mac4, uint8_t mac5, const char *fingerprint)
+{
+    char suffix[5];
+    size_t count = 0;
+    if (!out || !fingerprint || size < 15) return 0;
+    while (*fingerprint && count < 4) {
+        char c = *fingerprint++;
+        if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) suffix[count++] = c;
+    }
+    if (count < 4) return 0;
+    suffix[4] = '\0';
+    return snprintf(out, size, "nova-%02x%02x-%s", mac4, mac5, suffix) == 14;
+}
 
 pair_load_decision pair_policy_load(int key, int bound)
 {

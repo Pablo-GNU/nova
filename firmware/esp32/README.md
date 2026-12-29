@@ -39,6 +39,7 @@ Nova unlink erases the key first; if interrupted, leftover pairing, pending and 
 records are cleared before pairing. The key's absence triggers a restart. Tailscale
 unlink clears its own storage separately; Wi-Fi remains. See the
 [unlinking guide](../../docs/esp-terminal.md#unlinking).
+After unlinking Nova, the board pairs as a new device with a new name; the old device stays in core until revoked, and settings targeting it (such as quiet schedules) must be set again for the new device.
 
 ## Wi-Fi networks
 

@@ -39,6 +39,8 @@ In **Ajustes** → **Vínculos**, each available unlink button asks for confirma
 
 Saved Wi-Fi networks stay. When Nova's key is removed, the board restarts and returns to pairing; a Tailscale-only unlink can proceed to the QR without a restart. If a reset fails, the screen offers a retry rather than reporting success.
 
+After unlinking Nova, the board pairs as a new device with a new name; the old device stays in core until revoked, and settings targeting it (such as quiet schedules) must be set again for the new device.
+
 Cleanup is manual: on core run `nova node revoke ID` with the old Nova node ID when unlinking Nova, and remove the old machine from Tailscale when unlinking Tailscale. Local unlinking does not perform those remote removals.
 
 ## Talk and listen
