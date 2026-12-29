@@ -53,8 +53,14 @@ size_t address_policy_next(address_policy *p, const char *const *a, size_t count
 
 void address_policy_connected(address_policy *p, address_kind kind, uint64_t now)
 {
+    static const uint64_t intervals[] = {60000, 120000, 300000, 600000};
+    p->cursor = 0;
     p->connected_tunnel = kind == ADDRESS_TUNNEL;
-    if (p->connected_tunnel && !p->deadline) p->deadline = now + 60000;
+    if (p->connected_tunnel) {
+        unsigned stage = (unsigned)p->probe_stage;
+        if (stage > 3) stage = 3;
+        p->deadline = now + intervals[stage];
+    }
 }
 
 void address_policy_failed(address_policy *p, address_kind kind, uint64_t now)

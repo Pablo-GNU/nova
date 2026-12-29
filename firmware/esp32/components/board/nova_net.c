@@ -32,6 +32,7 @@
 #include "lwip/tcp.h"
 #include "nova/identity.h"
 #include "nova/trust_store.h"
+#include "ui/address_policy.h"
 #include "ui/bound_record.h"
 #include "ui/record.h"
 
@@ -53,8 +54,14 @@ static char node[BOUND_MAX_TEXT + 1];
 static EXT_RAM_BSS_ATTR char addresses[BOUND_MAX_ADDRS][BOUND_MAX_TEXT + 1];
 static char host_name[BOUND_MAX_TEXT + 1];
 static uint16_t port;
-static size_t next_address;
-static size_t attempted_address;
+/* Owned by nova-service: link callbacks and probe steps all run on that task. */
+static address_policy policy;
+static address_kind attempted_kind;
+static int attempt_pending;
+static struct sockaddr_in probe_address;
+static int probe_address_valid;
+static int probe_fd = -1;
+static uint64_t probe_started;
 static size_t address_count;
 static int addresses_logged;
 static int socket_fd = -1;
@@ -361,6 +368,35 @@ static void log_addresses(size_t count)
     addresses_logged = 1;
 }
 
+static size_t choose_address(size_t count)
+{
+    const char *list[BOUND_MAX_ADDRS];
+    probe_address_valid = 0;
+    for (size_t i = 0; i < count; ++i) {
+        list[i] = addresses[i];
+        if (!probe_address_valid && address_classify(addresses[i]) == ADDRESS_LAN &&
+            !select_address(addresses[i])) {
+            struct sockaddr_in candidate = { .sin_family = AF_INET, .sin_port = htons(port) };
+            if (inet_pton(AF_INET, host_name, &candidate.sin_addr) == 1) {
+                probe_address = candidate;
+                probe_address_valid = 1;
+            }
+        }
+    }
+    size_t index = address_policy_next(&policy, list, count);
+    attempted_kind = address_classify(addresses[index]);
+    attempt_pending = 0;
+    return index;
+}
+
+static void attempt_failed(void)
+{
+    if (attempt_pending) {
+        attempt_pending = 0;
+        address_policy_failed(&policy, attempted_kind, ticks_ms(NULL));
+    }
+}
+
 static int certificate_dates(bound_slice certificate, int64_t *before, int64_t *after)
 {
     DecodedCert *cert = heap_caps_malloc(sizeof(*cert), PSRAM);
@@ -419,9 +455,7 @@ static int credentials(void *ctx, nova_link_credentials *out)
         }
         address_count = bundle->core_addrs_count;
         log_addresses(address_count);
-        size_t index = next_address % bundle->core_addrs_count;
-        attempted_address = index;
-        next_address = (index + 1) % bundle->core_addrs_count;
+        size_t index = choose_address(bundle->core_addrs_count);
         bound_slice cert = {bundle->client_cert, bundle->client_cert_len};
         if (select_address(addresses[index]) ||
             certificate_dates(cert, &out->not_before, &out->not_after)) {
@@ -486,9 +520,7 @@ direct:
     }
     address_count = record.count;
     log_addresses(address_count);
-    size_t index = next_address % record.count;
-    attempted_address = index;
-    next_address = (index + 1) % record.count;
+    size_t index = choose_address(record.count);
     if (select_address(addresses[index]) ||
         certificate_dates(record.certificate, &out->not_before, &out->not_after)) {
         goto fail;
@@ -660,6 +692,7 @@ static int open_socket(void *ctx, const char *host, uint32_t timeout_ms, nova_se
 {
     (void)ctx;
     uint64_t start = ticks_ms(NULL);
+    attempt_pending = 1;
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
     struct addrinfo hints = {0};
@@ -668,6 +701,7 @@ static int open_socket(void *ctx, const char *host, uint32_t timeout_ms, nova_se
     struct addrinfo *results = NULL;
     if (getaddrinfo(host, service, &hints, &results)) {
         ESP_LOGW("nova-net", "Address resolution failed");
+        attempt_failed();
         return -1;
     }
     int fd = -1;
@@ -693,6 +727,7 @@ static int open_socket(void *ctx, const char *host, uint32_t timeout_ms, nova_se
     freeaddrinfo(results);
     if (fd < 0) {
         tailscale_path(-1);
+        attempt_failed();
         return -1;
     }
     tailscale_path(tunnel);
@@ -706,6 +741,7 @@ static void close_socket(void *ctx, nova_session_io *io)
     (void)ctx;
     (void)io;
     if (socket_fd >= 0) {
+        attempt_failed();
         close(socket_fd);
         socket_fd = -1;
         tailscale_path(-1);
@@ -755,5 +791,65 @@ void nova_net_set_bound(int bound)
 
 void nova_net_connected(void)
 {
-    next_address = attempted_address;
+    attempt_pending = 0;
+    address_policy_connected(&policy, attempted_kind, ticks_ms(NULL));
+}
+
+static void probe_close(void)
+{
+    if (probe_fd >= 0) {
+        close(probe_fd);
+        probe_fd = -1;
+    }
+}
+
+void nova_net_new_network(void)
+{
+    probe_close();
+    probe_address_valid = 0;
+    attempt_pending = 0;
+    address_policy_network(&policy, ticks_ms(NULL));
+}
+
+int nova_net_probe_step(int allowed)
+{
+    uint64_t now_ms = ticks_ms(NULL);
+    if (!allowed) {
+        probe_close();
+        return 0;
+    }
+    if (probe_fd < 0) {
+        if (!probe_address_valid || !address_policy_probe_due(&policy, now_ms)) return 0;
+        probe_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (probe_fd < 0) goto failed;
+        int flags = fcntl(probe_fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(probe_fd, F_SETFL, flags | O_NONBLOCK) < 0) goto failed;
+        probe_started = now_ms;
+        int result = connect(probe_fd, (const struct sockaddr *)&probe_address, sizeof(probe_address));
+        if (result == 0) goto reachable;
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) goto failed;
+        return 0;
+    }
+    if (now_ms - probe_started >= 1000) goto failed;
+    fd_set writes;
+    FD_ZERO(&writes);
+    FD_SET(probe_fd, &writes);
+    struct timeval timeout = {0, 0};
+    int result = select(probe_fd + 1, NULL, &writes, NULL, &timeout);
+    if (result < 0 && errno == EINTR) return 0;
+    if (result < 0) goto failed;
+    if (!result) return 0;
+    int error = 0;
+    socklen_t length = sizeof(error);
+    if (getsockopt(probe_fd, SOL_SOCKET, SO_ERROR, &error, &length) || error) goto failed;
+reachable:
+    probe_close();
+    address_policy_probe(&policy, 1, now_ms);
+    ESP_LOGI("nova-net", "home address reachable, switching");
+    return 1;
+failed:
+    probe_close();
+    address_policy_probe(&policy, 0, now_ms);
+    ESP_LOGI("nova-net", "probe failed");
+    return 0;
 }

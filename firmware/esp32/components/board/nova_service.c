@@ -56,6 +56,7 @@ static atomic_int quiet_pending;
 static atomic_int quiet_connected;
 static atomic_int quiet_failed;
 static atomic_int network_up;
+static atomic_uint network_generation;
 static atomic_int mute_requested;
 /* Zero means no request; otherwise the stored value is the detection mean plus one. */
 static atomic_uint wake_requested;
@@ -431,6 +432,8 @@ static void service_task(void *arg)
     int pausing = 0;
     uint64_t pause_started = 0;
     unsigned seen_bound = 0;
+    unsigned seen_network = 0;
+    int switch_ready = 0;
     uint64_t last_heap = ticks_ms(NULL);
     uint32_t playback_ended_ms = (uint32_t)last_heap;
     int was_playing = 0;
@@ -447,6 +450,12 @@ static void service_task(void *arg)
             nova_audio_mic(0, 0, false);
         }
         int up = atomic_load(&network_up);
+        unsigned generation = atomic_load(&network_generation);
+        if (generation != seen_network) {
+            seen_network = generation;
+            switch_ready = 0;
+            nova_net_new_network();
+        }
         int pause = atomic_load(&pause_requested);
         unsigned bound = atomic_load(&bound_version);
         uint64_t pressed = 0;
@@ -625,6 +634,26 @@ static void service_task(void *arg)
         portEXIT_CRITICAL(&press_lock);
         int quiet = nova_voice_status(voice)->state == NOVA_VOICE_IDLE && !pausing &&
             !atomic_load(&pause_requested) && !pending_press && !pressed;
+        if (link_state != NOVA_LINK_CONNECTED) switch_ready = 0;
+        int probe_allowed = quiet && link_state == NOVA_LINK_CONNECTED && up &&
+            atomic_load(&network_up) && !atomic_load(&wake_requested) &&
+            !nova_voice_follow_waiting(voice) && !wake_info->follow_up && nova_audio_idle();
+        if (!switch_ready) switch_ready = nova_net_probe_step(probe_allowed);
+        else if (!probe_allowed) (void)nova_net_probe_step(0);
+        if (switch_ready && probe_allowed) {
+            portENTER_CRITICAL(&press_lock);
+            int can_switch = !press_pending && !atomic_load(&wake_requested) &&
+                atomic_load(&network_up) && !atomic_load(&pause_requested);
+            if (can_switch) press_allowed = 0;
+            portEXIT_CRITICAL(&press_lock);
+            if (can_switch) {
+                switch_ready = 0;
+                nova_link_set_network(link, 0);
+                (void)nova_link_step(link, 0);
+                link_state = nova_link_status(link, &reason, NULL, NULL);
+                connected = 0;
+            }
+        }
         renewal_step(link, link_state, reason, quiet);
         if (trust_pending()) {
             power_board_raise();
@@ -713,6 +742,7 @@ fail:
 void nova_service_network(int up)
 {
     atomic_store(&network_up, !!up);
+    if (up) atomic_fetch_add(&network_generation, 1);
 }
 
 void nova_service_bound(int bound)
