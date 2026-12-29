@@ -4,6 +4,7 @@ This inventory covers identified material present in the repository, not depende
 
 | Repository path | Origin and license | License text |
 | --- | --- | --- |
+| [`firmware/esp32/components/ui/qrcodegen.c`](firmware/esp32/components/ui/qrcodegen.c) and [`qrcodegen.h`](firmware/esp32/components/ui/include/ui/qrcodegen.h) | Project Nayuki QR-Code-generator v1.8.0; MIT. | [Source notice](firmware/esp32/components/ui/qrcodegen.c) |
 | [`firmware/esp32/components/ui/font_data.c`](firmware/esp32/components/ui/font_data.c) | Spleen bitmap font by Frederic Cambus, source commit `90c18a980b5ceec5522a7b803e14b45753e1acc3`; BSD-2-Clause. | [`LICENSE.spleen`](firmware/esp32/components/ui/LICENSE.spleen) |
 | [`firmware/esp32/components/ui/assets/comic_fonts.c`](firmware/esp32/components/ui/assets/comic_fonts.c) | Glyphs generated from Noto Sans Bold, ExtraBold and Black by the [asset generator](firmware/esp32/tools/make_ui_assets.py); SIL OFL 1.1. | [`LICENSE.font`](firmware/esp32/components/ui/LICENSE.font); also [`assets/OFL.txt`](firmware/esp32/components/ui/assets/OFL.txt) |
 | [`firmware/esp32/components/wake/frontend/tensorflow/`](firmware/esp32/components/wake/frontend/tensorflow/) | TensorFlow microfrontend, via pymicro-features 2.0.2, commit `96bd69cfad79aa67697e176570d3dd87052c3def`; Apache-2.0. The allocation check modification is documented in the frontend README. | [`LICENSE`](firmware/esp32/components/wake/frontend/LICENSE) and [frontend README](firmware/esp32/components/wake/frontend/README.md) |
