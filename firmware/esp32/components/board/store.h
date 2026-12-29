@@ -6,10 +6,7 @@
 /* Unavailable storage is treated as empty and is never erased automatically. */
 int store_init(void);
 int store_load_networks(wifi_networks *out);
-/* Partial saves are not sufficient to confirm a forget. LATEST writes only
- * credentials; LIST writes only networks when credentials could not be read. */
-typedef enum { STORE_NOT_SAVED = 0, STORE_SAVED = 1, STORE_SAVED_LATEST = 2,
-               STORE_SAVED_LIST = 3 } store_save_result;
+typedef enum { STORE_NOT_SAVED = 0, STORE_SAVED = 1 } store_save_result;
 store_save_result store_save_networks(const wifi_networks *networks);
 int store_forget_network(const wifi_networks *current, const uint8_t *ssid, size_t len);
 int store_load_volume(unsigned *volume);

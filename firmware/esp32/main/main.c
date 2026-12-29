@@ -49,6 +49,8 @@ typedef struct {
     pair_event pairing;
     uint32_t scan_request;
     uint64_t network_started_ms;
+    uint64_t network_save_at;
+    int network_save_pending;
     int setup_visible;
     pressed_button pressed;
     screen_choice pressed_screen;
@@ -184,6 +186,7 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
     } else if (action->kind == WIFI_ACT_FORGET) {
         if (store_forget_network(&app->policy.networks, action->ssid, action->ssid_len) &&
             net_policy_forget(&app->policy, action->ssid, action->ssid_len)) {
+            app->network_save_pending = 0;
             refresh_saved(app);
         } else {
             wifi_setup_forget_failed(&app->setup);
@@ -236,7 +239,9 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
         int setup_attempt = app->policy.setup_attempt;
         if (net_policy_success(&app->policy, event->generation, now)) {
             set_network(app, 1, event->ipv4, now);
-            (void)store_save_networks(&app->policy.networks);
+            app->network_save_pending =
+                store_save_networks(&app->policy.networks) == STORE_NOT_SAVED;
+            app->network_save_at = now;
             memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);
             app->network_name[app->policy.saved.ssid_len] = 0;
             if (setup_attempt) {
@@ -848,6 +853,12 @@ static void ui_task(void *arg)
         }
         (void)net_policy_tick(&app.policy, now);
         run_policy(&app);
+        if (app.network_save_pending && app.screen.network &&
+            now - app.network_save_at >= 30000) {
+            app.network_save_pending =
+                store_save_networks(&app.policy.networks) == STORE_NOT_SAVED;
+            app.network_save_at = now;
+        }
         int event = 0;
         int x = 0;
         int y = 0;

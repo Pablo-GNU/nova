@@ -15,6 +15,8 @@ typedef struct {
 
 static int available, unreadable;
 static stored_state stored;
+/* A failed load can hide saved networks from the policy for the whole session.
+ * Keep recovered extras until observed, forgotten, evicted, or the next load. */
 static wifi_networks known, extras, effective_buffer, final_buffer, candidate;
 static uint8_t list_blob[WIFI_NETWORKS_BLOB_SIZE];
 static uint8_t legacy_blob[WIFI_CREDENTIAL_BLOB_SIZE];
@@ -68,6 +70,14 @@ static void read_stored(stored_state *s)
     nvs_close(handle);
     clear(list_blob, sizeof list_blob);
     clear(legacy_blob, sizeof legacy_blob);
+}
+
+static void read_stored_retry(stored_state *s)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        read_stored(s);
+        if (s->list != RECORD_ERROR && s->legacy != RECORD_ERROR) break;
+    }
 }
 
 static void effective(const stored_state *s, wifi_networks *out)
@@ -171,25 +181,16 @@ static void make_final(const wifi_networks *n)
 store_save_result store_save_networks(const wifi_networks *n)
 {
     if (!n || n->count > WIFI_NETWORKS_LIMIT) return STORE_NOT_SAVED;
-    read_stored(&stored);
+    read_stored_retry(&stored);
     store_save_result result = STORE_NOT_SAVED;
-    if (stored.list == RECORD_ERROR) {
-        if (stored.legacy == RECORD_MISSING ||
-            (stored.legacy == RECORD_VALID &&
-             wifi_networks_find(n, stored.old.ssid, stored.old.ssid_len))) {
-            if (write_legacy(n)) result = STORE_SAVED_LATEST;
-        }
-    } else {
+    if (stored.list != RECORD_ERROR && stored.legacy != RECORD_ERROR) {
         make_final(n);
         int list_equal = stored.list == RECORD_VALID &&
             wifi_networks_equal(&stored.networks, &final_buffer);
         int legacy_equal = final_buffer.count ?
             stored.legacy == RECORD_VALID && same_credentials(&stored.old, &final_buffer.items[0]) :
             stored.legacy == RECORD_MISSING;
-        if (stored.legacy == RECORD_ERROR) {
-            /* When readable again, an old record differing from zero is merged. */
-            if (write_list(&final_buffer, 0)) result = STORE_SAVED_LIST;
-        } else if (unreadable) {
+        if (unreadable) {
             if (write_list(&final_buffer, stored.old_print)) {
                 if (!write_legacy(&final_buffer))
                     ESP_LOGW("store", "Could not update legacy credentials");
@@ -222,7 +223,7 @@ store_save_result store_save_networks(const wifi_networks *n)
 int store_forget_network(const wifi_networks *current, const uint8_t *ssid, size_t len)
 {
     if (!current) return 0;
-    read_stored(&stored);
+    read_stored_retry(&stored);
     int safe = stored.list != RECORD_ERROR && stored.legacy != RECORD_ERROR;
     clear(&stored, sizeof stored);
     if (!safe) return 0;
