@@ -20,6 +20,12 @@ int unlink_leftovers(void)
     return done;
 }
 
+int unlink_nova_gone(int unlinked)
+{
+    /* A needless restart on a read error is safer than missing one. */
+    return unlinked || identity_store_present(RECORD_KEY) != 1;
+}
+
 int unlink_nova(void)
 {
     if (!gone(RECORD_KEY)) return 0;

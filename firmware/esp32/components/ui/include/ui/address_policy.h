@@ -9,6 +9,7 @@ typedef struct {
     int probe_lan_pending;
     uint64_t deadline;
 } address_policy;
+size_t address_probe_next(size_t *cursor, size_t count);
 address_kind address_classify(const char *host_port);
 void address_policy_network(address_policy *p, uint64_t now);
 size_t address_policy_next(address_policy *p, const char *const *addresses, size_t count);

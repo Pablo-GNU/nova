@@ -58,8 +58,8 @@ static uint16_t port;
 static address_policy policy;
 static address_kind attempted_kind;
 static int attempt_pending;
-static struct sockaddr_in probe_address;
-static int probe_address_valid;
+static struct sockaddr_in probe_addresses[BOUND_MAX_ADDRS];
+static size_t probe_count, probe_cursor;
 static int probe_fd = -1;
 static uint64_t probe_started;
 static size_t address_count;
@@ -371,15 +371,14 @@ static void log_addresses(size_t count)
 static size_t choose_address(size_t count)
 {
     const char *list[BOUND_MAX_ADDRS];
-    probe_address_valid = 0;
+    probe_count = 0;
     for (size_t i = 0; i < count; ++i) {
         list[i] = addresses[i];
-        if (!probe_address_valid && address_classify(addresses[i]) == ADDRESS_LAN &&
+        if (address_classify(addresses[i]) == ADDRESS_LAN &&
             !select_address(addresses[i])) {
             struct sockaddr_in candidate = { .sin_family = AF_INET, .sin_port = htons(port) };
             if (inet_pton(AF_INET, host_name, &candidate.sin_addr) == 1) {
-                probe_address = candidate;
-                probe_address_valid = 1;
+                probe_addresses[probe_count++] = candidate;
             }
         }
     }
@@ -617,8 +616,12 @@ static int connect_address(const struct addrinfo *address, uint64_t start, uint3
             while (ticks_ms(NULL) - start < timeout_ms) {
                 ml = tailscale_acquire();
                 if (ml && microlink_is_connected(ml)) break;
-                if (ml) tailscale_release();
-                ml = NULL;
+                if (ml) {
+                    microlink_state_t state = microlink_get_state(ml);
+                    tailscale_release();
+                    ml = NULL;
+                    if (state == ML_STATE_NEEDS_LOGIN || state == ML_STATE_AUTH_FAILED) break;
+                } else if (ticks_ms(NULL) - start >= 3000) break;
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
             uint64_t elapsed = ticks_ms(NULL) - start;
@@ -806,7 +809,7 @@ static void probe_close(void)
 void nova_net_new_network(void)
 {
     probe_close();
-    probe_address_valid = 0;
+    probe_count = probe_cursor = 0;
     attempt_pending = 0;
     address_policy_network(&policy, ticks_ms(NULL));
 }
@@ -819,13 +822,15 @@ int nova_net_probe_step(int allowed)
         return 0;
     }
     if (probe_fd < 0) {
-        if (!probe_address_valid || !address_policy_probe_due(&policy, now_ms)) return 0;
+        if (!probe_count || !address_policy_probe_due(&policy, now_ms)) return 0;
+        size_t index = address_probe_next(&probe_cursor, probe_count);
+        const struct sockaddr_in *probe_address = &probe_addresses[index];
         probe_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (probe_fd < 0) goto failed;
         int flags = fcntl(probe_fd, F_GETFL, 0);
         if (flags < 0 || fcntl(probe_fd, F_SETFL, flags | O_NONBLOCK) < 0) goto failed;
         probe_started = now_ms;
-        int result = connect(probe_fd, (const struct sockaddr *)&probe_address, sizeof(probe_address));
+        int result = connect(probe_fd, (const struct sockaddr *)probe_address, sizeof(*probe_address));
         if (result == 0) goto reachable;
         if (errno != EINPROGRESS && errno != EWOULDBLOCK) goto failed;
         return 0;

@@ -101,7 +101,11 @@ static void all_gone(void)
 int main(void)
 {
     setup(1); assert(unlink_nova()); all_gone();
-    identity_store_init(); all_gone();
+    fail_read_slot = 0; fail_read_after = commits;
+    assert(unlink_nova_gone(1)); assert(unlink_nova_gone(0));
+    fail_read_slot = -1; assert(unlink_nova_gone(0));
+    setup(1); assert(!unlink_nova_gone(0));
+    setup(0); identity_store_init(); all_gone();
     setup(0); assert(unlink_nova()); assert(writes == 0); all_gone();
     setup(1); sizes[3] = 0; assert(unlink_nova()); identity_store_init(); all_gone();
     setup(1); fail_read_slot = 0; fail_read_after = 1;

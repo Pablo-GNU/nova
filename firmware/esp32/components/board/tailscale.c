@@ -11,6 +11,9 @@ static atomic_int path_state = ATOMIC_VAR_INIT(-1);
 void tailscale_path(int tunnel) { atomic_store(&path_state, tunnel); }
 int tailscale_using_tunnel(void) { return atomic_load(&path_state) == 1; }
 #if NOVA_TAILSCALE
+#if !CONFIG_ML_CTRL_TLS_VERIFY_CERT || !CONFIG_ML_DERP_VERIFY_CERT || !CONFIG_ML_CTRL_TLS
+#error "MicroLink control TLS and certificate verification are required"
+#endif
 #include "microlink.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -229,7 +232,7 @@ void tailscale_get(tailscale_status *out)
     static EXT_RAM_BSS_ATTR microlink_snapshot_t snapshot;
     microlink_get_snapshot(ml, &snapshot);
     switch (snapshot.state) {
-    case ML_STATE_NEEDS_LOGIN: out->state = SETTINGS_TAILSCALE_LOGIN; (void)microlink_get_auth_url(ml, out->login_url, sizeof(out->login_url)); break;
+    case ML_STATE_AUTH_FAILED: case ML_STATE_NEEDS_LOGIN: out->state = SETTINGS_TAILSCALE_LOGIN; (void)microlink_get_auth_url(ml, out->login_url, sizeof(out->login_url)); break;
     case ML_STATE_CONNECTING: case ML_STATE_REGISTERING: case ML_STATE_RECONNECTING: out->state = SETTINGS_TAILSCALE_CONNECTING; break;
     case ML_STATE_CONNECTED: out->state = SETTINGS_TAILSCALE_CONNECTED; remember_linked(); break;
     default: break;

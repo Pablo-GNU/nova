@@ -125,7 +125,10 @@ static int load_records(service_state *s, int *bound)
     pair_load_decision decision = pair_policy_load(key, saved);
     if (decision == PAIR_STORAGE_ERROR) return 0;
     if (decision == PAIR_CREATE_KEY || decision == PAIR_FINISH_UNLINK) {
-        if (!unlink_leftovers()) return 0;
+        if (!unlink_leftovers()) {
+            ESP_LOGW("pair", "Unlink cleanup failed; cannot create key");
+            return 0;
+        }
         if (identity_create(&s->rng, s->key, NOVA_IDENTITY_KEY_DER_MAX, &s->key_len,
                             s->event.fingerprint) != IDENTITY_OK) return 0;
         high_water();

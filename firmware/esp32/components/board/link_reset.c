@@ -22,8 +22,9 @@ static void reset_task(void *arg)
     unsigned succeeded = 0;
     if (targets & LINKS_TARGET_NOVA) {
         crypto_lock();
-        if (unlink_nova()) succeeded |= LINKS_TARGET_NOVA;
-        atomic_store(&nova_gone, identity_store_present(RECORD_KEY) == 0);
+        int unlinked = unlink_nova();
+        if (unlinked) succeeded |= LINKS_TARGET_NOVA;
+        atomic_store(&nova_gone, unlink_nova_gone(unlinked));
         crypto_unlock();
     }
     if ((targets & LINKS_TARGET_TAILSCALE) && tailscale_reset()) succeeded |= LINKS_TARGET_TAILSCALE;

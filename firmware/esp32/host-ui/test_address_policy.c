@@ -25,6 +25,11 @@ static void rotation_after_probe(const char *const *addresses, int reachable)
 
 int main(void)
 {
+    size_t cursor = 0;
+    assert(address_probe_next(&cursor, 3) == 0);
+    assert(address_probe_next(&cursor, 3) == 1);
+    assert(address_probe_next(&cursor, 3) == 2);
+    assert(address_probe_next(&cursor, 3) == 0);
     const char *lan_pair[] = {"10.1.1.1:1", "10.2.2.2:1", "100.64.1.1:1"};
     const char *lan_name[] = {"10.1.1.1:1", "example:1", "100.64.1.1:1"};
     rotation_after_probe(lan_pair, 0);

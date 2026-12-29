@@ -1,6 +1,14 @@
 #include "ui/address_policy.h"
 #include <string.h>
 
+size_t address_probe_next(size_t *cursor, size_t count)
+{
+    if (!count) return 0;
+    size_t index = *cursor % count;
+    *cursor = (index + 1) % count;
+    return index;
+}
+
 address_kind address_classify(const char *s)
 {
     unsigned octets[4] = {0};

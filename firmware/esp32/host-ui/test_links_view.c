@@ -35,6 +35,18 @@ static void geometry(links_view *v)
         }
     }
 }
+static void transition_geometry(void)
+{
+    const links_hit homes[] = {LINKS_HIT_NOVA, LINKS_HIT_TAILSCALE, LINKS_HIT_ALL};
+    links_view home = {.screen = LINKS_HOME, .nova_linked = 1, .tailscale_identity = 1};
+    links_view confirm = {.screen = LINKS_CONFIRM};
+    for (unsigned i = 0; i < 3; ++i) {
+        int x,y,w,h,a,b,c,d;
+        assert(links_button_rect(&home, homes[i], &x,&y,&w,&h));
+        assert(links_button_rect(&confirm, LINKS_HIT_CONFIRM, &a,&b,&c,&d));
+        assert(x+w <= a || a+c <= x || y+h <= b || b+d <= y);
+    }
+}
 static const links_view *checking;
 static const char *expected_text;
 static int saw_expected;
@@ -143,24 +155,33 @@ static void drawing(void)
         expected_text = "No se ha podido crear el código."; saw_expected = 0;
         draw_checked(&c, &v, theme); assert(saw_expected); expected_text = NULL;
         v.tailscale = SETTINGS_TAILSCALE_CONNECTED; draw_checked(&c, &v, theme);
+        v.screen = LINKS_FAILED; v.failed = LINKS_TARGET_TAILSCALE; v.done = LINKS_TARGET_NOVA;
+        expected_text = "Nova desvinculada."; saw_expected = 0;
+        draw_checked(&c, &v, theme); assert(saw_expected);
+        v.failed = LINKS_TARGET_NOVA; v.done = LINKS_TARGET_TAILSCALE;
+        expected_text = "Tailscale desvinculado."; saw_expected = 0;
+        draw_checked(&c, &v, theme); assert(saw_expected); expected_text = NULL;
         for (int s = LINKS_CONFIRM; s <= LINKS_DONE; s++) for (unsigned target = 1; target <= 3; target++) {
             v.screen = (links_screen)s; v.targets = v.failed = v.done = target;
             draw_checked(&c, &v, theme);
             if (s == LINKS_CONFIRM || s == LINKS_FAILED) {
-                assert(pixels[390 * 320 + 26] == t->paper);
-                assert(pixels[390 * 320 + 174] == t->accent);
+                assert(pixels[350 * 320 + 26] == t->paper);
+                assert(pixels[350 * 320 + 174] == t->accent);
             }
         }
     }
 }
 int main(void)
 {
+    transition_geometry();
     drawing();
     links_view v = {0};
     links_open(&v);
     assert(v.screen == LINKS_HOME && present(&v, LINKS_HIT_BACK));
     assert(!present(&v, LINKS_HIT_NOVA) && !present(&v, LINKS_HIT_TAILSCALE));
-    assert(present(&v, LINKS_HIT_QR) && !present(&v, LINKS_HIT_ALL));
+    assert(!present(&v, LINKS_HIT_QR) && !present(&v, LINKS_HIT_ALL));
+    v.tailscale = SETTINGS_TAILSCALE_OFF;
+    assert(present(&v, LINKS_HIT_QR));
     assert(tap(&v, LINKS_HIT_BACK).kind == LINKS_ACT_CLOSE);
     assert(tap(&v, LINKS_HIT_QR).kind == LINKS_ACT_NONE && v.screen == LINKS_QR);
     assert(!present(&v, LINKS_HIT_CONTINUE)); geometry(&v);

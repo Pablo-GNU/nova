@@ -36,13 +36,13 @@ static const char *target_title(unsigned target)
         target == LINKS_TARGET_TAILSCALE ? "Desvincular Tailscale" : "Desvincular completo";
 }
 
-static void message_box(ui_canvas *c, const comic_theme *t, const char *text)
+static void message_box(ui_canvas *c, const comic_theme *t, const char *text, int height)
 {
     const comic_font *font = &comic_font_title;
     int lines = comic_text_lines(font, text, 250, NULL, 0);
     if (lines > 5) { font = &comic_font_body; lines = comic_text_lines(font, text, 250, NULL, 0); }
     int h = lines * font->line_height + 32;
-    int y = 66 + (314 - h) / 2;
+    int y = 66 + (height - h) / 2;
     ui_rect(c, 19, y + 4, 286, h, t->ink);
     ui_rect(c, 15, y, 286, h, t->ink);
     ui_rect(c, 18, y + 3, 280, h - 6, t->paper);
@@ -117,14 +117,17 @@ void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
             v->targets == LINKS_TARGET_TAILSCALE ?
             "No funcionará fuera de casa hasta que apruebes la placa otra vez con el QR." :
             "Se quitarán Nova y Tailscale. Tus redes wifi se conservan.";
-        message_box(c, t, text);
+        message_box(c, t, text, 274);
         draw_button(c, t, v, LINKS_HIT_CANCEL, "Cancelar");
         draw_button(c, t, v, LINKS_HIT_CONFIRM, "Desvincular");
     } else if (v->screen == LINKS_FAILED) {
         const char *text = v->failed == LINKS_TARGET_NOVA ? "No se ha podido desvincular Nova." :
             v->failed == LINKS_TARGET_TAILSCALE ? "No se ha podido desvincular Tailscale." :
             "No se ha podido desvincular Nova ni Tailscale.";
-        message_box(c, t, text);
+        message_box(c, t, text, v->done ? 210 : 274);
+        if (v->done == LINKS_TARGET_NOVA || v->done == LINKS_TARGET_TAILSCALE)
+            comic_text_box(c, 20, 286, 280, 2, &comic_font_body,
+                v->done == LINKS_TARGET_NOVA ? "Nova desvinculada." : "Tailscale desvinculado.", t->ink);
         draw_button(c, t, v, LINKS_HIT_BACK, "Volver");
         draw_button(c, t, v, LINKS_HIT_RETRY, "Reintentar");
     } else if (v->screen == LINKS_DONE) {
@@ -164,6 +167,7 @@ int links_button_rect(const links_view *v, links_hit hit, int *x, int *y, int *w
         else if (hit == LINKS_HIT_TAILSCALE && v->tailscale_identity) {
             a = 155; b = 280; c = 149;
         } else if (hit == LINKS_HIT_QR &&
+                   v->tailscale != SETTINGS_TAILSCALE_UNAVAILABLE &&
                    (v->tailscale == SETTINGS_TAILSCALE_LOGIN || !v->tailscale_identity)) {
             a = 16; b = 280; c = 130;
         } else if (hit == LINKS_HIT_ALL && (v->nova_linked || v->tailscale_identity)) {
@@ -177,12 +181,12 @@ int links_button_rect(const links_view *v, links_hit hit, int *x, int *y, int *w
         }
         break;
     case LINKS_CONFIRM:
-        if (hit == LINKS_HIT_CANCEL) { a = 16; b = 380; c = 140; }
-        else if (hit == LINKS_HIT_CONFIRM) { a = 164; b = 380; c = 140; }
+        if (hit == LINKS_HIT_CANCEL) { a = 16; b = 340; c = 140; }
+        else if (hit == LINKS_HIT_CONFIRM) { a = 164; b = 340; c = 140; }
         break;
     case LINKS_FAILED:
-        if (hit == LINKS_HIT_BACK) { a = 16; b = 380; c = 140; }
-        else if (hit == LINKS_HIT_RETRY) { a = 164; b = 380; c = 140; }
+        if (hit == LINKS_HIT_BACK) { a = 16; b = 340; c = 140; }
+        else if (hit == LINKS_HIT_RETRY) { a = 164; b = 340; c = 140; }
         break;
     case LINKS_DONE:
         if (hit == LINKS_HIT_CONTINUE) { a = 16; b = 410; c = 288; }
