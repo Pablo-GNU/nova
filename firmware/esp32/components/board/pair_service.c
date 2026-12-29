@@ -312,6 +312,12 @@ static pair_event_error listen_loop(service_state *s, int *bound_in_boot, int bo
         int peer = open_peer(ready);
         if (peer < 0) continue;
         crypto_lock();
+        /* Unlinking stops the network first and then takes this lock. */
+        if (!online(s->version)) {
+            crypto_unlock();
+            close(peer);
+            break;
+        }
         if (bound && crypto_session_active()) {
             crypto_unlock();
             close(peer);
@@ -366,6 +372,12 @@ static pair_event_error run_online(uint32_t version, uint32_t ip, int *bound_in_
     pair_event_error error = PAIR_ERROR_RESOURCE;
     if (!s.key || !s.bound_data) goto done;
     crypto_lock();
+    /* Unlinking stops the network first and then takes this lock. */
+    if (!online(version)) {
+        crypto_unlock();
+        error = PAIR_ERROR_NONE;
+        goto done;
+    }
     if (wc_InitRng(&s.rng) != 0) {
         crypto_unlock();
         goto done;

@@ -4,6 +4,7 @@
 #include "esp_check.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -11,6 +12,7 @@
 #include "audio_test.h"
 #include "clock.h"
 #include "identity_store.h"
+#include "link_reset.h"
 #include "nova_service.h"
 #include "power_board.h"
 #include "nova/identity.h"
@@ -27,6 +29,7 @@
 #include "ui/comic_draw.h"
 #include "ui/speech_scroll.h"
 #include "ui/idle_view.h"
+#include "ui/links_view.h"
 #include "ui/record.h"
 #include "ui/voice_view.h"
 #include "ui/voice_status.h"
@@ -77,6 +80,14 @@ typedef struct {
     int notice_hidden;
     int gentleman;
     int settings_visible;
+    links_view links;
+    int links_visible;
+    int nova_unlinked;
+    int reset_running;
+    int pairing_stopped;
+    uint32_t network_ip;
+    uint64_t links_since;
+    uint64_t restart_at;
     settings_hit settings_pressed;
     uint64_t settings_activity;
     char network_name[33];
@@ -107,13 +118,32 @@ static void wipe(void *data, size_t size)
     for (size_t i = 0; i < size; i++) p[i] = 0;
 }
 
+static void links_data(app_state *app)
+{
+    app->links.nova_linked = app->bound && !app->nova_unlinked;
+    app->links.tailscale = app->tailscale.state;
+    app->links.tailscale_ip = app->tailscale.ip;
+    app->links.login_url = app->tailscale.login_url;
+    app->links.tailscale_identity = tailscale_linked();
+}
+
+static void close_links(app_state *app)
+{
+    if (!app->reset_running && (app->nova_unlinked || tailscale_needs_restart())) esp_restart();
+    app->links_visible = 0;
+    wipe(app->tailscale.login_url, sizeof app->tailscale.login_url);
+    links_data(app);
+    links_update(&app->links);
+}
+
 static void set_network(app_state *app, int up, uint32_t ip, uint64_t now)
 {
+    app->network_ip = up ? ip : 0;
     if (up) tailscale_network_up();
     else tailscale_network_down();
-    uint32_t generation = pair_service_network(up, ip);
+    uint32_t generation = pair_service_network(up && !app->pairing_stopped && !app->nova_unlinked, ip);
     if (service_started) {
-        nova_service_network(up);
+        nova_service_network(up && !app->reset_running && !app->nova_unlinked);
     }
     screen_policy_network(&app->screen, up, generation);
     if (up) app->network_started_ms = now;
@@ -432,7 +462,42 @@ static void handle_comic_button(app_state *app, comic_hit hit, uint64_t now)
 static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, uint64_t now)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (app->settings_visible) {
+    if (app->links_visible) {
+        app->settings_activity = now;
+        if (phase == WIFI_DOWN || phase == WIFI_UP) {
+            links_data(app);
+            links_screen previous = app->links.screen;
+            links_action action = links_touch(&app->links, phase == WIFI_DOWN, x, y);
+            if (previous == LINKS_FAILED && app->links.screen == LINKS_HOME && app->nova_unlinked)
+                esp_restart();
+            if (previous != LINKS_QR && app->links.screen == LINKS_QR) app->links_since = now;
+            if (action.kind == LINKS_ACT_CLOSE) {
+                close_links(app);
+            } else if (action.kind == LINKS_ACT_RESET) {
+                if (service_started) nova_service_network(0);
+                if (action.targets & LINKS_TARGET_NOVA) {
+                    app->pairing_stopped = 1;
+                    (void)pair_service_network(0, 0);
+                }
+                app->reset_running = 1;
+                if (!link_reset_start(action.targets)) {
+                    app->reset_running = 0;
+                    links_result(&app->links, 0);
+                    if (app->nova_unlinked) app->restart_at = now + 20000;
+                    if (app->nova_unlinked) {
+                        app->pairing_stopped = 1;
+                    } else if (app->pairing_stopped && app->screen.network) {
+                        app->pairing_stopped = 0;
+                        set_network(app, 1, app->network_ip, now);
+                    } else {
+                        app->pairing_stopped = 0;
+                        if (service_started && app->screen.network && !app->nova_unlinked)
+                            nova_service_network(1);
+                    }
+                }
+            }
+        }
+    } else if (app->settings_visible) {
         app->settings_activity = now;
         if (phase == WIFI_DOWN) {
             app->settings_pressed = settings_view_hit(x, y);
@@ -453,6 +518,10 @@ static void handle_touch(app_state *app, wifi_touch_phase phase, int x, int y, u
             } else if (hit == SETTINGS_HIT_WIFI) {
                 app->settings_visible = 0;
                 open_setup(app, now);
+            } else if (hit == SETTINGS_HIT_LINKS) {
+                links_open(&app->links);
+                links_data(app);
+                app->links_visible = 1;
             } else if (hit == SETTINGS_HIT_AVATAR) {
                 if (service_started) {
                     nova_service_set_style(!app->gentleman);
@@ -523,10 +592,13 @@ static pair_view_error view_error(pair_event_error error)
     return PAIR_VIEW_RESOURCE;
 }
 
-static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, unsigned tick)
+static void draw_screen(ui_canvas *canvas, app_state *app, uint64_t now, unsigned tick)
 {
     screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
-    if (app->settings_visible) {
+    if (app->links_visible) {
+        links_data(app);
+        links_view_draw(canvas, &app->links, app->gentleman);
+    } else if (app->settings_visible) {
         settings_view view = {0};
         view.volume = app->volume;
         view.muted = app->muted;
@@ -663,6 +735,7 @@ static int update_boot_button(app_state *app, uint64_t now)
         app->last_activity = now;
     }
     if (action == BOOT_SHORT) {
+        if (app->links_visible) close_links(app);
         app->settings_visible = 0;
         screen_choice screen = screen_policy_choose(&app->screen, app->setup_visible, now);
         if (voice_visible(app, screen)) {
@@ -707,6 +780,7 @@ static int update_voice(app_state *app, uint64_t now)
         (app->voice_info.voice_state == NOVA_VOICE_LISTENING ||
          app->voice_info.voice_state == NOVA_VOICE_THINKING ||
          app->voice_info.voice_state == NOVA_VOICE_SPEAKING)) {
+        if (app->links_visible) close_links(app);
         app->settings_visible = 0;
         dirty = 1;
     }
@@ -835,6 +909,11 @@ static void ui_task(void *arg)
     settings_view last_settings = {0};
     char last_settings_network[33] = {0};
     static tailscale_status last_tailscale;
+    uint64_t tailscale_at = 0;
+    int previous_links_visible = 0;
+    links_screen previous_links_screen = LINKS_HOME;
+    links_view last_links = {0};
+    int links_drawn = 0;
     int settings_drawn = 0;
     comic_screen previous_comic = COMIC_OFFLINE;
     int previous_away = 0;
@@ -854,6 +933,27 @@ static void ui_task(void *arg)
         if (app.screen.network) tailscale_network_up();
         app.test_state = audio_test_status();
         if (update_voice(&app, now)) dirty = 1;
+        unsigned succeeded;
+        if (link_reset_poll(&succeeded)) {
+            app.reset_running = 0;
+            if (link_reset_nova_gone()) app.nova_unlinked = 1;
+            links_result(&app.links, succeeded);
+            app.links_visible = 1;
+            app.settings_visible = 1;
+            app.settings_activity = now;
+            if (app.nova_unlinked) app.restart_at = now + 20000;
+            if (!app.nova_unlinked) {
+                if (app.pairing_stopped && app.screen.network) {
+                    app.pairing_stopped = 0;
+                    set_network(&app, 1, app.network_ip, now);
+                } else {
+                    app.pairing_stopped = 0;
+                    if (service_started && app.screen.network) nova_service_network(1);
+                }
+            }
+            dirty = 1;
+        }
+        if (!app.reset_running && app.restart_at && now >= app.restart_at) esp_restart();
         net_event network;
         while (wifi_driver_poll(&network)) {
             network_event(&app, &network, now);
@@ -871,6 +971,17 @@ static void ui_task(void *arg)
             app.network_save_pending =
                 store_save_networks(&app.policy.networks) == STORE_NOT_SAVED;
             app.network_save_at = now;
+        }
+        if (app.links_visible && (!previous_links_visible || now - tailscale_at >= 500)) {
+            tailscale_get(&app.tailscale);
+            tailscale_at = now;
+            if (app.links.screen != LINKS_QR)
+                wipe(app.tailscale.login_url, sizeof app.tailscale.login_url);
+        }
+        if (app.links_visible && (app.links.screen == LINKS_BUSY ||
+            (app.links.screen == LINKS_QR && now - app.links_since < 300000))) {
+            app.settings_activity = now;
+            app.last_activity = now;
         }
         int event = 0;
         int x = 0;
@@ -951,12 +1062,13 @@ static void ui_task(void *arg)
         } else if (error == ESP_OK && event &&
             (phase != WIFI_MOVE || x != last_x || y != last_y)) {
             int was_settings = app.settings_visible;
+            int was_links = app.links_visible;
             settings_hit old_pressed = app.settings_pressed;
             unsigned old_volume = app.volume;
             int old_muted = app.muted;
             int old_failed = app.voice_info.style_failed;
             handle_touch(&app, phase, x, y, now);
-            if (!was_settings || !app.settings_visible || old_pressed != app.settings_pressed ||
+            if (was_links || app.links_visible || !was_settings || !app.settings_visible || old_pressed != app.settings_pressed ||
                 old_volume != app.volume || old_muted != app.muted ||
                 old_failed != app.voice_info.style_failed) {
                 dirty = 1;
@@ -965,9 +1077,24 @@ static void ui_task(void *arg)
             last_y = y;
         }
         if (app.settings_visible && now - app.settings_activity >= 60000) {
+            if (app.links_visible) close_links(&app);
             app.settings_visible = 0;
             dirty = 1;
         }
+        if (previous_links_visible && previous_links_screen == LINKS_QR &&
+            (!app.links_visible || app.links.screen != LINKS_QR)) {
+            wipe(app.tailscale.login_url, sizeof app.tailscale.login_url);
+            wipe(last_tailscale.login_url, sizeof last_tailscale.login_url);
+            links_data(&app);
+            links_update(&app.links);
+        }
+        if (app.links_visible && app.links.screen == LINKS_QR &&
+            (!previous_links_visible || previous_links_screen != LINKS_QR)) {
+            app.links_since = now;
+            tailscale_at = 0;
+        }
+        previous_links_visible = app.links_visible;
+        previous_links_screen = app.links.screen;
         if (app.mute_notice_until && now >= app.mute_notice_until) {
             app.mute_notice_until = 0;
             dirty = 1;
@@ -1047,8 +1174,23 @@ static void ui_task(void *arg)
         } else if (level == SCREEN_OFF) {
             dirty = 0;
         }
-        if (level == SCREEN_ON && app.settings_visible) {
+        if (level == SCREEN_ON && app.links_visible) {
+            links_data(&app);
+            links_update(&app.links);
+            int changed = !links_drawn || last_links.screen != app.links.screen ||
+                last_links.pressed != app.links.pressed || last_links.targets != app.links.targets ||
+                last_links.done != app.links.done || last_links.failed != app.links.failed ||
+                last_links.nova_linked != app.links.nova_linked ||
+                last_links.tailscale_identity != app.links.tailscale_identity ||
+                last_tailscale.state != app.tailscale.state ||
+                strcmp(last_tailscale.ip, app.tailscale.ip) ||
+                strcmp(last_tailscale.login_url, app.tailscale.login_url);
+            dirty = dirty || changed;
+            settings_drawn = 0;
+        } else if (level == SCREEN_ON && app.settings_visible) {
             tailscale_get(&app.tailscale);
+            wipe(app.tailscale.login_url, sizeof app.tailscale.login_url);
+            links_drawn = 0;
             int changed = !settings_drawn || last_settings.volume != app.volume ||
                 last_settings.muted != app.muted || last_settings.gentleman != app.gentleman ||
                 last_settings.style_failed != app.voice_info.style_failed ||
@@ -1063,9 +1205,15 @@ static void ui_task(void *arg)
             dirty = dirty || changed;
         } else {
             settings_drawn = 0;
+            links_drawn = 0;
         }
         if (dirty) {
-            if (app.settings_visible) {
+            if (app.links_visible) {
+                links_data(&app);
+                last_links = app.links;
+                last_tailscale = app.tailscale;
+                links_drawn = 1;
+            } else if (app.settings_visible) {
                 last_settings.volume = app.volume;
                 last_settings.muted = app.muted;
                 last_settings.gentleman = app.gentleman;

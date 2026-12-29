@@ -8,6 +8,7 @@ void *tailscale_acquire(void);
 void tailscale_release(void);
 int tailscale_linked(void);
 int tailscale_reset(void);
+int tailscale_needs_restart(void);
 void tailscale_path(int tunnel);
 int tailscale_using_tunnel(void);
 void tailscale_log(const char *event);

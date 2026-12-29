@@ -23,6 +23,7 @@ static unsigned users;
 static int resetting;
 static int initializing;
 static atomic_int linked_cache;
+static atomic_int needs_restart;
 /* 0 = unread, 1 = loading, 2 = loaded */
 static atomic_int linked_loaded;
 static void load_linked(void)
@@ -111,7 +112,7 @@ void *tailscale_acquire(void)
 {
 #if NOVA_TAILSCALE
     portENTER_CRITICAL(&handle_lock);
-    microlink_t *ml = resetting ? NULL : active;
+    microlink_t *ml = resetting || atomic_load(&needs_restart) ? NULL : active;
     if (ml) ++users;
     portEXIT_CRITICAL(&handle_lock);
     return ml;
@@ -125,6 +126,14 @@ void tailscale_release(void)
     portENTER_CRITICAL(&handle_lock);
     if (users) --users;
     portEXIT_CRITICAL(&handle_lock);
+#endif
+}
+int tailscale_needs_restart(void)
+{
+#if NOVA_TAILSCALE
+    return atomic_load(&needs_restart);
+#else
+    return 0;
 #endif
 }
 int tailscale_linked(void)
@@ -179,7 +188,11 @@ int tailscale_reset(void)
     portEXIT_CRITICAL(&handle_lock);
     if (ml) {
         /* The configured MicroLink stop timeout is 30 s; never destroy on failure. */
-        if (microlink_stop(ml) != ESP_OK) goto fail;
+        if (microlink_stop(ml) != ESP_OK) {
+            atomic_store(&needs_restart, 1);
+            goto fail;
+        }
+        atomic_store(&needs_restart, 0);
         portENTER_CRITICAL(&handle_lock);
         active = NULL;
         portEXIT_CRITICAL(&handle_lock);
@@ -250,6 +263,13 @@ void tailscale_network_down(void)
 }
 void tailscale_log(const char *event)
 {
+#if NOVA_TAILSCALE
+    microlink_t *ml = tailscale_acquire();
+    if (ml) {
+        if (microlink_is_connected(ml)) remember_linked();
+        tailscale_release();
+    }
+#endif
     unsigned internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     ESP_LOGI("tunnel", "event=%s internal_free=%u internal_min=%u internal_largest=%u psram_free=%u path=%s", event,
         (unsigned)heap_caps_get_free_size(internal), (unsigned)heap_caps_get_minimum_free_size(internal),
