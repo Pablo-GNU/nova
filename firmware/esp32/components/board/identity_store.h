@@ -20,4 +20,6 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
 int identity_store_create(unsigned type, const uint8_t *payload, size_t length);
 int identity_store_replace(unsigned type, const uint8_t *payload, size_t length);
 int identity_store_erase(unsigned type);
+/* 0 absent, 1 present (including malformed entries), -1 read error. */
+int identity_store_present(unsigned type);
 #endif

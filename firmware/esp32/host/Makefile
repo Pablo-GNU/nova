@@ -225,7 +225,12 @@ build/test_store: test_store.c ../components/board/store.c ../components/ui/net_
 	mkdir -p build
 	$(CC) $(CFLAGS) -Istubs -I../components/board -I../components/ui/include -I../components/nova/include $^ -o $@
 
-test: build/test_store build/test_turn_integration build/test_turn_report build/test_service_power build/test_power_board build/test_service_turn build/test_power_disabled build/test_power_runtime build/test_power_policy build/test_trust_cache build/test_trust_store build/test_identity_trust build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+build/test_unlink: test_unlink.c ../components/board/unlink.c ../components/board/identity_store.c ../components/ui/record.c
+	mkdir -p build
+	$(CC) $(CFLAGS) -DHOST_HEAP_TEST -Istubs -I../components/board -I../components/ui/include $^ -o $@
+
+test: build/test_unlink build/test_store build/test_turn_integration build/test_turn_report build/test_service_power build/test_power_board build/test_service_turn build/test_power_disabled build/test_power_runtime build/test_power_policy build/test_trust_cache build/test_trust_store build/test_identity_trust build/test_trust_offer build/trust-cases.txt build/test_nova_audio build/test_quiet_sync build/test_service_wants build/test_quiet build/test_speech_total build/test_speech_scroll build/test_prelisten build/test_wake_features build/test_wake_decide build/test_mic_level build/test_comic_status build/test_date_text build/test_renewer build/test_renewal_reply build/test_renewal build/test_voice build/test_endpoint build/test_link build/test_session_tls build/test build/test_parse build/test_identity build/test_bundle build/test_pairing build/test_pair_tls build/test_ws build/test_server_cert build/bundle-cases.txt build/server-cert-cases.txt
+	./build/test_unlink
 	./build/test_store
 	./build/test_turn_integration
 	./build/test_turn_report
