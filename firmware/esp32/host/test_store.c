@@ -160,7 +160,7 @@ static void test_load_and_migration(void)
     raw_legacy(&a);
     assert_loaded(&one);
     assert(store_save_networks(&one));
-    assert(writes == 2 && list_record.present && commits == 1);
+    assert(writes == 3 && list_record.present && commits == 2);
     writes = commits = 0;
     assert(store_save_networks(&one));
     assert(writes == 0 && commits == 0);
@@ -176,19 +176,19 @@ static void test_load_and_migration(void)
     raw_legacy(&b);
     assert_loaded(&two);
     assert(store_save_networks(&two));
-    assert(writes == 2 && commits == 1);
+    assert(writes == 3 && commits == 2);
     list_record.bytes[12] ^= 1;
     wifi_networks only_b = {0};
     assert(wifi_networks_add(&only_b, &b));
     assert_loaded(&only_b);
     writes = commits = 0;
     assert(store_save_networks(&only_b));
-    assert(writes == 2 && commits == 1);
+    assert(writes == 3 && commits == 2);
     assert_loaded(&only_b);
     writes = commits = 0;
     fail_read = 1;
-    assert(store_save_networks(&two));
-    assert(writes == 2 && commits == 1);
+    assert(store_save_networks(&two) == STORE_SAVED_LIST);
+    assert(writes == 1 && commits == 1);
     fail_read = 0;
     fail_open = 1;
     writes = commits = 0;
@@ -211,11 +211,10 @@ static void test_read_error_recovery(void)
     assert(store_load_networks(&loaded));
     assert(loaded.count == 1);
     assert(wifi_networks_add(&loaded, &b));
-    assert(store_save_networks(&loaded));
-    assert(writes == 1);
+    assert(store_save_networks(&loaded) == STORE_NOT_SAVED);
+    assert(writes == 0);
     fail_list_read = 0;
     wifi_networks expected = original;
-    assert(wifi_networks_add(&expected, &b));
     assert_loaded(&expected);
     wifi_networks_wipe(&loaded);
     wifi_networks_wipe(&expected);
@@ -466,9 +465,83 @@ static void test_forget_restore(void)
     wifi_networks_wipe(&all); wifi_networks_wipe(&loaded); wifi_networks_wipe(&after);
 }
 
+static void test_legacy_first_power_cut(void)
+{
+    wifi_credentials a = credential('a', "old"), b = credential('b', "new");
+    wifi_networks loaded = {0}, after = {0};
+    reset(); raw_legacy(&a);
+    assert(store_load_networks(&loaded));
+    assert(wifi_networks_add(&loaded, &b));
+    cut_after = 1;
+    assert(store_save_networks(&loaded) == STORE_NOT_SAVED);
+    cut_after = 0;
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    assert(wifi_networks_find(&after, (const uint8_t *)"b", 1));
+    wifi_networks_wipe(&loaded); wifi_networks_wipe(&after);
+}
+
+static void test_unknown_legacy_and_unreadable_list(void)
+{
+    wifi_credentials a = credential('a', "old"), b = credential('b', "new");
+    wifi_networks loaded = {0}, after = {0};
+    reset(); raw_legacy(&a);
+    fail_legacy_read = 1;
+    assert(!store_load_networks(&loaded));
+    fail_legacy_read = 0;
+    fail_list_read = 1;
+    assert(wifi_networks_add(&loaded, &b));
+    assert(store_save_networks(&loaded) == STORE_NOT_SAVED);
+    fail_list_read = 0;
+    assert(store_load_networks(&after));
+    assert(wifi_networks_find(&after, (const uint8_t *)"a", 1));
+    wifi_networks_wipe(&loaded); wifi_networks_wipe(&after);
+}
+
+static void test_exhaustive_interrupted_saves(void)
+{
+    wifi_credentials a = credential('a', "a");
+    for (int pattern = 0; pattern < 81; pattern++) {
+        reset(); raw_legacy(&a);
+        wifi_networks current = {0};
+        assert(store_load_networks(&current));
+        int choices = pattern;
+        for (char name = 'b'; name <= 'e'; name++) {
+            wifi_credentials next = credential(name, "new");
+            assert(wifi_networks_add(&current, &next));
+            int cut = choices % 3 + 1;
+            choices /= 3;
+            cut_after = writes + cut;
+            (void)store_save_networks(&current);
+            cut_after = 0;
+            assert(store_load_networks(&current));
+            for (char expected = 'a'; expected <= name; expected++)
+                assert(wifi_networks_find(&current, (const uint8_t *)&expected, 1));
+        }
+        wifi_networks_wipe(&current);
+    }
+    reset(); raw_legacy(&a);
+    wifi_networks previous = {0};
+    assert(wifi_networks_add(&previous, &a));
+    raw_list(&previous);
+    wifi_networks current = {0};
+    assert(store_load_networks(&current));
+    wifi_credentials replacement = credential('a', "replacement");
+    assert(wifi_networks_add(&current, &replacement));
+    cut_after = writes + 1;
+    assert(store_save_networks(&current) == STORE_NOT_SAVED);
+    cut_after = 0;
+    assert(store_load_networks(&current));
+    assert(!strcmp(current.items[0].password, "replacement"));
+    wifi_networks_wipe(&current); wifi_networks_wipe(&previous);
+}
+
 int main(void)
 {
     assert(store_init());
+    test_legacy_first_power_cut();
+    test_exhaustive_interrupted_saves();
+    test_unknown_legacy_and_unreadable_list();
     test_unreadable_legacy_preserved();
     test_forget_restore();
     test_forget_save_results();

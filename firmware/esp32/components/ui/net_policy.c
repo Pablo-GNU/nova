@@ -60,6 +60,8 @@ uint32_t net_policy_connect(net_policy *p, const wifi_credentials *c)
 {
     if (p->state != NET_SETUP || !c || !c->ssid_len || c->ssid_len > 32 ||
         !memchr(c->password, 0, sizeof c->password)) return 0;
+    const wifi_credentials *saved = wifi_networks_find(&p->networks, c->ssid, c->ssid_len);
+    if (!c->password[0] && saved && saved->password[0]) return 0;
     p->pending = *c;
     p->setup_online = 0;
     p->setup_attempt = 1;
@@ -76,7 +78,10 @@ uint32_t net_policy_connect_saved(net_policy *p, const uint8_t *ssid, size_t len
 
 int net_policy_forget(net_policy *p, const uint8_t *ssid, size_t len)
 {
+    int clear_saved = ssid && len && len <= 32 && p->saved.ssid_len == len &&
+        !memcmp(p->saved.ssid, ssid, len);
     if (!wifi_networks_remove(&p->networks, ssid, len)) return 0;
+    if (clear_saved) clear(&p->saved, sizeof p->saved);
     p->has_saved = p->networks.count != 0;
     p->candidate_count = p->candidate_next = 0;
     if (p->state != NET_CONNECTED && p->state != NET_SETUP) {

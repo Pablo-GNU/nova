@@ -84,13 +84,44 @@ static void test_forget_online_close(void)
     net_policy_open_setup(&p);
     assert(p.setup_online);
     assert(net_policy_forget(&p, a.ssid, a.ssid_len));
+    for (size_t i = 0; i + 6 <= sizeof p; i++)
+        assert(memcmp((const unsigned char *)&p + i, "secret", 6));
     assert(!p.has_saved && p.state == NET_SETUP && p.setup_online);
     assert(!net_policy_close(&p) && p.state == NET_CONNECTED && !p.has_saved);
     assert(!net_policy_success(&p, g, 1));
     assert(!p.networks.count);
     assert(net_policy_failure(&p, g, 100));
     assert(p.state == NET_SETUP && !p.has_saved && !p.networks.count);
+    for (size_t i = 0; i + 6 <= sizeof p; i++)
+        assert(memcmp((const unsigned char *)&p + i, "secret", 6));
     net_policy_wipe(&p);
+    wifi_networks_wipe(&n);
+}
+
+static void test_refuse_open_twin(void)
+{
+    wifi_networks n = {0};
+    wifi_credentials secured = cred('a');
+    assert(wifi_networks_add(&n, &secured));
+    net_policy p;
+    net_policy_init(&p, &n);
+    net_policy_boot(&p);
+    net_policy_open_setup(&p);
+    wifi_credentials open = secured;
+    memset(open.password, 0, sizeof open.password);
+    assert(!net_policy_connect(&p, &open) && p.state == NET_SETUP);
+    assert(net_policy_connect(&p, &secured));
+    net_policy_wipe(&p);
+    wifi_networks open_saved = {0};
+    assert(wifi_networks_add(&open_saved, &open));
+    net_policy_init(&p, &open_saved);
+    net_policy_boot(&p);
+    net_policy_open_setup(&p);
+    uint32_t generation = net_policy_connect(&p, &secured);
+    assert(generation && net_policy_success(&p, generation, 0));
+    assert(p.networks.items[0].password[0]);
+    net_policy_wipe(&p);
+    wifi_networks_wipe(&open_saved);
     wifi_networks_wipe(&n);
 }
 
@@ -108,6 +139,18 @@ static void test_fast_drop_and_open_twin(void)
     wifi_ap open = {.ssid = {'a'}, .ssid_len = 1, .rssi = -10, .security = WIFI_OPEN};
     assert(net_policy_scan_result(&p, scan, &open, 1, 21));
     assert(p.state == NET_WAITING && p.retry_at_ms == 1021);
+    net_policy_wipe(&p);
+    net_policy_init(&p, &n);
+    net_policy_boot(&p);
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_failure(&p, g, 20));
+    scan = next(&p, NET_ACTION_SCAN);
+    wifi_ap twin[] = {open, open};
+    twin[0].rssi = -30;
+    twin[1].rssi = -50; twin[1].security = WIFI_SECURED;
+    assert(net_policy_scan_result(&p, scan, twin, 2, 21));
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(p.saved.ssid[0] == 'a' && p.saved.password[0]);
     net_policy_wipe(&p);
     net_policy_init(&p, &n);
     net_policy_boot(&p);
@@ -141,6 +184,7 @@ static void test_fast_drop_and_open_twin(void)
 
 int main(void)
 {
+    test_refuse_open_twin();
     test_forget_online_close();
     test_fast_drop_and_open_twin();
     preserve_setup();

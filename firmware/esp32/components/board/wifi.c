@@ -120,18 +120,12 @@ static void collect_scan(void)
     for (size_t i = 0; i < count; i++) {
         size_t length = strnlen((const char *)records[i].ssid, 32);
         if (!length) continue;
-        size_t j = 0;
-        for (; j < n; j++) {
-            if (mapped[j].ssid_len == length &&
-                !memcmp(mapped[j].ssid, records[i].ssid, length)) break;
-        }
-        if (j < n && mapped[j].rssi >= records[i].rssi) continue;
-        if (j == n) n++;
-        memset(&mapped[j], 0, sizeof mapped[j]);
-        memcpy(mapped[j].ssid, records[i].ssid, length);
-        mapped[j].ssid_len = length;
-        mapped[j].rssi = records[i].rssi;
-        mapped[j].security = wifi_auth_security(records[i].authmode);
+        wifi_ap ap = {0};
+        memcpy(ap.ssid, records[i].ssid, length);
+        ap.ssid_len = length;
+        ap.rssi = records[i].rssi;
+        ap.security = wifi_auth_security(records[i].authmode);
+        wifi_scan_merge(mapped, &n, SCAN_LIMIT, &ap);
     }
     portENTER_CRITICAL(&scan_lock);
     memcpy(scan_results, mapped, n * sizeof *mapped);

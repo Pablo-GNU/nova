@@ -68,10 +68,11 @@ static void list(ui_canvas *c, const wifi_setup *s, const comic_theme *t)
                 }
                 continue;
             }
-            comic_text_box(c, 19, r.y + (ap->security == WIFI_UNSUPPORTED ? 7 : 16),
+            comic_text_box(c, 19, r.y + (ap->security == WIFI_UNSUPPORTED || ap->open_twin ? 7 : 16),
                            218, 1, &comic_font_body, name, t->ink);
-            if (ap->security == WIFI_UNSUPPORTED) {
-                comic_text(c, 19, r.y + 29, 200, &comic_font_label, "No compatible", t->ink);
+            if (ap->security == WIFI_UNSUPPORTED || ap->open_twin) {
+                comic_text(c, 19, r.y + 29, 218, &comic_font_label,
+                           ap->open_twin ? "Abierta, mismo nombre" : "No compatible", t->ink);
             }
             int level = ap->rssi >= -55 ? 4 : ap->rssi >= -67 ? 3 : ap->rssi >= -78 ? 2 : 1;
             const comic_icon *icons[] = {&comic_icon_wifi0, &comic_icon_wifi1, &comic_icon_wifi2,

@@ -13,7 +13,7 @@ typedef struct {
     uint8_t ssid_len;
     int8_t rssi;
     enum { WIFI_OPEN, WIFI_SECURED, WIFI_UNSUPPORTED } security;
-    uint8_t saved, in_range;
+    uint8_t saved, in_range, open_twin;
 } wifi_ap;
 
 typedef enum {

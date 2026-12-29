@@ -7,8 +7,34 @@
 static uint16_t pixels[320 * 480 + 2];
 static uint16_t expected[320 * 480];
 
+static void test_scan_merge(void)
+{
+    wifi_ap entries[40] = {0};
+    size_t n = 0;
+    wifi_ap a = {.ssid = {'x'}, .ssid_len = 1, .rssi = -30, .security = WIFI_OPEN};
+    wifi_scan_merge(entries, &n, 40, &a);
+    a.rssi = -50; a.security = WIFI_SECURED;
+    wifi_scan_merge(entries, &n, 40, &a);
+    assert(n == 2 && entries[0].security == WIFI_OPEN && entries[1].security == WIFI_SECURED);
+    a.rssi = -40;
+    wifi_scan_merge(entries, &n, 40, &a);
+    assert(n == 2 && entries[1].rssi == -40);
+    for (int i = 0; i < 38; i++) {
+        a.ssid[0] = (uint8_t)(i + 1); a.rssi = -100;
+        wifi_scan_merge(entries, &n, 40, &a);
+    }
+    assert(n == 40);
+    a.ssid[0] = 100; a.rssi = -20;
+    wifi_scan_merge(entries, &n, 40, &a);
+    assert(n == 40);
+    int found = 0;
+    for (size_t i = 0; i < n; i++) found |= entries[i].ssid[0] == 100;
+    assert(found);
+}
+
 int main(void)
 {
+    test_scan_merge();
     wifi_credentials in = {0}, out = {0};
     uint8_t blob[WIFI_CREDENTIAL_BLOB_SIZE];
     memset(in.ssid, 'X', 32);

@@ -169,6 +169,9 @@ static void test_saved_rows(void)
           "32 visible and eight saved, open twin not saved");
     check(s.aps[32].saved && !s.aps[32].in_range && s.aps[32].ssid[0] == 'a',
           "saved twin is out of range");
+    wifi_setup_row_rect(&s, 0, &row);
+    a = tap(&s, row);
+    check(a.kind == WIFI_ACT_NONE && s.screen == WIFI_LIST, "open twin is inert");
     s.scroll = 32 * 56;
     check(wifi_setup_row_rect(&s, 32, &row) &&
           wifi_setup_row_forget_rect(&s, 32, &forget) && forget.w >= 72 && forget.h >= 44 &&

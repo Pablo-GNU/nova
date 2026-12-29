@@ -70,16 +70,19 @@ static void rebuild_rows(wifi_setup *s)
     for (size_t i = 0; i < s->count; i++) {
         s->aps[i].saved = 0;
         s->aps[i].in_range = 1;
+        s->aps[i].open_twin = 0;
     }
     for (size_t i = 0; i < s->saved_count; i++) {
         const wifi_saved *v = &s->saved[i];
         int found = 0;
         for (size_t j = 0; j < s->scan_count; j++) {
             wifi_ap *a = &s->aps[j];
-            if (a->ssid_len == v->ssid_len && !memcmp(a->ssid, v->ssid, v->ssid_len) &&
-                a->security == (v->secured ? WIFI_SECURED : WIFI_OPEN)) {
-                a->saved = 1;
-                found = 1;
+            if (a->ssid_len == v->ssid_len && !memcmp(a->ssid, v->ssid, v->ssid_len)) {
+                if (v->secured && a->security == WIFI_OPEN) a->open_twin = 1;
+                if (a->security == (v->secured ? WIFI_SECURED : WIFI_OPEN)) {
+                    a->saved = 1;
+                    found = 1;
+                }
             }
         }
         if (!found) {
@@ -521,7 +524,8 @@ static void choose_row(wifi_setup *s, size_t row, wifi_action *out)
         s->caps_lock = 0;
         s->letter_page = 0;
         s->screen = WIFI_NAME;
-    } else if (row < s->count && s->aps[row].security != WIFI_UNSUPPORTED) {
+    } else if (row < s->count && s->aps[row].security != WIFI_UNSUPPORTED &&
+               !s->aps[row].open_twin) {
         secret_clear(s);
         s->show_password = 0;
         s->ssid_len = s->aps[row].ssid_len;

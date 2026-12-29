@@ -167,6 +167,9 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
         if (generation) {
             set_network(app, 0, 0, now);
             run_policy(app);
+        } else {
+            app->setup.screen = WIFI_LIST;
+            refresh_saved(app);
         }
         wipe(&credentials, sizeof credentials);
     } else if (action->kind == WIFI_ACT_CONNECT_SAVED) {
@@ -550,8 +553,8 @@ static void draw_screen(ui_canvas *canvas, const app_state *app, uint64_t now, u
         wifi_view_draw_themed(canvas, &app->setup, tick, app->gentleman);
     } else if (screen == SCREEN_IDLE) {
         if (app->screen.network) {
-            idle_view_draw_themed(canvas, app->policy.saved.ssid, app->policy.saved.ssid_len,
-                                  app->gentleman, !app->clock_valid);
+            idle_view_draw_themed(canvas, (const uint8_t *)app->network_name,
+                                  strlen(app->network_name), app->gentleman, !app->clock_valid);
         } else {
             idle_view_draw_themed(canvas, NULL, 0, app->gentleman, !app->clock_valid);
         }

@@ -38,6 +38,24 @@ int wifi_credentials_decode(wifi_credentials *c, const uint8_t *blob, size_t siz
     return 1;
 }
 
+void wifi_scan_merge(wifi_ap *entries, size_t *count, size_t capacity, const wifi_ap *ap)
+{
+    if (!entries || !count || !ap || !ap->ssid_len || ap->ssid_len > 32 || *count > capacity) return;
+    for (size_t i = 0; i < *count; i++) {
+        if (entries[i].ssid_len == ap->ssid_len && entries[i].security == ap->security &&
+            !memcmp(entries[i].ssid, ap->ssid, ap->ssid_len)) {
+            if (ap->rssi > entries[i].rssi) entries[i] = *ap;
+            return;
+        }
+    }
+    if (*count < capacity) { entries[(*count)++] = *ap; return; }
+    if (!capacity) return;
+    size_t weakest = 0;
+    for (size_t i = 1; i < *count; i++)
+        if (entries[i].rssi < entries[weakest].rssi) weakest = i;
+    if (ap->rssi > entries[weakest].rssi) entries[weakest] = *ap;
+}
+
 /* Values match ESP-IDF 5.4.3; the future driver must assert its enum values. */
 int wifi_auth_security(int mode)
 {

@@ -44,13 +44,14 @@ int main(int argc, char **argv)
             {.ssid = "Casa", .ssid_len = 4, .secured = 1},
             {.ssid = "Red lejana", .ssid_len = 10, .secured = 1}
         };
-        wifi_ap aps[3] = {
+        wifi_ap aps[4] = {
             {.ssid = "Casa", .ssid_len = 4, .rssi = -42, .security = WIFI_SECURED},
             {.ssid = "Taller", .ssid_len = 6, .rssi = -55, .security = WIFI_SECURED},
-            {.ssid = "No compatible", .ssid_len = 13, .rssi = -70, .security = WIFI_UNSUPPORTED}
+            {.ssid = "No compatible", .ssid_len = 13, .rssi = -70, .security = WIFI_UNSUPPORTED},
+            {.ssid = "Casa", .ssid_len = 4, .rssi = -50, .security = WIFI_OPEN}
         };
         wifi_setup_set_saved(&s, saved, 2);
-        wifi_setup_scan_result(&s, aps, 3);
+        wifi_setup_scan_result(&s, aps, 4);
         if (!frame(&s)) return 1;
         memset(s.aps[0].ssid, 'W', 30);
         s.aps[0].ssid[30] = 0xc3; s.aps[0].ssid[31] = 0xb1;
