@@ -6,6 +6,7 @@ typedef enum { ADDRESS_LAN, ADDRESS_TUNNEL, ADDRESS_OTHER } address_kind;
 typedef struct {
     size_t cursor;
     int has_lan, has_tunnel, connected_tunnel, probe_stage, prefer_lan;
+    int probe_lan_pending;
     uint64_t deadline;
 } address_policy;
 address_kind address_classify(const char *host_port);

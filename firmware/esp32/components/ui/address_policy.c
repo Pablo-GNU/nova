@@ -55,6 +55,7 @@ void address_policy_connected(address_policy *p, address_kind kind, uint64_t now
 {
     static const uint64_t intervals[] = {60000, 120000, 300000, 600000};
     p->cursor = 0;
+    p->probe_lan_pending = 0;
     p->connected_tunnel = kind == ADDRESS_TUNNEL;
     if (p->connected_tunnel) {
         unsigned stage = (unsigned)p->probe_stage;
@@ -66,9 +67,9 @@ void address_policy_connected(address_policy *p, address_kind kind, uint64_t now
 void address_policy_failed(address_policy *p, address_kind kind, uint64_t now)
 {
     (void)now;
-    if (kind == ADDRESS_LAN && p->has_tunnel && p->probe_stage) {
-        p->cursor = 0;
-        p->prefer_lan = -1;
+    if (kind == ADDRESS_LAN && p->probe_lan_pending) {
+        p->probe_lan_pending = 0;
+        if (p->has_tunnel) p->prefer_lan = -1;
     }
 }
 
@@ -84,5 +85,6 @@ void address_policy_probe(address_policy *p, int reachable, uint64_t now)
     if (stage > 2) stage = 2;
     p->deadline = now + intervals[stage];
     if (p->probe_stage < 3) ++p->probe_stage;
+    p->probe_lan_pending = !!reachable;
     if (reachable) p->prefer_lan = 1;
 }
