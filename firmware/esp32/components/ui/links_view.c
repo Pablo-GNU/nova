@@ -1,4 +1,114 @@
 #include "ui/links_view.h"
+#include "ui/comic_draw.h"
+#include <stdio.h>
+
+void links_qr_rect(int *x, int *y, int *w, int *h)
+{
+    if (x) *x = 16;
+    if (y) *y = 68;
+    if (w) *w = 288;
+    if (h) *h = 288;
+}
+
+static void draw_button(ui_canvas *c, const comic_theme *t, const links_view *v,
+                        links_hit hit, const char *label)
+{
+    int x, y, w, h;
+    if (!links_button_rect(v, hit, &x, &y, &w, &h)) return;
+    comic_button(c, t, x, y, w - 3, h - 3, label, COMIC_BUTTON, v->pressed == hit);
+    if (hit == LINKS_HIT_BACK && (v->screen == LINKS_HOME || v->screen == LINKS_QR))
+        comic_icon_draw(c, x + 12, y + 10, &comic_icon_back, t->ink);
+}
+
+static const char *target_title(unsigned target)
+{
+    return target == LINKS_TARGET_NOVA ? "Desvincular Nova" :
+        target == LINKS_TARGET_TAILSCALE ? "Desvincular Tailscale" : "Desvincular completo";
+}
+
+void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
+{
+    if (!c || !c->pixels || !v) return;
+    const comic_theme *t = gentleman ? &comic_theme_gentle : &comic_theme_hood;
+    ui_rect(c, 0, 0, 320, 480, t->ink);
+    ui_rect(c, 5, 5, 310, 470, t->paper);
+    const char *title = v->screen == LINKS_HOME ? "VÍNCULOS" :
+        v->screen == LINKS_QR ? "TAILSCALE" :
+        v->screen == LINKS_CONFIRM ? target_title(v->targets) :
+        v->screen == LINKS_BUSY ? "Desvinculando…" :
+        v->screen == LINKS_FAILED ? "No se ha podido" : "Hecho";
+    int title_w = (v->screen == LINKS_HOME || v->screen == LINKS_QR) ? 224 : 288;
+    const comic_font *font = comic_text_width(&comic_font_title, title) <= title_w ?
+        &comic_font_title : &comic_font_body;
+    comic_text(c, 17, 25, title_w, font, title, t->ink);
+    ui_rect(c, 17, 64, 286, 2, t->dot);
+    if (v->screen == LINKS_HOME) {
+        comic_text(c, 18, 83, 284, &comic_font_title, "Nova", t->ink);
+        comic_text(c, 18, 111, 284, &comic_font_body,
+                   v->nova_linked ? "Vinculada" : "Sin vincular", t->ink);
+        draw_button(c, t, v, LINKS_HIT_NOVA, "Desvincular");
+        ui_rect(c, 17, 207, 286, 2, t->dot);
+        comic_text(c, 18, 224, 284, &comic_font_title, "Tailscale", t->ink);
+        const char *states[] = {"No disponible", "Sin conexión", "Conectando…",
+                                "Pendiente de aprobar", "Conectado"};
+        unsigned state = (unsigned)v->tailscale;
+        const char *text = state < 5 ? states[state] : states[0];
+        char line[96];
+        if (v->tailscale == SETTINGS_TAILSCALE_CONNECTED && v->tailscale_ip && *v->tailscale_ip) {
+            snprintf(line, sizeof(line), "Conectado · %s", v->tailscale_ip);
+            text = line;
+        }
+        font = comic_text_width(&comic_font_body, text) <= 284 ? &comic_font_body : &comic_font_label;
+        comic_text(c, 18, 252, 284, font, text, t->ink);
+        draw_button(c, t, v, LINKS_HIT_TAILSCALE, "Desvincular");
+        draw_button(c, t, v, LINKS_HIT_QR, "Ver QR");
+        draw_button(c, t, v, LINKS_HIT_ALL, "Desvincular completo");
+        draw_button(c, t, v, LINKS_HIT_BACK, "");
+    } else if (v->screen == LINKS_QR) {
+        if (v->tailscale == SETTINGS_TAILSCALE_CONNECTED) {
+            comic_text_center(c, 20, 140, 280, &comic_font_title, "Conectada", t->ink);
+            comic_text_center(c, 20, 177, 280, &comic_font_body,
+                              v->tailscale_ip ? v->tailscale_ip : "", t->ink);
+            draw_button(c, t, v, LINKS_HIT_CONTINUE, "Continuar");
+        } else if (v->login_url && *v->login_url) {
+            ui_rect(c, 16, 68, 288, 288, 0xffff);
+            comic_text_box(c, 20, 371, 280, 2, &comic_font_body,
+                           "Escanéalo con el móvil y aprueba la placa.", t->ink);
+        } else {
+            comic_text_center(c, 20, 200, 280, &comic_font_body, "Preparando el código…", t->ink);
+        }
+        draw_button(c, t, v, LINKS_HIT_BACK, "");
+    } else if (v->screen == LINKS_CONFIRM) {
+        const char *text = v->targets == LINKS_TARGET_NOVA ?
+            "Nova dejará de funcionar en esta placa hasta que la vincules otra vez desde el servidor." :
+            v->targets == LINKS_TARGET_TAILSCALE ?
+            "No funcionará fuera de casa hasta que apruebes la placa otra vez con el QR." :
+            "Se quitarán Nova y Tailscale. Tus redes wifi se conservan.";
+        comic_bubble(c, t, 15, 85, 290, 190, 160, 0);
+        comic_text_box(c, 35, 108, 250, 7, &comic_font_body, text, t->ink);
+        draw_button(c, t, v, LINKS_HIT_CANCEL, "Cancelar");
+        draw_button(c, t, v, LINKS_HIT_CONFIRM, "Desvincular");
+    } else if (v->screen == LINKS_FAILED) {
+        const char *text = v->failed == LINKS_TARGET_NOVA ? "No se ha podido desvincular Nova." :
+            v->failed == LINKS_TARGET_TAILSCALE ? "No se ha podido desvincular Tailscale." :
+            "No se ha podido desvincular Nova ni Tailscale.";
+        comic_bubble(c, t, 15, 85, 290, 150, 160, 0);
+        comic_text_box(c, 35, 108, 250, 5, &comic_font_body, text, t->ink);
+        draw_button(c, t, v, LINKS_HIT_BACK, "Volver");
+        draw_button(c, t, v, LINKS_HIT_RETRY, "Reintentar");
+    } else if (v->screen == LINKS_DONE) {
+        const char *text = v->done == LINKS_TARGET_NOVA ? "Nova desvinculada." :
+            v->done == LINKS_TARGET_TAILSCALE ? "Tailscale desvinculado." :
+            "Nova y Tailscale desvinculados.";
+        comic_text_box(c, 20, 92, 280, 2, &comic_font_title, text, t->ink);
+        if (v->done & LINKS_TARGET_NOVA)
+            comic_text_box(c, 20, 165, 280, 3, &comic_font_body, "Quita la placa antigua en Nova.", t->ink);
+        if (v->done & LINKS_TARGET_TAILSCALE)
+            comic_text_box(c, 20, 230, 280, 3, &comic_font_body,
+                           "Quita nova-terminal antigua en tu cuenta de Tailscale.", t->ink);
+        draw_button(c, t, v, LINKS_HIT_CONTINUE, "Continuar");
+    }
+}
 
 void links_open(links_view *v)
 {

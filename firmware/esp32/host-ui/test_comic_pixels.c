@@ -77,8 +77,8 @@ static const uint64_t expected[] = {
     UINT64_C(0x2bbaccfc1224e2b9), /* night-gentle-934 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-1 */
     UINT64_C(0x0eb9aeb22c5d53cd), /* reply-2 */
-    UINT64_C(0x8c93f81eaa9a06c7), /* settings-0 */
-    UINT64_C(0xa2050e14411a6f5c), /* settings-1 */
+    UINT64_C(0xf82065a526058938), /* settings-0 */
+    UINT64_C(0x739c7c6010e2cd3e), /* settings-1 */
     UINT64_C(0x1a7cf320f4e4da08), /* wifi-list */
     UINT64_C(0xcdd5a6e3fe6def6f), /* wifi-password */
     UINT64_C(0xee0167f31d945cac), /* pairing */

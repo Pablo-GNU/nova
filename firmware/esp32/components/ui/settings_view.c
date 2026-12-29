@@ -10,12 +10,13 @@ typedef struct {
 
 static const settings_rect buttons[] = {
     {0, 0, 0, 0}, {254, 12, 50, 44}, {208, 69, 46, 44}, {260, 69, 46, 44},
-    {214, 124, 90, 44}, {214, 179, 90, 44}, {214, 308, 90, 44}, {214, 363, 90, 44}
+    {214, 124, 90, 44}, {214, 179, 90, 44}, {214, 308, 90, 44}, {214, 363, 90, 44},
+    {145, 12, 100, 44}
 };
 
 settings_hit settings_view_hit(int x, int y)
 {
-    for (int i = SETTINGS_HIT_BACK; i <= SETTINGS_HIT_QUIET; i++) {
+    for (int i = SETTINGS_HIT_BACK; i <= SETTINGS_HIT_LINKS; i++) {
         settings_rect r = buttons[i];
         if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
             return (settings_hit)i;
@@ -93,6 +94,7 @@ void settings_view_draw(ui_canvas *c, const settings_view *v)
     ui_rect(c, 0, 0, 320, 480, t->ink);
     ui_rect(c, 5, 5, 310, 470, t->paper);
     comic_text(c, 17, 26, 220, &comic_font_title, "AJUSTES", t->ink);
+    button(c, t, SETTINGS_HIT_LINKS, "Vínculos", v);
     button(c, t, SETTINGS_HIT_BACK, "", v);
     comic_icon_draw(c, 267, 22, &comic_icon_back, t->ink);
     const int separators[] = {64, 119, 174, 229, 303, 358, 413};

@@ -23,4 +23,6 @@ int links_button_rect(const links_view *v, links_hit hit, int *x, int *y, int *w
 links_action links_touch(links_view *v, int down, int x, int y);
 void links_result(links_view *v, unsigned succeeded);
 void links_update(links_view *v);
+void links_qr_rect(int *x, int *y, int *w, int *h);
+void links_view_draw(ui_canvas *c, const links_view *v, int gentleman);
 #endif

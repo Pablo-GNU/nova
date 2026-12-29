@@ -71,7 +71,7 @@ int main(void)
 {
     const int rects[][4] = {{254,12,50,44}, {208,69,46,44}, {260,69,46,44},
                             {214,124,90,44}, {214,179,90,44},
-                            {214,308,90,44}, {214,363,90,44}};
+                            {214,308,90,44}, {214,363,90,44}, {145,12,100,44}};
     const int lines[] = {64,119,174,229,303,358,413};
     const int row[] = {0,0,1,2,4,5};
     assert(lines[0] - (rects[0][1] + rects[0][3] + 3) >= 3);
@@ -88,7 +88,7 @@ int main(void)
     fprintf(stderr, "domain body width: %d px\n", comic_text_width(&comic_font_body, "nova-terminal.tail123456.ts.net"));
     for (int y = 0; y < 480; y++) for (int x = 0; x < 320; x++) {
         int hit = 0;
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 8; i++) {
             const int *r = rects[i];
             if (x >= r[0] && x < r[0]+r[2] && y >= r[1] && y < r[1]+r[3]) {
                 assert(!hit); hit = i+1;
@@ -97,6 +97,8 @@ int main(void)
         }
         assert(settings_view_hit(x,y) == (settings_hit)hit);
     }
+    assert(comic_text_width(&comic_font_title, "AJUSTES") <= 128);
+    assert(comic_text_width(&comic_font_body, "Vínculos") <= 94);
     assert(settings_view_hit(-1,0) == SETTINGS_HIT_NONE);
     assert(settings_view_hit(320,0) == SETTINGS_HIT_NONE);
     glyphs(&comic_font_body); glyphs(&comic_font_label);
