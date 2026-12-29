@@ -15,6 +15,7 @@ The core unit has no systemd filesystem sandbox: user-unit mount sandboxing uses
 
    This initializes only if `~/.local/state/nova-core/core.db` is absent. If initialization was interrupted, inspect and back up the partial state first; do not remove or overwrite it blindly. The core binary refuses existing partial identity material. To include multiple certificate names, initialize manually with repeated `--name` arguments before installing.
 3. Edit `~/.config/nova/core.env`: set `NOVA_LISTEN=192.0.2.10:7443` to the actual local LAN/Tailscale address and port matching the certificate name. The example uses loopback deliberately and is not reachable remotely. Restrict the host firewall to trusted client addresses, allowing inbound TCP 7443 (or the configured port). The installer does not change firewall rules.
+   For a board connecting away from home, advertise both addresses in order, for example `NOVA_LISTEN=192.0.2.10:7443,100.64.0.10:7443`; replace both with core's actual addresses. The equivalent `--listen` accepts repeated or comma-separated addresses. Both addresses must be in the server certificate. To add a name to an existing certificate, see [server certificate renewal](#server-certificate-renewal). Pairing or renewal supplies the addresses to the board. Restrict the Tailscale board to the device port with a Tailscale access rule.
 4. After editing, enable and start explicitly:
 
    ```sh

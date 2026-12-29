@@ -34,7 +34,7 @@ flowchart LR
     Linux[Linux clients] <--> Core
     Windows[Windows client and control app] <--> Core
     PWA[iPhone PWA over Tailscale] <--> Core
-    Board[ESP32 board] <--> Core
+    Board[ESP32 board over LAN or Tailscale] <--> Core
     Web[Administration web on LAN] --> Core
     Core <--> Brain[Gentle Shell brain]
 ```
@@ -158,7 +158,7 @@ Build the pages, configure the Tailscale listener, install from Safari's **Compa
 
 ### Board
 
-The ESP32 terminal supports pairing and voice turns. Hardware, firmware, setup and validation are described in [ESP32 terminal](docs/esp-terminal.md) and [firmware](firmware/esp32/README.md).
+The ESP32 terminal supports pairing and voice turns, on the home network or through Tailscale. Hardware, firmware, setup and validation are described in [ESP32 terminal](docs/esp-terminal.md) and [firmware](firmware/esp32/README.md).
 
 ### Administration web
 

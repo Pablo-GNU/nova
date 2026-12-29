@@ -12,6 +12,34 @@ Build the synthetic wake measurement with `NOVA_WAKE_SELFTEST=ON bash
 firmware/esp32/build.sh`. The task logs feature and inference timings, reference
 agreement and memory use; it does not record audio. A normal build omits it.
 
+## Tailscale build and operation
+
+`NOVA_TAILSCALE` defaults to `ON`: `bash firmware/esp32/build.sh` builds in
+`firmware/esp32/build` with `sdkconfig.on`. Use `NOVA_TAILSCALE=OFF bash
+firmware/esp32/build.sh` for `build-off` and `sdkconfig.off`; Settings then shows
+Tailscale as unavailable. The ON build runs `microlink/fetch.sh` to fetch MicroLink
+at commit `b454b160c47c33d2c59f0230964bfbda0a409945` and apply
+`microlink/nova.patch`. MicroLink is an unofficial beta client; see
+[third-party notices](../../THIRD_PARTY.md) and the [terminal guide](../../docs/esp-terminal.md#away-from-home-tailscale).
+
+UI, network and snapshot buffers, the wake stream and MicroLink's network I/O stack
+can use PSRAM. Keep DMA buffers and the wake task stack in internal memory; other
+MicroLink task stacks remain internal. The patched network I/O and WireGuard manager
+tasks run at priority 3, coordination and DERP transmit at 2, below `nova-wake` at 4.
+Control and DERP TLS certificate verification remain enabled.
+
+Useful serial lines include `nova-net: stored core addresses=... tunnel=...` (counts,
+not addresses), `nova-net: home address reachable, switching`, and `tunnel: event=...`
+with internal free/minimum/largest block, PSRAM free and `path=lan`, `tunnel` or
+`none`. Tunnel init/start/stop failures include internal memory figures; startup
+retries with backoff. Compare `wake:` `lost` and `max_us` during testing. Review logs
+for sensitive data before sharing.
+
+Nova unlink erases the key first; if interrupted, leftover pairing, pending and trust
+records are cleared before pairing. The key's absence triggers a restart. Tailscale
+unlink clears its own storage separately; Wi-Fi remains. See the
+[unlinking guide](../../docs/esp-terminal.md#unlinking).
+
 ## Wi-Fi networks
 
 The board saves up to eight networks after successful connections. At boot and after a
@@ -25,6 +53,11 @@ its password; if the password is rejected, retry to enter a replacement. Saved
 out-of-range networks are listed too. Touch **Olvidar** and confirm to remove one;
 forgetting the connected network does not disconnect it. Captive portals are not
 supported.
+
+The complete saved-network list is committed as one NVS record; its successful write
+decides whether an update is saved. The legacy single-credential record is maintained
+for the previous firmware. On load, a changed legacy record can also be merged to
+preserve a network saved by that firmware; the list records the legacy value it replaced.
 
 Passwords stay in unencrypted flash until forgotten. NVS does not immediately wipe
 old copies, so flash may retain password data after a network is forgotten.

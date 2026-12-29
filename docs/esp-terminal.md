@@ -9,7 +9,7 @@ See the [printable terminal case](../hardware/esp32-case/README.md) for printing
 1. Select Wi-Fi on the board and enter its password on the screen. Wait for network time synchronization and the pairing screen; a valid clock is required.
 2. On the core host, run `nova node add 192.0.2.20:PORT` using the address and port displayed by the board.
 3. Compare the entire displayed fingerprint with the CLI output. Only if they match, run `nova node approve DEVICE_ID --fingerprint FINGERPRINT` using the returned ID and fingerprint.
-4. Accept the paired screen. Pairing is distinct from authority to approve actions: see [voice approvals](voice-approvals.md). You can change Wi-Fi from the board.
+4. Accept the paired screen. After unlinking Nova, the board restarts and shows the pairing screen again; use the new address and fingerprint and repeat these steps. Pairing is distinct from authority to approve actions: see [voice approvals](voice-approvals.md). You can change Wi-Fi from the board.
 
 The private key is generated on the board. Flash is unencrypted: physical access can expose the key and Wi-Fi passwords. Revoke a lost board; do not burn eFuses without an explicit decision.
 
@@ -20,6 +20,26 @@ The board remembers up to eight networks after successful connections. At boot a
 Open Wi-Fi setup from the offline or settings screen, or touch **Elegir otra red** during the initial connection. Touch a saved network to connect; enter a new password if the saved one is rejected. Out-of-range saved networks are also listed. Touch **Olvidar** and confirm to remove one; forgetting the connected network does not disconnect it. Captive portals are not supported.
 
 Passwords remain in unencrypted flash until forgotten. NVS does not immediately wipe old copies, so flash may retain previous password data even after a network is forgotten.
+
+## Away from home (Tailscale)
+
+With Tailscale enabled in the firmware, the board can reach core from another Wi-Fi network. In **Ajustes** → **Vínculos** → **Ver QR**, scan the QR with a phone and approve the board in Tailscale. **Ajustes** shows the Tailscale state; when connected it also shows the assigned IP and domain, for example `100.64.0.10` and `nova-terminal.example.ts.net` (long names may be shortened on screen).
+
+The board tries the home address first, then the tunnel. Tailscale stays on at home too. When idle, the board checks for the home address and returns to it automatically when reachable. The idle screen says **NOVA · FUERA DE CASA** when Nova is connected through the tunnel, and **NOVA · EN CASA** otherwise.
+
+Core must listen on its Tailscale address as well as its home address, and both must be in its certificate; see [Linux deployment](deploy-linux.md#homelab-core). Boards receive the addresses on pairing or certificate renewal. Disable key expiry for the board in Tailscale and restrict it to core's device port with a Tailscale access rule. This uses MicroLink, an unofficial beta Tailscale client; Nova's own mTLS and exact server name validation remain inside the tunnel.
+
+## Unlinking
+
+In **Ajustes** → **Vínculos**, each available unlink button asks for confirmation:
+
+- **Desvincular** under Nova removes its local key, pairing and renewal/trust records; Tailscale stays linked.
+- **Desvincular** under Tailscale removes its local tunnel identity; Nova stays linked. Approve the board again using the QR.
+- **Desvincular completo** removes both links.
+
+Saved Wi-Fi networks stay. When Nova's key is removed, the board restarts and returns to pairing; a Tailscale-only unlink can proceed to the QR without a restart. If a reset fails, the screen offers a retry rather than reporting success.
+
+Cleanup is manual: on core run `nova node revoke ID` with the old Nova node ID when unlinking Nova, and remove the old machine from Tailscale when unlinking Tailscale. Local unlinking does not perform those remote removals.
 
 ## Talk and listen
 
