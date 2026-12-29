@@ -7,11 +7,11 @@ static void clear(void *p, size_t n)
     while (n--) *b++ = 0;
 }
 
-static uint32_t checksum(const uint8_t *p, size_t n)
+uint32_t wifi_networks_fingerprint(const uint8_t *p, size_t n)
 {
     uint32_t v = 2166136261u;
     while (n--) v = (v ^ *p++) * 16777619u;
-    return v;
+    return v ? v : 1;
 }
 
 size_t wifi_networks_count(const wifi_networks *n)
@@ -46,11 +46,11 @@ int wifi_networks_add(wifi_networks *n, const wifi_credentials *c)
     return 1;
 }
 
-int wifi_networks_encode(const wifi_networks *n, uint8_t *b, size_t size)
+int wifi_networks_encode(const wifi_networks *n, uint32_t replaced, uint8_t *b, size_t size)
 {
     if (!n || !b || size != WIFI_NETWORKS_BLOB_SIZE || n->count > WIFI_NETWORKS_LIMIT) return 0;
     memset(b, 0, size);
-    b[0] = 1;
+    b[0] = 2;
     b[1] = (uint8_t)n->count;
     for (size_t i = 0; i < n->count; i++) {
         if (!wifi_credentials_encode(b + 2 + i * WIFI_CREDENTIAL_BLOB_SIZE,
@@ -59,16 +59,17 @@ int wifi_networks_encode(const wifi_networks *n, uint8_t *b, size_t size)
             return 0;
         }
     }
-    uint32_t sum = checksum(b, size - 4);
+    for (unsigned i = 0; i < 4; i++) b[size - 8 + i] = (uint8_t)(replaced >> (8 * i));
+    uint32_t sum = wifi_networks_fingerprint(b, size - 4);
     for (unsigned i = 0; i < 4; i++) b[size - 4 + i] = (uint8_t)(sum >> (8 * i));
     return 1;
 }
 
-int wifi_networks_decode(wifi_networks *n, const uint8_t *b, size_t size)
+int wifi_networks_decode(wifi_networks *n, uint32_t *replaced, const uint8_t *b, size_t size)
 {
-    if (!n || !b || size != WIFI_NETWORKS_BLOB_SIZE || b[0] != 1 ||
+    if (!n || !replaced || !b || size != WIFI_NETWORKS_BLOB_SIZE || b[0] != 2 ||
         b[1] > WIFI_NETWORKS_LIMIT) return 0;
-    uint32_t sum = checksum(b, size - 4);
+    uint32_t sum = wifi_networks_fingerprint(b, size - 4);
     for (unsigned i = 0; i < 4; i++) {
         if (b[size - 4 + i] != (uint8_t)(sum >> (8 * i))) return 0;
     }
@@ -88,12 +89,14 @@ int wifi_networks_decode(wifi_networks *n, const uint8_t *b, size_t size)
         }
         n->count++;
     }
-    for (size_t i = 2 + n->count * WIFI_CREDENTIAL_BLOB_SIZE; i < size - 4; i++) {
+    for (size_t i = 2 + n->count * WIFI_CREDENTIAL_BLOB_SIZE; i < size - 8; i++) {
         if (b[i]) {
             wifi_networks_wipe(n);
             return 0;
         }
     }
+    *replaced = 0;
+    for (unsigned i = 0; i < 4; i++) *replaced |= (uint32_t)b[size - 8 + i] << (8 * i);
     return 1;
 }
 
