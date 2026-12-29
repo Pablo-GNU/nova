@@ -12,10 +12,46 @@ void tailscale_path(int tunnel) { atomic_store(&path_state, tunnel); }
 int tailscale_using_tunnel(void) { return atomic_load(&path_state) == 1; }
 #if NOVA_TAILSCALE
 #include "microlink.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 static atomic_int started;
 static atomic_int network_up;
 static int64_t next_task_attempt;
-static _Atomic(microlink_t *) active;
+static portMUX_TYPE handle_lock = portMUX_INITIALIZER_UNLOCKED;
+static microlink_t *active;
+static unsigned users;
+static int resetting;
+static int initializing;
+static atomic_int linked_cache;
+/* 0 = unread, 1 = loading, 2 = loaded */
+static atomic_int linked_loaded;
+static void load_linked(void)
+{
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&linked_loaded, &expected, 1)) {
+        nvs_handle_t nvs;
+        uint8_t value = 0;
+        if (nvs_open("tunnel", NVS_READONLY, &nvs) == ESP_OK) {
+            (void)nvs_get_u8(nvs, "linked", &value);
+            nvs_close(nvs);
+        }
+        atomic_store(&linked_cache, value == 1);
+        atomic_store(&linked_loaded, 2);
+    } else {
+        while (atomic_load(&linked_loaded) != 2) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+static void remember_linked(void)
+{
+    load_linked();
+    if (atomic_load(&linked_cache)) return;
+    nvs_handle_t nvs;
+    if (nvs_open("tunnel", NVS_READWRITE, &nvs) != ESP_OK) return;
+    esp_err_t err = nvs_set_u8(nvs, "linked", 1);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err == ESP_OK) atomic_store(&linked_cache, 1);
+}
 static void silence_logs(void)
 {
     static const char *const tags[] = {"wg", "ml_at_sock", "ml_coord_tls", "ml_config", "ml_peer_nvs", "ml_udp", "ml_zc", "ml_cell", "ml_wg_mgr", "ml_derp", "ml_h2", "ml_stun", "ml_coord", "ml_net_io", "microlink", "ml_net_sw", "ml_tcp", "ml_ota", "ml_noise", "ml_filter"};
@@ -35,17 +71,23 @@ static void start_tunnel(void *arg)
     static const unsigned backoff[] = {5, 10, 20, 40, 60};
     unsigned attempt = 0;
     for (;;) {
-        while (!atomic_load(&network_up)) vTaskDelay(pdMS_TO_TICKS(250));
+        int begin = 0;
+        portENTER_CRITICAL(&handle_lock);
+        if (atomic_load(&network_up) && !resetting) { initializing = 1; begin = 1; }
+        portEXIT_CRITICAL(&handle_lock);
+        if (!begin) { vTaskDelay(pdMS_TO_TICKS(250)); continue; }
         silence_logs();
         microlink_t *ml = microlink_init(&config);
         if (!ml) {
-            /* The API does not expose a more specific initialization error. */
             log_failure("init", ESP_FAIL);
         } else {
             esp_err_t err = microlink_start(ml);
             silence_logs();
             if (err == ESP_OK) {
-                atomic_store(&active, ml);
+                portENTER_CRITICAL(&handle_lock);
+                active = ml;
+                initializing = 0;
+                portEXIT_CRITICAL(&handle_lock);
                 vTaskDelete(NULL);
                 return;
             }
@@ -56,18 +98,111 @@ static void start_tunnel(void *arg)
             }
             microlink_destroy(ml);
         }
+        portENTER_CRITICAL(&handle_lock);
+        initializing = 0;
+        portEXIT_CRITICAL(&handle_lock);
         unsigned wait = backoff[attempt < 5 ? attempt : 4];
         if (attempt < 4) ++attempt;
         for (unsigned i = 0; i < wait * 4; ++i) vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
 #endif
-void *tailscale_handle(void)
+void *tailscale_acquire(void)
 {
 #if NOVA_TAILSCALE
-    return atomic_load(&active);
+    portENTER_CRITICAL(&handle_lock);
+    microlink_t *ml = resetting ? NULL : active;
+    if (ml) ++users;
+    portEXIT_CRITICAL(&handle_lock);
+    return ml;
 #else
     return NULL;
+#endif
+}
+void tailscale_release(void)
+{
+#if NOVA_TAILSCALE
+    portENTER_CRITICAL(&handle_lock);
+    if (users) --users;
+    portEXIT_CRITICAL(&handle_lock);
+#endif
+}
+int tailscale_linked(void)
+{
+#if NOVA_TAILSCALE
+    load_linked();
+    return atomic_load(&linked_cache);
+#else
+    return 0;
+#endif
+}
+#if NOVA_TAILSCALE
+static int erase_namespace(const char *name)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(name, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return 0;
+    err = nvs_erase_all(nvs);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err != ESP_OK) return 0;
+    nvs_iterator_t it = NULL;
+    err = nvs_entry_find(NVS_DEFAULT_PART_NAME, name, NVS_TYPE_ANY, &it);
+    if (it) nvs_release_iterator(it);
+    return err == ESP_ERR_NVS_NOT_FOUND;
+}
+#endif
+int tailscale_reset(void)
+{
+#if NOVA_TAILSCALE
+    load_linked();
+    portENTER_CRITICAL(&handle_lock);
+    if (resetting) { portEXIT_CRITICAL(&handle_lock); return 0; }
+    resetting = 1;
+    portEXIT_CRITICAL(&handle_lock);
+    int64_t deadline = esp_timer_get_time() + 10000000;
+    for (;;) {
+        portENTER_CRITICAL(&handle_lock);
+        int busy = users != 0 || initializing;
+        portEXIT_CRITICAL(&handle_lock);
+        if (!busy) break;
+        if (esp_timer_get_time() >= deadline) goto fail;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    deadline = esp_timer_get_time() + 10000000;
+    while (atomic_load(&path_state) != -1) {
+        if (esp_timer_get_time() >= deadline) goto fail;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    portENTER_CRITICAL(&handle_lock);
+    microlink_t *ml = active;
+    portEXIT_CRITICAL(&handle_lock);
+    if (ml) {
+        /* The configured MicroLink stop timeout is 30 s; never destroy on failure. */
+        if (microlink_stop(ml) != ESP_OK) goto fail;
+        portENTER_CRITICAL(&handle_lock);
+        active = NULL;
+        portEXIT_CRITICAL(&handle_lock);
+        microlink_destroy(ml);
+    }
+    int ok = 1;
+    static const char *const names[] = {"microlink", "ml_peers", "ml_wg", "ml_config", "tunnel"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) ok &= erase_namespace(names[i]);
+    /* Reload on the next query, including when erasure only partly succeeded. */
+    atomic_store(&linked_loaded, 0);
+    portENTER_CRITICAL(&handle_lock);
+    resetting = 0;
+    portEXIT_CRITICAL(&handle_lock);
+    if (ml) atomic_store(&started, 0);
+    if (atomic_load(&network_up)) tailscale_network_up();
+    return ok;
+fail:
+    portENTER_CRITICAL(&handle_lock);
+    resetting = 0;
+    portEXIT_CRITICAL(&handle_lock);
+    return 0;
+#else
+    return 0;
 #endif
 }
 void tailscale_get(tailscale_status *out)
@@ -76,18 +211,19 @@ void tailscale_get(tailscale_status *out)
     memset(out, 0, sizeof(*out));
 #if NOVA_TAILSCALE
     out->state = atomic_load(&network_up) ? SETTINGS_TAILSCALE_CONNECTING : SETTINGS_TAILSCALE_OFF;
-    microlink_t *ml = atomic_load(&active);
+    microlink_t *ml = tailscale_acquire();
     if (!ml) return;
     static EXT_RAM_BSS_ATTR microlink_snapshot_t snapshot;
     microlink_get_snapshot(ml, &snapshot);
     switch (snapshot.state) {
     case ML_STATE_NEEDS_LOGIN: out->state = SETTINGS_TAILSCALE_LOGIN; (void)microlink_get_auth_url(ml, out->login_url, sizeof(out->login_url)); break;
     case ML_STATE_CONNECTING: case ML_STATE_REGISTERING: case ML_STATE_RECONNECTING: out->state = SETTINGS_TAILSCALE_CONNECTING; break;
-    case ML_STATE_CONNECTED: out->state = SETTINGS_TAILSCALE_CONNECTED; break;
+    case ML_STATE_CONNECTED: out->state = SETTINGS_TAILSCALE_CONNECTED; remember_linked(); break;
     default: break;
     }
     if (snapshot.vpn_ip) microlink_ip_to_str(snapshot.vpn_ip, out->ip);
     memcpy(out->name, snapshot.self_name, sizeof(out->name) - 1);
+    tailscale_release();
 #else
     out->state = SETTINGS_TAILSCALE_UNAVAILABLE;
 #endif

@@ -572,6 +572,7 @@ static int connect_address(const struct addrinfo *address, uint64_t start, uint3
     if (ticks_ms(NULL) - start >= timeout_ms) {
         return -1;
     }
+    int tunnel_bound = 0;
     int fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
     if (fd < 0) {
         return -1;
@@ -582,40 +583,57 @@ static int connect_address(const struct addrinfo *address, uint64_t start, uint3
 #if NOVA_TAILSCALE
             microlink_t *ml = NULL;
             while (ticks_ms(NULL) - start < timeout_ms) {
-                ml = tailscale_handle();
+                ml = tailscale_acquire();
                 if (ml && microlink_is_connected(ml)) break;
+                if (ml) tailscale_release();
+                ml = NULL;
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
             uint64_t elapsed = ticks_ms(NULL) - start;
-            if (!ml || !microlink_is_connected(ml) || elapsed >= timeout_ms ||
-                microlink_prepare_tcp(ml, dest, timeout_ms - (uint32_t)elapsed) != ESP_OK) { close(fd); return -1; }
+            if (!ml) { close(fd); return -1; }
+            if (elapsed >= timeout_ms ||
+                microlink_prepare_tcp(ml, dest, timeout_ms - (uint32_t)elapsed) != ESP_OK) {
+                tailscale_release(); close(fd); return -1;
+            }
             struct sockaddr_in source = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(microlink_get_vpn_ip(ml)) };
             struct ifreq iface = {0};
-            if (!source.sin_addr.s_addr || microlink_netif_name(ml, iface.ifr_name, sizeof(iface.ifr_name)) != ESP_OK ||
+            int failed = !source.sin_addr.s_addr || microlink_netif_name(ml, iface.ifr_name, sizeof(iface.ifr_name)) != ESP_OK ||
                 setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &iface, sizeof(iface)) ||
-                bind(fd, (struct sockaddr *)&source, sizeof(source))) { close(fd); return -1; }
+                bind(fd, (struct sockaddr *)&source, sizeof(source));
+            if (!failed) {
+                /* A bound socket is a tunnel user even after releasing the handle. */
+                tailscale_path(1);
+                tunnel_bound = 1;
+            }
+            tailscale_release();
+            if (failed) { close(fd); return -1; }
 #else
             close(fd); return -1;
 #endif
         }
     }
-    if (ticks_ms(NULL) - start >= timeout_ms) { close(fd); return -1; }
+    if (ticks_ms(NULL) - start >= timeout_ms) {
+        close(fd); if (tunnel_bound) tailscale_path(-1); return -1;
+    }
     int enabled = 1;
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled))) {
         close(fd);
+        if (tunnel_bound) tailscale_path(-1);
         return -1;
     }
     int result = connect(fd, address->ai_addr, address->ai_addrlen);
     if (result < 0 && errno != EINPROGRESS) {
         close(fd);
+        if (tunnel_bound) tailscale_path(-1);
         return -1;
     }
     while (result < 0) {
         uint64_t elapsed = ticks_ms(NULL) - start;
         if (elapsed >= timeout_ms) {
             close(fd);
+            if (tunnel_bound) tailscale_path(-1);
             return -1;
         }
         uint32_t remaining = timeout_ms - (uint32_t)elapsed;
@@ -631,6 +649,7 @@ static int connect_address(const struct addrinfo *address, uint64_t start, uint3
         socklen_t length = sizeof(error);
         if (result <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) || error) {
             close(fd);
+            if (tunnel_bound) tailscale_path(-1);
             return -1;
         }
     }
