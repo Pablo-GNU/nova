@@ -78,7 +78,12 @@ static void post(message *m)
 {
     if (xQueueSend(commands, m, 0) != pdTRUE) {
         if (m->kind == CMD_CONNECT) emit(NET_EVENT_FAILED, m->generation, WIFI_TIMEOUT);
-        if (m->kind == CMD_SCAN) emit(NET_EVENT_SCAN, m->generation, WIFI_TIMEOUT);
+        if (m->kind == CMD_SCAN) {
+            portENTER_CRITICAL(&scan_lock);
+            scan_count = 0;
+            portEXIT_CRITICAL(&scan_lock);
+            emit(NET_EVENT_SCAN, m->generation, WIFI_TIMEOUT);
+        }
         discard(m);
         return;
     }
@@ -89,7 +94,10 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
 {
     (void)arg;
     message m = {0};
-    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) m.kind = EVT_SCAN;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        m.kind = EVT_SCAN;
+        m.reason = ((wifi_event_sta_scan_done_t *)data)->status;
+    }
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) m.kind = EVT_UP;
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         m.kind = EVT_DOWN;
@@ -292,7 +300,12 @@ static void handle_event(message *m)
             if (associated && pending.kind != CMD_SCAN && !pending.reason) begin_disconnect();
             else start_pending();
         } else {
-            collect_scan();
+            if (!m->reason) collect_scan();
+            else {
+                portENTER_CRITICAL(&scan_lock);
+                scan_count = 0;
+                portEXIT_CRITICAL(&scan_lock);
+            }
             state = scanning_online && associated ? RADIO_CONNECTED : RADIO_IDLE;
             emit(NET_EVENT_SCAN, scan_generation, WIFI_TIMEOUT);
         }
@@ -406,7 +419,12 @@ static void driver_task(void *arg)
             if (m.kind <= CMD_STOP) {
                 if (error == ESP_OK) handle_command(&m);
                 else if (m.kind == CMD_CONNECT) emit(NET_EVENT_FAILED, m.generation, WIFI_TIMEOUT);
-                else if (m.kind == CMD_SCAN) emit(NET_EVENT_SCAN, m.generation, WIFI_TIMEOUT);
+                else if (m.kind == CMD_SCAN) {
+                    portENTER_CRITICAL(&scan_lock);
+                    scan_count = 0;
+                    portEXIT_CRITICAL(&scan_lock);
+                    emit(NET_EVENT_SCAN, m.generation, WIFI_TIMEOUT);
+                }
             } else if (error == ESP_OK) {
                 handle_event(&m);
             }

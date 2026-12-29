@@ -40,7 +40,7 @@ build/test_settings_view: test_settings_view.c ../components/ui/settings_view.c 
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_settings_view.c ../components/ui/settings_view.c $(COMIC) $(UI) -o $@
 
-test: build/test_screen_power build/test_comic_ellipse build/test_comic_pixels build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/test_wifi_networks build/test_screen_power build/test_comic_ellipse build/test_comic_pixels build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
 	./build/test_screen_power
 	./build/test_comic_ellipse
 	./build/test_comic_pixels
@@ -61,6 +61,7 @@ test: build/test_screen_power build/test_comic_ellipse build/test_comic_pixels b
 	./build/test_pair_view
 	./build/test_record
 	./build/test_policy
+	./build/test_wifi_networks
 	./build/test_portable
 	./build/test_draw
 	./build/test_text
@@ -120,7 +121,11 @@ build/test_record: test_record.c ../components/ui/record.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
 
-build/test_policy: test_policy.c ../components/ui/net_policy.c
+build/test_wifi_networks: test_wifi_networks.c ../components/ui/wifi_networks.c ../components/ui/wifi_portable.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $^ -o $@
+
+build/test_policy: test_policy.c ../components/ui/net_policy.c ../components/ui/wifi_networks.c ../components/ui/wifi_portable.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
 

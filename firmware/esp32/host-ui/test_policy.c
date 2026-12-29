@@ -3,33 +3,39 @@
 #include <stdio.h>
 #include <string.h>
 
-int main(void)
+static wifi_credentials cred(char c)
 {
-    wifi_credentials old = {0};
-    wifi_credentials newer = {0};
-    old.ssid_len = 3;
-    memcpy(old.ssid, "old", 3);
-    newer.ssid_len = 3;
-    memcpy(newer.ssid, "new", 3);
+    wifi_credentials v = {0};
+    v.ssid_len = 1;
+    v.ssid[0] = c;
+    strcpy(v.password, "secret");
+    return v;
+}
+
+static uint32_t next(net_policy *p, net_action expected)
+{
+    uint32_t g = 0;
+    assert(net_policy_next(p, &g) == expected);
+    assert(g);
+    uint32_t unused = 0;
+    assert(net_policy_next(p, &unused) == NET_ACTION_NONE);
+    return g;
+}
+
+static void preserve_setup(void)
+{
     net_policy p;
+    wifi_networks n = {0};
+    wifi_credentials old = cred('o');
+    wifi_credentials newer = cred('n');
     net_policy_init(&p, NULL);
-    assert(net_policy_boot(&p) == 0 && p.state == NET_SETUP);
-    net_policy_init(&p, &old);
+    assert(!net_policy_boot(&p) && p.state == NET_SETUP);
+    assert(wifi_networks_add(&n, &old));
+    net_policy_init(&p, &n);
     uint32_t g = net_policy_boot(&p);
     assert(g && p.state == NET_CONNECTING && !p.setup_attempt);
+    next(&p, NET_ACTION_CONNECT);
     assert(!net_policy_success(&p, g + 1));
-    assert(net_policy_failure(&p, g, 100));
-    assert(p.state == NET_WAITING && p.retry_at_ms == 1100);
-    assert(net_policy_tick(&p, 1099) == 0);
-    for (unsigned delay = 2; delay <= 64; delay *= 2) {
-        g = net_policy_tick(&p, p.retry_at_ms);
-        assert(g && p.state == NET_CONNECTING);
-        uint64_t now = p.retry_at_ms;
-        assert(net_policy_failure(&p, g, now));
-        unsigned expected = delay < 60 ? delay : 60;
-        assert(p.retry_at_ms == now + expected * 1000);
-    }
-    g = net_policy_tick(&p, p.retry_at_ms);
     assert(net_policy_success(&p, g));
     assert(p.state == NET_CONNECTED && p.backoff_seconds == 1);
     net_policy_open_setup(&p);
@@ -40,25 +46,139 @@ int main(void)
     assert(p.state == NET_SETUP);
     uint32_t after_drop = net_policy_close(&p);
     assert(after_drop && p.state == NET_CONNECTING);
+    next(&p, NET_ACTION_CONNECT);
     assert(net_policy_success(&p, after_drop));
-    g = after_drop;
     net_policy_open_setup(&p);
     uint32_t setup = net_policy_connect(&p, &newer);
-    assert(setup != g && p.setup_attempt);
-    assert(!net_policy_success(&p, g));
-    assert(!memcmp(p.saved.ssid, "old", 3));
+    assert(setup != after_drop && p.setup_attempt);
+    next(&p, NET_ACTION_CONNECT);
+    assert(!net_policy_success(&p, after_drop));
+    assert(p.saved.ssid[0] == 'o');
     assert(net_policy_failure(&p, setup, 900000));
-    assert(p.state == NET_SETUP && !memcmp(p.saved.ssid, "old", 3));
+    assert(p.state == NET_SETUP && p.saved.ssid[0] == 'o');
     setup = net_policy_connect(&p, &newer);
+    next(&p, NET_ACTION_CONNECT);
     assert(net_policy_success(&p, setup));
-    assert(!memcmp(p.saved.ssid, "new", 3));
+    assert(p.saved.ssid[0] == 'n');
     assert(net_policy_failure(&p, setup, 123));
-    assert(p.state == NET_WAITING && p.retry_at_ms == 1123);
+    assert(p.state == NET_CONNECTING);
+    next(&p, NET_ACTION_CONNECT);
     net_policy_open_setup(&p);
     g = net_policy_close(&p);
     assert(g && p.state == NET_CONNECTING && !p.setup_attempt);
     assert(!net_policy_success(&p, setup));
     net_policy_wipe(&p);
+    wifi_networks_wipe(&n);
+}
+
+int main(void)
+{
+    preserve_setup();
+    wifi_networks n = {0};
+    wifi_credentials a = cred('a');
+    wifi_credentials b = cred('b');
+    wifi_credentials c = cred('c');
+    assert(wifi_networks_add(&n, &a));
+    assert(wifi_networks_add(&n, &b));
+    assert(wifi_networks_add(&n, &c));
+    net_policy p;
+    net_policy_init(&p, &n);
+    uint8_t name[32];
+    size_t name_len = 0;
+    assert(net_policy_ssid_count(&p) == 3);
+    assert(net_policy_ssid_at(&p, 0, name, &name_len) && name_len == 1 && name[0] == 'c');
+    assert(!net_policy_ssid_at(&p, 3, name, &name_len));
+    net_policy_boot(&p);
+    uint32_t g = next(&p, NET_ACTION_CONNECT);
+    assert(p.saved.ssid[0] == 'c');
+    assert(!net_policy_success(&p, g + 1));
+    assert(!net_policy_failure(&p, g + 1, 0));
+    assert(net_policy_failure(&p, g, 0));
+    uint32_t scan = next(&p, NET_ACTION_SCAN);
+    assert(scan & NET_SCAN_AUTO);
+    wifi_ap aps[] = {
+        {.ssid = {'a'}, .ssid_len = 1, .rssi = -20, .security = WIFI_SECURED},
+        {.ssid = {'b'}, .ssid_len = 1, .rssi = -60, .security = WIFI_SECURED},
+        {.ssid = {'c'}, .ssid_len = 1, .rssi = -10, .security = WIFI_OPEN}
+    };
+    assert(!net_policy_scan_result(&p, scan + 1, aps, 3, 10));
+    assert(net_policy_scan_result(&p, scan, aps, 3, 10));
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(p.saved.ssid[0] == 'a');
+    assert(net_policy_failure(&p, g, 20));
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(p.saved.ssid[0] == 'b');
+    assert(net_policy_failure(&p, g, 30));
+    assert(p.state == NET_WAITING && p.retry_at_ms == 1030);
+    assert(!net_policy_tick(&p, 1029));
+    net_policy_open_setup(&p);
+    assert(p.state == NET_SETUP);
+    net_policy_close(&p);
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_failure(&p, g, 30));
+    scan = next(&p, NET_ACTION_SCAN);
+    assert(net_policy_scan_result(&p, scan, NULL, 0, 30));
+    for (size_t i = 0; i < 3; i++) {
+        g = next(&p, NET_ACTION_CONNECT);
+        assert(net_policy_failure(&p, g, 30));
+    }
+    assert(p.retry_at_ms == 1030);
+    for (unsigned delay = 2; delay <= 64; delay *= 2) {
+        uint64_t now = p.retry_at_ms;
+        net_policy_tick(&p, now);
+        g = next(&p, NET_ACTION_CONNECT);
+        assert(net_policy_failure(&p, g, now));
+        scan = next(&p, NET_ACTION_SCAN);
+        assert(net_policy_scan_result(&p, scan, NULL, 0, now));
+        for (size_t i = 0; i < 3; i++) {
+            g = next(&p, NET_ACTION_CONNECT);
+            assert(p.saved.ssid[0] == "cba"[i]);
+            assert(net_policy_failure(&p, g, now));
+        }
+        unsigned wait = delay < 60 ? delay : 60;
+        assert(p.retry_at_ms == now + 1000 * wait);
+    }
+    net_policy_tick(&p, p.retry_at_ms);
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_success(&p, g));
+    assert(p.backoff_seconds == 1);
+    assert(net_policy_failure(&p, g, 0));
+    g = next(&p, NET_ACTION_CONNECT);
+    net_policy_open_setup(&p);
+    assert(!net_policy_success(&p, g));
+    g = net_policy_connect_saved(&p, (const uint8_t *)"a", 1);
+    assert(g);
+    next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_failure(&p, g, 0));
+    assert(p.state == NET_SETUP);
+    assert(wifi_networks_equal(&p.networks, &n));
+    net_policy_close(&p);
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_failure(&p, g, 0));
+    scan = next(&p, NET_ACTION_SCAN);
+    net_policy_open_setup(&p);
+    assert(!net_policy_scan_result(&p, scan, NULL, 0, 0));
+    net_policy_close(&p);
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_success(&p, g));
+    assert(net_policy_forget(&p, (const uint8_t *)"c", 1));
+    assert(p.state == NET_CONNECTED);
+    assert(net_policy_failure(&p, g, 0));
+    next(&p, NET_ACTION_CONNECT);
+    net_policy_wipe(&p);
+    wifi_networks one = {0};
+    assert(wifi_networks_add(&one, &a));
+    net_policy_init(&p, &one);
+    net_policy_boot(&p);
+    g = next(&p, NET_ACTION_CONNECT);
+    assert(net_policy_success(&p, g));
+    assert(net_policy_forget(&p, (const uint8_t *)"a", 1));
+    assert(p.state == NET_CONNECTED && !p.has_saved);
+    assert(net_policy_failure(&p, g, 1));
+    assert(p.state == NET_SETUP);
+    wifi_networks_wipe(&one);
+    net_policy_wipe(&p);
+    wifi_networks_wipe(&n);
     puts("connection policy: PASS");
     return 0;
 }

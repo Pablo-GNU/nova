@@ -113,15 +113,29 @@ static void set_network(app_state *app, int up, uint32_t ip, uint64_t now)
     else memset(&app->pairing, 0, sizeof app->pairing);
 }
 
-static void connect_saved(app_state *app, uint32_t generation)
+static void run_policy(app_state *app)
 {
-    if (generation) wifi_driver_connect(&app->policy.saved, generation, 0);
+    uint32_t generation = 0;
+    net_action action = net_policy_next(&app->policy, &generation);
+    if (action == NET_ACTION_SCAN) wifi_driver_scan(generation);
+    else if (action == NET_ACTION_CONNECT) {
+        const wifi_credentials *c = app->policy.setup_attempt ? &app->policy.pending : &app->policy.saved;
+        if (!app->policy.setup_attempt) {
+            memcpy(app->network_name, c->ssid, c->ssid_len);
+            app->network_name[c->ssid_len] = 0;
+            if (app->setup_visible && app->setup.screen == WIFI_CONNECTING) {
+                app->setup.ssid_len = c->ssid_len;
+                memcpy(app->setup.ssid, c->ssid, c->ssid_len);
+            }
+        }
+        wifi_driver_connect(c, generation, app->policy.setup_attempt);
+    }
 }
 
 static void dispatch(app_state *app, wifi_action *action, uint64_t now)
 {
     if (action->kind == WIFI_ACT_SCAN) {
-        app->scan_request++;
+        app->scan_request = (app->scan_request + 1) & ~NET_SCAN_AUTO;
         if (!app->scan_request) app->scan_request++;
         wifi_driver_scan(app->scan_request);
     } else if (action->kind == WIFI_ACT_CONNECT) {
@@ -132,15 +146,15 @@ static void dispatch(app_state *app, wifi_action *action, uint64_t now)
         uint32_t generation = net_policy_connect(&app->policy, &credentials);
         if (generation) {
             set_network(app, 0, 0, now);
-            wifi_driver_connect(&credentials, generation, 1);
+            run_policy(app);
         }
         wipe(&credentials, sizeof credentials);
     } else if (action->kind == WIFI_ACT_CLOSE) {
         app->setup_visible = 0;
         app->test_hidden = 0;
         if (app->policy.state == NET_SETUP) {
-            uint32_t generation = net_policy_close(&app->policy);
-            connect_saved(app, generation);
+            (void)net_policy_close(&app->policy);
+            run_policy(app);
             if (!app->policy.has_saved) app->setup_visible = 1;
         }
         wifi_setup_wipe(&app->setup);
@@ -153,7 +167,7 @@ static void open_setup(app_state *app, uint64_t now)
     if (service_started && app->voice_info.voice_state == NOVA_VOICE_LISTENING) {
         nova_service_press();
     }
-    if (app->policy.state == NET_CONNECTING) wifi_driver_stop();
+    if (app->policy.state == NET_CONNECTING || app->policy.state == NET_SCANNING) wifi_driver_stop();
     net_policy_open_setup(&app->policy);
     wifi_setup_init(&app->setup);
     app->setup_visible = 1;
@@ -164,8 +178,14 @@ static void open_setup(app_state *app, uint64_t now)
 static void network_event(app_state *app, const net_event *event, uint64_t now)
 {
     if (event->kind == NET_EVENT_SCAN) {
-        if (app->setup_visible && event->generation == app->scan_request) {
-            wifi_ap aps[40];
+        static wifi_ap aps[40];
+        if (event->generation & NET_SCAN_AUTO) {
+            if (app->policy.state == NET_SCANNING &&
+                event->generation == (app->policy.generation | NET_SCAN_AUTO)) {
+                size_t count = wifi_driver_scan_copy(aps, 40);
+                (void)net_policy_scan_result(&app->policy, event->generation, aps, count, now);
+            }
+        } else if (app->setup_visible && event->generation == app->scan_request) {
             size_t count = wifi_driver_scan_copy(aps, 40);
             wifi_setup_scan_result(&app->setup, aps, count);
         }
@@ -173,10 +193,10 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
         int setup_attempt = app->policy.setup_attempt;
         if (net_policy_success(&app->policy, event->generation)) {
             set_network(app, 1, event->ipv4, now);
+            (void)store_save_networks(&app->policy.networks);
+            memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);
+            app->network_name[app->policy.saved.ssid_len] = 0;
             if (setup_attempt) {
-                (void)store_save(&app->policy.saved);
-                memcpy(app->network_name, app->policy.saved.ssid, app->policy.saved.ssid_len);
-                app->network_name[app->policy.saved.ssid_len] = 0;
                 wifi_setup_connected(&app->setup);
             } else {
                 app->setup_visible = 0;
@@ -190,6 +210,7 @@ static void network_event(app_state *app, const net_event *event, uint64_t now)
             else if (app->policy.state != NET_SETUP) app->setup_visible = 0;
         }
     }
+    run_policy(app);
 }
 
 static pair_screen pair_screen_for(pair_event_state state)
@@ -548,18 +569,18 @@ static void initialize_app(app_state *app, uint64_t now)
     if (service_started) {
         nova_service_bound(app->bound);
     }
-    wifi_credentials saved = {0};
-    int have_saved = store_load(&saved);
-    net_policy_init(&app->policy, have_saved ? &saved : NULL);
+    static wifi_networks saved;
+    int have_saved = store_load_networks(&saved);
+    net_policy_init(&app->policy, &saved);
     if (have_saved) {
-        memcpy(app->network_name, saved.ssid, saved.ssid_len);
-        app->network_name[saved.ssid_len] = 0;
+        memcpy(app->network_name, saved.items[0].ssid, saved.items[0].ssid_len);
+        app->network_name[saved.items[0].ssid_len] = 0;
     }
-    wipe(&saved, sizeof saved);
+    wifi_networks_wipe(&saved);
     wifi_setup_init(&app->setup);
     uint32_t generation = net_policy_boot(&app->policy);
     if (generation) {
-        connect_saved(app, generation);
+        run_policy(app);
         app->setup_visible = 1;
         app->setup.screen = WIFI_CONNECTING;
         app->setup.ssid_len = app->policy.saved.ssid_len;
@@ -733,7 +754,7 @@ static void ui_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    app_state app = {0};
+    static app_state app;
     initialize_app(&app, (uint64_t)esp_timer_get_time() / 1000);
     ui_canvas canvas;
     ui_canvas_init(&canvas, pixels);
@@ -779,8 +800,8 @@ static void ui_task(void *arg)
             pairing_event(&app, &pairing, now);
             dirty = 1;
         }
-        uint32_t generation = net_policy_tick(&app.policy, now);
-        if (generation) connect_saved(&app, generation);
+        (void)net_policy_tick(&app.policy, now);
+        run_policy(&app);
         int event = 0;
         int x = 0;
         int y = 0;
