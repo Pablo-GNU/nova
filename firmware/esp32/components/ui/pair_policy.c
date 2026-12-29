@@ -2,6 +2,7 @@
 
 pair_load_decision pair_policy_load(int key, int bound)
 {
+    if (key == 1 && (bound == 0 || bound == -3)) return PAIR_FINISH_UNLINK;
     if (key == 1 && bound == 1) return PAIR_CREATE_KEY;
     if (key == 0 && bound == 1) return PAIR_START;
     if (key == 0 && bound == 0) return PAIR_ALREADY_BOUND;

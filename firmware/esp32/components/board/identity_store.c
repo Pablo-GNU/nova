@@ -204,13 +204,13 @@ int identity_store_load(unsigned type, uint8_t *out, size_t capacity, size_t *le
     } else if (error == ESP_OK) {
         if (size < RECORD_HEADER_SIZE || size > RECORD_MAX ||
             (type == IDENTITY_TRUST && size > IDENTITY_TRUST_LIMIT + RECORD_HEADER_SIZE)) {
-            result = type == IDENTITY_TRUST ? IDENTITY_CORRUPT : IDENTITY_ERROR;
+            result = (type == IDENTITY_TRUST || type == RECORD_BOUND) ? IDENTITY_CORRUPT : IDENTITY_ERROR;
         } else {
             blob_capacity = size;
             blob = heap_caps_malloc(blob_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (blob && nvs_get_blob(handle, name, blob, &size) == ESP_OK) {
                 if (!record_decode(blob, size, encoded_type(type), &payload, &payload_size)) {
-                    result = type == IDENTITY_TRUST ? IDENTITY_CORRUPT : IDENTITY_ERROR;
+                    result = (type == IDENTITY_TRUST || type == RECORD_BOUND) ? IDENTITY_CORRUPT : IDENTITY_ERROR;
                 } else if (payload_size <= capacity) {
                     memcpy(out, payload, payload_size);
                     *length = payload_size;
@@ -305,9 +305,38 @@ int identity_store_replace(unsigned type, const uint8_t *payload, size_t length)
     return result;
 }
 
+/* Query the raw NVS entry, including malformed records, without loading secrets. */
+static int raw_present(int partition, const char *name)
+{
+    nvs_handle_t handle;
+    esp_err_t error = partition ? nvs_open_from_partition("trust", "identity", NVS_READONLY, &handle) :
+        nvs_open("identity", NVS_READONLY, &handle);
+    if (error == ESP_ERR_NVS_NOT_FOUND) return 0;
+    if (error != ESP_OK) return -1;
+    size_t size = 0;
+    error = nvs_get_blob(handle, name, NULL, &size);
+    nvs_close(handle);
+    if (error == ESP_ERR_NVS_NOT_FOUND) return 0;
+    if (error == ESP_OK || error == ESP_ERR_NVS_TYPE_MISMATCH) return 1;
+    return -1;
+}
+
+int identity_store_present(unsigned type)
+{
+    const char *name = record_name(type);
+    if (!name) return -1;
+    int old = raw_present(0, name);
+    if (type != IDENTITY_TRUST) return old;
+    int init = trust_init();
+    if (init == IDENTITY_ERROR) return -1;
+    int current = init == IDENTITY_PARTITION_ABSENT ? 0 : raw_present(1, name);
+    if (old < 0 || current < 0) return -1;
+    return old || current;
+}
+
 int identity_store_erase(unsigned type)
 {
-    if (type != IDENTITY_PENDING && type != IDENTITY_TRUST) {
+    if (type != RECORD_KEY && type != RECORD_BOUND && type != IDENTITY_PENDING && type != IDENTITY_TRUST) {
         return IDENTITY_ERROR;
     }
     nvs_handle_t handle;

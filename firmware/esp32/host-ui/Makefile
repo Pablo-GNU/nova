@@ -40,6 +40,10 @@ build/test_settings_view: test_settings_view.c ../components/ui/settings_view.c 
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_settings_view.c ../components/ui/settings_view.c $(COMIC) $(UI) -o $@
 
+build/test_links_view: test_links_view.c ../components/ui/links_view.c ../components/ui/include/ui/links_view.h ../components/ui/qr_view.c ../components/ui/qrcodegen.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) -Wl,--wrap=qr_view_wipe -Wl,--wrap=comic_text -Wl,--wrap=comic_text_center -Wl,--wrap=comic_text_box $(filter %.c,$^) -o $@
+
 build/test_qr_view: test_qr_view.c ../components/ui/qr_view.c ../components/ui/qrcodegen.c $(UI)
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
@@ -48,7 +52,8 @@ build/qr_shots: qr_shots.c ../components/ui/qr_view.c ../components/ui/qrcodegen
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: build/qr_shots build/test_qr_view build/test_wifi_networks build/test_screen_power build/test_comic_ellipse build/test_comic_pixels build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+test: build/qr_shots build/test_qr_view build/test_links_view build/test_wifi_networks build/test_screen_power build/test_comic_ellipse build/test_comic_pixels build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_links_view
 	./build/test_qr_view
 	./build/qr_shots
 	./build/test_screen_power
@@ -162,6 +167,14 @@ build/test_text: test_text.c $(UI) $(HEADERS)
 build/test_draw: test_draw.c $(UI) $(HEADERS)
 	mkdir -p build
 	$(CC) $(CFLAGS) test_draw.c $(UI) -o $@
+
+build/links_shots: links_shots.c ../components/ui/links_view.c ../components/ui/qr_view.c ../components/ui/qrcodegen.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+	mkdir -p build
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $(filter %.c,$^) -o $@
+
+.PHONY: links-shots
+links-shots: build/links_shots
+	python3 -I links_shots.py
 
 build/settings_shots: settings_shots.c ../components/ui/settings_view.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build

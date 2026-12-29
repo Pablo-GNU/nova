@@ -5,7 +5,8 @@ int main(void)
 {
     static const struct { int key, bound; pair_load_decision expected; } cases[] = {
         {1, 1, PAIR_CREATE_KEY}, {0, 1, PAIR_START}, {0, 0, PAIR_ALREADY_BOUND},
-        {1, 0, PAIR_STORAGE_ERROR}, {-1, 1, PAIR_STORAGE_ERROR},
+        {1, 0, PAIR_FINISH_UNLINK}, {1, -3, PAIR_FINISH_UNLINK},
+        {-1, 1, PAIR_STORAGE_ERROR},
         {1, -1, PAIR_STORAGE_ERROR}, {0, -1, PAIR_STORAGE_ERROR},
         {-1, 0, PAIR_STORAGE_ERROR}, {-1, -1, PAIR_STORAGE_ERROR}
     };

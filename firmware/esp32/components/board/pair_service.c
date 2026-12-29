@@ -12,6 +12,7 @@
 #include "crypto_lock.h"
 #include "identity.h"
 #include "identity_store.h"
+#include "unlink.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -120,10 +121,11 @@ static int load_records(service_state *s, int *bound)
     int key = identity_load(s->key, NOVA_IDENTITY_KEY_DER_MAX, &s->key_len,
                             s->event.fingerprint);
     int saved = identity_store_load(RECORD_BOUND, s->bound_data, BOUND_CAPACITY, &s->bound_len);
-    if (saved == IDENTITY_OK && !parse_bound(s)) saved = IDENTITY_ERROR;
+    if (saved == IDENTITY_OK && !parse_bound(s)) saved = IDENTITY_CORRUPT;
     pair_load_decision decision = pair_policy_load(key, saved);
     if (decision == PAIR_STORAGE_ERROR) return 0;
-    if (decision == PAIR_CREATE_KEY) {
+    if (decision == PAIR_CREATE_KEY || decision == PAIR_FINISH_UNLINK) {
+        if (!unlink_leftovers()) return 0;
         if (identity_create(&s->rng, s->key, NOVA_IDENTITY_KEY_DER_MAX, &s->key_len,
                             s->event.fingerprint) != IDENTITY_OK) return 0;
         high_water();
