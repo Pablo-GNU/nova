@@ -59,6 +59,7 @@ static address_policy policy;
 static address_kind attempted_kind;
 static int attempt_pending;
 static struct sockaddr_in probe_addresses[BOUND_MAX_ADDRS];
+static size_t probe_indices[BOUND_MAX_ADDRS], active_probe_index;
 static size_t probe_count, probe_cursor;
 static int probe_fd = -1;
 static uint64_t probe_started;
@@ -378,7 +379,8 @@ static size_t choose_address(size_t count)
             !select_address(addresses[i])) {
             struct sockaddr_in candidate = { .sin_family = AF_INET, .sin_port = htons(port) };
             if (inet_pton(AF_INET, host_name, &candidate.sin_addr) == 1) {
-                probe_addresses[probe_count++] = candidate;
+                probe_addresses[probe_count] = candidate;
+                probe_indices[probe_count++] = i;
             }
         }
     }
@@ -824,6 +826,7 @@ int nova_net_probe_step(int allowed)
     if (probe_fd < 0) {
         if (!probe_count || !address_policy_probe_due(&policy, now_ms)) return 0;
         size_t index = address_probe_next(&probe_cursor, probe_count);
+        active_probe_index = probe_indices[index];
         const struct sockaddr_in *probe_address = &probe_addresses[index];
         probe_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (probe_fd < 0) goto failed;
@@ -849,12 +852,12 @@ int nova_net_probe_step(int allowed)
     if (getsockopt(probe_fd, SOL_SOCKET, SO_ERROR, &error, &length) || error) goto failed;
 reachable:
     probe_close();
-    address_policy_probe(&policy, 1, now_ms);
+    address_policy_probe(&policy, (int)active_probe_index, now_ms);
     ESP_LOGI("nova-net", "home address reachable, switching");
     return 1;
 failed:
     probe_close();
-    address_policy_probe(&policy, 0, now_ms);
+    address_policy_probe(&policy, -1, now_ms);
     ESP_LOGI("nova-net", "probe failed");
     return 0;
 }

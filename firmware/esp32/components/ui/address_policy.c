@@ -44,15 +44,20 @@ size_t address_policy_next(address_policy *p, const char *const *a, size_t count
         p->has_lan |= kind == ADDRESS_LAN;
         p->has_tunnel |= kind == ADDRESS_TUNNEL;
     }
-    if (p->prefer_lan) {
-        address_kind wanted = p->prefer_lan > 0 ? ADDRESS_LAN : ADDRESS_TUNNEL;
+    if (p->prefer_lan > 0) {
         p->prefer_lan = 0;
-        for (size_t i = 0; i < count; ++i) if (address_classify(a[i]) == wanted) return i;
+        if (p->probe_index >= 0 && (size_t)p->probe_index < count &&
+            address_classify(a[p->probe_index]) == ADDRESS_LAN) return (size_t)p->probe_index;
+        p->probe_lan_pending = 0;
+    } else if (p->prefer_lan < 0) {
+        p->prefer_lan = 0;
+        for (size_t i = 0; i < count; ++i) if (address_classify(a[i]) == ADDRESS_TUNNEL) return i;
     }
     size_t rank = p->cursor++ % count;
-    for (int tunnel = 0; tunnel <= 1; ++tunnel) {
+    const address_kind order[] = {ADDRESS_LAN, ADDRESS_OTHER, ADDRESS_TUNNEL};
+    for (size_t group = 0; group < 3; ++group) {
         for (size_t i = 0; i < count; ++i) {
-            if ((address_classify(a[i]) == ADDRESS_TUNNEL) != tunnel) continue;
+            if (address_classify(a[i]) != order[group]) continue;
             if (!rank--) return i;
         }
     }
@@ -86,13 +91,16 @@ int address_policy_probe_due(address_policy *p, uint64_t now)
     return p->connected_tunnel && p->has_lan && p->has_tunnel && p->deadline && now >= p->deadline;
 }
 
-void address_policy_probe(address_policy *p, int reachable, uint64_t now)
+void address_policy_probe(address_policy *p, int reachable_index, uint64_t now)
 {
     static const uint64_t intervals[] = {120000, 300000, 600000};
     unsigned stage = (unsigned)p->probe_stage;
     if (stage > 2) stage = 2;
     p->deadline = now + intervals[stage];
     if (p->probe_stage < 3) ++p->probe_stage;
-    p->probe_lan_pending = !!reachable;
-    if (reachable) p->prefer_lan = 1;
+    p->probe_lan_pending = reachable_index >= 0;
+    if (reachable_index >= 0) {
+        p->probe_index = reachable_index;
+        p->prefer_lan = 1;
+    }
 }

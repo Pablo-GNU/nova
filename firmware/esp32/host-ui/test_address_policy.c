@@ -9,7 +9,7 @@ static void rotation_after_probe(const char *const *addresses, int reachable)
     (void)address_policy_next(&p, addresses, 3);
     address_policy_connected(&p, ADDRESS_TUNNEL, 1);
     assert(address_policy_probe_due(&p, 60001));
-    address_policy_probe(&p, reachable, 60001);
+    address_policy_probe(&p, reachable ? 0 : -1, 60001);
     for (size_t i = 0; i < 12; ++i) {
         dials[i] = address_policy_next(&p, addresses, 3);
         assert(dials[i] < 3);
@@ -23,8 +23,52 @@ static void rotation_after_probe(const char *const *addresses, int reachable)
     }
 }
 
-int main(void)
+static void probe_winner(void)
 {
+    const char *a[] = {"10.1.1.1:1", "10.2.2.2:1", "100.64.1.1:1"};
+    address_policy p = {0};
+    address_policy_network(&p, 0);
+    (void)address_policy_next(&p, a, 3);
+    address_policy_connected(&p, ADDRESS_TUNNEL, 1);
+    address_policy_probe(&p, 1, 60001);
+    assert(address_policy_next(&p, a, 3) == 1);
+    address_policy_failed(&p, ADDRESS_LAN, 60002);
+    assert(address_policy_next(&p, a, 3) == 2);
+    for (size_t start = 0; start < 6; ++start) {
+        unsigned seen = 0;
+        for (size_t i = 0; i < 6; ++i) {
+            size_t index = address_policy_next(&p, a, 3);
+            seen |= 1u << index;
+            address_policy_failed(&p, address_classify(a[index]), 60003 + i);
+        }
+        assert(seen == 7);
+    }
+    address_policy_network(&p, 0);
+    address_policy_probe(&p, 3, 1);
+    assert(address_policy_next(&p, a, 3) == 0);
+    address_policy_probe(&p, 2, 1);
+    assert(address_policy_next(&p, a, 3) == 1);
+}
+
+static void lan_before_other(void)
+{
+    const char *a[] = {"example:1", "10.2.2.2:1", "100.64.1.1:1"};
+    address_policy p = {0};
+    address_policy_network(&p, 0);
+    assert(address_policy_next(&p, a, 3) == 1);
+    assert(address_policy_next(&p, a, 3) == 0);
+    assert(address_policy_next(&p, a, 3) == 2);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) {
+        if (argv[1][0] == 'p') probe_winner();
+        else lan_before_other();
+        return 0;
+    }
+    probe_winner();
+    lan_before_other();
     size_t cursor = 0;
     assert(address_probe_next(&cursor, 3) == 0);
     assert(address_probe_next(&cursor, 3) == 1);
@@ -40,13 +84,13 @@ int main(void)
     address_policy_network(&reset, 0);
     (void)address_policy_next(&reset, lan_pair, 3);
     address_policy_connected(&reset, ADDRESS_TUNNEL, 1);
-    address_policy_probe(&reset, 1, 60001);
+    address_policy_probe(&reset, 0, 60001);
     assert(address_policy_next(&reset, lan_pair, 3) == 0);
     address_policy_connected(&reset, ADDRESS_LAN, 60002);
     assert(address_policy_next(&reset, lan_pair, 3) == 0);
     address_policy_failed(&reset, ADDRESS_LAN, 60003);
     assert(address_policy_next(&reset, lan_pair, 3) == 1);
-    address_policy_probe(&reset, 1, 60004);
+    address_policy_probe(&reset, 0, 60004);
     address_policy_network(&reset, 60005);
     assert(address_policy_next(&reset, lan_pair, 3) == 0);
     address_policy_failed(&reset, ADDRESS_LAN, 60006);
@@ -65,31 +109,31 @@ int main(void)
     const char *a[] = {"100.64.1.1:1", "example:1", "10.1.1.1:1"};
     address_policy p = {0};
     address_policy_network(&p, 0);
-    assert(address_policy_next(&p, a, 3) == 1);
     assert(address_policy_next(&p, a, 3) == 2);
-    assert(address_policy_next(&p, a, 3) == 0);
     assert(address_policy_next(&p, a, 3) == 1);
+    assert(address_policy_next(&p, a, 3) == 0);
+    assert(address_policy_next(&p, a, 3) == 2);
     address_policy_connected(&p, ADDRESS_TUNNEL, 1000);
     assert(!address_policy_probe_due(&p, 60999));
     assert(address_policy_probe_due(&p, 61000));
-    address_policy_probe(&p, 0, 61000);
+    address_policy_probe(&p, -1, 61000);
     assert(!address_policy_probe_due(&p, 180999));
     assert(address_policy_probe_due(&p, 181000));
-    address_policy_probe(&p, 1, 181000);
+    address_policy_probe(&p, 2, 181000);
     assert(address_policy_next(&p, a, 3) == 2);
     address_policy_failed(&p, ADDRESS_LAN, 181001);
     assert(address_policy_next(&p, a, 3) == 0);
     address_policy_connected(&p, ADDRESS_TUNNEL, 181002);
     assert(!address_policy_probe_due(&p, 481001));
     assert(address_policy_probe_due(&p, 481002));
-    address_policy_probe(&p, 0, 481002);
+    address_policy_probe(&p, -1, 481002);
     assert(address_policy_probe_due(&p, 1081002));
     address_policy_connected(&p, ADDRESS_TUNNEL, 2000000);
     assert(!address_policy_probe_due(&p, 2599999));
     assert(address_policy_probe_due(&p, 2600000));
     address_policy_network(&p, 1081000);
     assert(!address_policy_probe_due(&p, 2000000));
-    assert(address_policy_next(&p, a, 3) == 1);
+    assert(address_policy_next(&p, a, 3) == 2);
     const char *pair[] = {"10.1.1.1:1", "100.64.1.1:1"};
     address_policy_network(&p, 0);
     assert(address_policy_next(&p, pair, 2) == 0);
