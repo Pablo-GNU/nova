@@ -1298,11 +1298,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-control-app"
+version = "0.1.0"
+dependencies = [
+ "nova-control-core",
+ "nova-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nova-control-bridge"
+version = "0.1.0"
+dependencies = [
+ "nova-control-app",
+ "nova-control-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nova-control-core"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "futures-util",
+ "nova-link",
+ "nova-pair",
+ "nova-pki",
+ "nova-proto",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "nova-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
  "async-imap",
+ "aws-lc-rs",
  "base64 0.22.1",
  "chacha20poly1305",
  "chrono",
@@ -1317,6 +1354,8 @@ dependencies = [
  "lettre",
  "libc",
  "mail-parser",
+ "nova-control-bridge",
+ "nova-control-core",
  "nova-link",
  "nova-pair",
  "nova-pki",
@@ -1334,6 +1373,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "webpki-roots",
  "x509-parser",
  "zeroize",
