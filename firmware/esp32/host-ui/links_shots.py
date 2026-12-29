@@ -28,3 +28,25 @@ for i, name in enumerate(names):
         path = pathlib.Path("build/links-" + name + ("-gentle.png" if theme else "-hood.png"))
         path.write_bytes(png)
         print(path)
+
+# Contact sheets make it possible to review all variants together.
+for theme in range(2):
+    width, height = 320 * 5, 480 * 4
+    rows = []
+    for y in range(height):
+        group, line = divmod(y, 480)
+        parts = []
+        for col in range(5):
+            i = group * 5 + col
+            if i < len(names):
+                start = (i * 2 + theme) * size + line * 960
+                parts.append(data[start:start + 960])
+            else:
+                parts.append(bytes([255]) * 960)
+        rows.append(b"\0" + b"".join(parts))
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+    path = pathlib.Path("build/links-sheet-" + ("gentle" if theme else "hood") + ".png")
+    path.write_bytes(png)
+    print(path)

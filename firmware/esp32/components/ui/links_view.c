@@ -1,11 +1,19 @@
 #include "ui/links_view.h"
 #include "ui/comic_draw.h"
+#include "ui/qr_view.h"
 #include <stdio.h>
+
+/* qr_view owns a single global cache, so its lifetime is global too. */
+static int qr_live;
+static void clear_qr(void)
+{
+    if (qr_live) { qr_view_wipe(); qr_live = 0; }
+}
 
 void links_qr_rect(int *x, int *y, int *w, int *h)
 {
     if (x) *x = 16;
-    if (y) *y = 68;
+    if (y) *y = 74;
     if (w) *w = 288;
     if (h) *h = 288;
 }
@@ -15,7 +23,9 @@ static void draw_button(ui_canvas *c, const comic_theme *t, const links_view *v,
 {
     int x, y, w, h;
     if (!links_button_rect(v, hit, &x, &y, &w, &h)) return;
-    comic_button(c, t, x, y, w - 3, h - 3, label, COMIC_BUTTON, v->pressed == hit);
+    comic_button_style style = hit == LINKS_HIT_CANCEL ||
+        (hit == LINKS_HIT_BACK && v->screen == LINKS_FAILED) ? COMIC_BUTTON_PAPER : COMIC_BUTTON;
+    comic_button(c, t, x, y, w - 3, h - 3, label, style, v->pressed == hit);
     if (hit == LINKS_HIT_BACK && (v->screen == LINKS_HOME || v->screen == LINKS_QR))
         comic_icon_draw(c, x + 12, y + 10, &comic_icon_back, t->ink);
 }
@@ -26,9 +36,24 @@ static const char *target_title(unsigned target)
         target == LINKS_TARGET_TAILSCALE ? "Desvincular Tailscale" : "Desvincular completo";
 }
 
+static void message_box(ui_canvas *c, const comic_theme *t, const char *text)
+{
+    const comic_font *font = &comic_font_title;
+    int lines = comic_text_lines(font, text, 250, NULL, 0);
+    if (lines > 5) { font = &comic_font_body; lines = comic_text_lines(font, text, 250, NULL, 0); }
+    int h = lines * font->line_height + 32;
+    int y = 66 + (314 - h) / 2;
+    ui_rect(c, 19, y + 4, 286, h, t->ink);
+    ui_rect(c, 15, y, 286, h, t->ink);
+    ui_rect(c, 18, y + 3, 280, h - 6, t->paper);
+    comic_text_box(c, 33, y + 16, 250, lines, font, text, t->ink);
+}
+
 void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
 {
     if (!c || !c->pixels || !v) return;
+    if (v->screen != LINKS_QR || !v->login_url || !*v->login_url ||
+        v->tailscale == SETTINGS_TAILSCALE_CONNECTED) clear_qr();
     const comic_theme *t = gentleman ? &comic_theme_gentle : &comic_theme_hood;
     ui_rect(c, 0, 0, 320, 480, t->ink);
     ui_rect(c, 5, 5, 310, 470, t->paper);
@@ -71,9 +96,17 @@ void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
                               v->tailscale_ip ? v->tailscale_ip : "", t->ink);
             draw_button(c, t, v, LINKS_HIT_CONTINUE, "Continuar");
         } else if (v->login_url && *v->login_url) {
-            ui_rect(c, 16, 68, 288, 288, 0xffff);
-            comic_text_box(c, 20, 371, 280, 2, &comic_font_body,
-                           "Escanéalo con el móvil y aprueba la placa.", t->ink);
+            int x, y, w, h;
+            links_qr_rect(&x, &y, &w, &h);
+            if (qr_view_draw(c, x, y, w, h, v->login_url)) {
+                qr_live = 1;
+                comic_text_box(c, 20, 374, 280, 2, &comic_font_body,
+                               "Escanéalo con el móvil y aprueba la placa.", t->ink);
+            } else {
+                clear_qr();
+                comic_text_box(c, 35, 200, 250, 3, &comic_font_body,
+                               "No se ha podido crear el código.", t->ink);
+            }
         } else {
             comic_text_center(c, 20, 200, 280, &comic_font_body, "Preparando el código…", t->ink);
         }
@@ -84,16 +117,14 @@ void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
             v->targets == LINKS_TARGET_TAILSCALE ?
             "No funcionará fuera de casa hasta que apruebes la placa otra vez con el QR." :
             "Se quitarán Nova y Tailscale. Tus redes wifi se conservan.";
-        comic_bubble(c, t, 15, 85, 290, 190, 160, 0);
-        comic_text_box(c, 35, 108, 250, 7, &comic_font_body, text, t->ink);
+        message_box(c, t, text);
         draw_button(c, t, v, LINKS_HIT_CANCEL, "Cancelar");
         draw_button(c, t, v, LINKS_HIT_CONFIRM, "Desvincular");
     } else if (v->screen == LINKS_FAILED) {
         const char *text = v->failed == LINKS_TARGET_NOVA ? "No se ha podido desvincular Nova." :
             v->failed == LINKS_TARGET_TAILSCALE ? "No se ha podido desvincular Tailscale." :
             "No se ha podido desvincular Nova ni Tailscale.";
-        comic_bubble(c, t, 15, 85, 290, 150, 160, 0);
-        comic_text_box(c, 35, 108, 250, 5, &comic_font_body, text, t->ink);
+        message_box(c, t, text);
         draw_button(c, t, v, LINKS_HIT_BACK, "Volver");
         draw_button(c, t, v, LINKS_HIT_RETRY, "Reintentar");
     } else if (v->screen == LINKS_DONE) {
@@ -101,10 +132,15 @@ void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
             v->done == LINKS_TARGET_TAILSCALE ? "Tailscale desvinculado." :
             "Nova y Tailscale desvinculados.";
         comic_text_box(c, 20, 92, 280, 2, &comic_font_title, text, t->ink);
-        if (v->done & LINKS_TARGET_NOVA)
-            comic_text_box(c, 20, 165, 280, 3, &comic_font_body, "Quita la placa antigua en Nova.", t->ink);
+        int y = 92 + comic_text_lines(&comic_font_title, text, 280, NULL, 0) *
+            comic_font_title.line_height + 24;
+        if (v->done & LINKS_TARGET_NOVA) {
+            const char *nova = "Quita la placa antigua en Nova.";
+            comic_text_box(c, 20, y, 280, 3, &comic_font_body, nova, t->ink);
+            y += comic_text_lines(&comic_font_body, nova, 280, NULL, 0) * comic_font_body.line_height + 24;
+        }
         if (v->done & LINKS_TARGET_TAILSCALE)
-            comic_text_box(c, 20, 230, 280, 3, &comic_font_body,
+            comic_text_box(c, 20, y, 280, 3, &comic_font_body,
                            "Quita nova-terminal antigua en tu cuenta de Tailscale.", t->ink);
         draw_button(c, t, v, LINKS_HIT_CONTINUE, "Continuar");
     }
@@ -112,6 +148,7 @@ void links_view_draw(ui_canvas *c, const links_view *v, int gentleman)
 
 void links_open(links_view *v)
 {
+    clear_qr();
     v->screen = LINKS_HOME;
     v->targets = v->failed = v->done = 0;
     v->pressed = LINKS_HIT_NONE;
@@ -173,6 +210,8 @@ static links_hit hit_at(const links_view *v, int x, int y)
 
 void links_update(links_view *v)
 {
+    if (v->screen != LINKS_QR || !v->login_url || !*v->login_url ||
+        v->tailscale == SETTINGS_TAILSCALE_CONNECTED) clear_qr();
     if (!links_button_rect(v, v->pressed, 0, 0, 0, 0)) v->pressed = LINKS_HIT_NONE;
 }
 
@@ -197,6 +236,7 @@ links_action links_touch(links_view *v, int down, int x, int y)
             v->screen = LINKS_CONFIRM;
         }
     } else if (v->screen == LINKS_QR) {
+        clear_qr();
         v->screen = LINKS_HOME;
     } else if (v->screen == LINKS_CONFIRM) {
         if (hit == LINKS_HIT_CANCEL) v->screen = LINKS_HOME;

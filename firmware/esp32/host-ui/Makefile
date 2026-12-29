@@ -40,9 +40,9 @@ build/test_settings_view: test_settings_view.c ../components/ui/settings_view.c 
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) test_settings_view.c ../components/ui/settings_view.c $(COMIC) $(UI) -o $@
 
-build/test_links_view: test_links_view.c ../components/ui/links_view.c ../components/ui/include/ui/links_view.h $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+build/test_links_view: test_links_view.c ../components/ui/links_view.c ../components/ui/include/ui/links_view.h ../components/ui/qr_view.c ../components/ui/qrcodegen.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
-	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $(filter %.c,$^) -o $@
+	$(CC) $(CFLAGS) $(COMIC_CFLAGS) -Wl,--wrap=qr_view_wipe -Wl,--wrap=comic_text -Wl,--wrap=comic_text_center -Wl,--wrap=comic_text_box $(filter %.c,$^) -o $@
 
 build/test_qr_view: test_qr_view.c ../components/ui/qr_view.c ../components/ui/qrcodegen.c $(UI)
 	mkdir -p build
@@ -168,7 +168,7 @@ build/test_draw: test_draw.c $(UI) $(HEADERS)
 	mkdir -p build
 	$(CC) $(CFLAGS) test_draw.c $(UI) -o $@
 
-build/links_shots: links_shots.c ../components/ui/links_view.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
+build/links_shots: links_shots.c ../components/ui/links_view.c ../components/ui/qr_view.c ../components/ui/qrcodegen.c $(COMIC) $(UI) $(COMIC_AVATAR_BIN)
 	mkdir -p build
 	$(CC) $(CFLAGS) $(COMIC_CFLAGS) $(filter %.c,$^) -o $@
 
