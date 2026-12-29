@@ -155,6 +155,41 @@ static void footer(ui_canvas *c, const comic_view *v, const comic_theme *t,
     comic_text(c, 234, 443, 85, &comic_font_body, mute, t->paper);
 }
 
+/* Clock digits have asymmetric bearings (notably a final 1). Align visible ink,
+ * while retaining the common centring renderer and its clipping behaviour. */
+static void idle_clock(ui_canvas *c, int y, const char *text, uint16_t color)
+{
+    const comic_font *font = &comic_font_clock;
+    int width = comic_text_width(font, text);
+    int cursor = 0, left = 290, right = -1;
+    for (const unsigned char *p = (const unsigned char *)text; *p && cursor < 290; p++) {
+        const comic_glyph *g = NULL;
+        for (unsigned i = 0; i < font->count; i++) {
+            if (font->glyphs[i].codepoint == *p) { g = &font->glyphs[i]; break; }
+        }
+        if (!g) { comic_text_center(c, 15, y, 290, font, text, color); return; }
+        for (unsigned row = 0; row < g->h; row++) for (unsigned col = 0; col < g->w; col++) {
+            size_t pos = g->offset + row * ((g->w + 1u) / 2u) + col / 2u;
+            unsigned nibble = col % 2 ? font->bits[pos] & 15 : font->bits[pos] >> 4;
+            if (nibble) {
+                int x = cursor + g->x + (int)col;
+                if (x < left) left = x;
+                if (x > right) right = x;
+            }
+        }
+        cursor += g->advance;
+    }
+    int shift = 0;
+    if (right >= 0 && width < 290) {
+        int actual = 2 * (15 + (290 - width) / 2) + left + right;
+        int delta = 319 - actual;
+        if (delta > 2 || delta < -2) {
+            shift = delta >= 0 ? (delta + 1) / 2 : (delta - 1) / 2;
+        }
+    }
+    comic_text_center(c, 15 + shift, y, 290, font, text, color);
+}
+
 void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
 {
     if (!c || !c->pixels || !v || v->screen < COMIC_IDLE || v->screen > COMIC_NIGHT) {
@@ -214,7 +249,12 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
     } else {
         comic_bubble(c, t, 15, bubble_y, 290, bubble_h, 183,
                      v->screen == COMIC_APPROVAL);
-        comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
+        if (v->screen == COMIC_IDLE) {
+            comic_text_center(c, 15, bubble_y + 15, 290, &comic_font_label,
+                              v->away ? "NOVA · FUERA DE CASA" : s->tag, t->ink);
+        } else {
+            comic_text(c, 30, bubble_y + 15, 260, &comic_font_label, s->tag, t->ink);
+        }
         if (v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) {
             int count = comic_text_lines(&comic_font_body, body, 260, NULL, 0);
             int max_first = count > 3 ? count - 3 : 0;
@@ -228,10 +268,9 @@ void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms)
         if (v->screen == COMIC_SPEAKING || v->screen == COMIC_NOTICE) {
             /* Reply text was drawn above. */
         } else if (v->screen == COMIC_IDLE) {
-            comic_text(c, 30, bubble_y + 19, 270, &comic_font_clock,
-                       v->time ? v->time : title, t->ink);
-            comic_text(c, 30, bubble_y + 96, 270, &comic_font_body,
-                       v->date ? v->date : body, t->ink);
+            idle_clock(c, bubble_y + 19, v->time ? v->time : title, t->ink);
+            comic_text_center(c, 15, bubble_y + 96, 290, &comic_font_body,
+                              v->date ? v->date : body, t->ink);
         } else {
             int width = 260;
             if (v->screen == COMIC_LISTENING || v->screen == COMIC_FOLLOW_UP) {

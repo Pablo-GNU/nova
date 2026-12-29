@@ -14,7 +14,7 @@ def chunk(tag, data):
 def main():
     data = subprocess.run(["build/comic_shots"], check=True, stdout=subprocess.PIPE).stdout
     frame_size = 320 * 480 * 3
-    if len(data) != 45 * frame_size:
+    if len(data) != 51 * frame_size:
         raise ValueError("unexpected comic image size")
     width = 1280
     height = 2880
@@ -96,6 +96,24 @@ def main():
     path = pathlib.Path("build/night-sheet.png")
     path.write_bytes(png)
     print(path)
+    for i, label in enumerate(("hood-short", "hood-long", "gentle-short", "gentle-long")):
+        frame = data[(45 + i) * frame_size:(46 + i) * frame_size]
+        rows = [b"\0" + frame[y * 960:(y + 1) * 960] for y in range(480)]
+        png = (b"\x89PNG\r\n\x1a\n" +
+               chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 480, 8, 2, 0, 0, 0)) +
+               chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+        path = pathlib.Path("build/idle-" + label + ".png")
+        path.write_bytes(png)
+        print(path)
+    for i, label in enumerate(("hood", "gentle")):
+        frame = data[(49 + i) * frame_size:(50 + i) * frame_size]
+        rows = [b"\0" + frame[y * 960:(y + 1) * 960] for y in range(480)]
+        png = (b"\x89PNG\r\n\x1a\n" +
+               chunk(b"IHDR", struct.pack(">IIBBBBB", 320, 480, 8, 2, 0, 0, 0)) +
+               chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+        path = pathlib.Path("build/idle-away-" + label + ".png")
+        path.write_bytes(png)
+        print(path)
     # Speaking frames are grouped as hood thinking/speaking, then gentleman.
     # Crop the face at display coordinates [100, 220) x [225, 345).
     width = 3 * 120 * 3

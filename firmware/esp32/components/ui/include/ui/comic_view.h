@@ -26,6 +26,7 @@ typedef struct {
     unsigned level;
     int first_line;
     int pressed;
+    int away;
 } comic_view;
 
 void comic_view_draw(ui_canvas *c, const comic_view *v, uint64_t now_ms);
