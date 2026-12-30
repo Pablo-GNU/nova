@@ -145,13 +145,23 @@ mod brain_executor_tests {
 
     #[test]
     fn scheduler_notice_outcomes() {
-        for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'."] {
-            assert_eq!(notice_outcome(marker, false), ("Sin novedades".into(), None));
-            assert_eq!(notice_outcome(marker, true), ("Sin novedades".into(), Some("Sin novedades.".into())));
+        for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'.", "**SIN_NOVEDADES**", "_SIN_NOVEDADES_", "- SIN_NOVEDADES", "> SIN_NOVEDADES", "# SIN_NOVEDADES", "No hay correos nuevos: SIN_NOVEDADES", "[SIN_NOVEDADES]\n: -"] {
+            assert_eq!(notice_outcome(marker, false), ("Sin novedades".into(), None), "{marker}");
+            assert_eq!(notice_outcome(marker, true), ("Sin novedades".into(), Some("Sin novedades.".into())), "{marker}");
         }
-        assert_eq!(notice_outcome("SIN_NOVEDADES\nHay noticias", false), ("Hay noticias".into(), Some("Hay noticias".into())));
-        assert_eq!(notice_outcome("Marcador: sin_novedades\nHay noticias", false), ("Hay noticias".into(), Some("Hay noticias".into())));
-        assert_eq!(notice_outcome("Hay noticias", false), ("Hay noticias".into(), Some("Hay noticias".into())));
+        for (answer, expected) in [
+            ("SIN_NOVEDADES\nHay noticias", "Hay noticias"),
+            ("Marcador: sin_novedades\nHay noticias", "Marcador\nHay noticias"),
+            ("SIN_NOVEDADES\nPrimera noticia\nSegunda noticia", "Primera noticia\nSegunda noticia"),
+            ("Primera noticia **SIN_NOVEDADES** y segunda noticia\nMás información", "Primera noticia y segunda noticia\nMás información"),
+            ("Hay noticias", "Hay noticias"),
+        ] {
+            assert_eq!(notice_outcome(answer, false), (expected.into(), Some(expected.into())));
+        }
+        let long = format!("{} SIN_NOVEDADES noticia", "Noticias ".repeat(15));
+        let expected = format!("{} noticia", "Noticias ".repeat(15).trim_end());
+        assert_eq!(notice_outcome(&long, false), (expected.clone(), Some(expected)));
+        assert_eq!(notice_outcome("", false), ("".into(), None));
     }
 
     #[tokio::test]
@@ -265,12 +275,34 @@ impl Executor for PendingExecutor {
 }
 
 fn notice_outcome(answer: &str, manual: bool) -> (String, Option<String>) {
-    let is_marker = |text: &str| text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '.')).eq_ignore_ascii_case("SIN_NOVEDADES");
-    if is_marker(answer) {
-        return ("Sin novedades".into(), manual.then(|| "Sin novedades.".into()));
+    let no_news = || ("Sin novedades".into(), manual.then(|| "Sin novedades.".into()));
+    let marker = "SIN_NOVEDADES";
+    let upper = answer.to_ascii_uppercase();
+    if !upper.contains(marker) {
+        return (answer.to_owned(), (!answer.trim().is_empty()).then(|| answer.to_owned()));
     }
-    let filtered = answer.lines().filter(|line| !line.to_ascii_uppercase().contains("SIN_NOVEDADES")).collect::<Vec<_>>().join("\n");
-    let text = if filtered == answer { answer.to_owned() } else { filtered.trim().to_owned() };
+    let bare = answer.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '.' | ':' | '*' | '_' | '-' | '#' | '>'));
+    if bare.eq_ignore_ascii_case(marker) || (!answer.contains('\n') && answer.chars().count() <= 120) { return no_news(); }
+    let mut lines = Vec::new();
+    for line in answer.lines() {
+        let mut text = line.to_owned();
+        let mut changed = false;
+        while let Some(index) = text.to_ascii_uppercase().find(marker) {
+            let start = text[..index].trim_end_matches(['*', '_', '`']).len();
+            let end = index + marker.len() + (text[index + marker.len()..].len() - text[index + marker.len()..].trim_start_matches(['*', '_', '`']).len());
+            text.replace_range(start..end, "");
+            changed = true;
+        }
+        if changed {
+            while text.contains("  ") { text = text.replace("  ", " "); }
+            for brackets in ["()", "[]", "{}", "( )", "[ ]", "{ }"] { text = text.replace(brackets, ""); }
+            while text.contains("  ") { text = text.replace("  ", " "); }
+            text = text.trim().trim_end_matches([ ':', '-' ]).trim_end().to_owned();
+        }
+        if !text.trim().is_empty() { lines.push(text); }
+    }
+    let text = lines.join("\n").trim().to_owned();
+    if !text.chars().any(char::is_alphanumeric) { return no_news(); }
     (text.clone(), Some(text))
 }
 
