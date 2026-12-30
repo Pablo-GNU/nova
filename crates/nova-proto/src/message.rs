@@ -123,6 +123,10 @@ messages! {
     ControlSpeakCancel(ControlSpeakCancel) = "control.speak.cancel" ["stream_id"],
     ControlSpeakDone(ControlSpeakDone) = "control.speak.done" ["stream_id"],
     ControlVoiceSet(ControlVoiceSet) = "control.voice.set" ["speak"],
+    ControlVoiceDevicesGet(ControlVoiceDevicesGet) = "control.voice.devices.get" [],
+    ControlVoiceDevicesResult(ControlVoiceDevicesResult) = "control.voice.devices.result" ["devices", "groups"],
+    ControlVoiceGroupPut(ControlVoiceGroupPut) = "control.voice.group.put" ["id", "name", "devices"],
+    ControlVoiceGroupDelete(ControlVoiceGroupDelete) = "control.voice.group.delete" ["id"],
     ControlListenAccept(ControlListenAccept) = "control.listen.accept" ["stream_id", "codec", "sample_rate", "frame_ms", "max_secs"],
     ControlListenReject(ControlListenReject) = "control.listen.reject" ["reason"],
     ControlListenEnd(ControlListenEnd) = "control.listen.end" ["stream_id", "reason"],
@@ -1077,11 +1081,33 @@ pub struct ControlScheduleRuns {
     pub limit: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceTarget { Device(String), Group(String) }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceDeviceInfo { pub id: String, pub name: String, pub online: bool, pub voice: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceGroup { pub id: String, pub name: String, pub devices: Vec<String> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlVoiceDevicesGet {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlVoiceDevicesResult { pub devices: Vec<VoiceDeviceInfo>, pub groups: Vec<VoiceGroup> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlVoiceGroupPut {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub devices: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlVoiceGroupDelete { pub id: String }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleDelivery {
     pub ntfy: bool,
     pub voice_device: Option<String>,
     pub conversation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice_targets: Vec<VoiceTarget>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleNextRun { pub iso: String, pub madrid: String }

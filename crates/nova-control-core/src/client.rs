@@ -2093,6 +2093,9 @@ async fn run(
                         req = rx.recv() => match req {
                             None => { renewer.disconnected(renewal_now()); return; },
                             Some(req) if req.reply.is_closed() => {},
+                            Some(req) if nova_proto::voice_targets_unsupported(&req.message, accepted_minor) => {
+                                req.reply.fail(ClientError::Core { code: "unsupported".into(), message: "voice targets require protocol minor 20".into() });
+                            },
                             Some(req) if location_unsupported(&req.message, accepted_minor) => {
                                 req.reply.fail(ClientError::Core { code: "unsupported".into(), message: "location requires protocol minor 18".into() });
                             },

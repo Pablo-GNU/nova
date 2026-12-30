@@ -27,6 +27,23 @@ use serde::{Deserialize, Serialize};
 /// JSON value used by extensible protocol payloads.
 pub use serde_json::Value;
 
+fn valid_voice_devices(devices: &[String]) -> bool {
+    devices.len() <= 32 && devices.iter().enumerate().all(|(i, id)| !id.is_empty() && !devices[..i].contains(id))
+}
+fn valid_voice_group(name: &str, devices: &[String]) -> bool {
+    (1..=40).contains(&name.trim().chars().count()) && valid_voice_devices(devices)
+}
+/// Whether voice-target messages require a newer negotiated minor.
+pub fn voice_targets_unsupported(message: &Message, minor: u64) -> bool {
+    minor < VOICE_TARGETS_MINOR && matches!(message, Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceDevicesResult(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_))
+}
+fn valid_voice_targets(targets: &[VoiceTarget]) -> bool {
+    targets.len() <= 16 && targets.iter().enumerate().all(|(i, target)| {
+        let id = match target { VoiceTarget::Device(id) | VoiceTarget::Group(id) => id };
+        !id.is_empty() && !targets[..i].contains(target)
+    })
+}
+fn valid_voice_delivery(delivery: &ScheduleDelivery) -> bool { valid_voice_targets(&delivery.voice_targets) }
 fn invalid_location(location: &str) -> bool {
     location.chars().count() > 100 || location.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
@@ -83,9 +100,11 @@ pub fn launch_unverified(message: &str) -> bool {
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.19).
+/// Highest minor version this crate speaks (wire 1.20).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 19;
+pub const PROTOCOL_MINOR: u64 = 20;
+/// Minimum negotiated minor for voice target messages.
+pub const VOICE_TARGETS_MINOR: u64 = 20;
 /// Minimum negotiated minor for structured questions.
 pub const QUESTION_MINOR: u64 = 19;
 /// Minimum negotiated minor for default location messages.
@@ -355,6 +374,12 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlVoiceGroupPut(r) => r.id.as_ref().is_some_and(String::is_empty) || !valid_voice_group(&r.name, &r.devices),
+            Message::ControlVoiceGroupDelete(r) => r.id.is_empty(),
+            Message::ControlVoiceDevicesResult(r) => r.groups.len() > 32 || r.groups.iter().any(|g| g.id.is_empty() || !valid_voice_group(&g.name, &g.devices)),
+            Message::ControlScheduleUpsert(r) => r.task.get("deliver").and_then(|d| d.get("voice_targets")).is_some_and(|targets| serde_json::from_value::<Vec<VoiceTarget>>(targets.clone()).map_or(true, |v| !valid_voice_targets(&v))),
+            Message::ControlScheduleResult(r) => r.task.as_ref().is_some_and(|t| !valid_voice_delivery(&t.deliver)) || r.tasks.as_ref().is_some_and(|ts| ts.iter().any(|t| !valid_voice_delivery(&t.deliver))),
+            Message::ControlScheduleChanged(r) => r.tasks.iter().any(|t| !valid_voice_delivery(&t.deliver)),
             Message::ControlSecretUpsert(r) => r.name.len() > MAX_SECRET_NAME_BYTES
                 || r.value.as_ref().is_some_and(|v| v.len() > MAX_SECRET_VALUE_BYTES)
                 || !valid_secret_destinations(&r.destinations),

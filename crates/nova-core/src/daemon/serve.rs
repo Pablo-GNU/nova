@@ -4317,6 +4317,9 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.listen.start"
             | "control.listen.cancel"
             | "control.voice.set"
+            | "control.voice.devices.get"
+            | "control.voice.group.put"
+            | "control.voice.group.delete"
             | "control.speak.cancel"
             | "control.speak.done"
             | "control.settings.get"
@@ -5130,6 +5133,12 @@ async fn control_connection(
                                 continue;
                             }
                         }
+                    }
+                    if matches!(&envelope.message, Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) {
+                        let request_id = envelope.id;
+                        let reply = Envelope::new("voice-targets-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
+                        if priority_sender.try_send(reply).is_err() { break "voice targets reply delivery failed"; }
+                        continue;
                     }
                     if minor < nova_proto::LOCATION_MINOR && matches!(&envelope.message, Message::ControlLocationGet(_) | Message::ControlLocationSet(_)) {
                         let request_id = envelope.id;

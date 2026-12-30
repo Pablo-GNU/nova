@@ -140,6 +140,8 @@ fn classify(t: &str) -> Class {
         "control.email.result" | "control.email.changed" => Class::ControlPush,
         "control.schedule.list" | "control.schedule.upsert" | "control.schedule.delete" | "control.schedule.enable" | "control.schedule.run_now" | "control.schedule.runs" => Class::ControlRequest,
         "control.schedule.result" | "control.schedule.changed" => Class::ControlPush,
+        "control.voice.devices.get" | "control.voice.group.put" | "control.voice.group.delete" => Class::ControlRequest,
+        "control.voice.devices.result" => Class::ControlPush,
         "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed"
         | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript"
         | "control.speak.start" | "control.speak.end" => Class::ControlPush,
