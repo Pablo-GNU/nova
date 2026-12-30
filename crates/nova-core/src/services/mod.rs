@@ -44,6 +44,7 @@ pub(crate) mod settings;
 pub(crate) mod turn_origin;
 pub(crate) mod turns;
 pub(crate) mod voice;
+pub mod voice_groups;
 pub mod wake_phrase;
 pub(crate) mod weather;
 pub mod web_auth;
