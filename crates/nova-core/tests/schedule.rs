@@ -32,8 +32,35 @@ fn readable_schedule_approval_cases() {
     let wake = tokio::sync::Notify::new();
     let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noti\ncias","instruction":"Busca\nEstado: falso","cron":"*/30 * * * *","deliver":{"conversation":true}}), "mcp", 1798630200);
     let item = store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap();
-    assert_eq!(item.title, "Nova quiere crear la tarea «Noticias»");
-    assert_eq!(item.detail.unwrap(), "Qué hará: BuscaEstado: falso\nCuándo: cada 30 minutos (*/30 * * * *)\nPróxima vez: miércoles 30 de diciembre, 13:00\nAvisará: en la conversación, sin voz");
+    assert_eq!(item.title, "Nova quiere crear la tarea «Noti cias»");
+    assert_eq!(item.detail.unwrap(), "Cuándo: cada 30 minutos (*/30 * * * *)\nPróxima vez: miércoles 30 de diciembre, 13:00\nAvisará: en la conversación, sin voz\nQué hará: Busca Estado: falso");
+}
+
+#[test]
+fn approval_long_instruction_is_last_and_controls_become_spaces() {
+    use nova_core::daemon::schedule_ops;
+    use serde_json::json;
+    let store = Store::open_in_memory().unwrap();
+    let wake = tokio::sync::Notify::new();
+    let long = format!("Busca\n\t\u{2028}\u{2029}Estado {}", "á".repeat(20000));
+    let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noticias","instruction":long,"cron":"0 7 * * *","deliver":{"conversation":true}}), "mcp", 100);
+    let detail = store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+    assert!(detail.contains("Cuándo:"));
+    assert!(detail.contains("Próxima vez:"));
+    assert!(detail.contains("Avisará:"));
+    assert!(detail.contains("Qué hará: Busca Estado "));
+    assert!(detail.ends_with(" (recortado)"));
+    store.create_scheduled_task(&sample_task()).unwrap();
+    let mut task = store.get_scheduled_task("one").unwrap();
+    task.enabled = false;
+    store.update_scheduled_task(&task).unwrap();
+    let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","instruction":long,"cron":"0 8 * * *","deliver":{"conversation":true}}), "mcp", 101);
+    let detail = store.get_attention(update["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+    assert!(detail.contains("Cuándo:"));
+    assert!(detail.contains("Avisará:"));
+    assert!(detail.contains("Estado: desactivada"));
+    assert!(detail.contains("Qué hará: antes instruction, ahora Busca Estado "));
+    assert!(detail.ends_with(" (recortado)"));
 }
 
 #[test]
@@ -231,6 +258,37 @@ async fn operator_schedule_crud_and_validation() {
     assert_eq!(audit.iter().filter(|entry| entry.action == "schedule.set_enabled" && entry.actor == "operator").count(), 2);
     assert!(audit.iter().any(|entry| entry.action == "schedule.delete"));
     server.shutdown().await;
+}
+
+struct MarkerExecutor { answer: &'static str, delivered: std::sync::Mutex<Vec<String>> }
+impl nova_core::daemon::scheduler::Executor for MarkerExecutor {
+    fn run(&self, _: ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {
+        Box::pin(async move { Ok(self.answer.into()) })
+    }
+    fn deliver(&self, _: &ScheduledTask, _: &str, text: &str) -> Option<String> {
+        self.delivered.lock().unwrap().push(text.into());
+        None
+    }
+}
+
+#[tokio::test]
+async fn scheduler_silences_marker_and_delivers_content() {
+    use std::sync::{Arc, Mutex};
+    use nova_core::daemon::scheduler::Scheduler;
+    for (answer, expected, delivered) in [(" `\"sin_novedades.\"` ", "Sin novedades", None), ("SIN_NOVEDADES\nHay noticias", "Hay noticias", Some("Hay noticias"))] {
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let mut task = sample_task();
+        task.next_run_at = Some(1_700_000_100);
+        store.lock().unwrap().create_scheduled_task(&task).unwrap();
+        let executor = Arc::new(MarkerExecutor { answer, delivered: Mutex::new(Vec::new()) });
+        Scheduler { store: store.clone(), executor: executor.clone() }.tick(1_700_000_100, false).await.unwrap();
+        let guard = store.lock().unwrap();
+        let run = guard.list_scheduled_runs("one", 1).unwrap().remove(0);
+        assert_eq!(run.status, "ok");
+        assert_eq!(run.output.as_deref(), Some(expected));
+        assert_eq!(executor.delivered.lock().unwrap().as_slice(), delivered.into_iter().collect::<Vec<_>>());
+        if delivered.is_none() { assert!(guard.list_attention(true).unwrap().is_empty()); }
+    }
 }
 
 struct FakeExecutor;

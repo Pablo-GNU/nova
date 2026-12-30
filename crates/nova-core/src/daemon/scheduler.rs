@@ -106,6 +106,17 @@ mod brain_executor_tests {
         assert_eq!(second[0].output.as_deref(), Some("done"));
     }
 
+    #[test]
+    fn scheduler_notice_outcomes() {
+        for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'."] {
+            assert_eq!(notice_outcome(marker, false), ("Sin novedades".into(), None));
+            assert_eq!(notice_outcome(marker, true), ("Sin novedades".into(), Some("Sin novedades.".into())));
+        }
+        assert_eq!(notice_outcome("SIN_NOVEDADES\nHay noticias", false), ("Hay noticias".into(), Some("Hay noticias".into())));
+        assert_eq!(notice_outcome("Marcador: sin_novedades\nHay noticias", false), ("Hay noticias".into(), Some("Hay noticias".into())));
+        assert_eq!(notice_outcome("Hay noticias", false), ("Hay noticias".into(), Some("Hay noticias".into())));
+    }
+
     #[tokio::test]
     async fn scheduled_brain_success_error_and_busy_retry() {
         for (answers, expected, calls) in [
@@ -120,7 +131,7 @@ mod brain_executor_tests {
             assert_eq!(executor.run(task()).await, expected);
             let messages = brain.1.lock().unwrap();
             if calls == 0 { assert!(messages.len() >= 2); } else { assert_eq!(messages.len(), calls); }
-            assert_eq!(messages[0], "[Tarea programada «Noticias» — 01/01 01:00 Madrid]\nBusca");
+            assert_eq!(messages[0], "[Tarea programada «Noticias» — 01/01 01:00 Madrid]\nBusca\n\n[Si esta tarea solo sirve para avisar de novedades y ahora no hay ninguna (por ejemplo, cero elementos nuevos), responde exactamente SIN_NOVEDADES. En cualquier otro caso responde con normalidad.]");
         }
     }
 }
@@ -152,7 +163,7 @@ impl<B: ScheduledBrain> Executor for BrainExecutor<B> {
         Box::pin(async move {
             use crate::brain::client::BrainError;
             let time = DateTime::from_timestamp((self.clock)(), 0).ok_or_else(|| "fecha de tarea inválida".to_string())?.with_timezone(&chrono_tz::Europe::Madrid);
-            let message = format!("[Tarea programada «{}» — {} Madrid]\n{}", task.name, time.format("%d/%m %H:%M"), task.instruction);
+            let message = format!("[Tarea programada «{}» — {} Madrid]\n{}\n\n[Si esta tarea solo sirve para avisar de novedades y ahora no hay ninguna (por ejemplo, cero elementos nuevos), responde exactamente SIN_NOVEDADES. En cualquier otro caso responde con normalidad.]", task.name, time.format("%d/%m %H:%M"), task.instruction);
             let deadline = tokio::time::Instant::now() + self.retry_limit;
             let mut delay = self.initial_backoff;
             loop {
@@ -177,6 +188,16 @@ impl Executor for PendingExecutor {
     fn run(&self, _task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
         Box::pin(async { Err("ejecución pendiente de implementar".into()) })
     }
+}
+
+fn notice_outcome(answer: &str, manual: bool) -> (String, Option<String>) {
+    let is_marker = |text: &str| text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '.')).eq_ignore_ascii_case("SIN_NOVEDADES");
+    if is_marker(answer) {
+        return ("Sin novedades".into(), manual.then(|| "Sin novedades.".into()));
+    }
+    let filtered = answer.lines().filter(|line| !line.to_ascii_uppercase().contains("SIN_NOVEDADES")).collect::<Vec<_>>().join("\n");
+    let text = if filtered == answer { answer.to_owned() } else { filtered.trim().to_owned() };
+    (text.clone(), Some(text))
 }
 
 pub struct Scheduler<E> {
@@ -279,6 +300,10 @@ impl<E: Executor> Scheduler<E> {
                         result = executor.run(task.clone()) => result,
                     };
                     if let Err(error) = &outcome { eprintln!("scheduler: execution {}: {error}", task.id); }
+                    let (outcome, delivery) = match outcome {
+                        Ok(text) => { let (output, delivery) = notice_outcome(&text, false); (Ok(output), delivery) },
+                        Err(error) => (Err(error.clone()), Some(error)),
+                    };
                     let finished = now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
                     let store_guard = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?;
                     let mut attention = None;
@@ -288,7 +313,7 @@ impl<E: Executor> Scheduler<E> {
                             Ok(output) => store.finish_scheduled_run(&id, finished, "ok", Some(output), None)?,
                             Err(error) => store.finish_scheduled_run(&id, finished, "failed", None, Some(error))?,
                         }
-                        if task.deliver_ntfy {
+                        if task.deliver_ntfy && delivery.is_some() {
                             let marker = format!("nova.schedule.task:{}", task.id);
                             for old in store.list_attention(true)? {
                                 if old.node == "nova" && old.cwd == marker && matches!(old.kind.as_str(), "finished" | "failed") {
@@ -325,8 +350,7 @@ impl<E: Executor> Scheduler<E> {
                     }
                     drop(store_guard);
                     if let Some(item) = attention { executor.attention_changed(&item, resolved); }
-                    let text = match &outcome { Ok(text) | Err(text) => text };
-                    let note_result = if let Some(note) = executor.deliver(&task, &id, text) {
+                    let note_result = if let Some(note) = delivery.as_deref().and_then(|text| executor.deliver(&task, &id, text)) {
                         store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &note))
                     } else { Ok(()) };
                     executor.schedule_changed();

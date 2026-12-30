@@ -63,7 +63,9 @@ fn configuration(task: &ScheduledTask) -> Value {
     json!({"id":task.id,"name":task.name,"instruction":task.instruction,"cron":task.cron,"enabled":task.enabled,"ntfy":task.deliver_ntfy,"voice_device":task.deliver_voice_device,"conversation":task.deliver_conversation})
 }
 
-fn clean(text: &str) -> String { text.chars().filter(|c| !c.is_control()).collect() }
+fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect::<String>().split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
 
 fn delivery(task: &ScheduledTask) -> String {
     let mut parts = Vec::new();
@@ -102,18 +104,18 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
     let mut lines = Vec::new();
     if action == "create" {
         let schedule = Schedule::new(&task.cron).map_err(invalid)?;
-        lines.push(format!("Qué hará: {}", clean(&task.instruction)));
         lines.push(format!("Cuándo: {}", schedule.approval_description()));
         if let Some(next) = next_text(&schedule, now) { lines.push(format!("Próxima vez: {next}")); }
         lines.push(format!("Avisará: {}", delivery(&task)));
         if !task.enabled { lines.push("Estado: desactivada".into()); }
+        lines.push(format!("Qué hará: {}", clean(&task.instruction)));
     } else if action == "update" {
         lines.push(format!("Tarea: {}", clean(&before.name)));
         if before.name != task.name { lines.push(format!("Nombre: antes {}, ahora {}", clean(&before.name), clean(&task.name))); }
-        if before.instruction != task.instruction { lines.push(format!("Qué hará: antes {}, ahora {}", clean(&before.instruction), clean(&task.instruction))); }
         if before.cron != task.cron { lines.push(format!("Cuándo: antes {}, ahora {}", Schedule::new(&before.cron).map_err(invalid)?.approval_description(), Schedule::new(&task.cron).map_err(invalid)?.approval_description())); }
         if delivery(&before) != delivery(&task) { lines.push(format!("Avisará: antes {}, ahora {}", delivery(&before), delivery(&task))); }
         if !task.enabled { lines.push("Estado: desactivada".into()); }
+        if before.instruction != task.instruction { lines.push(format!("Qué hará: antes {}, ahora {}", clean(&before.instruction), clean(&task.instruction))); }
     } else {
         lines.push(format!("Tarea: {}", clean(&task.name)));
         lines.push(match action { "delete" => "Se borrará la tarea.", "set_enabled" if task.enabled => "Se activará la tarea.", _ => "Se desactivará la tarea." }.into());
