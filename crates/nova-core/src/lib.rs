@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 
 pub(crate) mod brain_fs;
+#[cfg(unix)]
+pub mod backup_cli;
 
 pub mod brain {
     pub mod client;

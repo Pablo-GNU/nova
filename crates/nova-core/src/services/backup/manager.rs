@@ -1,9 +1,7 @@
-use std::{fs, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}, sync::{Mutex, TryLockError}};
+use std::{fs, os::unix::fs::{DirBuilderExt, OpenOptionsExt}, path::{Path, PathBuf}};
 use serde::{Deserialize, Serialize};
 use crate::brain_fs::BrainRoot;
 use super::{archive::{self, BackupError, BackupInfo, Kind}, collect::Warning, policy::{self, Attempts}, seal::BackupKeys};
-
-static RUNNING: Mutex<()> = Mutex::new(());
 
 pub(crate) struct Manager { state: PathBuf }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -19,8 +17,19 @@ impl Manager {
     pub(crate) fn new(state: impl Into<PathBuf>) -> Self { Self { state: state.into() } }
     fn dir(&self) -> PathBuf { self.state.join("backups") }
     fn keys(&self) -> PathBuf { self.dir().join("keys.json") }
+    fn lock(&self) -> Result<fs::File, RunError> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir())
+            .map_err(|_| RunError::Failed("No se pudo bloquear la copia.".into()))?;
+        let file=fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(self.dir().join(".lock"))
+            .map_err(|_| RunError::Failed("No se pudo bloquear la copia.".into()))?;
+        rustix::fs::flock(&file,rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|e| if e==rustix::io::Errno::AGAIN { RunError::Busy } else { RunError::Failed("No se pudo bloquear la copia.".into()) })?;
+        Ok(file)
+    }
     pub(crate) fn configured(&self) -> bool { self.keys().exists() }
     pub(crate) fn set_passphrase(&self, current: Option<&str>, new: &str) -> Result<(), String> {
+        let _guard=self.lock().map_err(|_| "No se pudo bloquear la copia.".to_string())?;
         if self.configured() {
             let keys = BackupKeys::load(&self.keys()).map_err(|_| "No se pudieron leer las claves.".to_string())?;
             if !current.is_some_and(|p| keys.verify_passphrase(p)) { return Err("Contraseña actual incorrecta.".into()); }
@@ -42,6 +51,7 @@ impl Manager {
         self.list().ok()?.iter().any(|info| info.file == file).then(|| self.dir().join(file))
     }
     pub(crate) fn delete(&self, file: &str) -> Result<(), String> {
+        let _guard=self.lock().map_err(|_| "No se pudo bloquear la copia.".to_string())?;
         let all=self.list().map_err(|_| "No se pudieron listar las copias.".to_string())?;
         if !all.iter().any(|info| info.file == file) { return Err("Copia no encontrada.".into()); }
         if all.len() <= 1 { return Err("No se puede borrar la última copia.".into()); }
@@ -51,7 +61,7 @@ impl Manager {
         self.run_inner(kind, now, |state,keys,dest,kind,now| archive::create(state,keys,dest,kind,now,&archive::disk_space))
     }
     fn run_inner(&self, kind: Kind, now: i64, create: impl FnOnce(&Path, &BackupKeys, &Path, Kind, i64) -> Result<(BackupInfo, Vec<Warning>), BackupError>) -> Result<Done, RunError> {
-        let _guard=match RUNNING.try_lock() { Ok(g)=>g, Err(TryLockError::WouldBlock)=>return Err(RunError::Busy), Err(TryLockError::Poisoned(e))=>e.into_inner() };
+        let _guard=self.lock()?;
         if !self.configured() { return Err(RunError::NotConfigured); }
         let automatic=kind==Kind::Automatic;
         let mut status=self.status();
@@ -117,11 +127,20 @@ mod tests {
     #[test] fn configuration_busy_and_restore() {
         let _guard=TEST.lock().unwrap(); let (t,state,_,_)=fixture(); let m=Manager::new(state);
         assert!(!m.configured()); assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::NotConfigured)));
-        fs::create_dir(m.state.join("backups")).unwrap(); BackupKeys::create_test(PASS).unwrap().save(&m.state.join("backups/keys.json")).unwrap();
+        fs::create_dir_all(m.state.join("backups")).unwrap(); BackupKeys::create_test(PASS).unwrap().save(&m.state.join("backups/keys.json")).unwrap();
         assert!(m.set_passphrase(Some("wrong"),"another good password").is_err());
         assert!(m.set_passphrase(Some(PASS),"another good password").is_ok());
         assert!(BackupKeys::load(&m.state.join("backups/keys.json")).unwrap().verify_passphrase("another good password"));
-        let guard=RUNNING.lock().unwrap(); assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::Busy))); drop(guard);
+        let lock_path=m.state.join("backups/.lock");
+        let first=fs::OpenOptions::new().read(true).write(true).create(true).open(&lock_path).unwrap();
+        let second=fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        rustix::fs::flock(&first,rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(rustix::fs::flock(&second,rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err());
+        assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::Busy)));
+        assert!(m.set_passphrase(Some("another good password"),"third password").is_err());
+        assert!(m.delete("missing").is_err());
+        assert!(m.list().unwrap().is_empty());
+        drop(first); drop(second);
         let done=m.run(Kind::Manual,NOW).unwrap(); let path=m.path_of(&done.file).unwrap();
         let restored=extract::extract("another good password",&path,&t.path().join("restored"),42).unwrap();
         assert!(restored.excluded.iter().any(|s|s=="backups")); assert!(!t.path().join("restored/backups").exists());

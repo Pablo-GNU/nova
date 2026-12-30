@@ -2,15 +2,15 @@ pub mod seal;
 
 #[cfg(unix)]
 #[allow(dead_code)]
-mod manager;
+pub(crate) mod manager;
 
 #[cfg(unix)]
 #[allow(dead_code)]
-mod extract;
+pub(crate) mod extract;
 
 #[cfg(unix)]
 #[allow(dead_code)]
-mod archive;
+pub(crate) mod archive;
 
 #[cfg(unix)]
 #[allow(dead_code)]

@@ -15,6 +15,9 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Gestionar copias de seguridad
+    #[cfg(unix)]
+    Backup { #[command(subcommand)] command: nova_core::backup_cli::BackupCommand },
     /// Run an enabled local MCP server in its sandbox
     McpRun {
         /// Initialized core state directory
@@ -244,6 +247,8 @@ fn run_mcp(state: &std::path::Path, id: &str) -> Result<i32, Box<dyn std::error:
 
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let (state_dir, name) = match Cli::parse().command {
+        #[cfg(unix)]
+        Command::Backup { command } => { nova_core::backup_cli::run(command)?; return Ok(0); }
         Command::Init { state_dir, name } => (state_dir, name),
         Command::McpRun { state_dir, server } => {
             std::process::exit(run_mcp(&state_dir, &server)?);
