@@ -55,8 +55,14 @@ impl Weather {
                 let response = self.get("geocoding-api.open-meteo.com", &path).await?;
                 let results = match response.get("results") { None => return Err(WeatherError::NotFound), Some(v) => v.as_array().ok_or(WeatherError::Unavailable)? };
                 let first = results.first().ok_or(WeatherError::NotFound)?;
-                let qualifier = place.split_once(',').map(|(_, s)| s.trim()).filter(|s| !s.is_empty());
-                let selected = qualifier.and_then(|q| results.iter().find(|v| ["country", "country_code", "admin1"].iter().any(|key| v.get(key).and_then(Value::as_str).is_some_and(|s| fold(s) == fold(q))))).unwrap_or(first).clone();
+                let qualifiers: Vec<_> = place.split(',').skip(1).map(str::trim).filter(|s| !s.is_empty()).map(fold).collect();
+                let mut selected = first;
+                let mut best = 0;
+                for result in results {
+                    let score = qualifiers.iter().filter(|q| ["country", "country_code", "admin1"].iter().any(|key| result.get(key).and_then(Value::as_str).is_some_and(|s| fold(s) == **q))).count();
+                    if score > best { best = score; selected = result; }
+                }
+                let selected = selected.clone();
                 let mut cache = self.cache.lock().await;
                 if !cache.iter().any(|(key, _)| key == place) {
                     if cache.len() == 32 { cache.pop_front(); }
@@ -109,6 +115,7 @@ fn number(v: &Value, key: &str) -> Result<f64, WeatherError> { v.get(key).and_th
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, WeatherError> { v.get(key).and_then(Value::as_str).ok_or(WeatherError::Unavailable) }
 fn field<'a>(v: &'a Value, key: &str, i: usize) -> Result<&'a Value, WeatherError> { v.get(key).and_then(Value::as_array).and_then(|a| a.get(i)).ok_or(WeatherError::Unavailable) }
 fn num_at(v: &Value, key: &str, i: usize) -> Result<f64, WeatherError> { field(v,key,i)?.as_f64().filter(|n| n.is_finite()).ok_or(WeatherError::Unavailable) }
+fn optional_num_at(v: &Value, key: &str, i: usize) -> Option<f64> { field(v,key,i).ok()?.as_f64().filter(|n| n.is_finite()) }
 fn sky(code: i64) -> &'static str { match code { 0=>"despejado", 1=>"mayormente despejado", 2=>"parcialmente nublado", 3=>"nublado", 45|48=>"niebla", 51..=57=>"llovizna", 61..=67=>"lluvia", 71..=77=>"nieve", 80..=82=>"chubascos", 85|86=>"chubascos de nieve", 95..=99=>"tormenta", _=>"desconocido" } }
 fn build_report(geo: &Value, data: &Value, count: u8) -> Result<Value, WeatherError> {
     let current = data.get("current").ok_or(WeatherError::Unavailable)?;
@@ -120,8 +127,8 @@ fn build_report(geo: &Value, data: &Value, count: u8) -> Result<Value, WeatherEr
     for hour in (now.hour()..24).step_by(3) {
         let t = now.date().and_hms_opt(hour,0,0).ok_or(WeatherError::Unavailable)?;
         let target = t.format("%Y-%m-%dT%H:%M").to_string();
-        let i = times.iter().position(|v| v.as_str() == Some(&target)).ok_or(WeatherError::Unavailable)?;
-        hours.push(json!({"time":t.format("%H:%M").to_string(),"temperature_c":num_at(hourly,"temperature_2m",i)?,"rain_probability":num_at(hourly,"precipitation_probability",i)?}));
+        let Some(i) = times.iter().position(|v| v.as_str() == Some(&target)) else { continue };
+        hours.push(json!({"time":t.format("%H:%M").to_string(),"temperature_c":optional_num_at(hourly,"temperature_2m",i),"rain_probability":optional_num_at(hourly,"precipitation_probability",i)}));
     }
     let daily = data.get("daily").ok_or(WeatherError::Unavailable)?;
     let mut days = Vec::new();
@@ -130,12 +137,14 @@ fn build_report(geo: &Value, data: &Value, count: u8) -> Result<Value, WeatherEr
         let date = field(daily,"time",i)?.as_str().ok_or(WeatherError::Unavailable)?;
         let parsed = NaiveDate::parse_from_str(date,"%Y-%m-%d").map_err(|_| WeatherError::Unavailable)?;
         let code = field(daily,"weather_code",i)?.as_i64().ok_or(WeatherError::Unavailable)?;
-        days.push(json!({"date":date,"weekday":weekdays[parsed.weekday().num_days_from_monday() as usize],"min_c":num_at(daily,"temperature_2m_min",i)?,"max_c":num_at(daily,"temperature_2m_max",i)?,"rain_mm":num_at(daily,"precipitation_sum",i)?,"rain_probability":num_at(daily,"precipitation_probability_max",i)?,"sky":sky(code)}));
+        days.push(json!({"date":date,"weekday":weekdays[parsed.weekday().num_days_from_monday() as usize],"min_c":num_at(daily,"temperature_2m_min",i)?,"max_c":num_at(daily,"temperature_2m_max",i)?,"rain_mm":optional_num_at(daily,"precipitation_sum",i),"rain_probability":optional_num_at(daily,"precipitation_probability_max",i),"sky":sky(code)}));
     }
-    let result = json!({"place":{"name":string(geo,"name")?,"region":geo.get("admin1").and_then(Value::as_str).unwrap_or(""),"country":geo.get("country").and_then(Value::as_str).unwrap_or("")},
-        "now":{"date":now.format("%Y-%m-%d").to_string(),"time":now.format("%H:%M").to_string(),"temperature_c":number(current,"temperature_2m")?,"feels_like_c":number(current,"apparent_temperature")?,"precipitation_mm":number(current,"precipitation")?,"wind_kmh":number(current,"wind_speed_10m")?,"sky":sky(current_code)},
+    let mut result = json!({"place":{"name":string(geo,"name")?,"region":geo.get("admin1").and_then(Value::as_str).unwrap_or(""),"country":geo.get("country").and_then(Value::as_str).unwrap_or("")},
+        "now":{"date":now.format("%Y-%m-%d").to_string(),"time":now.format("%H:%M").to_string(),"temperature_c":number(current,"temperature_2m")?,"feels_like_c":number(current,"apparent_temperature").ok(),"precipitation_mm":number(current,"precipitation").ok(),"wind_kmh":number(current,"wind_speed_10m").ok(),"sky":sky(current_code)},
         "today_hours":hours,"days":days,"source":"Open-Meteo"});
-    if result.to_string().len() >= 2048 { return Err(WeatherError::Unavailable); }
+    while result.to_string().len() >= 2048 {
+        if result["days"].as_array_mut().and_then(|days| days.pop()).is_none() { return Err(WeatherError::Unavailable); }
+    }
     Ok(result)
 }
 
@@ -178,6 +187,59 @@ mod tests {
         (Weather::local(address), paths, task)
     }
     fn geo() -> String { json!({"results":[{"name":"Villa Ejemplo","country":"Paisejemplo","country_code":"PE","admin1":"Región","latitude":1.0,"longitude":2.0},{"name":"Villa Ejemplo Dos","country":"Paíséjemplo","country_code":"PX","admin1":"Otra","latitude":3.0,"longitude":4.0}]}).to_string() }
+    #[tokio::test]
+    async fn weather_multiple_qualifiers_rank_and_tie() {
+        let places = json!({"results":[
+            {"name":"Villa Ejemplo Uno","country":"Paisejemplo","country_code":"PE","admin1":"Otra","latitude":1,"longitude":2},
+            {"name":"Villa Ejemplo Dos","country":"Paisejemplo","country_code":"PX","admin1":"Región","latitude":3,"longitude":4},
+            {"name":"Villa Ejemplo Tres","country":"Paisejemplo","country_code":"PX","admin1":"Región","latitude":5,"longitude":6}
+        ]});
+        let (w, _, task) = server(places.to_string(), forecast().to_string(), 200).await;
+        assert_eq!(w.report("Villa Ejemplo, región, Paisejemplo", 1).await.unwrap()["place"]["name"], "Villa Ejemplo Dos");
+        assert_eq!(w.report("Villa Ejemplo, , px, REGIÓN", 1).await.unwrap()["place"]["name"], "Villa Ejemplo Dos");
+        assert_eq!(w.report("Villa Ejemplo, desconocido, ausente", 1).await.unwrap()["place"]["name"], "Villa Ejemplo Uno");
+        task.abort();
+    }
+    #[test]
+    fn weather_optional_values_and_missing_hour() {
+        let geo = json!({"name":"Villa Ejemplo"});
+        let mut data = forecast();
+        data["current"]["apparent_temperature"] = Value::Null;
+        data["current"].as_object_mut().unwrap().remove("precipitation");
+        data["current"]["wind_speed_10m"] = Value::Null;
+        data["hourly"]["time"][10] = Value::Null;
+        data["hourly"]["temperature_2m"][13] = Value::Null;
+        data["hourly"].as_object_mut().unwrap().remove("precipitation_probability");
+        data["daily"]["precipitation_sum"][0] = Value::Null;
+        data["daily"].as_object_mut().unwrap().remove("precipitation_probability_max");
+        let report = build_report(&geo, &data, 1).unwrap();
+        for key in ["feels_like_c", "precipitation_mm", "wind_kmh"] { assert!(report["now"][key].is_null()); }
+        assert_eq!(report["today_hours"].as_array().unwrap().len(), 4);
+        assert_eq!(report["today_hours"][0]["time"], "13:00");
+        assert!(report["today_hours"][0]["temperature_c"].is_null());
+        assert!(report["today_hours"][0]["rain_probability"].is_null());
+        assert!(report["days"][0]["rain_mm"].is_null());
+        assert!(report["days"][0]["rain_probability"].is_null());
+        for (section, key) in [("current", "time"), ("current", "temperature_2m"), ("current", "weather_code"), ("daily", "time"), ("daily", "weather_code"), ("daily", "temperature_2m_min"), ("daily", "temperature_2m_max")] {
+            let mut invalid = forecast(); invalid[section].as_object_mut().unwrap().remove(key);
+            assert_eq!(build_report(&geo, &invalid, 1).unwrap_err(), WeatherError::Unavailable, "{section}.{key}");
+        }
+    }
+    #[test]
+    fn weather_large_report_trims_last_days() {
+        let geo = json!({"name":"Villa Ejemplo".repeat(7),"admin1":"Región".repeat(14),"country":"Paisejemplo".repeat(9)});
+        let mut data = forecast();
+        data["current"]["time"] = json!("2026-07-06T00:15");
+        for key in ["temperature_2m", "apparent_temperature", "precipitation", "wind_speed_10m"] { data["current"][key] = json!(-123456789.12345678); }
+        for key in ["temperature_2m", "precipitation_probability"] { data["hourly"][key] = json!(vec![-123456789.12345678; 24]); }
+        for key in ["temperature_2m_min", "temperature_2m_max", "precipitation_sum", "precipitation_probability_max"] { data["daily"][key] = json!(vec![-123456789.12345678; 7]); }
+        let report = build_report(&geo, &data, 7).unwrap();
+        assert!(report.to_string().len() < 2048);
+        assert_eq!(report["today_hours"].as_array().unwrap().len(), 8);
+        let days = report["days"].as_array().unwrap();
+        assert!(!days.is_empty() && days.len() < 7);
+        for (i, day) in days.iter().enumerate() { assert_eq!(day["date"], format!("2026-07-{:02}", 6 + i)); }
+    }
     #[test]
     fn weather_missing_optional_geocoding_fields() {
         let geo = json!({"name":"Villa Ejemplo","latitude":1.0,"longitude":2.0});
