@@ -344,7 +344,11 @@ impl WebAuth {
         })
     }
 
-    pub fn finish(&mut self, ticket: Ticket, verified: bool) -> Result<Issued, LoginError> {
+    pub(crate) fn finish_check(&mut self, ticket: Ticket, verified: bool) -> Result<(), LoginError> {
+        self.finish_check_inner(&ticket, verified)
+    }
+
+    fn finish_check_inner(&mut self, ticket: &Ticket, verified: bool) -> Result<(), LoginError> {
         let now = (self.clock)();
         if ticket.generation != self.generation {
             return Err(LoginError::Rejected);
@@ -357,6 +361,12 @@ impl WebAuth {
             return Err(LoginError::Rejected);
         }
         self.limiter.succeeded(ticket.addr, now);
+        Ok(())
+    }
+
+    pub fn finish(&mut self, ticket: Ticket, verified: bool) -> Result<Issued, LoginError> {
+        self.finish_check_inner(&ticket, verified)?;
+        let now = (self.clock)();
         let cookie = token()?;
         let csrf = token()?;
         self.sessions.retain(|entry| now.saturating_sub(entry.last_active) < 1800
@@ -462,6 +472,20 @@ mod tests {
         assert!(matches!(auth.login(Some(&credentials), "admin", "wrong", ip(1)),
             Err(LoginError::Wait(1))));
         assert_eq!(auth.verify_count, 5);
+    }
+
+    #[test]
+    fn finish_check_rates_limits_without_creating_sessions() {
+        let (mut auth, _, credentials) = auth();
+        let ticket = auth.begin(Some(&credentials), "admin", ip(1)).unwrap();
+        assert_eq!(auth.finish_check(ticket, true), Ok(()));
+        assert!(auth.sessions.is_empty());
+        for _ in 0..5 {
+            let ticket = auth.begin(Some(&credentials), "admin", ip(1)).unwrap();
+            assert_eq!(auth.finish_check(ticket, false), Err(LoginError::Rejected));
+        }
+        assert!(matches!(auth.begin(Some(&credentials), "admin", ip(1)), Err(LoginError::Wait(1))));
+        assert!(auth.sessions.is_empty());
     }
 
     #[test]

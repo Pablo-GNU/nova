@@ -2,7 +2,7 @@ use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::{A
 use crate::services::backup::{archive::Kind, manager::Manager};
 use zeroize::Zeroizing;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal { Invalid, WrongPassphrase, NotConfigured, Busy, NotFound, LastCopy, Unavailable }
+pub(crate) enum Refusal { Invalid, WrongAccount, WrongPassphrase, NotConfigured, Busy, NotFound, LastCopy, Unavailable }
 pub(crate) struct WebBackups { manager: Arc<Manager>, running: Arc<AtomicBool> }
 struct Running(Arc<AtomicBool>);
 impl Drop for Running {
@@ -29,13 +29,15 @@ impl WebBackups {
             }))
         }).await.map_err(|_| Refusal::Unavailable)?
     }
-    pub(crate) async fn set_passphrase(&self, current: Option<String>, new: String) -> Result<(), Refusal> {
+    pub(crate) fn configured(&self) -> bool { self.manager.configured() }
+    pub(crate) async fn set_passphrase(&self, current: Option<String>, new: String, allow_first: bool) -> Result<(), Refusal> {
         let current = current.map(Zeroizing::new);
         let new = Zeroizing::new(new);
         if !(12..=256).contains(&new.chars().count()) { return Err(Refusal::Invalid); }
         let manager = self.manager.clone();
         tokio::task::spawn_blocking(move || {
-            manager.set_passphrase(current.as_deref().map(String::as_str), &new).map_err(|message| match message.as_str() {
+            manager.set_passphrase(current.as_deref().map(String::as_str), &new, allow_first).map_err(|message| match message.as_str() {
+                "Falta autorización." => Refusal::WrongAccount,
                 "Contraseña actual incorrecta." => Refusal::WrongPassphrase,
                 "No se pudo bloquear la copia." => Refusal::Busy,
                 _ => Refusal::Unavailable,
@@ -100,19 +102,20 @@ mod tests {
         let (_dir, web) = setup();
         assert_eq!(web.view().await.unwrap(), serde_json::json!({"configured":false,"running":false,"lastOk":null,"lastFailure":null,"items":[]}));
         assert_eq!(web.start(NOW).await, Err(Refusal::NotConfigured));
-        assert_eq!(web.set_passphrase(None, "short".into()).await, Err(Refusal::Invalid));
-        assert_eq!(web.set_passphrase(None, "x".repeat(257)).await, Err(Refusal::Invalid));
-        web.set_passphrase(None, PASS.into()).await.unwrap();
+        assert_eq!(web.set_passphrase(None, "short".into(), true).await, Err(Refusal::Invalid));
+        assert_eq!(web.set_passphrase(None, "x".repeat(257), true).await, Err(Refusal::Invalid));
+        assert_eq!(web.set_passphrase(None, PASS.into(), false).await, Err(Refusal::WrongAccount));
+        web.set_passphrase(None, PASS.into(), true).await.unwrap();
         assert_eq!(web.view().await.unwrap()["configured"], true);
-        assert_eq!(web.set_passphrase(None, NEXT.into()).await, Err(Refusal::WrongPassphrase));
-        assert_eq!(web.set_passphrase(Some("wrong".into()), NEXT.into()).await, Err(Refusal::WrongPassphrase));
-        web.set_passphrase(Some(PASS.into()), NEXT.into()).await.unwrap();
-        assert_eq!(web.set_passphrase(Some(PASS.into()), PASS.into()).await, Err(Refusal::WrongPassphrase));
+        assert_eq!(web.set_passphrase(None, NEXT.into(), false).await, Err(Refusal::WrongPassphrase));
+        assert_eq!(web.set_passphrase(Some("wrong".into()), NEXT.into(), false).await, Err(Refusal::WrongPassphrase));
+        web.set_passphrase(Some(PASS.into()), NEXT.into(), false).await.unwrap();
+        assert_eq!(web.set_passphrase(Some(PASS.into()), PASS.into(), false).await, Err(Refusal::WrongPassphrase));
     }
     #[tokio::test]
     async fn lifecycle_open_and_delete() {
         let (dir, web) = setup();
-        web.set_passphrase(None, PASS.into()).await.unwrap();
+        web.set_passphrase(None, PASS.into(), true).await.unwrap();
         web.start(NOW).await.unwrap();
         assert_eq!(web.start(NOW).await, Err(Refusal::Busy));
         tokio::time::timeout(Duration::from_secs(30), async {

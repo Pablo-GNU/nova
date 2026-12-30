@@ -101,7 +101,7 @@ pub fn run(command: BackupCommand) -> Result<(), String> {
             let new=read_secret("Contraseña nueva: ")?;
             let confirmation=read_secret("Repita la contraseña: ")?;
             if new!=confirmation { return Err("Las contraseñas no coinciden.".into()); }
-            manager.set_passphrase(current.as_deref(),&new)?;
+            manager.set_passphrase(current.as_deref(),&new,true)?;
             println!("Contraseña configurada.");
         }
         BackupCommand::Now { state_dir } => {

@@ -28,11 +28,13 @@ impl Manager {
         Ok(file)
     }
     pub(crate) fn configured(&self) -> bool { self.keys().exists() }
-    pub(crate) fn set_passphrase(&self, current: Option<&str>, new: &str) -> Result<(), String> {
+    pub(crate) fn set_passphrase(&self, current: Option<&str>, new: &str, allow_first: bool) -> Result<(), String> {
         let _guard=self.lock().map_err(|_| "No se pudo bloquear la copia.".to_string())?;
         if self.configured() {
             let keys = BackupKeys::load(&self.keys()).map_err(|_| "No se pudieron leer las claves.".to_string())?;
             if !current.is_some_and(|p| keys.verify_passphrase(p)) { return Err("Contraseña actual incorrecta.".into()); }
+        } else if !allow_first {
+            return Err("Falta autorización.".into());
         }
         let keys = BackupKeys::create(new).map_err(|_| "No se pudo crear la contraseña de copia.".to_string())?;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir()).map_err(|_| "No se pudo guardar la contraseña.".to_string())?;
@@ -211,8 +213,8 @@ mod tests {
         let _guard=TEST.lock().unwrap(); let (t,state,_,_)=fixture(); let m=Manager::new(state);
         assert!(!m.configured()); assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::NotConfigured)));
         fs::create_dir_all(m.state.join("backups")).unwrap(); BackupKeys::create_test(PASS).unwrap().save(&m.state.join("backups/keys.json")).unwrap();
-        assert!(m.set_passphrase(Some("wrong"),"another good password").is_err());
-        assert!(m.set_passphrase(Some(PASS),"another good password").is_ok());
+        assert!(m.set_passphrase(Some("wrong"),"another good password", true).is_err());
+        assert!(m.set_passphrase(Some(PASS),"another good password", true).is_ok());
         assert!(BackupKeys::load(&m.state.join("backups/keys.json")).unwrap().verify_passphrase("another good password"));
         let lock_path=m.state.join("backups/.lock");
         let first=fs::OpenOptions::new().read(true).write(true).create(true).open(&lock_path).unwrap();
@@ -220,7 +222,7 @@ mod tests {
         rustix::fs::flock(&first,rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
         assert!(rustix::fs::flock(&second,rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err());
         assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::Busy)));
-        assert!(m.set_passphrase(Some("another good password"),"third password").is_err());
+        assert!(m.set_passphrase(Some("another good password"),"third password", true).is_err());
         assert!(m.delete("missing").is_err());
         assert!(m.list().unwrap().is_empty());
         drop(first); drop(second);

@@ -1026,6 +1026,10 @@ async fn backups_https_lifecycle_and_protections() {
     assert_eq!(result["error"], "not_configured");
     let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers,
         &serde_json::json!({"new":PASS}).to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head} {result}");
+    assert_eq!(result, serde_json::json!({"error":"wrong_account"}));
+    let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers,
+        &serde_json::json!({"account":"test-password-123","new":PASS}).to_string()).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
     assert_eq!(result, serde_json::json!({}));
     let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers,

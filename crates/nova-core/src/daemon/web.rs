@@ -356,7 +356,7 @@ impl WebOperation {
             #[cfg(unix)]
             Self::ProviderLogout => &["provider"],
             #[cfg(unix)]
-            Self::BackupPassphrase => &["current", "new"],
+            Self::BackupPassphrase => &["current", "new", "account"],
             #[cfg(unix)]
             Self::BackupDelete => &["file"],
             _ => &[],
@@ -794,6 +794,7 @@ fn backup_error(refusal: super::web_backups::Refusal) -> Response<Full<Bytes>> {
     use super::web_backups::Refusal::*;
     let (status, code) = match refusal {
         Invalid => (StatusCode::BAD_REQUEST, "invalid"),
+        WrongAccount => (StatusCode::FORBIDDEN, "wrong_account"),
         WrongPassphrase => (StatusCode::FORBIDDEN, "wrong_passphrase"),
         NotConfigured => (StatusCode::CONFLICT, "not_configured"),
         Busy => (StatusCode::CONFLICT, "busy"),
@@ -802,6 +803,27 @@ fn backup_error(refusal: super::web_backups::Refusal) -> Response<Full<Bytes>> {
         Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     error(status, code)
+}
+
+async fn verify_web_password(state: &WebState, credentials: &crate::services::web_auth::Credentials,
+    user: &str, peer: IpAddr, password: zeroize::Zeroizing<String>)
+    -> Result<(crate::services::web_auth::Ticket, bool), Option<crate::services::web_auth::LoginError>> {
+    use crate::services::web_auth;
+    let ticket = state.auth.lock().map_err(|_| None)?.begin(Some(credentials), user, peer).map_err(Some)?;
+    let permit = state.hash_slots.clone().acquire_owned().await.map_err(|_| None)?;
+    let observer = state.hash_observer_for_test.clone();
+    let (ticket, verified) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(observer) = &observer { observer(true); }
+        let verified = web_auth::verify(&ticket, &password);
+        if let Some(observer) = &observer { observer(false); }
+        (ticket, verified)
+    }).await.map_err(|_| None)?;
+    let current = state.shared.lock().ok().and_then(|guard| web_auth::credentials(&guard.0).ok().flatten());
+    if current.as_ref().map(|value| value.generation) != ticket.generation() {
+        return Err(Some(web_auth::LoginError::Rejected));
+    }
+    Ok((ticket, verified))
 }
 
 async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
@@ -983,14 +1005,43 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
             let mut input = change_input.take().expect("validated body");
             let result = match op {
                 WebOperation::BackupPassphrase => {
+                    let account = input.as_object_mut().unwrap().remove("account");
+                    let account = match account { Some(serde_json::Value::String(s)) => Some(Zeroizing::new(s)), _ => None };
                     let current = input.as_object_mut().unwrap().remove("current");
                     let new = input.as_object_mut().unwrap().remove("new");
                     let current = match current { None => Ok(None), Some(serde_json::Value::String(s)) => Ok(Some(Zeroizing::new(s))), _ => Err(Refusal::Invalid) };
                     let new = match new { Some(serde_json::Value::String(s)) => Ok(Zeroizing::new(s)), _ => Err(Refusal::Invalid) };
                     match (current, new) {
                         (Ok(current), Ok(mut new)) => {
+                            let mut allowed = false;
+                            if !state.backups.configured() {
+                                if let (Some(account), Some(credentials)) = (account, credentials.as_ref()) {
+                                    let checked = verify_web_password(state, credentials, &user, peer, account).await;
+                                    let checked = match checked {
+                                        Ok((ticket, verified)) => match state.auth.lock() {
+                                            Ok(mut auth) => { let result = auth.finish_check(ticket, verified); let alert = auth.take_alert(); if alert { audit_web(&state.shared, "web.login", "rejected", peer, None, true); } result },
+                                            Err(_) => Err(LoginError::Rejected),
+                                        },
+                                        Err(Some(error)) => Err(error),
+                                        Err(None) => { audit_web(&state.shared, action, "refused", peer, Some(&user), false); return backup_error(Refusal::Unavailable); }
+                                    };
+                                    match checked {
+                                        Ok(()) => allowed = true,
+                                        Err(LoginError::Wait(seconds)) => {
+                                            audit_wait(state, peer, seconds);
+                                            audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                                            return json(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({"error":"wait", "seconds":seconds}));
+                                        }
+                                        Err(LoginError::Rejected) => {}
+                                    }
+                                }
+                                if !allowed {
+                                    audit_web(&state.shared, action, "refused", peer, Some(&user), false);
+                                    return backup_error(Refusal::WrongAccount);
+                                }
+                            }
                             let current = current.map(|mut s| std::mem::take(&mut *s));
-                            state.backups.set_passphrase(current, std::mem::take(&mut *new)).await
+                            state.backups.set_passphrase(current, std::mem::take(&mut *new), allowed).await
                         }
                         _ => Err(Refusal::Invalid),
                     }
@@ -1740,44 +1791,20 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
                 None => return error(StatusCode::BAD_REQUEST, "invalid"),
             };
             let user = parsed.get("user").and_then(|value| value.as_str()).unwrap_or("");
-            let password = parsed.get("password").and_then(|value| value.as_str())
-                .unwrap_or("").to_owned();
-            let started = match state.auth.lock() {
-                Ok(mut auth) => auth.begin(Some(&credentials), user, peer),
-                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
-            };
-            let ticket = match started {
-                Ok(ticket) => ticket,
-                Err(LoginError::Wait(seconds)) => {
+            let password = zeroize::Zeroizing::new(parsed.get("password").and_then(|value| value.as_str())
+                .unwrap_or("").to_owned());
+            let (ticket, verified) = match verify_web_password(state, &credentials, user, peer, password).await {
+                Ok(result) => result,
+                Err(Some(LoginError::Wait(seconds))) => {
                     audit_wait(state, peer, seconds);
-                    return json(StatusCode::TOO_MANY_REQUESTS,
-                        serde_json::json!({"error":"wait", "seconds":seconds}));
+                    return json(StatusCode::TOO_MANY_REQUESTS, serde_json::json!({"error":"wait", "seconds":seconds}));
                 }
-                Err(LoginError::Rejected) => {
+                Err(Some(LoginError::Rejected)) => {
                     audit_web(&state.shared, "web.login", "rejected", peer, None, false);
                     return error(StatusCode::UNAUTHORIZED, "rejected");
                 }
+                Err(None) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
             };
-            let Ok(permit) = state.hash_slots.clone().acquire_owned().await else {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
-            };
-            let observer = state.hash_observer_for_test.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if let Some(observer) = &observer { observer(true); }
-                let verified = web_auth::verify(&ticket, &password);
-                if let Some(observer) = &observer { observer(false); }
-                (ticket, verified)
-            }).await;
-            let Ok((ticket, verified)) = result else {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
-            };
-            let current = state.shared.lock().ok().and_then(|guard|
-                web_auth::credentials(&guard.0).ok().flatten());
-            if current.as_ref().map(|value| value.generation) != ticket.generation() {
-                audit_web(&state.shared, "web.login", "rejected", peer, None, false);
-                return error(StatusCode::UNAUTHORIZED, "rejected");
-            }
             let (issued, alert) = match state.auth.lock() {
                 Ok(mut auth) => {
                     let issued = auth.finish(ticket, verified);
