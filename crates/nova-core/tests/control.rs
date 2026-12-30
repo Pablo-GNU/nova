@@ -1100,6 +1100,29 @@ async fn approvals_secret_answer_denied_device_stays_pending() {
 }
 
 #[tokio::test]
+async fn skill_management_get_and_set() {
+    use nova_proto::*;
+    let (tmp, store, server, mut control) = chat_fixture().await;
+    let dir = tmp.path().join("state");
+    std::fs::create_dir_all(dir.join("brain/skills/weather")).unwrap();
+    std::fs::write(dir.join("brain/skills/weather/SKILL.md"), "---\nname: \"weather\"\ndescription: \"Weather help\"\nmetadata:\n  author: nova\n---\n\nCheck the forecast.\n").unwrap();
+    for (id, message) in [
+        ("all", Message::ControlSkillsGet(ControlSkillsGet { name: None })),
+        ("one", Message::ControlSkillsGet(ControlSkillsGet { name: Some("weather".into()) })),
+        ("set", Message::ControlSkillSet(ControlSkillSet { name: "weather".into(), enabled: false })),
+    ] {
+        control.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let reply = loop { if let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() { if e.r#ref.as_deref() == Some(id) { break e; } } };
+        let Message::ControlSkillsResult(result) = reply.message else { panic!("{reply:?}") };
+        assert_eq!(result.skills.len(), 1);
+        assert_eq!(result.skills[0].instructions.as_deref(), if id == "one" { Some("Check the forecast.") } else { None });
+        assert_eq!(result.skills[0].enabled, id != "set");
+    }
+    assert!(store.list_audit().unwrap().iter().any(|e| e.action == "skill.disabled"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn skill_proposal_node_and_brain_cannot_answer() {
     let (tmp, store, server, _control, mut node)=session_fixture().await;
     let dir=tmp.path().join("state");

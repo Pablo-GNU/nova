@@ -4356,6 +4356,9 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.listen.start"
             | "control.listen.cancel"
             | "control.voice.set"
+            | "control.skills.get"
+            | "control.skill.set"
+            | "control.skill.delete"
             | "control.voice.devices.get"
             | "control.voice.group.put"
             | "control.voice.group.delete"
@@ -5174,6 +5177,12 @@ async fn control_connection(
                             }
                         }
                     }
+                    if minor < nova_proto::SKILLS_MINOR && matches!(&envelope.message, Message::ControlSkillsGet(_) | Message::ControlSkillSet(_) | Message::ControlSkillDelete(_)) {
+                        let request_id = envelope.id;
+                        let reply = Envelope::new("skills-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
+                        if priority_sender.try_send(reply).is_err() { break "skills reply delivery failed"; }
+                        continue;
+                    }
                     if minor < nova_proto::VOICE_TARGETS_MINOR && matches!(&envelope.message, Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) {
                         let request_id = envelope.id;
                         let reply = Envelope::new("voice-targets-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
@@ -5505,7 +5514,7 @@ async fn control_connection(
                                 let _transaction_permit = transaction_permit;
                                 let operation = tokio::spawn(async move {
                                     if model_panic.swap(false, std::sync::atomic::Ordering::SeqCst) { panic!("injected model transaction panic"); }
-                                    control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled, minor).await
+                                    control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, cancelled, minor).await
                                 });
                                 let reply = match operation.await {
                                     Ok(reply) => reply,
@@ -5528,7 +5537,7 @@ async fn control_connection(
                             });
                             let _ = monitor.await;
                         } else {
-                            let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled, minor).await;
+                            let reply = control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, cancelled, minor).await;
                             let _ = sender.send(reply).await;
                         }
                         drop(guard);
@@ -5793,7 +5802,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
+async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -6034,6 +6043,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         style_set(shared, request.avatar, &Actor::Control(id.into()).as_audit())
                             .map(|avatar| Message::ControlStyleResult(nova_proto::ControlStyleResult { avatar }))
                     }
+                    message @ (Message::ControlSkillsGet(_) | Message::ControlSkillSet(_) | Message::ControlSkillDelete(_)) => super::skill_ops::handle(shared, state_dir, turns, id, message),
                     message @ (Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) => super::voice_ops::handle(shared, id, message),
                     Message::ControlLocationGet(_) => {
                         let turns = turns.clone();

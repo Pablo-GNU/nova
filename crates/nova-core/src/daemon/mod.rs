@@ -11,6 +11,7 @@ mod ca_switch;
 pub(crate) mod ca_retire;
 pub(crate) mod trust;
 mod voice_ops;
+mod skill_ops;
 mod file_ops;
 mod file_targets;
 mod attachment_read;
