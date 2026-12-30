@@ -181,7 +181,7 @@ pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String, valu
         }
         item
     };
-    if crate::daemon::secret_proposals::is_proposal(&item.session) { return Err(ServiceError { code:"invalid".into(), message:"Esta solicitud requiere confirmación en Control".into() }); }
+    if crate::daemon::secret_proposals::is_proposal(&item.session) || crate::daemon::skill_proposals::is_proposal(&item.session) { return Err(ServiceError { code:"invalid".into(), message:"Esta solicitud requiere confirmación en Control".into() }); }
     let question = item.question_id.as_deref().ok_or_else(|| ServiceError { code: "invalid".into(), message: "pending question is unavailable; read the session".into() })?;
     let args = answer_args(&item.session, question, item.question.as_ref(), &item.options.clone().unwrap_or_default(), &value, values, &following).ok_or_else(|| ServiceError { code: "invalid".into(), message: "Respuesta no válida para esta pregunta".into() })?;
     let read = super::sessions::request(shared, actor, &item.node, "read", &serde_json::json!({"session":item.session})).await?;
@@ -230,6 +230,9 @@ pub(crate) fn update(
         let item = store.resolve_attention(attention_id, resolution, at)?;
         if crate::daemon::secret_proposals::is_proposal(&item.session) {
             store.conn.execute("DELETE FROM pending_secret_proposals WHERE attention_id=?1", [attention_id])?;
+        }
+        if crate::daemon::skill_proposals::is_proposal(&item.session) {
+            store.conn.execute("DELETE FROM pending_skill_proposals WHERE attention_id=?1", [attention_id])?;
         }
         audit_attention(
             store,

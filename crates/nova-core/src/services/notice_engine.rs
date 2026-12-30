@@ -17,7 +17,7 @@ pub(crate) trait Destination: Send + Sync + 'static {
 }
 
 fn notice(item: &Attention, silent: bool, identity: &str) -> Notice {
-    let text = if crate::daemon::secret_proposals::is_proposal(&item.session) {
+    let text = if crate::daemon::secret_proposals::is_proposal(&item.session) || crate::daemon::skill_proposals::is_proposal(&item.session) {
         item.title.as_str()
     } else {
         item.detail.as_deref().filter(|s| !s.is_empty())
@@ -34,6 +34,7 @@ fn is_permission(item: &Attention) -> bool {
     (session.starts_with("nova.action.") && !session.starts_with("nova.action.outcome."))
         || session.starts_with("nova.desktop:")
         || session.starts_with("nova.secret.confirm:")
+        || session.starts_with("nova.skill.confirm:")
         || session.starts_with("nova.schedule.confirm:")
 }
 

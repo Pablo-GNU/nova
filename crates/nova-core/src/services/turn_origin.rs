@@ -247,6 +247,7 @@ mod tests {
             ("file", None),
             ("brain.ask", None),
             ("secret.propose", None),
+            ("skill.propose", None),
             ("speech", None),
             ("unknown", None),
             ("fs", None),

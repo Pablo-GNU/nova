@@ -48,6 +48,10 @@ pub enum Op {
     SecretList,
     #[serde(rename = "secret.propose")]
     SecretPropose,
+    #[serde(rename = "skill.propose")]
+    SkillPropose,
+    #[serde(rename = "skill.list")]
+    SkillList,
     #[serde(rename = "http.request")]
     HttpRequest,
     #[serde(rename = "speech")]
@@ -383,7 +387,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::VoiceDevices | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
+            Some(Op::NodeList | Op::VoiceDevices | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::SkillList | Op::SkillPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
             Some(Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
@@ -745,10 +749,20 @@ pub(super) mod server {
                         http_request(value, &shared, &state_dir, &http_requests, &http_replies, &mut reader, &mut writer, &mut shutdown).await;
                         break;
                     }
-                    if matches!(op, Some(Op::SecretList | Op::SecretPropose)) {
+                    if matches!(op, Some(Op::SecretList | Op::SecretPropose | Op::SkillList | Op::SkillPropose)) {
                         let id=value.get("id").cloned().unwrap_or(Value::Null);
                         let result=shared.lock().map_err(|_|crate::storage::Error::InvalidState("Almacenamiento no disponible".into())).and_then(|guard| {
-                            let result=if op==Some(Op::SecretPropose) { super::super::secret_proposals::propose(&guard.0,&state_dir,&value,now()) } else {
+                            let result=if op==Some(Op::SkillPropose) { super::super::skill_proposals::propose(&guard.0,&state_dir,&value,now()) } else if op==Some(Op::SkillList) {
+                                crate::services::skills::list(&state_dir).map_err(crate::storage::Error::InvalidState).map(|items| {
+                                    let name=value.get("name").and_then(Value::as_str);
+                                    let skills: Vec<_> = items.into_iter().filter(|item| name.is_none_or(|name| item.skill.name == name)).map(|item| {
+                                        let mut skill=serde_json::json!({"name":item.skill.name,"description":item.skill.description,"enabled":item.enabled});
+                                        if name.is_some() { skill["instructions"]=serde_json::json!(item.skill.instructions); }
+                                        skill
+                                    }).collect();
+                                    serde_json::json!({"skills":skills})
+                                })
+                            } else if op==Some(Op::SecretPropose) { super::super::secret_proposals::propose(&guard.0,&state_dir,&value,now()) } else {
                                 let vault=crate::secret_store::SecretStore::new(&guard.0,&state_dir);
                                 let mcp=crate::storage::McpStore::new(&guard.0,&state_dir);
                                 vault.list().map_err(crate::storage::Error::InvalidState).and_then(|secrets| secrets.into_iter().map(|s| Ok(serde_json::json!({"name":s.name,"destinations":s.destinations,"servers":mcp.secret_users(&s.name).map_err(crate::storage::Error::InvalidState)?,"last_used_at":s.last_used_at}))).collect::<Result<Vec<_>,crate::storage::Error>>()).map(|secrets|serde_json::json!({"secrets":secrets}))

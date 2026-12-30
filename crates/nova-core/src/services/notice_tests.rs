@@ -513,6 +513,25 @@ async fn secret_proposal_publishes_title_without_private_url() {
 }
 
 #[tokio::test]
+async fn skill_proposal_publishes_title_without_instructions() {
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmp=tempfile::tempdir().unwrap();
+    let dir=tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], fixture_now()).unwrap();
+    let store=Store::open(dir.join("core.db")).unwrap();
+    let mut proposal=item("needs_you","nova.skill.confirm:0123456789abcdef0123456789abcdef","private instructions");
+    proposal.title="Solicitud de skill".into(); store.upsert_attention(&proposal).unwrap();
+    let server=serve::start(Config{state_dir:dir,listen:"127.0.0.1:0".parse().unwrap()}).await.unwrap();
+    let output=start_output(&server,&listener);
+    let (mut socket,_)=tokio::time::timeout(Duration::from_secs(3),listener.accept()).await.unwrap().unwrap();
+    let request=read_request(&mut socket).await;
+    assert_eq!(request.split_once("\r\n\r\n").unwrap().1,"solicitud de skill");
+    assert!(!request.contains("private instructions"));
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    output.stop().await; server.shutdown().await;
+}
+
+#[tokio::test]
 async fn publishes_visible_pending_once_across_restart() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tmp = tempfile::tempdir().unwrap();

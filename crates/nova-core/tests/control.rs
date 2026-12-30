@@ -1100,6 +1100,52 @@ async fn approvals_secret_answer_denied_device_stays_pending() {
 }
 
 #[tokio::test]
+async fn skill_proposal_node_and_brain_cannot_answer() {
+    let (tmp, store, server, _control, mut node)=session_fixture().await;
+    let dir=tmp.path().join("state");
+    let _trusted=trusted_brain_turn(&server,&dir).await;
+    let socket=dir.join("brain/ipc/operator.sock");
+    let proposal=desktop_call(&socket,serde_json::json!({"id":1,"op":"skill.propose","name":"weather","description":"Weather help","instructions":"Check the forecast.","reason":"Requested"})).await;
+    let id=proposal["attention_id"].as_i64().unwrap();
+    node.send(&Envelope::new("deny-node","node",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{following:vec![],values:None,attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    let Event::Message(reply)=tokio::time::timeout(Duration::from_secs(3),node.next()).await.unwrap().unwrap() else {panic!("expected refusal")};
+    assert!(matches!(reply.message,Message::Error(_)),"{reply:?}");
+    let brain=desktop_call(&socket,serde_json::json!({"id":2,"op":"attention","action":"resolve","attention_id":id})).await;
+    assert_eq!(brain["ok"],false,"{brain}");
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert!(!dir.join("brain/skills/weather/SKILL.md").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn skill_proposal_old_control_cannot_answer() {
+    let (tmp,store,server,mut control)=chat_fixture_with_minor(Duration::from_secs(3600),12).await;
+    let dir=tmp.path().join("state"); let _trusted=trusted_brain_turn(&server,&dir).await;
+    let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"skill.propose","name":"weather","description":"Weather help","instructions":"Check the forecast.","reason":"Requested"})).await;
+    let id=proposal["attention_id"].as_i64().unwrap();
+    control.send(&Envelope::new("old-skill","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{following:vec![],values:None,attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    let reply=loop {let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("old-skill") {break e;}};
+    assert!(matches!(reply.message,Message::Error(ref e) if e.message=="Actualiza Control para responder a esta propuesta"),"{reply:?}");
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    assert!(!dir.join("brain/skills/weather/SKILL.md").exists()); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn skill_proposal_control_approves() {
+    let (tmp, store, server, mut control) = chat_fixture().await;
+    let dir = tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
+    let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"skill.propose","name":"weather","description":"Weather help","instructions":"Check the forecast.","reason":"Requested"})).await;
+    let id = proposal["attention_id"].as_i64().expect("proposal attention");
+    control.send(&Envelope::new("approve-skill", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { following: vec![], values: None, attention_id:id, value:"Permitir".into() }))).await.unwrap();
+    let reply = loop { let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("approve-skill") {break e;} };
+    assert!(matches!(reply.message,Message::ControlAttentionAnswerResult(ref r) if r.ok), "{reply:?}");
+    assert!(std::fs::read_to_string(dir.join("brain/skills/weather/SKILL.md")).unwrap().contains("Check the forecast."));
+    assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(),Some("allowed"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn secret_proposal_control_approves_destination() {
     let (tmp, store, server, mut control) = chat_fixture().await;
     let dir = tmp.path().join("state");

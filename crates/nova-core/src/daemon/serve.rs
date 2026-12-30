@@ -3017,7 +3017,29 @@ fn schedule_maintenance(store: &Store, at: i64) -> storage::Result<(usize, Vec<i
             }
         }
     }
+    match super::skill_proposals::expire(store, at) {
+        Ok(ids) => expired.extend(ids),
+        Err(error) => {
+            if let storage::Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = error {
+                eprintln!("skill proposal expiry: database ({})", code.extended_code & 0xff);
+            } else {
+                eprintln!("skill proposal expiry: database");
+            }
+        }
+    }
     Ok((pruned, expired))
+}
+
+fn skill_attention_answer(shared: &Shared, dir: &std::path::Path, turns: &crate::services::turns::TurnHub, actor: &crate::services::Actor, id: i64, value: &str, minor: u64) -> Option<Result<(), crate::services::ServiceError>> {
+    use super::skill_proposals::Outcome;
+    let guard=match shared.lock() { Ok(g)=>g, Err(_)=>return Some(Err(crate::services::ServiceError {code:"internal".into(),message:"store unavailable".into()})) };
+    let item=match guard.0.get_attention(id) { Ok(item)=>item, Err(_)=>return None };
+    if !super::skill_proposals::is_proposal(&item.session) {return None;}
+    if minor < nova_proto::SECRETS_MINOR {return Some(Err(crate::services::ServiceError {code:"unsupported".into(),message:"Actualiza Control para responder a esta propuesta".into()}));}
+    let outcome=match super::skill_proposals::answer(&guard.0,dir,id,value,&actor.as_audit(),now()) { Ok(outcome)=>outcome,Err(error)=>return Some(Err(error.into())) };
+    crate::services::attention::broadcast_change(&guard.0,&guard.8,None,vec![id]);
+    if outcome==Outcome::Allowed { turns.request_settings_restart(); }
+    match outcome { Outcome::Stale=>Some(Err(crate::services::ServiceError {code:"invalid".into(),message:"La propuesta ya no es válida porque algo ha cambiado. Pide a Nova que la repita.".into()})), Outcome::Expired=>Some(Err(crate::services::ServiceError {code:"invalid".into(),message:"Esta solicitud ha caducado".into()})), _=>Some(Ok(())) }
 }
 
 fn secret_attention_answer(shared: &Shared, dir: &std::path::Path, turns: &crate::services::turns::TurnHub, actor: &crate::services::Actor, id: i64, value: &str, minor: u64) -> Option<Result<(), crate::services::ServiceError>> {
@@ -5120,6 +5142,7 @@ async fn control_connection(
                             let result = secret_attention_answer(
                                 &shared, &state_dir, &turns, &actor, answer.attention_id,
                                 &answer.value, minor)
+                                .or_else(|| skill_attention_answer(&shared, &state_dir, &turns, &actor, answer.attention_id, &answer.value, minor))
                                 .or_else(|| schedule_attention_answer(&shared, &schedule_wake,
                                     &actor, answer.attention_id, &answer.value))
                                 .or_else(|| action_attention_answer(&shared, &state_dir,
