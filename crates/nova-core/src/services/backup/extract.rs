@@ -43,6 +43,10 @@ fn check_db(path: &Path, schema: Option<i64>) -> Result<(), ExtractError> {
     Ok(())
 }
 pub(crate) fn extract(passphrase: &str, archive: &Path, target: &Path, max_schema: i64) -> Result<Restored, ExtractError> {
+    let archive=File::open(archive).map_err(|_|ExtractError::Io)?;
+    extract_file(passphrase,archive,target,max_schema)
+}
+pub(crate) fn extract_file(passphrase: &str, archive: File, target: &Path, max_schema: i64) -> Result<Restored, ExtractError> {
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = target.file_name().ok_or(ExtractError::Io)?;
     match fs::symlink_metadata(target) { Ok(_) => return Err(ExtractError::Io), Err(e) if e.kind()==std::io::ErrorKind::NotFound => (), Err(_) => return Err(ExtractError::Io) }
@@ -55,7 +59,7 @@ pub(crate) fn extract(passphrase: &str, archive: &Path, target: &Path, max_schem
     let payload_path=work.0.join("payload.tar.gz");
     let mut payload=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&payload_path).map_err(|_|ExtractError::Io)?;
     payload.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_|ExtractError::Io)?;
-    seal::open(passphrase,File::open(archive).map_err(|_|ExtractError::Io)?, &mut payload).map_err(|e|match e { seal::SealError::WrongPassphrase=>ExtractError::WrongPassphrase, seal::SealError::Corrupt=>ExtractError::Corrupt, seal::SealError::Unsupported=>ExtractError::Unsupported, seal::SealError::Io=>ExtractError::Io })?;
+    seal::open(passphrase,archive, &mut payload).map_err(|e|match e { seal::SealError::WrongPassphrase=>ExtractError::WrongPassphrase, seal::SealError::Corrupt=>ExtractError::Corrupt, seal::SealError::Unsupported=>ExtractError::Unsupported, seal::SealError::Io=>ExtractError::Io })?;
     payload.seek(SeekFrom::Start(0)).map_err(|_|ExtractError::Io)?;
     let mut tar=tar::Archive::new(flate2::bufread::GzDecoder::new(BufReader::new(payload)));
     let mut entries=tar.entries().map_err(|_|ExtractError::Corrupt)?;

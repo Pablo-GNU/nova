@@ -3,7 +3,7 @@ use std::{io::Write, process::{Command, Output, Stdio}};
 fn run(args: &[&str], input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nova-core"))
         .args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let _=child.stdin.take().unwrap().write_all(input.as_bytes());
     child.wait_with_output().unwrap()
 }
 fn ok(output: &Output) -> String {
@@ -16,8 +16,8 @@ fn backup_round_trip_cli() {
     let state = temp.path().join("state");
     let state = state.to_str().unwrap();
     ok(&run(&["init", "--state-dir", state, "--name", "localhost"], ""));
-    // init does not create secrets.key until the secrets service is first used.
     std::fs::write(std::path::Path::new(state).join("secrets.key"), [7u8; 32]).unwrap();
+    rusqlite::Connection::open(std::path::Path::new(state).join("core.db")).unwrap().execute_batch("CREATE TABLE backup_cli_fixture(value TEXT); INSERT INTO backup_cli_fixture VALUES ('saved')").unwrap();
     let pass = "correct horse battery staple";
     let output = run(&["backup", "passphrase", "--state-dir", state], &format!("{pass}\n{pass}\n"));
     assert!(!ok(&output).contains(pass));
@@ -49,4 +49,61 @@ fn backup_round_trip_cli() {
     assert_eq!(missing.stderr, "Copia no encontrada.\n".as_bytes());
     assert!(!String::from_utf8_lossy(&missing.stdout).contains(pass));
     assert!(!String::from_utf8_lossy(&missing.stderr).contains(pass));
+    let copy=temp.path().join("download.novabackup");
+    std::fs::copy(std::path::Path::new(state).join("backups").join(file),&copy).unwrap();
+    std::fs::remove_dir_all(state).unwrap();
+    let copy=copy.to_str().unwrap();
+    ok(&run(&["backup", "verify", copy], &format!("{pass}\n")));
+    let detached=temp.path().join("detached");
+    ok(&run(&["backup", "restore", copy, "--to", detached.to_str().unwrap()], &format!("{pass}\n")));
+    assert_eq!(std::fs::read(detached.join("secrets.key")).unwrap(),[7u8;32]);
+    let db=rusqlite::Connection::open_with_flags(detached.join("core.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let row:String=db.query_row("SELECT value FROM backup_cli_fixture",[],|r|r.get(0)).unwrap(); assert_eq!(row,"saved");
+    #[cfg(unix)] {
+        let link=temp.path().join("link"); std::os::unix::fs::symlink(copy,&link).unwrap();
+        let rejected=run(&["backup","verify",link.to_str().unwrap()], &format!("{pass}\n"));
+        assert_eq!(rejected.status.code(),Some(1));
+    }
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn terminal_no_echo_and_restoration() {
+    use std::{fs::File, io::Read, os::fd::{AsRawFd, FromRawFd}};
+    fn pty() -> (File, File) {
+        let (mut master,mut slave)=(0,0);
+        assert_eq!(unsafe { libc::openpty(&mut master,&mut slave,std::ptr::null_mut(),std::ptr::null(),std::ptr::null()) },0);
+        assert_eq!(unsafe { libc::fcntl(master,libc::F_SETFD,libc::FD_CLOEXEC) },0);
+        unsafe { (File::from_raw_fd(master),File::from_raw_fd(slave)) }
+    }
+    fn attrs(file:&File) -> libc::termios {
+        let mut attrs=std::mem::MaybeUninit::uninit();
+        assert_eq!(unsafe {libc::tcgetattr(file.as_raw_fd(),attrs.as_mut_ptr())},0);
+        unsafe {attrs.assume_init()}
+    }
+    fn prompt(stdout:&mut impl Read, expected:&str) {
+        let mut bytes=Vec::new(); let mut b=[0];
+        while !bytes.ends_with(expected.as_bytes()) { stdout.read_exact(&mut b).unwrap(); bytes.push(b[0]); }
+    }
+    for mismatch in [false,true] {
+        let temp=tempfile::tempdir().unwrap(); let (mut master,slave)=pty(); let initial=attrs(&slave);
+        let mut child=Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["backup","passphrase","--state-dir",temp.path().join("state").to_str().unwrap()])
+            .stdin(Stdio::from(slave.try_clone().unwrap())).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stdout=child.stdout.take().unwrap();
+        prompt(&mut stdout,"Contraseña nueva: "); master.write_all(b"secret password\n").unwrap();
+        prompt(&mut stdout,"Repita la contraseña: "); master.write_all(if mismatch {b"other password\n"} else {b"secret password\n"}).unwrap();
+        let output=child.wait_with_output().unwrap(); assert_eq!(output.status.success(),!mismatch);
+        assert_eq!(attrs(&slave).c_lflag,initial.c_lflag);
+        let flags=unsafe {libc::fcntl(master.as_raw_fd(),libc::F_GETFL)};
+        assert_eq!(unsafe {libc::fcntl(master.as_raw_fd(),libc::F_SETFL,flags|libc::O_NONBLOCK)},0);
+        let mut echoed=Vec::new(); let _=master.read_to_end(&mut echoed);
+        assert!(!String::from_utf8_lossy(&echoed).contains("password"));
+    }
+    let temp=tempfile::tempdir().unwrap(); let (master,slave)=pty();
+    let mut child=Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["backup","passphrase","--state-dir",temp.path().join("state").to_str().unwrap()])
+        .stdin(Stdio::from(slave)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    prompt(child.stdout.as_mut().unwrap(),"Contraseña nueva: "); drop(master);
+    let output=child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No se pudo restaurar el terminal."));
 }

@@ -17,6 +17,7 @@ struct Cli {
 enum Command {
     /// Gestionar copias de seguridad
     #[cfg(unix)]
+    #[command(after_help = "Los errores de argumentos muestran el uso estándar y devuelven el código 2.")]
     Backup { #[command(subcommand)] command: nova_core::backup_cli::BackupCommand },
     /// Run an enabled local MCP server in its sandbox
     McpRun {

@@ -1,4 +1,4 @@
-use std::{fs, io::{self, IsTerminal, Read, Write}, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{fs, io::{self, IsTerminal, Read, Write}, os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, OpenOptionsExt}}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 use clap::Subcommand;
 use crate::services::backup::{archive::Kind, extract, manager::{Manager, RunError}};
@@ -12,9 +12,9 @@ pub enum BackupCommand {
     /// Mostrar las copias disponibles
     List { #[arg(long, value_name="DIR")] state_dir: PathBuf },
     /// Verificar una copia
-    Verify { file: String, #[arg(long, value_name="DIR")] state_dir: PathBuf },
+    Verify { file: PathBuf, #[arg(long, value_name="DIR")] state_dir: Option<PathBuf> },
     /// Restaurar en un directorio nuevo
-    Restore { file: String, #[arg(long, value_name="DIR")] state_dir: PathBuf, #[arg(long, value_name="DIR")] to: PathBuf },
+    Restore { file: PathBuf, #[arg(long, value_name="DIR")] state_dir: Option<PathBuf>, #[arg(long, value_name="DIR")] to: PathBuf },
 }
 struct WorkDir(PathBuf);
 impl Drop for WorkDir { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
@@ -29,22 +29,42 @@ fn work_dir(parent: &Path) -> Result<WorkDir,String> {
         }
     }
 }
+fn archive_file(file: &Path, state_dir: Option<&Path>) -> Result<(fs::File, bool), String> {
+    let as_path=file.as_os_str().as_bytes().contains(&b'/') || fs::symlink_metadata(file).is_ok();
+    let path=if as_path { file.to_path_buf() } else {
+        let state=state_dir.ok_or("Copia no encontrada.")?;
+        let name=file.to_str().ok_or("Copia no encontrada.")?;
+        Manager::new(state).path_of(name).ok_or("Copia no encontrada.")?
+    };
+    let input=fs::OpenOptions::new().read(true).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path).map_err(|_| "Copia no encontrada.".to_string())?;
+    if !input.metadata().map_err(|_| "Copia no encontrada.")?.is_file() { return Err("Copia no encontrada.".into()); }
+    Ok((input,as_path))
+}
 fn report(info: &extract::Restored) {
     let date=chrono::DateTime::from_timestamp(info.created_at,0).map(|d| d.to_rfc3339()).unwrap_or_else(|| "desconocida".into());
     println!("Fecha: {date}\nVersión de core: {}\nArchivos: {}",info.core_version,info.files);
 }
 
-struct TerminalGuard(Termios);
-impl Drop for TerminalGuard { fn drop(&mut self) { let _=termios::tcsetattr(io::stdin(),OptionalActions::Now,&self.0); } }
+struct TerminalGuard(Option<Termios>);
+impl TerminalGuard {
+    fn restore(&mut self) -> Result<(), String> {
+        if let Some(original)=self.0.take() {
+            termios::tcsetattr(io::stdin(),OptionalActions::Now,&original).map_err(|_| "No se pudo restaurar el terminal.".to_string())?;
+        }
+        Ok(())
+    }
+}
+impl Drop for TerminalGuard { fn drop(&mut self) { if let Err(error)=self.restore() { eprintln!("{error}"); } } }
 fn read_secret(prompt: &str) -> Result<String, String> {
-    print!("{prompt}"); io::stdout().flush().map_err(|_| "No se pudo leer la contraseña.".to_string())?;
     let stdin=io::stdin();
-    let guard=if stdin.is_terminal() {
+    let mut guard=if stdin.is_terminal() {
         let original=termios::tcgetattr(&stdin).map_err(|_| "No se pudo leer la contraseña.".to_string())?;
         let mut changed=original.clone(); changed.local_modes.remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG);
         termios::tcsetattr(&stdin,OptionalActions::Now,&changed).map_err(|_| "No se pudo leer la contraseña.".to_string())?;
-        Some(TerminalGuard(original))
+        Some(TerminalGuard(Some(original)))
     } else { None };
+    print!("{prompt}"); io::stdout().flush().map_err(|_| "No se pudo leer la contraseña.".to_string())?;
     let mut value=String::new();
     if guard.is_some() {
         let mut bytes=Vec::new();
@@ -63,6 +83,7 @@ fn read_secret(prompt: &str) -> Result<String, String> {
         value=String::from_utf8(bytes).map_err(|_| "No se pudo leer la contraseña.".to_string())?;
         println!();
     } else if stdin.read_line(&mut value).map_err(|_| "No se pudo leer la contraseña.".to_string())? == 0 { return Err("No se pudo leer la contraseña.".into()); }
+    if let Some(guard)=guard.as_mut() { guard.restore()?; }
     drop(guard);
     while value.ends_with(['\n','\r']) { value.pop(); }
     Ok(value)
@@ -92,16 +113,17 @@ pub fn run(command: BackupCommand) -> Result<(), String> {
             }
         }
         BackupCommand::Verify { file, state_dir } => {
-            let archive=Manager::new(&state_dir).path_of(&file).ok_or("Copia no encontrada.")?;
+            let (archive,as_path)=archive_file(&file,state_dir.as_deref())?;
             let pass=read_secret("Contraseña: ")?;
-            let work=work_dir(&state_dir.join("backups"))?;
-            let info=extract::extract(&pass,&archive,&work.0.join("state"),i64::from(crate::storage::SCHEMA_VERSION)).map_err(|e|e.to_string())?;
+            let parent=if as_path { std::env::temp_dir() } else { state_dir.as_ref().unwrap().join("backups") };
+            let work=work_dir(&parent)?;
+            let info=extract::extract_file(&pass,archive,&work.0.join("state"),i64::from(crate::storage::SCHEMA_VERSION)).map_err(|e|e.to_string())?;
             report(&info);
         }
         BackupCommand::Restore { file, state_dir, to } => {
-            let archive=Manager::new(&state_dir).path_of(&file).ok_or("Copia no encontrada.")?;
+            let (archive,_)=archive_file(&file,state_dir.as_deref())?;
             let pass=read_secret("Contraseña: ")?;
-            let info=extract::extract(&pass,&archive,&to,i64::from(crate::storage::SCHEMA_VERSION)).map_err(|e|e.to_string())?;
+            let info=extract::extract_file(&pass,archive,&to,i64::from(crate::storage::SCHEMA_VERSION)).map_err(|e|e.to_string())?;
             report(&info);
             println!("Restaurado en {}.",to.display());
             println!("Excluido: {}.",info.excluded.join(", "));
