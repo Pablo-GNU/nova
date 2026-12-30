@@ -76,6 +76,81 @@ pub(crate) async fn answer_many(session: &mut impl Session, question_id: &str, w
     }
 }
 
+#[allow(dead_code)]
+pub(crate) struct Planned {
+    pub title: String, pub labels: Vec<String>, pub multi: bool, pub free_text: bool,
+    pub values: Vec<String>, pub text: String,
+}
+#[allow(dead_code)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Stopped { Invalid, After { answered: usize, failure: Failure } }
+
+#[allow(dead_code)]
+pub(crate) fn check(step: &Planned) -> bool {
+    use std::collections::HashSet;
+    let chosen: HashSet<_> = step.values.iter().collect();
+    let text = !step.text.trim().is_empty();
+    if chosen.len() != step.values.len() || step.values.iter().any(|v| !step.labels.contains(v)) { return false; }
+    if step.multi {
+        (!chosen.is_empty() || text) && (!text || (step.free_text && chosen.len() != step.labels.len()))
+    } else {
+        (step.values.len() == 1 && !text) || (step.values.is_empty() && text && step.free_text)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn answer_questionnaire(session: &mut impl Session, first_id: &str, steps: &[Planned], timeout: Duration) -> Result<(), Stopped> {
+    use std::collections::HashSet;
+    use crate::question_rounds::parse_round;
+    if !steps.iter().all(check) { return Err(Stopped::Invalid); }
+    struct Seen<'a, S> { inner: &'a mut S, ids: HashSet<String> }
+    impl<S: Session> Session for Seen<'_, S> {
+        async fn current(&mut self) -> Option<serde_json::Value> {
+            let value = self.inner.current().await?;
+            if value["id"].as_str().is_some_and(|id| self.ids.contains(id)) { None } else { Some(value) }
+        }
+        async fn changed(&mut self) { self.inner.changed().await }
+        async fn answer(&mut self, id: &str, value: &str) -> Result<bool, String> {
+            self.ids.insert(id.to_owned());
+            self.inner.answer(id, value).await
+        }
+    }
+    let mut session = Seen { inner: session, ids: HashSet::new() };
+    for (answered, step) in steps.iter().enumerate() {
+        let result = async {
+            let value = if answered == 0 {
+                session.current().await.ok_or(Failure::Changed)?
+            } else {
+                tokio::time::timeout(timeout, async {
+                    loop {
+                        if let Some(value) = session.current().await { return value; }
+                        session.changed().await;
+                    }
+                }).await.map_err(|_| Failure::Timeout)?
+            };
+            let id = value["id"].as_str().ok_or(Failure::Changed)?;
+            if (answered == 0 && id != first_id) || value["method"].as_str() != Some("select") || value["title"].as_str() != Some(&step.title) { return Err(Failure::Changed); }
+            let options: Vec<String> = value["options"].as_array().ok_or(Failure::Changed)?.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<_>>().ok_or(Failure::Changed)?;
+            let labels = if step.multi {
+                parse_round(&options).ok_or(Failure::Changed)?.options.into_iter().map(|(label, _)| label).collect::<Vec<_>>()
+            } else {
+                let mut labels = options;
+                if labels.last().is_some_and(|v| v == "Type something.") { labels.pop(); }
+                labels
+            };
+            if labels != step.labels { return Err(Failure::Changed); }
+            if step.multi {
+                answer_many(&mut session, id, &step.values, Some(&step.text), timeout).await
+            } else {
+                let reply = step.values.first().map(String::as_str).unwrap_or(&step.text);
+                match session.answer(id, reply).await { Ok(true) => Ok(()), _ => Err(Failure::Unconfirmed) }
+            }
+        }.await;
+        if let Err(failure) = result { return Err(Stopped::After { answered, failure }); }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +187,54 @@ mod tests {
             if self.change_title { self.title = "Other"; }
             Ok(true)
         }
+    }
+    struct Scripted {
+        questions: Vec<Value>, index: usize, sent: Vec<(String, String)>, linger: bool,
+    }
+    impl Session for Scripted {
+        async fn current(&mut self) -> Option<Value> { self.questions.get(self.index).cloned() }
+        async fn changed(&mut self) {
+            if self.linger { self.linger = false; self.index += 1; } else { std::future::pending::<()>().await }
+        }
+        async fn answer(&mut self, id: &str, value: &str) -> Result<bool, String> {
+            self.sent.push((id.into(), value.into()));
+            if !self.linger { self.index += 1; }
+            Ok(true)
+        }
+    }
+    fn plan(title: &str, labels: &[&str], multi: bool, free_text: bool, values: &[&str], text: &str) -> Planned {
+        Planned { title: title.into(), labels: wanted(labels), multi, free_text, values: wanted(values), text: text.into() }
+    }
+    fn question(id: &str, title: &str, options: &[&str]) -> Value { json!({"id": id, "method": "select", "title": title, "options": options}) }
+    fn script() -> (Scripted, Vec<Planned>) {
+        (Scripted { questions: vec![question("1", "First", &["A", "B"]), question("2", "Second", &["[ ] A", "[ ] B", "Done", "Type something."]), question("3", "Second", &["[x] A", "[ ] B", "Done", "Type something."]), json!({"id":"4", "method":"input", "title":"Second"}), question("5", "Third", &["X", "Type something."])], index: 0, sent: vec![], linger: false }, vec![plan("First", &["A", "B"], false, false, &["B"], ""), plan("Second", &["A", "B"], true, true, &["A"], "hello"), plan("Third", &["X"], false, true, &[], "other")])
+    }
+    #[tokio::test]
+    async fn question_replay_questionnaire_order() {
+        let (mut f, steps) = script();
+        assert_eq!(answer_questionnaire(&mut f, "1", &steps, Duration::from_millis(10)).await, Ok(()));
+        assert_eq!(f.sent, [("1", "B"), ("2", "[ ] A"), ("3", "Type something."), ("4", "hello"), ("5", "other")].map(|(a,b)| (a.into(),b.into())));
+    }
+    #[tokio::test]
+    async fn question_replay_questionnaire_auto_close_and_linger() {
+        let mut f = Scripted { questions: vec![question("1", "First", &["[ ] A", "Done"]), question("2", "Next", &["X"])], index: 0, sent: vec![], linger: true };
+        let steps = vec![plan("First", &["A"], true, false, &["A"], ""), plan("Next", &["X"], false, false, &["X"], "")];
+        assert_eq!(answer_questionnaire(&mut f, "1", &steps, Duration::from_millis(10)).await, Ok(()));
+        assert_eq!(f.sent, [("1".into(), "[ ] A".into()), ("2".into(), "X".into())]);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn question_replay_questionnaire_stops() {
+        let (mut f, mut steps) = script(); steps[2].values = wanted(&["bad"]);
+        assert_eq!(answer_questionnaire(&mut f, "1", &steps, Duration::from_millis(10)).await, Err(Stopped::Invalid)); assert!(f.sent.is_empty());
+        let (mut f, steps) = script(); f.questions[1]["title"] = json!("Other");
+        assert_eq!(answer_questionnaire(&mut f, "1", &steps, Duration::from_millis(10)).await, Err(Stopped::After { answered: 1, failure: Failure::Changed })); assert_eq!(f.sent.len(), 1);
+        let (mut f, steps) = script(); f.questions.truncate(4);
+        assert_eq!(answer_questionnaire(&mut f, "1", &steps, Duration::from_millis(10)).await, Err(Stopped::After { answered: 2, failure: Failure::Timeout })); assert_eq!(f.sent.len(), 4);
+    }
+    #[test]
+    fn question_replay_check_rules() {
+        assert!(check(&plan("x", &["A", "B"], true, true, &["A"], "text")));
+        for p in [plan("x", &["A"], true, true, &["A"], "text"), plan("x", &["A"], true, false, &[], "text"), plan("x", &["A"], true, false, &["A", "A"], ""), plan("x", &["A"], false, true, &["A"], "text"), plan("x", &["A"], false, false, &[], "text"), plan("x", &["A"], false, true, &[], "  ")] { assert!(!check(&p)); }
     }
     fn wanted(labels: &[&str]) -> Vec<String> { labels.iter().map(|s| s.to_string()).collect() }
     async fn run(fake: &mut Fake, labels: &[&str], text: Option<&str>) -> Result<(), Failure> { answer_many(fake, "0", &wanted(labels), text, Duration::from_millis(10)).await }
