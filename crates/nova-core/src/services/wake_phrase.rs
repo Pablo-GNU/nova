@@ -201,10 +201,10 @@ fn analyze_inner(text: &str, check_similarity: bool)
     }) { Similarity::Near } else { Similarity::Far };
     let found = (0..=3).find_map(|index| phrase_end(index).map(|end| (index, end)))
         .or_else(|| normalized.iter().take(2).enumerate().find_map(|(index, word)| {
-            (JOINED_HEY_NOVA.contains(&word.as_str())
-                || (index == 0 && word == "ainomad")
-                || (index == 1 && PREFIXED_NOVA_VARIANTS.contains(&word.as_str())
-                    && HEY_PREFIXES.contains(&normalized[0].as_str())))
+            ((index == 0 && (JOINED_HEY_NOVA.contains(&word.as_str()) || word == "ainomad"))
+                || (index == 1 && HEY_PREFIXES.contains(&normalized[0].as_str())
+                    && (JOINED_HEY_NOVA.contains(&word.as_str())
+                        || PREFIXED_NOVA_VARIANTS.contains(&word.as_str()))))
                 .then_some((index, index + 1))
         }))
         .or_else(|| normalized.iter().take(3)
@@ -382,6 +382,13 @@ mod tests {
                 assert_eq!(super::analyze(&input), (Some("prueba".into()), index + 2, Some(index), Near), "{input}");
             }
             assert_eq!(strip(&format!("uno dos {word} prueba")), None, "{word}");
+            let input = format!("se {word} prueba");
+            assert_eq!(super::analyze(&input), (None, 3, None, Near), "{input}");
+            assert_eq!(strip(&input), None, "{input}");
+            for prefix in ["hey", "ey", "ei", "hei", "e", "y", "in", "oye", "oi"] {
+                let input = format!("{prefix} {word} prueba");
+                assert_eq!(super::analyze(&input), (Some("prueba".into()), 3, Some(1), Near), "{input}");
+            }
         }
         for prefix in ["hey", "ey", "ei", "hei", "e", "y", "in", "oye", "oi"] {
             for word in ["nomad", "novad"] {
@@ -389,7 +396,7 @@ mod tests {
                 assert_eq!(super::analyze(&input), (Some("prueba".into()), 3, Some(1), Near), "{input}");
             }
         }
-        for input in ["la empresa innova mucho", "queremos ir a innovar", "un nomad viaja", "nomad es una app", "novad es una app", "un novad viaja", "uno ainomad prueba", "y no va, busca eso", "y no más", "hoy no va nadie", "oye, no, busca eso"] {
+        for input in ["se innova mucho aquí", "aquí innovar cuesta", "la empresa innova mucho", "queremos ir a innovar", "un nomad viaja", "nomad es una app", "novad es una app", "un novad viaja", "uno ainomad prueba", "y no va, busca eso", "y no más", "hoy no va nadie", "oye, no, busca eso"] {
             assert_eq!(strip(input), None, "{input}");
             assert_eq!(super::analyze(input).0, None, "{input}");
         }
@@ -434,7 +441,7 @@ mod tests {
             ("Oye, no. Pon música", None),
             ("Polina", None),
             ("Casanova era italiano", None),
-            ("Se innova mucho aquí", Some("mucho aquí")),
+            ("Se innova mucho aquí", None),
             ("renova algo", None),
             ("bossanova música", None),
             ("le dije a Nova que no", None),
