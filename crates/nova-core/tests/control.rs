@@ -1239,6 +1239,52 @@ async fn skill_operator_list_with_and_without_name() {
 }
 
 #[tokio::test]
+async fn backup_status_brain_reports_redacted_summary() {
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn call(path: &std::path::Path) -> (String, serde_json::Value) {
+        let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+        socket.write_all(b"{\"id\":1,\"op\":\"backup.status\"}\n").await.unwrap();
+        let mut raw = String::new();
+        tokio::time::timeout(Duration::from_secs(3), BufReader::new(socket).read_line(&mut raw)).await.unwrap().unwrap();
+        let value = serde_json::from_str(&raw).unwrap();
+        (raw, value)
+    }
+
+    let (tmp, _store, server, _client) = chat_fixture().await;
+    let dir = tmp.path().join("state");
+    let _trusted = trusted_brain_turn(&server, &dir).await;
+    let socket = dir.join("brain/ipc/operator.sock");
+    let private_path = "/private/secret-location";
+    let file = "nova-20231114-221320-auto.novabackup";
+    let (raw, empty) = call(&socket).await;
+    assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
+    assert_eq!(empty, json!({"id":1,"ok":true,"configured":false,"last_ok_at":null,"last_error_at":null,"last_error":null,"incomplete":false,"copies":0,"total_bytes":0}));
+
+    let backups = dir.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::write(backups.join("keys.json"), b"configured").unwrap();
+    std::fs::write(backups.join(file), b"backup bytes").unwrap();
+    let mut status = json!({
+        "last_ok":{"at":100,"file":file,"bytes":12,"automatic":true,"warnings":["incomplete:brain/root/work"]},
+        "last_failure":{"at":200,"automatic":true,"message":format!("failed at {private_path}")},
+        "last_complete":null
+    });
+    std::fs::write(backups.join("status.json"), status.to_string()).unwrap();
+    let (raw, populated) = call(&socket).await;
+    assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
+    assert_eq!(populated, json!({"id":1,"ok":true,"configured":true,"last_ok_at":100,"last_error_at":200,"last_error":"No se pudo hacer la copia de seguridad.","incomplete":true,"copies":1,"total_bytes":12}));
+
+    status["last_failure"]["at"] = json!(99);
+    std::fs::write(backups.join("status.json"), status.to_string()).unwrap();
+    let (raw, older) = call(&socket).await;
+    assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
+    assert_eq!(older, json!({"id":1,"ok":true,"configured":true,"last_ok_at":100,"last_error_at":null,"last_error":null,"incomplete":true,"copies":1,"total_bytes":12}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn skill_proposal_node_and_brain_cannot_answer() {
     let (tmp, store, server, _control, mut node)=session_fixture().await;
     let dir=tmp.path().join("state");
