@@ -63,6 +63,7 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         {"name":"fs_read","description":"Read a bounded range of a node file as UTF-8 or base64.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"offset":{"type":"integer","minimum":0,"description":"Byte offset; default 0."},"length":{"type":"integer","minimum":1,"maximum":MAX_READ,"description":format!("Maximum bytes to read; default and maximum {MAX_READ} bytes.")}},"required":["node","path"],"additionalProperties":false}}
     ]);
     let list = list.as_array_mut().unwrap();
+    list.push(json!({"name":"weather","description":"Current weather, rest of today and forecast for up to 7 days. Omit place to use the owner's default location. Dates and times are local to the place: use today's entry for today.","inputSchema":{"type":"object","properties":{"place":{"type":"string","maxLength":100},"days":{"type":"integer","minimum":1,"maximum":7}},"additionalProperties":false}}));
     let quiet_description = concat!(
         "Use only when the user asks: activa el modo no molestar, no me molestes, ",
         "quita el modo no molestar, ya puedes avisarme. If no device is named target all. ",
@@ -1276,6 +1277,28 @@ fn desktop_error(error: String) -> String {
     }
 }
 
+fn weather_call(dir: &Path, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    for (key, value) in args {
+        let valid = match key.as_str() {
+            "place" => value.as_str().is_some_and(|s| s.chars().count() <= 100),
+            "days" => value.as_u64().is_some_and(|n| (1..=7).contains(&n)),
+            _ => return Err(format!("unknown argument: {key}")),
+        };
+        if !valid { return Err(format!("invalid argument: {key}")); }
+    }
+    let mut request = json!({"id":1,"actor":"mcp","op":"weather.get"});
+    for (key, value) in args { request[key] = value.clone(); }
+    let mut operator = super::Operator::connect(dir, &request).map_err(|e| e.to_string())?;
+    let mut response = read_operator(&mut operator)?;
+    if response["ok"] != true {
+        return Err(response["error"]["message"].as_str().unwrap_or("weather unavailable").to_owned());
+    }
+    let object = response.as_object_mut().ok_or("invalid operator response")?;
+    object.remove("id"); object.remove("ok");
+    Ok(response)
+}
+
 fn quiet_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let (op, keys): (&str, &[&str]) = match name {
@@ -1429,7 +1452,7 @@ fn handle(
                     | "attention_list"
                     | "attention_resolve"
                     | "style_get" | "style_set"
-                    | "quiet_get" | "quiet_set" | "quiet_schedule_save" | "quiet_schedule_remove"
+                    | "weather" | "quiet_get" | "quiet_set" | "quiet_schedule_save" | "quiet_schedule_remove"
                     | "schedule_list" | "schedule_create" | "schedule_update" | "schedule_delete" | "schedule_enable" | "schedule_run_now" | "schedule_runs"
                     | "email_accounts" | "email_search" | "email_read" | "email_send" | "email_reply" | "email_delete"
                     | "file_send" | "file_fetch" | "secret_list" | "secret_propose" | "http_request"
@@ -1483,6 +1506,8 @@ fn handle(
                     Ok(token) if !token.is_empty() => email_call(dir, name, args, &token),
                     _ => Err("tool unavailable".into()),
                 }
+            } else if name == "weather" {
+                weather_call(dir, args)
             } else if name.starts_with("quiet_") {
                 quiet_call(dir, name, args)
             } else if name.starts_with("style_") {

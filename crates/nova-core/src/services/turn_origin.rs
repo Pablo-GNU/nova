@@ -119,7 +119,7 @@ pub fn brain_operation_decision(
             (op, action),
             (
                 "node.list" | "inventory" | "secret.list" | "style.get" | "style.set"
-                    | "quiet.get" | "quiet.set" | "http.request" | "mcp.run",
+                    | "quiet.get" | "weather.get" | "quiet.set" | "http.request" | "mcp.run",
                 _
             )
                 | ("fs", Some("list" | "stat" | "read"))
@@ -196,6 +196,7 @@ mod tests {
             ("style.get", None),
             ("style.set", None),
             ("quiet.get", None),
+            ("weather.get", None),
             ("quiet.set", None),
             ("http.request", None),
             ("mcp.run", None),

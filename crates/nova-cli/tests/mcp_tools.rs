@@ -118,6 +118,27 @@ fn style_tools_list_and_dispatch() {
 }
 
 #[test]
+fn weather_tool_list_and_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("--state-dir").arg(dir.path()).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+    let out = wait_with_deadline(child);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "weather").unwrap();
+    assert_eq!(tool["description"], "Current weather, rest of today and forecast for up to 7 days. Omit place to use the owner's default location. Dates and times are local to the place: use today's entry for today.");
+    assert_eq!(tool["inputSchema"], json!({"type":"object","properties":{"place":{"type":"string","maxLength":100},"days":{"type":"integer","minimum":1,"maximum":7}},"additionalProperties":false}));
+    for args in [json!({}), json!({"place":"Villa Ejemplo","days":7})] {
+        let (result, request) = run("weather", args.clone(), Some(json!({"id":1,"ok":true,"result":{"source":"Open-Meteo"}})));
+        let mut expected = json!({"id":1,"actor":"mcp","op":"weather.get"});
+        for (key, value) in args.as_object().unwrap() { expected[key] = value.clone(); }
+        assert_eq!(request.unwrap(), expected);
+        assert_eq!(result["structuredContent"], json!({"result":{"source":"Open-Meteo"}}));
+    }
+}
+
+#[test]
 fn quiet_tools_dispatch() {
     let schedule = json!({"id":"","name":"Noche","days":[1,3,5],"start":"00:00",
         "end":"07:30","targets":["terminals"],"enabled":true});

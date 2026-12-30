@@ -1,0 +1,232 @@
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use tokio_rustls::{rustls, TlsConnector};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WeatherError { Invalid, NotFound, Unavailable }
+impl std::fmt::Display for WeatherError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::Invalid => "invalid weather request", Self::NotFound => "place not found", Self::Unavailable => "weather unavailable" })
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Weather {
+    config: Arc<rustls::ClientConfig>,
+    cache: Arc<tokio::sync::Mutex<VecDeque<(String, Value)>>>,
+    #[cfg(test)] address: Option<std::net::SocketAddr>,
+    #[cfg(test)] timeout: Duration,
+}
+struct Driver(tokio::task::JoinHandle<()>);
+impl Drop for Driver { fn drop(&mut self) { self.0.abort(); } }
+impl Weather {
+    pub(crate) fn new() -> Result<Self, WeatherError> {
+        let provider = rustls::crypto::ring::default_provider();
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions().map_err(|_| WeatherError::Unavailable)?
+            .with_root_certificates(roots).with_no_client_auth();
+        Ok(Self { config: Arc::new(config), cache: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            #[cfg(test)] address: None, #[cfg(test)] timeout: Duration::from_secs(5) })
+    }
+    #[cfg(test)] fn local(address: std::net::SocketAddr) -> Self {
+        let mut weather = Self::new().unwrap(); weather.address = Some(address); weather
+    }
+    pub(crate) async fn report(&self, place: &str, days: u8) -> Result<Value, WeatherError> {
+        if place.chars().any(char::is_control) { return Err(WeatherError::Invalid); }
+        let place = place.trim();
+        if place.is_empty() || place.chars().count() > 100 || !(1..=7).contains(&days) {
+            return Err(WeatherError::Invalid);
+        }
+        let name = place.split(',').next().unwrap_or("").trim();
+        if name.is_empty() { return Err(WeatherError::Invalid); }
+        #[cfg(test)] let timeout = self.timeout;
+        #[cfg(not(test))] let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, self.report_inner(place, name, days)).await.map_err(|_| WeatherError::Unavailable)?
+    }
+    async fn report_inner(&self, place: &str, name: &str, days: u8) -> Result<Value, WeatherError> {
+        let cached = { self.cache.lock().await.iter().find(|(key, _)| key == place).map(|(_, value)| value.clone()) };
+        let geo = {
+            if let Some(value) = cached { value } else {
+                let path = format!("/v1/search?name={}&count=10&language=es&format=json", encode(name));
+                let response = self.get("geocoding-api.open-meteo.com", &path).await?;
+                let results = match response.get("results") { None => return Err(WeatherError::NotFound), Some(v) => v.as_array().ok_or(WeatherError::Unavailable)? };
+                let first = results.first().ok_or(WeatherError::NotFound)?;
+                let qualifier = place.split_once(',').map(|(_, s)| s.trim()).filter(|s| !s.is_empty());
+                let selected = qualifier.and_then(|q| results.iter().find(|v| ["country", "country_code", "admin1"].iter().any(|key| v.get(key).and_then(Value::as_str).is_some_and(|s| fold(s) == fold(q))))).unwrap_or(first).clone();
+                let mut cache = self.cache.lock().await;
+                if !cache.iter().any(|(key, _)| key == place) {
+                    if cache.len() == 32 { cache.pop_front(); }
+                    cache.push_back((place.to_owned(), selected.clone()));
+                }
+                selected
+            }
+        };
+        let latitude = number(&geo, "latitude")?; let longitude = number(&geo, "longitude")?;
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) { return Err(WeatherError::Unavailable); }
+        let path = format!("/v1/forecast?latitude={latitude}&longitude={longitude}&timezone=auto&forecast_days={days}&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m&hourly=temperature_2m,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max");
+        let forecast = self.get("api.open-meteo.com", &path).await?;
+        build_report(&geo, &forecast, days)
+    }
+    async fn get(&self, host: &str, path: &str) -> Result<Value, WeatherError> {
+        let request = hyper::Request::builder().method("GET").uri(path).header("host", host)
+            .body(Empty::<Bytes>::new()).map_err(|_| WeatherError::Unavailable)?;
+        #[cfg(test)] let address = self.address;
+        #[cfg(not(test))] let address: Option<std::net::SocketAddr> = None;
+        let stream = if let Some(address) = address { tokio::net::TcpStream::connect(address).await }
+            else { tokio::net::TcpStream::connect((host, 443)).await }.map_err(|_| WeatherError::Unavailable)?;
+        let (mut client, connection) = if address.is_some() {
+            hyper::client::conn::http1::handshake(TokioIo::new(Box::new(stream) as Box<dyn Io>)).await
+        } else {
+            let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| WeatherError::Unavailable)?;
+            let tls = TlsConnector::from(self.config.clone()).connect(name, stream).await.map_err(|_| WeatherError::Unavailable)?;
+            hyper::client::conn::http1::handshake(TokioIo::new(Box::new(tls) as Box<dyn Io>)).await
+        }.map_err(|_| WeatherError::Unavailable)?;
+        let _driver = Driver(tokio::spawn(async move { let _ = connection.await; }));
+        let response = client.send_request(request).await.map_err(|_| WeatherError::Unavailable)?;
+        if response.status() != hyper::StatusCode::OK { return Err(WeatherError::Unavailable); }
+        let body = http_body_util::Limited::new(response.into_body(), 256 * 1024).collect().await.map_err(|_| WeatherError::Unavailable)?.to_bytes();
+        serde_json::from_slice(&body).map_err(|_| WeatherError::Unavailable)
+    }
+}
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+fn encode(input: &str) -> String {
+    let mut output = String::new();
+    for b in input.bytes() { if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { output.push(b as char); } else { output.push_str(&format!("%{b:02X}")); } } output
+}
+fn fold(input: &str) -> String {
+    input.to_lowercase().chars().filter_map(|c| Some(match c {
+        'á'|'à'|'ä'|'â'|'ã'|'å' => 'a', 'é'|'è'|'ë'|'ê' => 'e', 'í'|'ì'|'ï'|'î' => 'i',
+        'ó'|'ò'|'ö'|'ô'|'õ' => 'o', 'ú'|'ù'|'ü'|'û' => 'u', 'ñ' => 'n', 'ç' => 'c',
+        '\u{0300}'..='\u{036f}' => return None, other => other,
+    })).collect()
+}
+fn number(v: &Value, key: &str) -> Result<f64, WeatherError> { v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or(WeatherError::Unavailable) }
+fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, WeatherError> { v.get(key).and_then(Value::as_str).ok_or(WeatherError::Unavailable) }
+fn field<'a>(v: &'a Value, key: &str, i: usize) -> Result<&'a Value, WeatherError> { v.get(key).and_then(Value::as_array).and_then(|a| a.get(i)).ok_or(WeatherError::Unavailable) }
+fn num_at(v: &Value, key: &str, i: usize) -> Result<f64, WeatherError> { field(v,key,i)?.as_f64().filter(|n| n.is_finite()).ok_or(WeatherError::Unavailable) }
+fn sky(code: i64) -> &'static str { match code { 0=>"despejado", 1=>"mayormente despejado", 2=>"parcialmente nublado", 3=>"nublado", 45|48=>"niebla", 51..=57=>"llovizna", 61..=67=>"lluvia", 71..=77=>"nieve", 80..=82=>"chubascos", 85|86=>"chubascos de nieve", 95..=99=>"tormenta", _=>"desconocido" } }
+fn build_report(geo: &Value, data: &Value, count: u8) -> Result<Value, WeatherError> {
+    let current = data.get("current").ok_or(WeatherError::Unavailable)?;
+    let now = NaiveDateTime::parse_from_str(string(current,"time")?, "%Y-%m-%dT%H:%M").map_err(|_| WeatherError::Unavailable)?;
+    let current_code = current.get("weather_code").and_then(Value::as_i64).ok_or(WeatherError::Unavailable)?;
+    let hourly = data.get("hourly").ok_or(WeatherError::Unavailable)?;
+    let times = hourly.get("time").and_then(Value::as_array).ok_or(WeatherError::Unavailable)?;
+    let mut hours = Vec::new();
+    for hour in (now.hour()..24).step_by(3) {
+        let t = now.date().and_hms_opt(hour,0,0).ok_or(WeatherError::Unavailable)?;
+        let target = t.format("%Y-%m-%dT%H:%M").to_string();
+        let i = times.iter().position(|v| v.as_str() == Some(&target)).ok_or(WeatherError::Unavailable)?;
+        hours.push(json!({"time":t.format("%H:%M").to_string(),"temperature_c":num_at(hourly,"temperature_2m",i)?,"rain_probability":num_at(hourly,"precipitation_probability",i)?}));
+    }
+    let daily = data.get("daily").ok_or(WeatherError::Unavailable)?;
+    let mut days = Vec::new();
+    let weekdays = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"];
+    for i in 0..usize::from(count) {
+        let date = field(daily,"time",i)?.as_str().ok_or(WeatherError::Unavailable)?;
+        let parsed = NaiveDate::parse_from_str(date,"%Y-%m-%d").map_err(|_| WeatherError::Unavailable)?;
+        let code = field(daily,"weather_code",i)?.as_i64().ok_or(WeatherError::Unavailable)?;
+        days.push(json!({"date":date,"weekday":weekdays[parsed.weekday().num_days_from_monday() as usize],"min_c":num_at(daily,"temperature_2m_min",i)?,"max_c":num_at(daily,"temperature_2m_max",i)?,"rain_mm":num_at(daily,"precipitation_sum",i)?,"rain_probability":num_at(daily,"precipitation_probability_max",i)?,"sky":sky(code)}));
+    }
+    let result = json!({"place":{"name":string(geo,"name")?,"region":geo.get("admin1").and_then(Value::as_str).unwrap_or(""),"country":geo.get("country").and_then(Value::as_str).unwrap_or("")},
+        "now":{"date":now.format("%Y-%m-%d").to_string(),"time":now.format("%H:%M").to_string(),"temperature_c":number(current,"temperature_2m")?,"feels_like_c":number(current,"apparent_temperature")?,"precipitation_mm":number(current,"precipitation")?,"wind_kmh":number(current,"wind_speed_10m")?,"sky":sky(current_code)},
+        "today_hours":hours,"days":days,"source":"Open-Meteo"});
+    if result.to_string().len() >= 2048 { return Err(WeatherError::Unavailable); }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::{Arc, Mutex}, convert::Infallible};
+    use http_body_util::Full;
+    use hyper::{body::Bytes, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    fn forecast() -> Value {
+        let times: Vec<_> = (0..24).map(|h| format!("2026-07-06T{h:02}:00")).collect();
+        let dates: Vec<_> = (6..13).map(|d| format!("2026-07-{d:02}")).collect();
+        json!({"current":{"time":"2026-07-06T10:15","temperature_2m":23,"apparent_temperature":24,"precipitation":0,"weather_code":2,"wind_speed_10m":10},
+            "hourly":{"time":times,"temperature_2m":vec![23;24],"precipitation_probability":vec![10;24]},
+            "daily":{"time":dates,"weather_code":vec![2;7],"temperature_2m_max":vec![25;7],"temperature_2m_min":vec![15;7],"precipitation_sum":vec![0;7],"precipitation_probability_max":vec![10;7]}})
+    }
+    async fn server(geo: String, forecast: String, status: u16) -> (Weather, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let captured = paths.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream,_)) = listener.accept().await else { break };
+                let paths = captured.clone(); let geo = geo.clone(); let forecast = forecast.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                        let path = request.uri().to_string(); paths.lock().unwrap().push(path.clone());
+                        let body = if path.starts_with("/v1/search?") { geo.clone() } else { forecast.clone() };
+                        async move { Ok::<_, Infallible>(hyper::Response::builder().status(status).body(Full::new(Bytes::from(body))).unwrap()) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+                });
+            }
+        });
+        (Weather::local(address), paths, task)
+    }
+    fn geo() -> String { json!({"results":[{"name":"Villa Ejemplo","country":"Paisejemplo","country_code":"PE","admin1":"Región","latitude":1.0,"longitude":2.0},{"name":"Villa Ejemplo Dos","country":"Paíséjemplo","country_code":"PX","admin1":"Otra","latitude":3.0,"longitude":4.0}]}).to_string() }
+    #[test]
+    fn weather_missing_optional_geocoding_fields() {
+        let geo = json!({"name":"Villa Ejemplo","latitude":1.0,"longitude":2.0});
+        let report = build_report(&geo, &forecast(), 1).unwrap();
+        assert_eq!(report["place"], json!({"name":"Villa Ejemplo","region":"","country":""}));
+    }
+    #[tokio::test]
+    async fn weather_happy_cache_encoding_and_size() {
+        let (w, paths, task) = server(geo(), forecast().to_string(), 200).await;
+        let result = w.report("Villa Ejemplo, región", 7).await.unwrap();
+        assert_eq!(result["place"]["name"], "Villa Ejemplo");
+        assert_eq!(result["now"]["sky"], "parcialmente nublado");
+        assert_eq!(result["now"]["time"], "10:15");
+        assert_eq!(result["days"][0]["weekday"], "lunes");
+        assert_eq!(result["today_hours"][0]["time"], "10:00");
+        assert!(result.to_string().len() < 2048);
+        w.report("Villa Ejemplo, región", 1).await.unwrap();
+        let paths = paths.lock().unwrap();
+        assert_eq!(paths.iter().filter(|p| p.starts_with("/v1/search?")).count(), 1);
+        assert!(paths[0].contains("name=Villa%20Ejemplo&"));
+        assert!(paths[1].contains("latitude=1"));
+        task.abort();
+    }
+    #[tokio::test]
+    async fn weather_country_matching_and_fallback() {
+        let (w, _, task) = server(geo(), forecast().to_string(), 200).await;
+        assert_eq!(w.report("Villa Ejemplo, paiséjemplo", 1).await.unwrap()["place"]["name"], "Villa Ejemplo");
+        assert_eq!(w.report("Villa Ejemplo, otra", 1).await.unwrap()["place"]["name"], "Villa Ejemplo Dos");
+        assert_eq!(w.report("Villa Ejemplo, inexistente", 1).await.unwrap()["place"]["name"], "Villa Ejemplo");
+        task.abort();
+    }
+    #[tokio::test]
+    async fn weather_errors() {
+        let (w, paths, task) = server("{}".into(), forecast().to_string(), 200).await;
+        for (place, days) in [("",1), ("Villa\nEjemplo",1), ("\nVilla Ejemplo",1), ("Villa Ejemplo",0), ("Villa Ejemplo",8)] { assert_eq!(w.report(place, days).await.unwrap_err(), WeatherError::Invalid); }
+        assert_eq!(w.report(&"x".repeat(101), 1).await.unwrap_err(), WeatherError::Invalid);
+        assert!(paths.lock().unwrap().is_empty());
+        assert_eq!(w.report("Villa Ejemplo", 1).await.unwrap_err(), WeatherError::NotFound);
+        assert!(!WeatherError::NotFound.to_string().contains("Villa Ejemplo")); task.abort();
+        for (body, status) in [("bad".to_owned(),200), ("{}".to_owned(),302), ("x".repeat(256*1024+1),200)] {
+            let (w, _, task) = server(body, forecast().to_string(), status).await;
+            assert_eq!(w.report("Villa Ejemplo",1).await.unwrap_err(), WeatherError::Unavailable); task.abort();
+        }
+    }
+    #[tokio::test]
+    async fn weather_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut w = Weather::local(listener.local_addr().unwrap());
+        w.timeout = std::time::Duration::from_millis(30);
+        assert_eq!(w.report("Villa Ejemplo",1).await.unwrap_err(), WeatherError::Unavailable);
+    }
+}

@@ -3280,6 +3280,8 @@ async fn quiet_brain_untrusted_turn() {
     assert_eq!(prompt["type"], "prompt");
     let brain = dir.join("brain/ipc/operator.sock");
     assert_eq!(desktop_call(&brain, json!({"id":3,"op":"quiet.get"})).await["ok"], true);
+    assert_eq!(desktop_call(&brain, json!({"id":9,"op":"weather.get"})).await,
+        json!({"id":9,"ok":true,"needs_place":true}));
     assert_eq!(desktop_call(&brain, json!({"id":4,"op":"quiet.set",
         "targets":["all"],"on":true})).await["ok"], true);
     for request in [

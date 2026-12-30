@@ -43,6 +43,7 @@ pub(crate) mod turn_origin;
 pub(crate) mod turns;
 pub(crate) mod voice;
 pub mod wake_phrase;
+pub(crate) mod weather;
 pub mod web_auth;
 pub mod web_cert;
 pub mod webpush;

@@ -20,6 +20,8 @@ pub enum Op {
     Approvals,
     #[serde(rename = "pwa.code")]
     PwaCode,
+    #[serde(rename = "weather.get")]
+    WeatherGet,
     #[serde(rename = "quiet.get")]
     QuietGet,
     #[serde(rename = "quiet.set")]
@@ -380,7 +382,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet) => true,
+            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
             Some(Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
@@ -766,6 +768,11 @@ pub(super) mod server {
                         let _ = write_json(&mut writer, &result).await;
                         break;
                     }
+                    if op == Some(Op::WeatherGet) {
+                        let response = weather_get(&value, &state_dir).await;
+                        let _ = write_json(&mut writer, &response).await;
+                        break;
+                    }
                     if op == Some(Op::QuietGet) {
                         let response = quiet_get(&value, &shared);
                         let _ = write_json(&mut writer, &response).await;
@@ -973,6 +980,64 @@ pub(super) mod server {
             Some(Ok(reply))=>{audit(&reply.status.to_string(),true);let _=write_http_reply(writer,&serde_json::json!({"id":id,"ok":true,"status":reply.status,"headers":reply.headers,"body":reply.body,"encoding":reply.encoding,"truncated":reply.truncated}),shutdown).await;},
             Some(Err(error))=>{let used=!matches!(error,Failure::Connect(_)|Failure::Timeout{sent:false});let outcome=match &error {Failure::Timeout{..}=>"timeout".to_owned(),Failure::Encoding(status)=>status.to_string(),_=>"error".to_owned()};audit(&outcome,used);let _=write_http_reply(writer,&fail("failed",&error.message()),shutdown).await;}
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn weather_operation_is_allowed() {
+        let op = serde_json::from_value::<Op>(serde_json::json!("weather.get")).unwrap();
+        assert!(brain_allowed(Some(op), &serde_json::json!({})));
+    }
+
+    fn weather_parameters(request: &Value, state: &Path) -> Result<Option<(String, u8)>, crate::services::weather::WeatherError> {
+        use crate::services::weather::WeatherError;
+        let obj = request.as_object().ok_or(WeatherError::Invalid)?;
+        if obj.keys().any(|key| !matches!(key.as_str(), "id" | "op" | "actor" | "place" | "days")) { return Err(WeatherError::Invalid); }
+        let days = match obj.get("days") {
+            None => 2,
+            Some(value) => value.as_u64().filter(|n| (1..=7).contains(n)).ok_or(WeatherError::Invalid)? as u8,
+        };
+        let place = match obj.get("place") {
+            Some(value) => Some(value.as_str().ok_or(WeatherError::Invalid)?.to_owned()),
+            None => crate::services::settings::get_location(state).map_err(|_| WeatherError::Unavailable)?,
+        };
+        Ok(place.map(|place| (place, days)))
+    }
+
+    async fn weather_get(request: &Value, state: &Path) -> Value {
+        use crate::services::weather::{Weather, WeatherError};
+        static WEATHER: std::sync::OnceLock<Result<Weather, WeatherError>> = std::sync::OnceLock::new();
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let result = match weather_parameters(request, state) {
+            Ok(None) => return serde_json::json!({"id":id,"ok":true,"needs_place":true}),
+            Ok(Some((place, days))) => match WEATHER.get_or_init(Weather::new) {
+                Ok(weather) => weather.report(&place, days).await,
+                Err(_) => Err(WeatherError::Unavailable),
+            },
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(report) => serde_json::json!({"id":id,"ok":true,"result":report}),
+            Err(error) => {
+                let code = match error { WeatherError::Invalid => "invalid", WeatherError::NotFound => "not_found", WeatherError::Unavailable => "unavailable" };
+                serde_json::json!({"id":id,"ok":false,"error":{"code":code,"message":error.to_string()}})
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn weather_parameters_and_needs_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = serde_json::json!({"id":1,"op":"weather.get"});
+        assert_eq!(weather_get(&request, dir.path()).await, serde_json::json!({"id":1,"ok":true,"needs_place":true}));
+        for days in [serde_json::json!(0), serde_json::json!(8), serde_json::json!(1.5)] {
+            let response = weather_get(&serde_json::json!({"id":1,"op":"weather.get","days":days}), dir.path()).await;
+            assert_eq!(response, serde_json::json!({"id":1,"ok":false,"error":{"code":"invalid","message":"invalid weather request"}}));
+        }
+        crate::services::settings::set_location(dir.path(), "Villa Ejemplo").unwrap();
+        assert_eq!(weather_parameters(&request, dir.path()).unwrap(), Some(("Villa Ejemplo".into(), 2)));
+        assert_eq!(weather_parameters(&serde_json::json!({"place":"Villa Ejemplo","days":7}), dir.path()).unwrap(), Some(("Villa Ejemplo".into(), 7)));
     }
 
     fn quiet_get(request: &Value, shared: &Shared) -> Value {

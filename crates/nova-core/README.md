@@ -58,6 +58,8 @@ email and file operations also require the per-start brain token. The full
 operator socket remains available for administration. This socket restriction
 alone is not a sandbox: the brain still runs as the same operating-system user.
 
+The brain's `weather` tool reports current conditions and up to seven days of forecast, using the owner's default location when no place is supplied. The place is sent to Open-Meteo to retrieve the forecast.
+
 Enabled local MCP servers use `nova --state-dir <state>/brain/ipc mcp-relay <id>`.
 Core starts `nova-core mcp-run` and its bubblewrap sandbox, relaying binary stdio
 through the restricted socket. Server stderr is discarded; at most 32 relays run
