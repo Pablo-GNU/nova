@@ -1988,7 +1988,7 @@ mod tests {
     use super::*;
 
     fn question() -> nova_proto::QuestionInfo {
-        nova_proto::QuestionInfo { multi: true, header: Some("header".into()), text: Some("question".into()), descriptions: vec![Some("description".into())], checked: vec![true], free_text: true, position: Some(1), total: Some(2) }
+        nova_proto::QuestionInfo { following: vec![], multi: true, header: Some("header".into()), text: Some("question".into()), descriptions: vec![Some("description".into())], checked: vec![true], free_text: true, position: Some(1), total: Some(2) }
     }
 
     fn question_item() -> Attention {

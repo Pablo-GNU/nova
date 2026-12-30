@@ -227,10 +227,25 @@ fn invalid_question(question: &QuestionInfo, options: Option<&Vec<String>>) -> b
         || question.descriptions.iter().flatten().any(|s| s.chars().count() > 500)
         || question.header.as_ref().is_some_and(|s| s.chars().count() > 80)
         || question.text.as_ref().is_some_and(|s| s.len() > MAX_ATTENTION_DETAIL_BYTES)
+        || question.following.len() > 15
+        || (!question.following.is_empty() && (question.position != Some(1) || question.total != Some(question.following.len() as u32 + 1)))
+        || question.following.iter().any(|next| {
+            next.options.is_empty() || invalid_options(&next.options)
+                || !next.question.following.is_empty()
+                || invalid_question(&next.question, Some(&next.options))
+        })
+}
+
+fn invalid_following_answers(answers: &[QuestionAnswer]) -> bool {
+    answers.len() > 15 || answers.iter().any(|answer| {
+        invalid_values(&answer.values) || (answer.values.is_empty() && answer.value.is_empty())
+    })
 }
 
 fn invalid_answer(answer: &SessionAnswer) -> bool {
     answer.session.is_empty()
+        || invalid_following_answers(&answer.following)
+        || (!answer.following.is_empty() && (answer.confirmed.is_some() || answer.cancelled.is_some() || (answer.value.is_none() && answer.values.is_none())))
         || answer.values.as_ref().is_some_and(|v| invalid_values(v))
         || usize::from(answer.confirmed.is_some())
             + usize::from(answer.value.is_some() || answer.values.is_some())
@@ -418,7 +433,7 @@ impl Envelope {
                         .as_ref()
                         .is_some_and(|s| s.len() > MAX_ATTENTION_DETAIL_BYTES)
             }
-            Message::ControlAttentionAnswer(r) => r.values.as_ref().is_some_and(|v| invalid_values(v)),
+            Message::ControlAttentionAnswer(r) => r.values.as_ref().is_some_and(|v| invalid_values(v)) || invalid_following_answers(&r.following),
             Message::ControlAttentionListResult(r) => r.items.iter().any(|item| item.options.as_ref().is_some_and(|o| invalid_options(o)) || item.question.as_ref().is_some_and(|q| invalid_question(q, item.options.as_ref()))),
             Message::ControlAttentionChanged(r) => r.item.as_ref().is_some_and(|item| item.options.as_ref().is_some_and(|o| invalid_options(o)) || item.question.as_ref().is_some_and(|q| invalid_question(q, item.options.as_ref()))),
             Message::ControlChatPush(r) => r.asks.as_ref().is_some_and(|asks| {

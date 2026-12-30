@@ -111,9 +111,9 @@ messages! {
     SessionSendResult(SessionSendResult) = "session.send.result" ["accepted"],
     SessionRead(SessionRead) = "session.read" ["session", "since_seq", "max"],
     SessionReadResult(SessionReadResult) = "session.read.result" ["state", "seq", "records", "questions"],
-    SessionAnswer(SessionAnswer) = "session.answer" ["session", "question", "confirmed", "value", "values", "cancelled"],
+    SessionAnswer(SessionAnswer) = "session.answer" ["session", "question", "confirmed", "value", "values", "cancelled", "following"],
     SessionAnswerResult(SessionAnswerResult) = "session.answer.result" ["ok"],
-    SessionAnswerVerified(SessionAnswer) = "session.answer.verified" ["session", "question", "confirmed", "value", "values", "cancelled"],
+    SessionAnswerVerified(SessionAnswer) = "session.answer.verified" ["session", "question", "confirmed", "value", "values", "cancelled", "following"],
     SessionAnswerVerifiedResult(SessionAnswerResult) = "session.answer.verified.result" ["ok"],
     SessionClose(SessionClose) = "session.close" ["session"],
     SessionCloseResult(SessionCloseResult) = "session.close.result" ["ok"],
@@ -205,7 +205,7 @@ messages! {
     ControlAttentionList(ControlAttentionList) = "control.attention.list" ["all"],
     ControlAttentionListResult(ControlAttentionListResult) = "control.attention.list.result" ["items", "counts"],
     ControlAttentionResolve(ControlAttentionResolve) = "control.attention.resolve" ["attention_id", "note", "dismiss"],
-    ControlAttentionAnswer(ControlAttentionAnswer) = "control.attention.answer" ["attention_id", "value", "values"],
+    ControlAttentionAnswer(ControlAttentionAnswer) = "control.attention.answer" ["attention_id", "value", "values", "following"],
     ControlAttentionAnswerResult(SessionAnswerResult) = "control.attention.answer.result" ["ok"],
     ControlAttentionResolveResult(SessionCloseResult) = "control.attention.resolve.result" ["ok"],
     ControlAttentionChanged(ControlAttentionChanged) = "control.attention.changed" ["counts", "item", "resolved_ids"],
@@ -217,7 +217,7 @@ messages! {
     ControlSessionSendResult(SessionSendResult) = "control.session.send.result" ["accepted"],
     ControlSessionRead(ControlSessionRead) = "control.session.read" ["node", "session", "since_seq", "max"],
     ControlSessionReadResult(SessionReadResult) = "control.session.read.result" ["state", "seq", "records", "questions"],
-    ControlSessionAnswer(ControlSessionAnswer) = "control.session.answer" ["node", "session", "question", "confirmed", "value", "values", "cancelled"],
+    ControlSessionAnswer(ControlSessionAnswer) = "control.session.answer" ["node", "session", "question", "confirmed", "value", "values", "cancelled", "following"],
     ControlSessionAnswerResult(SessionAnswerResult) = "control.session.answer.result" ["ok"],
     ControlSessionClose(ControlSessionClose) = "control.session.close" ["node", "session"],
     ControlSessionCloseResult(SessionCloseResult) = "control.session.close.result" ["ok"],
@@ -635,6 +635,22 @@ pub struct FsResult {
     pub last: bool,
 }
 
+/// Another question of the same questionnaire, shown together with the pending one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowingQuestion {
+    pub options: Vec<String>,
+    pub question: QuestionInfo,
+}
+
+/// Answer to one following question.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+}
+
 /// Structured question metadata accompanying option labels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct QuestionInfo {
@@ -654,6 +670,8 @@ pub struct QuestionInfo {
     pub position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub following: Vec<FollowingQuestion>,
 }
 
 /// Unsolicited node-to-core attention notification.
@@ -757,6 +775,8 @@ pub struct SessionAnswer {
     pub values: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub following: Vec<QuestionAnswer>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAnswerResult {
@@ -1531,6 +1551,8 @@ pub struct ControlAttentionAnswer {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub following: Vec<QuestionAnswer>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlAttentionChanged {

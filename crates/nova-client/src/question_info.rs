@@ -16,7 +16,7 @@ pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<Strin
     };
     if labels.is_empty() || labels.len() > nova_proto::MAX_ASK_OPTIONS
         || labels.iter().any(|label: &String| label.chars().count() > nova_proto::MAX_ASK_OPTION_CHARS) { return None; }
-    let mut info = nova_proto::QuestionInfo {
+    let mut info = nova_proto::QuestionInfo { following: vec![],
         multi, checked, free_text, header: None, text: None,
         descriptions: vec![None; labels.len()], position: None, total: None,
     };
