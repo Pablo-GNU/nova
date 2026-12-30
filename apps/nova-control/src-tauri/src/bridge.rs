@@ -330,6 +330,9 @@ impl nova_control_bridge::subscribe::AuxiliarySource for TauriAuxiliarySource {
     fn location(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
         Box::pin(async move { self.client.location().await.map(|value| json!(value)).map_err(|error| error.to_string()) })
     }
+    fn voice_devices(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
+        Box::pin(async move { self.client.voice_devices().await.map(|value| json!(value)).map_err(|error| error.to_string()) })
+    }
     fn style(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
         Box::pin(async move {
             self.client.style_get().await.map(|value| json!(value))
@@ -376,6 +379,9 @@ impl nova_control_bridge::supervisor::ConnectionSync for TauriConnectionSync {
     }
     fn location(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
         Box::pin(async move { nova_control_bridge::subscribe::resync_location(&owned_session(&self.0.app), &self.0).await; })
+    }
+    fn voice_devices(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { nova_control_bridge::subscribe::resync_voice_devices(&owned_session(&self.0.app), &self.0).await; })
     }
     fn style(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
         Box::pin(async move { resync_style(&self.0.app, &self.0.client).await; })
@@ -517,6 +523,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let conversations = client.subscribe_conversation();
     let settings = client.subscribe_settings();
     let locations = client.subscribe_location();
+    let voice_devices = client.subscribe_voice_devices();
     let styles = client.subscribe_style();
     let quiets = client.subscribe_quiet();
     let brain_models = client.subscribe_brain_model();
@@ -527,6 +534,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let conversation_client = client.clone();
     let auxiliary_source = source.clone();
     let location_source = source.clone();
+    let voice_devices_source = source.clone();
     let starters: Vec<nova_control_bridge::subscribe::SubscriptionStarter> = vec![
         Box::new(move |session| nova_control_bridge::subscribe::start_snapshot_subscribers(
             session, nova_control_bridge::subscribe::SnapshotChannels { email, mcp, schedule, secrets },
@@ -536,6 +544,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
         )),
         Box::new(move |session| nova_control_bridge::subscribe::start_location_subscriber(session, location_source, locations)),
+        Box::new(move |session| nova_control_bridge::subscribe::start_voice_devices_subscriber(session, voice_devices_source, voice_devices)),
         Box::new(move |session| nova_control_bridge::subscribe::start_auxiliary_subscribers(
             session, auxiliary_source,
             nova_control_bridge::subscribe::AuxiliaryChannels {
@@ -635,6 +644,18 @@ pub async fn location_get(app: tauri::AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub async fn location_set(app: tauri::AppHandle, location: String) -> Result<String, String> {
     client(&app)?.set_location(&location).await.map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn voice_targets_get(app: tauri::AppHandle) -> Result<Value, String> {
+    Ok(json!(client(&app)?.voice_devices().await.map_err(|error| error.to_string())?))
+}
+#[tauri::command]
+pub async fn voice_group_put(app: tauri::AppHandle, id: Option<String>, name: String, devices: Vec<String>) -> Result<Value, String> {
+    Ok(json!(client(&app)?.voice_group_put(id, name, devices).await.map_err(|error| error.to_string())?))
+}
+#[tauri::command]
+pub async fn voice_group_delete(app: tauri::AppHandle, id: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.voice_group_delete(id).await.map_err(|error| error.to_string())?))
 }
 #[tauri::command]
 pub async fn quiet_get(app: tauri::AppHandle) -> Result<Value, String> {
