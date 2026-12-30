@@ -1951,7 +1951,6 @@ pub(super) mod server {
                 (node.parent_id.as_deref() == Some(node_id)).then_some(node.id)
             }));
             for id in &ids {
-                crate::services::voice_groups::forget_device_in(store, id, at)?;
                 for cert in store.list_certificates(id)? {
                     if cert.revoked_at.is_none() {
                         store.revoke_certificate(&cert.serial, at, "operator")?;
@@ -1984,6 +1983,11 @@ pub(super) mod server {
             Ok(Some((failed, ids)))
         })?;
         let Some((failed, ids)) = result else { return Ok(false) };
+        for id in &ids {
+            if let Err(error) = crate::services::voice_groups::forget_device(&guard.0, id, now()) {
+                eprintln!("operator: voice cleanup for {id}: {error}");
+            }
+        }
         state.cert_expiry_wake.notify_one();
         for task in failed {
             crate::daemon::serve::close_subscriber(&mut guard.2, &task, "node revoked");

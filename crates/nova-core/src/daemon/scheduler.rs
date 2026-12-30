@@ -34,6 +34,31 @@ mod brain_executor_tests {
     }
 
     #[tokio::test]
+    async fn scheduler_voice_group_resolution_failures_preserve_delivery() {
+        use nova_proto::VoiceTarget;
+        struct Fake(Mutex<Vec<ScheduledTask>>);
+        impl Executor for Fake {
+            fn run(&self, _: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> { Box::pin(async { Ok("news".into()) }) }
+            fn deliver(&self, task: &ScheduledTask, _: &str, _: &str) -> Option<String> { self.0.lock().unwrap().push(task.clone()); None }
+        }
+        for (group_json, targets, expected, note) in [
+            (Some("bad"), vec![VoiceTarget::Group("g".into()), VoiceTarget::Device("d".into())], vec![VoiceTarget::Device("d".into())], Some("voz: no se pudieron leer los grupos")),
+            (Some("bad"), vec![VoiceTarget::Device("d".into())], vec![VoiceTarget::Device("d".into())], None),
+            (Some("[]"), vec![VoiceTarget::Group("g".into())], vec![], Some("voz: el grupo Sala no tiene dispositivos")),
+            (None, vec![VoiceTarget::Group("g".into())], vec![], Some("voz: el grupo g no tiene dispositivos")),
+        ] {
+            let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            let mut task = task(); task.next_run_at = Some(1_700_000_100); task.deliver_ntfy = true; task.set_voice_targets(targets);
+            { let db = store.lock().unwrap(); db.create_scheduled_task(&task).unwrap();
+              if let Some(json) = group_json { db.conn.execute("INSERT INTO voice_groups(id,name,devices_json,updated_at) VALUES ('g','Sala',?1,0)", [json]).unwrap(); } }
+            let executor = Arc::new(Fake(Mutex::new(Vec::new())));
+            Scheduler { store: store.clone(), executor: executor.clone() }.tick(1_700_000_100, false).await.unwrap();
+            let deliveries = executor.0.lock().unwrap(); assert_eq!(deliveries.len(), 1); assert_eq!(deliveries[0].voice_targets, expected); assert!(deliveries[0].deliver_ntfy && deliveries[0].deliver_conversation);
+            let db = store.lock().unwrap(); let run = db.list_scheduled_runs("one", 1).unwrap().remove(0); assert_eq!(run.status, "ok"); assert_eq!(run.error.as_deref(), note);
+        }
+    }
+
+    #[tokio::test]
     async fn scheduling_passes_remain_independent_with_blocked_execution() {
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let mut first = task();
@@ -555,12 +580,31 @@ impl<E: Executor> Scheduler<E> {
                     drop(store_guard);
                     if attention.is_some() || !resolved.is_empty() { executor.attention_changed(attention.as_ref(), resolved); }
                     let mut delivery_task = task.clone();
-                    let groups = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?.voice_group_devices()?;
-                    let devices = crate::services::schedule_store::resolve_voice_devices(&task.voice_targets, &groups);
+                    let mut notes = Vec::new();
+                    let has_groups = task.voice_targets.iter().any(|target| matches!(target, nova_proto::VoiceTarget::Group(_)));
+                    let groups = if has_groups {
+                        match store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| crate::services::voice_groups::list(&store)) {
+                            Ok(groups) => Some(groups),
+                            Err(error) => { eprintln!("scheduler: voice groups: {error}"); notes.push("voz: no se pudieron leer los grupos".to_owned()); None }
+                        }
+                    } else { Some(Vec::new()) };
+                    let members = groups.as_ref().map(|groups| groups.iter().map(|group| (group.id.clone(), group.devices.clone())).collect()).unwrap_or_default();
+                    let devices = crate::services::schedule_store::resolve_voice_devices(&task.voice_targets, &members);
+                    if devices.is_empty() && delivery.is_some() {
+                        if let Some(groups) = &groups {
+                            for target in &task.voice_targets {
+                                if let nova_proto::VoiceTarget::Group(id) = target {
+                                    let name = groups.iter().find(|group| &group.id == id).map_or(id.as_str(), |group| group.name.as_str());
+                                    notes.push(format!("voz: el grupo {name} no tiene dispositivos"));
+                                }
+                            }
+                        }
+                    }
                     delivery_task.set_voice_targets(devices.into_iter().map(nova_proto::VoiceTarget::Device).collect());
-                    let note_result = if let Some(note) = delivery.as_deref().and_then(|text| match &manual { Some(requester) => executor.deliver_manual(&delivery_task, &id, text, requester.as_deref()), None => executor.deliver(&delivery_task, &id, text) }) {
-                        store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &note))
-                    } else { Ok(()) };
+                    if let Some(note) = delivery.as_deref().and_then(|text| match &manual { Some(requester) => executor.deliver_manual(&delivery_task, &id, text, requester.as_deref()), None => executor.deliver(&delivery_task, &id, text) }) { notes.push(note); }
+                    let note_result = if notes.is_empty() { Ok(()) } else {
+                        store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &notes.join("\n")))
+                    };
                     executor.schedule_changed();
                     note_result
                     }.await;

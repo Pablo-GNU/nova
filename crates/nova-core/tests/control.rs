@@ -3478,6 +3478,17 @@ async fn voice_reply(client: &mut nova_link::Session, id: &str) -> Envelope {
 }
 
 #[tokio::test]
+async fn voice_corrupt_group_does_not_block_revocation() {
+    let (tmp, store, server, _client) = chat_fixture().await;
+    rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap().execute("INSERT INTO voice_groups(id,name,devices_json,updated_at) VALUES ('broken','Broken','invalid',0)", []).unwrap();
+    let response = desktop_call(&tmp.path().join("state/operator.sock"), serde_json::json!({"id":1,"op":"node.revoke","node_id":"control"})).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(store.get_node("control").unwrap().status, NodeStatus::Revoked);
+    assert!(store.list_certificates("control").unwrap().iter().all(|cert| cert.revoked_at.is_some()));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn voice_group_writes_refuse_non_approver() {
     use nova_proto::{ControlVoiceDevicesGet, ControlVoiceGroupDelete, ControlVoiceGroupPut, ErrorCode};
     let (tmp, store, server, mut owner) = chat_fixture().await;
