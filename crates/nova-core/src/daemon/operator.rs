@@ -7,6 +7,7 @@ use serde_json::Value;
 pub enum Op {
     #[serde(rename = "node.list")]
     NodeList,
+    VoiceDevices,
     #[serde(rename = "node.add")]
     NodeAdd,
     #[serde(rename = "node.approve")]
@@ -382,7 +383,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
+            Some(Op::NodeList | Op::VoiceDevices | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
             Some(Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
@@ -523,7 +524,8 @@ pub(super) mod server {
                                         )?,
                                         "schedule" => {
                                             super::super::pending_actions::hold_schedule_run(
-                                                &guard.0, &state_dir, &value, &asked, now(),
+                                                &guard.0, &state_dir, &value, &asked,
+                                                Some(origin.actor_id.as_str()).filter(|id| !matches!(*id, "schedule" | "unknown" | "operator")), now(),
                                             )?
                                         }
                                         "file" => super::super::pending_actions::hold_file(
@@ -770,6 +772,11 @@ pub(super) mod server {
                     }
                     if op == Some(Op::WeatherGet) {
                         let response = weather_get(&value, &state_dir).await;
+                        let _ = write_json(&mut writer, &response).await;
+                        break;
+                    }
+                    if op == Some(Op::VoiceDevices) {
+                        let response = voice_devices(&value, &shared);
                         let _ = write_json(&mut writer, &response).await;
                         break;
                     }
@@ -1040,6 +1047,29 @@ pub(super) mod server {
         crate::services::settings::set_location(dir.path(), "Villa Ejemplo").unwrap();
         assert_eq!(weather_parameters(&request, dir.path()).unwrap(), Some(("Villa Ejemplo".into(), 2)));
         assert_eq!(weather_parameters(&serde_json::json!({"place":"Villa Ejemplo","days":7}), dir.path()).unwrap(), Some(("Villa Ejemplo".into(), 7)));
+    }
+
+    fn voice_devices(request: &Value, shared: &Shared) -> Value {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        match shared.lock().ok().and_then(|guard| super::super::voice_ops::snapshot(&guard).ok()) {
+            Some(snapshot) => serde_json::json!({"id":id,"ok":true,"devices":snapshot.devices,"groups":snapshot.groups}),
+            None => serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"store unavailable"}}),
+        }
+    }
+
+    #[test]
+    fn voice_devices_returns_stored_group() {
+        let store = Store::open_in_memory().unwrap();
+        let group = crate::services::voice_groups::put(&store, None, "Kitchen", &[], "operator", 1).unwrap();
+        let shared: Shared = Arc::new(Mutex::new((store, Default::default(), Default::default(), Default::default(),
+            std::time::Duration::from_secs(1), Default::default(), std::time::Duration::from_secs(1), Default::default(),
+            tokio::sync::broadcast::channel(4).0, tokio::sync::mpsc::channel(4).0)));
+        let op = serde_json::from_value::<Op>(serde_json::json!("voice_devices")).unwrap();
+        assert!(brain_allowed(Some(op), &serde_json::json!({})));
+        let response = voice_devices(&serde_json::json!({"id":1}), &shared);
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["groups"][0]["id"], group.id);
+        assert_eq!(response["groups"][0]["name"], "Kitchen");
     }
 
     fn quiet_get(request: &Value, shared: &Shared) -> Value {

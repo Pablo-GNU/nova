@@ -9,6 +9,9 @@ fn request_identity(request: &Value) -> Value {
     let mut request = request.clone();
     if let Some(object) = request.as_object_mut() {
         object.remove("id");
+        if object.get("op").and_then(Value::as_str) == Some("schedule") {
+            object.remove("requester");
+        }
     }
     request
 }
@@ -706,6 +709,33 @@ mod notice_tests {
     }
 
     #[test]
+    fn pending_schedule_requester_identity_and_delivery() {
+        use crate::storage::{Node, NodeStatus, Role, ScheduledTask};
+        use crate::daemon::scheduler::MANUAL_RUNS;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store.insert_node(&Node { id:"requester-test".into(), display_name:"Phone".into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:"requester-test".into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+        let task = ScheduledTask { id:"pending-requester-test".into(), name:"Test".into(), instruction:"Do it".into(), cron:"0 0 * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets:vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:Some(999) };
+        store.create_scheduled_task(&task).unwrap();
+        let request = json!({"op":"schedule","action":"run_now","task_id":task.id});
+        let id = hold_schedule_run(&store, tmp.path(), &request, "", Some("requester-test"), 1).unwrap();
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "", Some("other"), 1).unwrap(), id);
+        assert_eq!(store.list_pending_actions().unwrap().len(), 1);
+        let held = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
+        assert_eq!(held["requester"], "requester-test");
+        let shared = email_shared(store);
+        assert!(matches!(run_schedule(&shared, &held, &tokio::sync::Notify::new()), Outcome::Done));
+        assert_eq!(MANUAL_RUNS.take(&task.id), Some(Some("requester-test".into())));
+        let guard = shared.lock().unwrap();
+        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", Some("requester-test"), 3).unwrap();
+        let held = decide(&guard.0, id, "Permitir", "operator", 4).unwrap().unwrap();
+        guard.0.set_node_status("requester-test", NodeStatus::Revoked).unwrap();
+        drop(guard);
+        assert!(matches!(run_schedule(&shared, &held, &tokio::sync::Notify::new()), Outcome::Done));
+        assert_eq!(MANUAL_RUNS.take(&task.id), Some(None));
+    }
+
+    #[test]
     fn pending_schedule_notice_validation_and_hash() {
         use crate::storage::ScheduledTask;
         let tmp = tempfile::tempdir().unwrap();
@@ -719,13 +749,13 @@ mod notice_tests {
             next_run_at:Some(999) };
         store.create_scheduled_task(&task).unwrap();
         let request = json!({"op":"schedule","action":"run_now","task_id":"t"});
-        let id = hold_schedule_run(&store, tmp.path(), &request, "Pedido", 1).unwrap();
+        let id = hold_schedule_run(&store, tmp.path(), &request, "Pedido", None, 1).unwrap();
         let notice = store.get_attention(id).unwrap();
         assert_eq!(notice.title, "Ejecutar ahora la tarea «Informe»");
         assert_eq!(notice.detail.as_deref(), Some(concat!("Ejecutar ahora la tarea «Informe»\n",
             "Pedido\nTarea: Informe\nInstrucción: Hazlo\n",
             "Entrega: en la conversación, por voz en phone, por notificación")));
-        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "Otro", 2).unwrap(), id);
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "Otro", None, 2).unwrap(), id);
         let hash = schedule_hash(&task);
         task.last_run_at = Some(2);
         assert_eq!(schedule_hash(&task), hash);
@@ -739,10 +769,10 @@ mod notice_tests {
         assert_ne!(schedule_hash(&task), hash);
         task.enabled = false;
         store.update_scheduled_task(&task).unwrap();
-        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "", 2).unwrap_err(),
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "", None, 2).unwrap_err(),
             "La tarea está desactivada");
         let unknown = json!({"op":"schedule","action":"run_now","task_id":"missing"});
-        assert_eq!(hold_schedule_run(&store, tmp.path(), &unknown, "", 2).unwrap_err(),
+        assert_eq!(hold_schedule_run(&store, tmp.path(), &unknown, "", None, 2).unwrap_err(),
             "No conozco esa tarea");
         assert_eq!(store.list_pending_actions().unwrap().len(), 1);
     }
@@ -761,7 +791,7 @@ mod notice_tests {
         task.set_voice_targets(vec![Device("a".into()), Device("b".into()), Group(group.id.clone())]);
         store.create_scheduled_task(&task).unwrap();
         let request = json!({"op":"schedule","action":"run_now","task_id":"t"});
-        let id = hold_schedule_run(&store, tmp.path(), &request, "", 1).unwrap();
+        let id = hold_schedule_run(&store, tmp.path(), &request, "", None, 1).unwrap();
         let detail = store.get_attention(id).unwrap().detail.unwrap();
         assert!(detail.contains("Entrega: por voz en Cocina, Salón y el grupo Planta baja"), "{detail}");
         crate::services::voice_groups::delete(&store, &group.id, "operator", 2).unwrap();
@@ -772,7 +802,7 @@ mod notice_tests {
         assert!(matches!(run_schedule(&shared, &held, &wake), Outcome::Rejected(message) if message == "La tarea ha cambiado desde que se pidió; pídela otra vez."));
         assert_eq!(shared.lock().unwrap().0.get_scheduled_task("t").unwrap(), before);
         let guard = shared.lock().unwrap();
-        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", 3).unwrap();
+        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", None, 3).unwrap();
         let mut changed = guard.0.get_scheduled_task("t").unwrap();
         changed.set_voice_targets(vec![Device("a".into()), Device("b".into()), Device("c".into())]);
         guard.0.update_scheduled_task(&changed).unwrap();
@@ -783,7 +813,7 @@ mod notice_tests {
         let guard = shared.lock().unwrap();
         changed.set_voice_targets(vec![]);
         guard.0.update_scheduled_task(&changed).unwrap();
-        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", 4).unwrap();
+        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", None, 4).unwrap();
         assert!(guard.0.get_attention(id).unwrap().detail.unwrap().contains("Entrega: sin voz"));
     }
 
@@ -1400,7 +1430,7 @@ fn schedule_hash(task: &crate::storage::ScheduledTask) -> String {
 }
 
 pub(crate) fn hold_schedule_run(store: &Store, dir: &std::path::Path, request: &Value,
-    asked: &str, now: i64) -> Result<i64, String>
+    asked: &str, requester: Option<&str>, now: i64) -> Result<i64, String>
 {
     if request["op"] != "schedule" || request["action"] != "run_now" {
         return Err("Solicitud inválida".into());
@@ -1410,6 +1440,7 @@ pub(crate) fn hold_schedule_run(store: &Store, dir: &std::path::Path, request: &
     let task = store.get_scheduled_task(id).map_err(|_| "No conozco esa tarea")?;
     if !task.enabled { return Err("La tarea está desactivada".into()); }
     request["task_hash"] = json!(schedule_hash(&task));
+    if let Some(requester) = requester { request["requester"] = json!(requester); }
     let mut incomplete = false;
     let name = visible(&task.name, &secrets, &mut incomplete);
     let title = format!("Ejecutar ahora la tarea «{name}»");
@@ -1585,8 +1616,11 @@ fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
         }
     }
     let call = json!({"op":"schedule","action":"run_now","task_id":id});
-    // The held action does not keep its requester.
-    let response = super::schedule_ops::run_now_registered(&guard.0, wake, &call, "mcp", super::serve::now(), None);
+    let requester = request["requester"].as_str().filter(|id| {
+        guard.0.get_node(id).is_ok_and(|node| node.role == crate::storage::Role::Control
+            && node.status != crate::storage::NodeStatus::Revoked)
+    });
+    let response = super::schedule_ops::run_now_registered(&guard.0, wake, &call, "mcp", super::serve::now(), requester);
     if let Some(id) = response["attention_id"].as_i64() {
         if let Ok(item) = guard.0.get_attention(id) {
             crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);

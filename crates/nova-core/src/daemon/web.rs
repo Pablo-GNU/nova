@@ -2330,6 +2330,7 @@ mod tests {
             (Op::Fs, "filesystem access is not a web operation"),
             (Op::Desktop, "desktop control is not a web operation"),
             (Op::Schedule, "schedule changes are not a web operation"),
+            (Op::VoiceDevices, "voice devices are not exposed"),
             (Op::Approvals, "changing approvers is forbidden"),
             (Op::WeatherGet, "weather is not exposed"),
             (Op::QuietGet, "quiet controls are not exposed"),

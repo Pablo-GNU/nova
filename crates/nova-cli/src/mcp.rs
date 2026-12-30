@@ -129,7 +129,8 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         list.push(json!({"name":"fs_write","description":"Write a file, modifying the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"content":{"type":"string"},"encoding":{"type":"string","enum":["utf-8","base64"],"default":"utf-8"},"overwrite":{"type":"boolean","default":false}},"required":["node","path","content"],"additionalProperties":false}}));
     }
     if allow_schedule {
-        let description = "Convert natural-language time to a 5-field cron in Europe/Madrid. ALWAYS confirm the returned describe_es and next run time to the user. If the user writes and did not say it, ask once whether the result should be read aloud and where; if the user speaks, do not ask: it is read on the device they used. Several devices and named groups are allowed.";
+        list.push(json!({"name":"voice_devices","description":"List the devices that can read aloud and the named groups. Use it to turn a name the user says (a room, a group) into voice_targets.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+        let description = "Convert natural-language time to a 5-field cron in Europe/Madrid. ALWAYS confirm the returned describe_es and next run time to the user. If the user writes and did not say it, ask once whether the result should be read aloud and where; if the user speaks, do not ask: it is read on the device they used. Several devices and named groups are allowed. Use voice_devices to choose devices and groups.";
         let id = json!({"type":"string","description":"Scheduled task ID."});
         let string = json!({"type":"string"});
         let delivery = json!({"type":"object","properties":{"ntfy":{"type":"boolean"},"voice_device":{"type":["string","null"],"description":"Old single-device form; prefer voice_targets."},"voice_targets":{"type":"array","maxItems":16,"description":"Devices or groups that read the result aloud. Omit it when the user did not say where: a request made by voice is read on the same device.","items":{"oneOf":[{"type":"object","properties":{"device":{"type":"string","minLength":1}},"required":["device"],"additionalProperties":false},{"type":"object","properties":{"group":{"type":"string","minLength":1}},"required":["group"],"additionalProperties":false}]}},"conversation":{"type":"boolean"}},"additionalProperties":false});
@@ -1368,6 +1369,17 @@ fn style_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     Ok(response)
 }
 
+fn voice_devices_call(dir: &Path, args: &Value) -> Result<Value, String> {
+    let args = args.as_object().ok_or("arguments must be an object")?;
+    if let Some(key) = args.keys().next() { return Err(format!("unknown argument: {key}")); }
+    let mut operator = super::Operator::connect(dir, &json!({"id":1,"actor":"mcp","op":"voice_devices"})).map_err(|e| e.to_string())?;
+    let mut response = read_operator(&mut operator)?;
+    if response["ok"] != true { return Err("voice devices request failed".into()); }
+    let object = response.as_object_mut().ok_or("invalid operator response")?;
+    object.remove("id"); object.remove("ok");
+    Ok(response)
+}
+
 fn schedule_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let (action, allowed, required): (&str, &[&str], &[&str]) = match name {
@@ -1413,6 +1425,34 @@ fn schedule_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> 
     Ok(response)
 }
 
+#[cfg(test)]
+mod voice_devices_tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn listed_only_with_schedule_and_forwards() {
+        for allowed in [false, true] {
+            let listed = tools(false, false, false, false, allowed);
+            assert_eq!(listed.as_array().unwrap().iter().any(|tool| tool["name"] == "voice_devices"), allowed);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("operator.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["op"], "voice_devices");
+            writeln!(stream, "{}", json!({"id":1,"ok":true,"devices":[],"groups":[{"name":"Kitchen"}]})).unwrap();
+        });
+        let result = handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_devices","arguments":{}}}), dir.path(), false, false, false, false, true, "test").unwrap();
+        assert_eq!(result["result"]["structuredContent"]["groups"][0]["name"], "Kitchen");
+        server.join().unwrap();
+    }
+}
+
 fn handle(
     request: Value,
     dir: &Path,
@@ -1446,6 +1486,7 @@ fn handle(
             if !matches!(
                 name,
                 "node_list"
+                    | "voice_devices"
                     | "inventory"
                     | "fs_list"
                     | "fs_stat"
@@ -1484,7 +1525,7 @@ fn handle(
                 || (name == "fs_write" && !allow_write)
                 || (session_mutation && !allow_sessions)
                 || (name.starts_with("desktop_") && !allow_desktop)
-                || (name.starts_with("schedule_") && !allow_schedule)
+                || ((name.starts_with("schedule_") || name == "voice_devices") && !allow_schedule)
             {
                 Err(format!(
                     "tool {name} is disabled; start nova mcp with {}",
@@ -1494,7 +1535,7 @@ fn handle(
                         "--allow-write"
                     } else if name.starts_with("desktop_") {
                         "--allow-desktop"
-                    } else if name.starts_with("schedule_") {
+                    } else if name.starts_with("schedule_") || name == "voice_devices" {
                         "--allow-schedule"
                     } else {
                         "--allow-sessions"
@@ -1521,6 +1562,8 @@ fn handle(
                 quiet_call(dir, name, args)
             } else if name.starts_with("style_") {
                 style_call(dir, name, args)
+            } else if name == "voice_devices" {
+                voice_devices_call(dir, args)
             } else if name.starts_with("schedule_") {
                 schedule_call(dir, name, args)
             } else if name.starts_with("desktop_") {

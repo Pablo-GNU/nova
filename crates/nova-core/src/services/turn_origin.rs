@@ -124,7 +124,7 @@ pub fn brain_operation_decision(
         || matches!(
             (op, action),
             (
-                "node.list" | "inventory" | "secret.list" | "style.get" | "style.set"
+                "node.list" | "voice_devices" | "inventory" | "secret.list" | "style.get" | "style.set"
                     | "quiet.get" | "weather.get" | "quiet.set" | "http.request" | "mcp.run",
                 _
             )
@@ -209,6 +209,7 @@ mod tests {
     fn operation_table() {
         let allowed = [
             ("node.list", None),
+            ("voice_devices", None),
             ("inventory", None),
             ("secret.list", None),
             ("style.get", None),
