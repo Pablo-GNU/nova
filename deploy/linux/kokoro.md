@@ -2,6 +2,8 @@
 
 This standalone user service listens only on `127.0.0.1:10210`. It synthesizes `em_alex` locally in Spanish at 24 kHz mono PCM16; `en_US-lessac-medium` and `es_ES-davefx-medium` are forwarded to the existing Piper service on `127.0.0.1:10200`. Other voice names are rejected and never forwarded for download. It does not replace or alter the Piper installer.
 
+The unit disables swap and prioritizes CPU for prompt speech responses; the swap setting requires the user manager's memory controller (enabled by default with systemd on cgroup v2) and is ignored without it.
+
 Provision `%h/.local/share/nova-speech/kokoro/` with `nova-kokoro.py`, an `env` virtual environment containing `kokoro-onnx==0.6.1`, and these exact model files from the `thewh1teagle/kokoro-onnx` GitHub release `model-files-v1.0`. Verify SHA-256 before use:
 
 | File | SHA-256 |

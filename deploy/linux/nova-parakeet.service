@@ -2,6 +2,9 @@
 Description=Nova Parakeet Wyoming sidecar
 
 [Service]
+# Speech must answer at once, so its model is never swapped out and it gets CPU priority.
+MemorySwapMax=0
+CPUWeight=500
 ExecStart=%h/.local/share/nova-speech/parakeet/env/bin/python %h/.local/share/nova-speech/parakeet/nova-parakeet.py
 Restart=on-failure
 RestartSec=5s

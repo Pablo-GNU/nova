@@ -24,4 +24,8 @@ HOME="$tmp/home" sh "$root/install.sh" --client --bin-dir "$tmp/bin" > "$tmp/cli
 grep -Fxq 'ExecStart=%h/.local/bin/nova-client --state-dir %h/.local/state/nova-client run --pair-listen ${NOVA_PAIR_LISTEN} $NOVA_CLIENT_ARGS' "$tmp/home/.config/systemd/user/nova-client.service"
 grep -Fxq 'NOVA_CLIENT_ARGS=' "$tmp/home/.config/nova/client.env"
 ! grep -q '^NOVA_NAME=' "$tmp/home/.config/nova/client.env"
+for unit in nova-parakeet.service nova-kokoro.service; do
+    grep -Fxq 'MemorySwapMax=0' "$root/$unit"
+    grep -Fxq 'CPUWeight=500' "$root/$unit"
+done
 printf '%s\n' 'installer tests passed'

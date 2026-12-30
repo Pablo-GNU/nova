@@ -2,6 +2,8 @@
 
 This optional CPU service provides Spanish speech recognition on loopback `127.0.0.1:10310`. It does not replace the Whisper installation. It accepts mono 16 kHz PCM16LE, up to 30 seconds; language detection is automatic. No software amplification is applied.
 
+The unit disables swap and prioritizes CPU for prompt speech responses; the swap setting requires the user manager's memory controller (enabled by default with systemd on cgroup v2) and is ignored without it.
+
 ## Provision
 
 As the core user, from the checkout, provision a Python environment and the four model files. The pinned direct package versions below are not hashes of Python packages; their transitive dependencies are not locked. The model revision and each file are pinned and must be verified before use. This requires network access at provisioning time only. `numpy==2.6.0` and the other pins must be available for your Python and platform; if a pin cannot be installed, do not silently substitute a version.
