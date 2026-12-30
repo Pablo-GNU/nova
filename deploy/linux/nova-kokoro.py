@@ -109,8 +109,11 @@ def pieces(text):
                 if (sentence[cut - 1] in ',:' and sentence[cut - 2].isdigit()
                         and sentence[cut].isdigit()):
                     cut -= 1
+            if not sentence[:cut].strip():
+                leading = len(sentence) - len(sentence.lstrip())
+                cut = max(limit, leading + 1)
             if ((not emitted and len(text) <= 60 and len(text) - cut < 12)
-                    or not sentence[:cut].strip() or not sentence[cut:].strip()):
+                    or not sentence[cut:].strip()):
                 break
             yield sentence[:cut]
             emitted += cut

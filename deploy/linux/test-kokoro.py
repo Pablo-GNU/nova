@@ -146,6 +146,17 @@ class Kokoro:
                     self.assertLessEqual(len(part), limit)
                     emitted += len(part)
 
+    def test_leading_blanks_before_long_token_do_not_stop_splitting(self):
+        text = 'x' * 45 + '  ' + 'y' * 1500
+        parts = self.rendered_pieces(text)
+        self.assertEqual(''.join(parts), text)
+        self.assertTrue(all(part.strip() for part in parts))
+        emitted = 0
+        for part in parts:
+            limit = 45 if not emitted else (90 if emitted < 60 else 180)
+            self.assertLessEqual(len(part), limit)
+            emitted += len(part)
+
     def test_long_text_streams_without_truncating_long_token(self):
         text = 'Hola mundo. ' + 'x' * 700 + ' final.'
         sock, f = self.request(text)

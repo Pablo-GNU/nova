@@ -48,9 +48,9 @@ impl Schedule {
         } else if daily && f[0] == "0" && f[1] == "*" {
             Some("cada hora".into())
         } else if daily && f[1] == "*" {
-            f[0].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(|n| format!("cada {n} minutos"))
+            f[0].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0 && 60 % n == 0).map(|n| format!("cada {n} minutos"))
         } else if daily && f[0] == "0" {
-            f[1].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(|n| format!("cada {n} horas"))
+            f[1].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0 && 24 % n == 0).map(|n| format!("cada {n} horas"))
         } else if f[2] == "*" && f[3] == "*" && f[4].contains(',') {
             let day = |s: &str| match s.to_ascii_uppercase().as_str() { "0" | "7" | "SUN" => Some("domingo"), "1" | "MON" => Some("lunes"), "2" | "TUE" => Some("martes"), "3" | "WED" => Some("miércoles"), "4" | "THU" => Some("jueves"), "5" | "FRI" => Some("viernes"), "6" | "SAT" => Some("sábado"), _ => None };
             match (f[0].parse::<u8>(), f[1].parse::<u8>(), f[4].split(',').map(day).collect::<Option<Vec<_>>>()) {
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn cron_approval_wording_table() {
-        for (cron, words) in [("*/30 * * * *", "cada 30 minutos"), ("0 * * * *", "cada hora"), ("0 */2 * * *", "cada 2 horas"), ("15 7 * * *", "todos los días a las 07:15"), ("0 7 * * 1-5", "de lunes a viernes a las 07:00"), ("0 7 * * 1,3", "los lunes, miércoles a las 07:00"), ("0 7 12 * *", "el día 12 de cada mes a las 07:00"), ("0 7 12 2 *", "según el horario 0 7 12 2 *")] {
+        for (cron, words) in [("*/7 * * * *", "según el horario */7 * * * *"), ("0 */5 * * *", "según el horario 0 */5 * * *"), ("*/30 * * * *", "cada 30 minutos"), ("0 * * * *", "cada hora"), ("0 */2 * * *", "cada 2 horas"), ("15 7 * * *", "todos los días a las 07:15"), ("0 7 * * 1-5", "de lunes a viernes a las 07:00"), ("0 7 * * 1,3", "los lunes, miércoles a las 07:00"), ("0 7 12 * *", "el día 12 de cada mes a las 07:00"), ("0 7 12 2 *", "según el horario 0 7 12 2 *")] {
             assert_eq!(Schedule::new(cron).unwrap().approval_description(), format!("{words} ({cron})"));
         }
     }

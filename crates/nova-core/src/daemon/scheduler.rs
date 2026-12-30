@@ -143,13 +143,41 @@ mod brain_executor_tests {
         }
     }
 
+    #[tokio::test]
+    async fn scheduler_silent_success_resolves_failure_notice() {
+        struct Fake(Mutex<VecDeque<std::result::Result<String, String>>>);
+        impl Executor for Fake {
+            fn run(&self, _: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
+                let result = self.0.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { result })
+            }
+        }
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let mut task = task(); task.deliver_ntfy = true; task.next_run_at = Some(1_700_000_100);
+        store.lock().unwrap().create_scheduled_task(&task).unwrap();
+        let scheduler = Scheduler { store: store.clone(), executor: Arc::new(Fake(Mutex::new(vec![Err("error".into()), Ok("SIN_NOVEDADES".into())].into()))) };
+        scheduler.tick(1_700_000_100, false).await.unwrap();
+        assert_eq!(store.lock().unwrap().list_attention(true).unwrap().len(), 1);
+        task = store.lock().unwrap().get_scheduled_task("one").unwrap();
+        task.deliver_ntfy = false;
+        store.lock().unwrap().update_scheduled_task(&task).unwrap();
+        scheduler.tick(1_700_000_160, false).await.unwrap();
+        assert!(store.lock().unwrap().list_attention(true).unwrap().is_empty());
+        let notices = store.lock().unwrap().list_attention(false).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].resolved_at.is_some());
+    }
+
     #[test]
     fn scheduler_notice_outcomes() {
-        for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'.", "**SIN_NOVEDADES**", "_SIN_NOVEDADES_", "- SIN_NOVEDADES", "> SIN_NOVEDADES", "# SIN_NOVEDADES", "No hay correos nuevos: SIN_NOVEDADES", "[SIN_NOVEDADES]\n: -"] {
+        for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'.", "**SIN_NOVEDADES**", "_SIN_NOVEDADES_", "- SIN_NOVEDADES", "> SIN_NOVEDADES", "# SIN_NOVEDADES", "[SIN_NOVEDADES]\n: -"] {
             assert_eq!(notice_outcome(marker, false), ("Sin novedades".into(), None), "{marker}");
             assert_eq!(notice_outcome(marker, true), ("Sin novedades".into(), Some("Sin novedades.".into())), "{marker}");
         }
         for (answer, expected) in [
+            ("Hay correos urgentes. SIN_NOVEDADES", "Hay correos urgentes."),
+            ("SIN_NOVEDADES\n🚨", "🚨"),
+            ("No hay correos nuevos: SIN_NOVEDADES", "No hay correos nuevos"),
             ("SIN_NOVEDADES\nHay noticias", "Hay noticias"),
             ("Marcador: sin_novedades\nHay noticias", "Marcador\nHay noticias"),
             ("SIN_NOVEDADES\nPrimera noticia\nSegunda noticia", "Primera noticia\nSegunda noticia"),
@@ -281,8 +309,6 @@ fn notice_outcome(answer: &str, manual: bool) -> (String, Option<String>) {
     if !upper.contains(marker) {
         return (answer.to_owned(), (!answer.trim().is_empty()).then(|| answer.to_owned()));
     }
-    let bare = answer.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '.' | ':' | '*' | '_' | '-' | '#' | '>'));
-    if bare.eq_ignore_ascii_case(marker) || (!answer.contains('\n') && answer.chars().count() <= 120) { return no_news(); }
     let mut lines = Vec::new();
     for line in answer.lines() {
         let mut text = line.to_owned();
@@ -302,7 +328,7 @@ fn notice_outcome(answer: &str, manual: bool) -> (String, Option<String>) {
         if !text.trim().is_empty() { lines.push(text); }
     }
     let text = lines.join("\n").trim().to_owned();
-    if !text.chars().any(char::is_alphanumeric) { return no_news(); }
+    if text.chars().all(|c| c.is_whitespace() || c.is_ascii_punctuation()) { return no_news(); }
     (text.clone(), Some(text))
 }
 
@@ -420,7 +446,7 @@ impl<E: Executor> Scheduler<E> {
                             Ok(output) => store.finish_scheduled_run(&id, finished, "ok", Some(output), None)?,
                             Err(error) => store.finish_scheduled_run(&id, finished, "failed", None, Some(error))?,
                         }
-                        if task.deliver_ntfy && delivery.is_some() {
+                        {
                             let marker = format!("nova.schedule.task:{}", task.id);
                             for old in store.list_attention(true)? {
                                 if old.node == "nova" && old.cwd == marker && matches!(old.kind.as_str(), "finished" | "failed") {
@@ -429,6 +455,7 @@ impl<E: Executor> Scheduler<E> {
                                     crate::daemon::serve::audit_attention(store, &old, "core", "attention.resolve", None, finished)?;
                                 }
                             }
+                            if task.deliver_ntfy && delivery.is_some() {
                             let text = match &outcome { Ok(text) | Err(text) => text };
                             let item = crate::storage::Attention {
                                 id: 0, node: "nova".into(), session: format!("nova.schedule:{id}"),
@@ -439,6 +466,7 @@ impl<E: Executor> Scheduler<E> {
                             let (item, created) = store.upsert_attention(&item)?;
                             if created { crate::daemon::serve::audit_attention(store, &item, "core", "attention.create", None, finished)?; }
                             attention = Some(item);
+                            }
                         }
                         match store.get_scheduled_task(&task.id) {
                             Ok(mut current) => { current.last_run_at = Some(now); store.update_scheduled_task(&current)?; }

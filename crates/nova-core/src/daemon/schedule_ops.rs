@@ -115,13 +115,27 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
         if before.cron != task.cron { lines.push(format!("Cuándo: antes {}, ahora {}", Schedule::new(&before.cron).map_err(invalid)?.approval_description(), Schedule::new(&task.cron).map_err(invalid)?.approval_description())); }
         if delivery(&before) != delivery(&task) { lines.push(format!("Avisará: antes {}, ahora {}", delivery(&before), delivery(&task))); }
         if !task.enabled { lines.push("Estado: desactivada".into()); }
-        if before.instruction != task.instruction { lines.push(format!("Qué hará: antes {}, ahora {}", clean(&before.instruction), clean(&task.instruction))); }
+        if before.instruction != task.instruction { lines.push(format!("Qué hará: {}", clean(&task.instruction))); }
     } else {
         lines.push(format!("Tarea: {}", clean(&task.name)));
         lines.push(match action { "delete" => "Se borrará la tarea.", "set_enabled" if task.enabled => "Se activará la tarea.", _ => "Se desactivará la tarea." }.into());
+        let schedule = Schedule::new(&task.cron).map_err(invalid)?;
+        lines.push(format!("Cuándo: {}", schedule.approval_description()));
+        if action == "set_enabled" && task.enabled { if let Some(next) = next_text(&schedule, now) { lines.push(format!("Próxima vez: {next}")); } }
+        lines.push(format!("Avisará: {}", delivery(&task)));
+        lines.push(format!("Qué hará: {}", clean(&task.instruction)));
     }
     let mut detail = lines.join("\n");
     const MARKER: &str = " (recortado)";
+    let old_reserve = if action == "update" && before.instruction != task.instruction {
+        "\nAntes: ".len() + clean(&before.instruction).len().min(MARKER.len())
+    } else { 0 };
+    if matches!(action, "create" | "update") && detail.len() + old_reserve > nova_proto::MAX_ATTENTION_DETAIL_BYTES {
+        return Err(invalid("La instrucción es demasiado larga para poder aprobarla"));
+    }
+    if action == "update" && before.instruction != task.instruction {
+        detail.push_str(&format!("\nAntes: {}", clean(&before.instruction)));
+    }
     if detail.len() > nova_proto::MAX_ATTENTION_DETAIL_BYTES {
         let mut end = nova_proto::MAX_ATTENTION_DETAIL_BYTES - MARKER.len();
         while !detail.is_char_boundary(end) { end -= 1; }

@@ -19,7 +19,7 @@ fn confirmation_detail_shows_full_instruction_delivery_and_update_changes() {
     store.create_scheduled_task(&sample_task()).unwrap();
     let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","instruction":instruction,"deliver":{"ntfy":false,"voice_device":"pc","conversation":true}}), "mcp", 101);
     let detail = store.get_attention(update["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
-    assert!(detail.contains(&format!("Qué hará: antes instruction, ahora {instruction}")));
+    assert!(detail.contains(&format!("Qué hará: {instruction}\nAntes: instruction")));
     assert!(detail.contains("Avisará: antes por notificación, sin voz, ahora en la conversación, por voz en pc"));
     assert_eq!(store.get_scheduled_task("one").unwrap().instruction, "instruction");
 }
@@ -44,23 +44,47 @@ fn approval_long_instruction_is_last_and_controls_become_spaces() {
     let wake = tokio::sync::Notify::new();
     let long = format!("Busca\n\t\u{2028}\u{2029}Estado {}", "á".repeat(20000));
     let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noticias","instruction":long,"cron":"0 7 * * *","deliver":{"conversation":true}}), "mcp", 100);
-    let detail = store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
-    assert!(detail.contains("Cuándo:"));
-    assert!(detail.contains("Próxima vez:"));
-    assert!(detail.contains("Avisará:"));
-    assert!(detail.contains("Qué hará: Busca Estado "));
-    assert!(detail.ends_with(" (recortado)"));
+    assert_eq!(create["ok"], false);
+    assert_eq!(create["error"]["message"], "La instrucción es demasiado larga para poder aprobarla");
+    assert!(store.list_attention(true).unwrap().is_empty());
     store.create_scheduled_task(&sample_task()).unwrap();
     let mut task = store.get_scheduled_task("one").unwrap();
     task.enabled = false;
     store.update_scheduled_task(&task).unwrap();
     let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","instruction":long,"cron":"0 8 * * *","deliver":{"conversation":true}}), "mcp", 101);
+    assert_eq!(update["ok"], false);
+    assert_eq!(update["error"]["message"], "La instrucción es demasiado larga para poder aprobarla");
+    assert_eq!(store.get_scheduled_task("one").unwrap().instruction, "instruction");
+    assert!(store.list_attention(true).unwrap().is_empty());
+}
+
+#[test]
+fn approval_existing_actions_show_context_and_old_instruction_can_be_trimmed() {
+    use nova_core::daemon::schedule_ops;
+    use serde_json::json;
+    let store = Store::open_in_memory().unwrap();
+    let wake = tokio::sync::Notify::new();
+    let mut task = sample_task();
+    task.instruction = "x".repeat(20000);
+    store.create_scheduled_task(&task).unwrap();
+    let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","instruction":"Nuevo"}), "mcp", 100);
     let detail = store.get_attention(update["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
-    assert!(detail.contains("Cuándo:"));
-    assert!(detail.contains("Avisará:"));
-    assert!(detail.contains("Estado: desactivada"));
-    assert!(detail.contains("Qué hará: antes instruction, ahora Busca Estado "));
+    assert!(detail.contains("Qué hará: Nuevo\nAntes: "));
     assert!(detail.ends_with(" (recortado)"));
+    let almost_max = "z".repeat(nova_proto::MAX_ATTENTION_DETAIL_BYTES - "Tarea: name\nQué hará: ".len() - 2);
+    let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","instruction":almost_max}), "mcp", 100);
+    assert_eq!(update["ok"], false);
+    assert_eq!(update["error"]["message"], "La instrucción es demasiado larga para poder aprobarla");
+    task.instruction = "Busca".into();
+    store.update_scheduled_task(&task).unwrap();
+    for (action, enabled) in [("set_enabled", true), ("set_enabled", false), ("delete", false)] {
+        let response = schedule_ops::request(&store, &wake, &json!({"action":action,"task_id":"one","enabled":enabled}), "mcp", 100);
+        let detail = store.get_attention(response["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+        assert!(detail.contains("Cuándo:"));
+        assert_eq!(detail.contains("Próxima vez:"), action == "set_enabled" && enabled);
+        assert!(detail.contains("Avisará:"));
+        assert!(detail.contains("Qué hará: Busca"));
+    }
 }
 
 #[test]
