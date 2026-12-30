@@ -180,6 +180,59 @@ mod brain_executor_tests {
         assert!(executor.1.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn scheduler_silent_success_preserves_finished_notice() {
+        struct Fake(Mutex<VecDeque<&'static str>>);
+        impl Executor for Fake {
+            fn run(&self, _: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
+                let answer = self.0.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(answer.into()) })
+            }
+        }
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let mut task = task(); task.deliver_ntfy = true; task.next_run_at = Some(1_700_000_100);
+        store.lock().unwrap().create_scheduled_task(&task).unwrap();
+        let scheduler = Scheduler { store: store.clone(), executor: Arc::new(Fake(Mutex::new(vec!["Noticias", "SIN_NOVEDADES", "Más noticias"].into()))) };
+        scheduler.tick(1_700_000_100, false).await.unwrap();
+        let original = store.lock().unwrap().list_attention(true).unwrap().remove(0);
+        assert_eq!(original.kind, "finished");
+        scheduler.tick(1_700_000_160, false).await.unwrap();
+        assert_eq!(store.lock().unwrap().list_attention(true).unwrap()[0].id, original.id);
+        scheduler.tick(1_700_000_220, false).await.unwrap();
+        let open = store.lock().unwrap().list_attention(true).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_ne!(open[0].id, original.id);
+        assert_eq!(open[0].detail.as_deref(), Some("Más noticias"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_blank_answer_records_and_delivers_only_manual() {
+        struct Fake { manual: bool, deliveries: Mutex<Vec<String>> }
+        impl Executor for Fake {
+            fn run(&self, _: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> { Box::pin(async { Ok(" \n ".into()) }) }
+            fn take_manual(&self, _: &str) -> Option<Option<String>> { self.manual.then_some(None) }
+            fn deliver(&self, _: &ScheduledTask, _: &str, text: &str) -> Option<String> { self.deliveries.lock().unwrap().push(text.into()); None }
+        }
+        for manual in [true, false] {
+            let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            let mut task = task(); task.next_run_at = Some(1_700_000_100);
+            store.lock().unwrap().create_scheduled_task(&task).unwrap();
+            let executor = Arc::new(Fake { manual, deliveries: Mutex::new(Vec::new()) });
+            Scheduler { store: store.clone(), executor: executor.clone() }.tick(1_700_000_100, false).await.unwrap();
+            assert_eq!(store.lock().unwrap().list_scheduled_runs("one", 1).unwrap()[0].output.as_deref(), Some("La tarea ha terminado sin decir nada."));
+            assert_eq!(*executor.deliveries.lock().unwrap(), if manual { vec!["La tarea ha terminado sin decir nada.".to_owned()] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn scheduler_unicode_punctuation_marker() {
+        for punctuation in ['«', '»', '“', '”', '‘', '’', '–', '—', '•', '·', '…', '¡', '¿'] {
+            let answer = format!("{punctuation}SIN_NOVEDADES{punctuation}");
+            assert_eq!(notice_outcome(&answer, false), ("Sin novedades".into(), None), "{answer}");
+            assert_eq!(notice_outcome(&answer, true), ("Sin novedades".into(), Some("Sin novedades.".into())), "{answer}");
+        }
+    }
+
     #[test]
     fn scheduler_notice_outcomes() {
         for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'.", "**SIN_NOVEDADES**", "_SIN_NOVEDADES_", "- SIN_NOVEDADES", "> SIN_NOVEDADES", "# SIN_NOVEDADES", "[SIN_NOVEDADES]\n: -"] {
@@ -201,7 +254,7 @@ mod brain_executor_tests {
         let long = format!("{} SIN_NOVEDADES noticia", "Noticias ".repeat(15));
         let expected = format!("{} noticia", "Noticias ".repeat(15).trim_end());
         assert_eq!(notice_outcome(&long, false), (expected.clone(), Some(expected)));
-        assert_eq!(notice_outcome("", false), ("".into(), None));
+        assert_eq!(notice_outcome("", false), ("La tarea ha terminado sin decir nada.".into(), None));
     }
 
     #[tokio::test]
@@ -316,6 +369,10 @@ impl Executor for PendingExecutor {
 
 fn notice_outcome(answer: &str, manual: bool) -> (String, Option<String>) {
     let no_news = || ("Sin novedades".into(), manual.then(|| "Sin novedades.".into()));
+    if answer.trim().is_empty() {
+        let text = "La tarea ha terminado sin decir nada.".to_owned();
+        return (text.clone(), manual.then_some(text));
+    }
     let marker = "SIN_NOVEDADES";
     let upper = answer.to_ascii_uppercase();
     if !upper.contains(marker) {
@@ -340,7 +397,7 @@ fn notice_outcome(answer: &str, manual: bool) -> (String, Option<String>) {
         if !text.trim().is_empty() { lines.push(text); }
     }
     let text = lines.join("\n").trim().to_owned();
-    if text.chars().all(|c| c.is_whitespace() || c.is_ascii_punctuation()) { return no_news(); }
+    if text.chars().all(|c| c.is_whitespace() || c.is_ascii_punctuation() || matches!(c, '«' | '»' | '“' | '”' | '‘' | '’' | '–' | '—' | '•' | '·' | '…' | '¡' | '¿')) { return no_news(); }
     (text.clone(), Some(text))
 }
 
@@ -461,7 +518,7 @@ impl<E: Executor> Scheduler<E> {
                         {
                             let marker = format!("nova.schedule.task:{}", task.id);
                             for old in store.list_attention(true)? {
-                                if old.node == "nova" && old.cwd == marker && matches!(old.kind.as_str(), "finished" | "failed") {
+                                if old.node == "nova" && old.cwd == marker && (old.kind == "failed" || (old.kind == "finished" && task.deliver_ntfy && delivery.is_some())) {
                                     let old = store.resolve_attention(old.id, "cleared", finished)?;
                                     resolved.push(old.id);
                                     crate::daemon::serve::audit_attention(store, &old, "core", "attention.resolve", None, finished)?;
