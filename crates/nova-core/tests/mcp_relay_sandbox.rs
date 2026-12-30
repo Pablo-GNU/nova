@@ -3,7 +3,7 @@
 use nova_core::{secret_store::SecretStore,storage::{McpInput, McpStore, Store}};
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
@@ -146,7 +146,22 @@ fn real_core_mcp_relay_sandbox() {
     let (mut stream, ok, reply) = request(&core.socket, "echo"); assert_eq!(reply["ok"], true); assert!(!ok.contains(&secret));
     ready(&mut stream, format!("{secret}\n").as_bytes()); no_secret(&core, &secret);
     { let db=Store::open(state.join("core.db")).unwrap(); assert!(SecretStore::new(&db,&state).get("TOKEN").unwrap().last_used_at.is_some()); }
-    let payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 256) as u8).collect();
+    let mut ping = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{"data":""}});
+    let overhead = serde_json::to_vec(&ping).unwrap().len() + 1;
+    ping["params"]["data"] = "x".repeat(300 * 1024 - overhead).into();
+    let mut line = serde_json::to_vec(&ping).unwrap(); line.push(b'\n');
+    assert_eq!(line.len(), 300 * 1024);
+    let mut writer = stream.try_clone().unwrap();
+    let send = thread::spawn(move || { writer.write_all(b"\xffraw bytes\n").unwrap(); writer.write_all(&line).unwrap(); });
+    let mut echoed = Vec::new(); BufReader::new(&mut stream).read_until(b'\n', &mut echoed).unwrap();
+    send.join().unwrap(); assert_eq!(serde_json::from_slice::<serde_json::Value>(&echoed).unwrap(), ping);
+    drop(stream);
+
+    let (mut stream, _, reply) = request(&state.join("operator.sock"), "echo"); assert_eq!(reply["ok"], true);
+    ready(&mut stream, format!("{secret}\n").as_bytes());
+    // The relay forwards whole lines, as MCP over stdio does.
+    let mut payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 256) as u8).collect();
+    *payload.last_mut().unwrap() = b'\n';
     let mut writer = stream.try_clone().unwrap(); let data = payload.clone();
     let send = thread::spawn(move || writer.write_all(&data).unwrap());
     let mut echoed = vec![0; payload.len()]; stream.read_exact(&mut echoed).unwrap(); send.join().unwrap(); assert_eq!(echoed, payload);

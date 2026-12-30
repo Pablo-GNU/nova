@@ -4,7 +4,7 @@
 
 A personal assistant that connects your devices to one core, with you in control of sensitive actions.
 
-[Quick start](#quick-start) · [Devices](#devices-and-interfaces) · [Commands](#everyday-commands) · [Security](#security-in-short) · [Development](#development) · [Documentation](#documentation)
+[Quick start](#quick-start) · [Devices](#devices-and-interfaces) · [Commands](#everyday-commands) · [Security](#security-in-short) · [Development](#development) · [Contributing](#contributing) · [Documentation](#documentation)
 
 </div>
 
@@ -12,7 +12,7 @@ A personal assistant that connects your devices to one core, with you in control
 
 | Ability | Where and how |
 | --- | --- |
-| Voice | Say «Oye Nova» to the board or hold the microphone button in the control app or PWA. |
+| Voice | Say «Hey Nova» (or «Oye Nova») to the board, or hold the microphone button in the control app or PWA. |
 | Chat | Write to Nova in the Windows app or PWA; revisit conversations and their history. |
 | Files | Send and receive files through control, with previews for supported files. |
 | Machines | Run commands and work with coding sessions on paired machines; clients join only after manual approval. |
@@ -229,6 +229,10 @@ node apps/nova-pwa/build.mjs
 The Rust workspace suite covers the core, client, protocol and control libraries; the control Node suite checks the shared interface; the PWA suite checks its build, pairing, audio and browser behavior; and the administration-web suite checks its pages and interactions. To narrow a Rust run, use `cargo test -p nova-cli` for one crate or `cargo test -p nova-cli TEST_NAME` for a test-name filter. For one JavaScript test file, use `node --test apps/nova-pwa/test/pair.mjs`.
 
 For the Windows Tauri app, use a Windows development environment with its prerequisites; from `apps/nova-control/src-tauri`, run `cargo test --locked` and `cargo build --release --locked`. That suite covers the native app; see [control app](apps/nova-control/README.md) and [Windows deployment](docs/deploy-windows.md). Board-specific builds and host tests are in the [firmware guide](firmware/esp32/README.md).
+
+## Contributing
+
+Everyone is welcome to report problems, propose ideas, and open pull requests. See [Contributing](CONTRIBUTING.md) to get started and [Security](SECURITY.md) for private vulnerability reports.
 
 ## Core settings and ports
 
