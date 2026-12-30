@@ -8,6 +8,8 @@
     const base = task || {name:'', instruction:'', cron:'*/30 * * * *', deliver:{conversation:true, ntfy:false, voice_devices:[]}};
     const delivery = base.deliver || {};
     let voices = Array.isArray(delivery.voice_devices) ? [...delivery.voice_devices] : delivery.voice_device ? [delivery.voice_device] : [];
+    const typedTargets = multiple && targets.some(t => t.kind === 'device' || t.kind === 'group');
+    let selectedTargets = Array.isArray(delivery.voice_targets) ? delivery.voice_targets.map(t => t.device !== undefined ? {kind:'device',id:t.device} : {kind:'group',id:t.group}) : voices.map(id => ({kind:'device',id}));
     let conversation = !!delivery.conversation, ntfy = !!delivery.ntfy, busy = false;
     const allParts = ['when','what','where'].every(p => parts.includes(p));
     const initial = ScheduleTime.parseCron(base.cron || '*/30 * * * *');
@@ -61,13 +63,24 @@
       whereBox.replaceChildren();
       function toggle(label, checked, action) { const b=btn(label,()=>{action();updateWhere();}); b.className='task-editor-toggle'; b.setAttribute('role','checkbox'); b.setAttribute('aria-checked',String(checked)); const mark=node('span','task-editor-check',checked?'✓':'');mark.setAttribute('aria-hidden','true');b.append(mark);whereBox.append(b); }
       toggle('Conversación',conversation,()=>{conversation=!conversation;});toggle('Aviso en el móvil',ntfy,()=>{ntfy=!ntfy;});whereBox.append(node('strong',null,'Leer en voz alta en'));
-      const rows=[...targets,...(showUnknown ? voices.filter(id=>!targets.some(t=>t.id===id)).map(id=>({id,name:id,online:true})) : [])];
-      rows.forEach(t=>toggle(`${t.name}${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];}));
-      note.hidden=conversation || ntfy || voices.length>0;
+      if (typedTargets) {
+        const has = t => selectedTargets.some(s => s.kind===t.kind && s.id===t.id);
+        const rows=[...targets.filter(t=>t.kind==='group'),...targets.filter(t=>t.kind==='device'),...selectedTargets.filter(s=>!targets.some(t=>t.kind===s.kind && t.id===s.id)).map(s=>({...s,name:s.id,missing:true}))];
+        rows.forEach(t=>{
+          const group=t.kind==='device' && targets.find(g=>g.kind==='group' && has(g) && (g.devices || []).includes(t.id));
+          const suffix=t.missing?' · ya no existe':t.kind==='group'?` · ${(t.devices || []).length} dispositivos`:group?` · incluido en ${group.name}`:t.this_device?' · este dispositivo':t.online===false?' · sin conexión':t.voice===false?' · voz desactivada':'';
+          toggle(`${t.name}${suffix}`,has(t) || !!group,()=>{selectedTargets=has(t)?selectedTargets.filter(s=>s.kind!==t.kind || s.id!==t.id):[...selectedTargets,{kind:t.kind,id:t.id}];});
+          if (group) whereBox.children[whereBox.children.length-1].disabled=true;
+        });
+      } else {
+        const rows=[...targets,...(showUnknown ? voices.filter(id=>!targets.some(t=>t.id===id)).map(id=>({id,name:id,online:true})) : [])];
+        rows.forEach(t=>toggle(`${t.name}${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];}));
+      }
+      note.hidden=conversation || ntfy || (typedTargets ? selectedTargets.length : voices.length)>0;
     }
     if (parts.includes('where')) { const section=node('section','task-editor-section');right.append(section);section.append(node('strong',null,'Dónde'));whereBox=node('div','task-editor-targets');section.append(whereBox);note=node('p','task-editor-note','No te avisará; el resultado queda en el historial');section.append(note);updateWhere(); }
     const status=node('p','task-editor-error');status.setAttribute('role','alert');element.append(status);
-    const snapshot=()=>JSON.stringify([nameField?.input.value,instructionField?.input.value,kind,every,unit,time,days,cronText,conversation,ntfy,voices]);
+    const snapshot=()=>JSON.stringify([nameField?.input.value,instructionField?.input.value,kind,every,unit,time,days,cronText,conversation,ntfy,voices,selectedTargets]);
     const initialSnapshot=snapshot();
     function save() {
       if (busy) return;
@@ -77,7 +90,8 @@
       validate(instructionField,instructionField && !instructionField.input.value.trim() ? 'Escribe qué tiene que hacer' : '');
       if (parts.includes('when')) { try { cron=ScheduleTime.toCron(scheduleValue()); validate(timeField,'');validate(cronField,''); } catch(e) { const f=kind==='cron'?cronField:timeField;validate(f,e.message); if (kind==='days' && !days.length) { preview.textContent=e.message; if (!first) first=daysBox.children[0]; } } }
       if (first) {first.focus();return;}
-      if (onSave) onSave({name:nameField?nameField.input.value:base.name,instruction:instructionField?instructionField.input.value:base.instruction,cron,deliver:parts.includes('where')?{conversation,ntfy,voice_devices:[...voices]}:{conversation:!!delivery.conversation,ntfy:!!delivery.ntfy,voice_devices:[...voices]}});
+      const resultDelivery=typedTargets ? {conversation,ntfy,voice_targets:selectedTargets.map(t=>({[t.kind]:t.id}))} : {conversation,ntfy,voice_devices:[...voices]};
+      if (onSave) onSave({name:nameField?nameField.input.value:base.name,instruction:instructionField?instructionField.input.value:base.instruction,cron,deliver:resultDelivery});
     }
     const actions=node('div','task-editor-actions');element.append(actions);const saveButton=btn('Guardar',save);saveButton.className+=' task-editor-save';actions.append(saveButton,btn('Cancelar',()=>{if(onCancel)onCancel();}));if(onDelete && allParts){const d=btn('Borrar tarea',onDelete);d.className+=' task-editor-delete';actions.append(d);}
     element.addEventListener('keydown',e=>{if(busy)return;if(e.key==='Escape'){e.preventDefault();e.stopPropagation?.();if(onCancel)onCancel();}else if(e.key==='Enter' && String(e.target.tagName).toLowerCase()==='input'){e.preventDefault();save();}});
