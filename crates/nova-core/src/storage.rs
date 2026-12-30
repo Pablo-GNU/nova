@@ -369,8 +369,6 @@ pub struct Attention {
     pub question_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
-    // Question delivery is enabled separately from storage.
-    #[serde(skip_serializing)]
     pub question: Option<nova_proto::QuestionInfo>,
     pub since: i64,
     pub created_at: i64,
@@ -2017,7 +2015,7 @@ mod tests {
         let (first, created) = store.upsert_attention(&item).unwrap();
         assert!(created);
         assert_eq!(first.question, item.question);
-        assert!(serde_json::to_value(&first).unwrap().get("question").is_none());
+        assert!(serde_json::to_value(&first).unwrap().get("question").is_some());
         item.question.as_mut().unwrap().header = Some("updated".into());
         let (updated, created) = store.upsert_attention(&item).unwrap();
         assert!(!created);

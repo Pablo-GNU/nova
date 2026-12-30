@@ -118,6 +118,7 @@ async fn real_core_attention_and_restart() {
                 cwd: "/".into(),
                 detail: None,
                 question_id: None,
+                question: None,
                 options: None,
                 since: now,
                 created_at: now,
@@ -168,7 +169,7 @@ async fn real_core_attention_and_restart() {
         let (replacement, _) = store.upsert_attention(&Attention {
             id: 0, node: "control".into(), session: "s".into(), kind: "needs_you".into(),
             title: "new question".into(), cwd: "/".into(), detail: None,
-            question_id: Some("new-question".into()), options: None, since: now + 1,
+            question_id: Some("new-question".into()), question: None, options: None, since: now + 1,
             created_at: now + 1, updated_at: now + 1, resolved_at: None, resolution: None,
         }).unwrap();
         let server = serve::start(Config {

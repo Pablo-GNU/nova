@@ -85,6 +85,7 @@ pub(crate) async fn request_marked(
     {
         let mut params =
             serde_json::json!({"node":node,"session":args.get("session"),"action":action});
+        if let Some(values) = args.get("values").and_then(Value::as_array) { params["values"] = serde_json::json!({"count":values.len()}); }
         for field in ["cwd", "title", "prompt", "message", "question", "value"] {
             if let Some(text) = args[field].as_str() {
                 let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -128,7 +129,9 @@ pub(crate) async fn request_marked(
             Dispatch::Rejected { code, message } => Err(proto_error(code, message)),
             _ => {
                 let mut subscriber = result.subscriber;
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                let seconds = args.get("values").and_then(Value::as_array)
+                    .map_or(60, |values| 60u64.max((values.len() as u64).saturating_add(2).saturating_mul(10)));
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
                 loop {
                     let received = if let Some(rx) = &mut subscriber {
                         tokio::time::timeout_at(deadline, rx.recv()).await
@@ -201,6 +204,7 @@ pub(crate) async fn request_marked(
     if matches!(action, "open" | "send" | "answer" | "answer_verified" | "close") {
         let mut params =
             serde_json::json!({"node":node,"session":args.get("session"),"action":action});
+        if let Some(values) = args.get("values").and_then(Value::as_array) { params["values"] = serde_json::json!({"count":values.len()}); }
         for field in ["cwd", "title", "prompt", "message", "question", "value"] {
             if let Some(text) = args[field].as_str() {
                 let digest = format!("{:x}", Sha256::digest(text.as_bytes()));

@@ -9930,6 +9930,118 @@ async fn old_node_refuses_verified_answer_and_keeps_item_pending() {
 }
 
 #[tokio::test]
+async fn attention_question_delivery_and_multi_validation() {
+    use serde_json::json;
+    async fn next_node_message(node: &mut nova_link::Session, step: &str) -> Event {
+        tokio::time::timeout(Duration::from_secs(5), async { loop {
+            let event = node.next().await.unwrap();
+            if !matches!(&event, Event::Message(envelope) if matches!(envelope.message, Message::Heartbeat(_))) {
+                return event;
+            }
+        }}).await.unwrap_or_else(|_| panic!("timed out waiting for {step}"))
+    }
+    let (tmp, store, server, mut modern, mut node) = session_fixture().await;
+    let mut old = second_control_with_minor(&tmp, &store, &server, 18).await;
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    for (control, origin, ready) in [(&mut modern, "control", "ready-1"), (&mut old, "control-b", "ready-2")] {
+        control.send(&Envelope::new(ready, origin, None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async { loop {
+            if let Event::Message(reply) = next_reply(control).await {
+                if reply.r#ref.as_deref() == Some(ready) { assert!(matches!(reply.message, Message::ControlAttentionListResult(_)), "unexpected ready reply: {:?}", reply.message); break; }
+            }
+        }}).await.expect("ready list");
+    }
+    let event = nova_proto::decode_frame(&json!({"v":1,"id":"ask","node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"question","cwd":"/tmp","since":1,"question_id":"q","options":["a","b"],"question":{"multi":true,"free_text":true,"descriptions":[null,null],"checked":[false,false]}}}).to_string()).unwrap();
+    node.send(&event).await.unwrap();
+    for (control, origin, list_id, expected) in [(&mut modern, "control", "list-1", true), (&mut old, "control-b", "list-2", false)] {
+        tokio::time::timeout(Duration::from_secs(5), async { loop {
+            if let Event::Message(push) = control.next().await.unwrap() {
+                if matches!(push.message, Message::ControlAttentionChanged(_)) { break; }
+            }
+        }}).await.expect("expected attention change");
+        control.send(&Envelope::new(list_id, origin, None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(control).await else { panic!("expected list") };
+        let Message::ControlAttentionListResult(list) = reply.message else { panic!("expected list, got {:?}", reply.message) };
+        assert_eq!(list.items[0].question.is_some(), expected);
+    }
+    let id = store.list_attention(true).unwrap()[0].id;
+    for (request_id, values) in [("invalid-1", json!(["bad"])), ("invalid-2", json!(["a","a"]))] {
+        let request = nova_proto::decode_frame(&json!({"v":1,"id":request_id,"node":"control","type":"control.attention.answer","payload":{"attention_id":id,"value":"","values":values}}).to_string()).unwrap();
+        modern.send(&request).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut modern).await else { panic!("expected error") };
+        assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid && (values == json!(["a","a"]) || e.message == "Respuesta no válida para esta pregunta")));
+        assert!(tokio::time::timeout(Duration::from_millis(100), next_node_message(&mut node, "unexpected message")).await.is_err());
+        assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    }
+    let request = nova_proto::decode_frame(&json!({"v":1,"id":"answer","node":"control","type":"control.attention.answer","payload":{"attention_id":id,"value":"extra","values":["a","b"]}}).to_string()).unwrap();
+    modern.send(&request).await.unwrap();
+    let Event::Message(read) = next_node_message(&mut node, "first read").await else { panic!("expected read") };
+    node.send(&Envelope::new("read-1", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![json!({"id":"q"})] }))).await.unwrap();
+    let Event::Message(answer) = next_node_message(&mut node, "first answer").await else { panic!("expected answer") };
+    assert!(matches!(answer.message, Message::SessionAnswerVerified(ref a) if a.values == Some(vec!["a".into(), "b".into()]) && a.value.as_deref() == Some("extra")));
+    node.send(&Envelope::new("error-1", "node", Some(answer.id.clone()), Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Invalid, message:"La pregunta ha cambiado; vuelve a leerla".into(), r#ref:Some(answer.id) }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut modern).await else { panic!("expected error") };
+    assert!(matches!(reply.message, Message::Error(e) if e.message == "La pregunta ha cambiado; vuelve a leerla"));
+    assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    let request = nova_proto::decode_frame(&json!({"v":1,"id":"old-answer","node":"control-b","type":"control.attention.answer","payload":{"attention_id":id,"value":"a"}}).to_string()).unwrap();
+    old.send(&request).await.unwrap();
+    let Event::Message(read) = tokio::select! (
+        event = next_node_message(&mut node, "second read") => event,
+        reply = next_reply(&mut old) => panic!("old control answered before second read: {reply:?}"),
+    ) else { panic!("expected read") };
+    node.send(&Envelope::new("read-2", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![json!({"id":"q"})] }))).await.unwrap();
+    let Event::Message(answer) = next_node_message(&mut node, "second answer").await else { panic!("expected answer") };
+    assert!(matches!(answer.message, Message::SessionAnswerVerified(ref a) if a.values == Some(vec!["a".into()]) && a.value.is_none()), "unexpected answer: {:?}", answer.message);
+    node.send(&Envelope::new("error-2", "node", Some(answer.id.clone()), Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Invalid, message:"changed".into(), r#ref:Some(answer.id) }))).await.unwrap();
+    let _ = next_reply(&mut old).await;
+    let mut single = event.clone();
+    single.id = "ask-2".into();
+    if let Message::AttentionEvent(ref mut event) = single.message { event.question.as_mut().unwrap().multi = false; }
+    node.send(&single).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async { loop { if store.get_attention(id).unwrap().question.as_ref().is_some_and(|q| !q.multi) { break; } tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    let request = nova_proto::decode_frame(&json!({"v":1,"id":"single-answer","node":"control","type":"control.attention.answer","payload":{"attention_id":id,"value":"","values":["b"]}}).to_string()).unwrap();
+    modern.send(&request).await.unwrap();
+    let Event::Message(read) = next_node_message(&mut node, "third read").await else { panic!("expected read") };
+    node.send(&Envelope::new("read-3", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![json!({"id":"q"})] }))).await.unwrap();
+    let Event::Message(answer) = next_node_message(&mut node, "third answer").await else { panic!("expected answer") };
+    assert!(matches!(answer.message, Message::SessionAnswerVerified(ref a) if a.values.is_none() && a.value.as_deref() == Some("b")));
+    node.send(&Envelope::new("done", "node", Some(answer.id), Message::SessionAnswerVerifiedResult(nova_proto::SessionAnswerResult { ok:true }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut modern).await else { panic!("expected reply") };
+    assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(_)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn attention_question_description_update_broadcasts_once() {
+    use serde_json::json;
+    let (_tmp, _store, server, mut control, mut node) = session_fixture().await;
+    let event = nova_proto::decode_frame(&json!({"v":1,"id":"ask","node":"node","type":"attention.event","payload":{"session":"s","kind":"needs_you","title":"question","cwd":"/tmp","since":1,"question_id":"q","options":["a"],"question":{"multi":true,"free_text":false,"descriptions":[null],"checked":[false]}}}).to_string()).unwrap();
+    node.send(&event).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async { loop {
+        if let Event::Message(push) = control.next().await.unwrap() {
+            if matches!(push.message, Message::ControlAttentionChanged(_)) { break; }
+        }
+    }}).await.expect("initial attention change");
+    let mut updated = event.clone();
+    if let Message::AttentionEvent(ref mut event) = updated.message {
+        event.question.as_mut().unwrap().descriptions[0] = Some("description".into());
+    }
+    node.send(&updated).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async { loop {
+        if let Event::Message(push) = control.next().await.unwrap() {
+            if matches!(push.message, Message::ControlAttentionChanged(_)) { break; }
+        }
+    }}).await.expect("description update must broadcast");
+    control.send(&Envelope::new("list", "control", None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut control).await else { panic!("expected list") };
+    let Message::ControlAttentionListResult(list) = reply.message else { panic!("expected list") };
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].question.as_ref().unwrap().descriptions, vec![Some("description".into())]);
+    assert!(tokio::time::timeout(Duration::from_millis(200), control.next()).await.is_err(), "duplicate change");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn enrichment_heals_missing_sparse_event_without_resurrecting_cleared() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(20), async {

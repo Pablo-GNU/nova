@@ -103,7 +103,7 @@ pub fn control_list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
     Ok(serde_json::json!({"items":items,"counts":counts}))
 }
 
-pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> Result<(), ServiceError> {
+pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String, values: Option<Vec<String>>) -> Result<(), ServiceError> {
     static ANSWERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, i64), std::sync::Weak<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
     let answer_lock = {
         let mut locks = ANSWERS.get_or_init(Default::default).lock().map_err(|_| lock_error())?;
@@ -131,11 +131,40 @@ pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String) -> R
     };
     if crate::daemon::secret_proposals::is_proposal(&item.session) { return Err(ServiceError { code:"invalid".into(), message:"Esta solicitud requiere confirmación en Control".into() }); }
     let question = item.question_id.as_deref().ok_or_else(|| ServiceError { code: "invalid".into(), message: "pending question is unavailable; read the session".into() })?;
+    let invalid = || ServiceError { code: "invalid".into(), message: "Respuesta no válida para esta pregunta".into() };
+    let text = value.trim();
+    let options = item.options.clone().unwrap_or_default();
+    let mut args = serde_json::json!({"session":item.session,"question":question});
+    match (&item.question, values) {
+        (Some(q), values) if q.multi => {
+            let values = match values {
+                Some(v) => { if !text.is_empty() && !q.free_text { return Err(invalid()); } v }
+                None if options.contains(&value) => vec![value.clone()],
+                None if q.free_text && !text.is_empty() => vec![],
+                None => return Err(invalid()),
+            };
+            let text = if options.contains(&value) && values.len() == 1 && values[0] == value { "" } else { text };
+            let unique: std::collections::HashSet<_> = values.iter().collect();
+            if unique.len() != values.len() || values.iter().any(|v| !options.contains(v)) || (values.is_empty() && text.is_empty()) { return Err(invalid()); }
+            args["values"] = serde_json::json!(values);
+            if !text.is_empty() { args["value"] = serde_json::json!(text); }
+        }
+        (Some(_), Some(v)) => {
+            let selected = match v.as_slice() {
+                [one] if text.is_empty() && options.contains(one) => one.as_str(),
+                [] if !text.is_empty() => value.as_str(),
+                _ => return Err(invalid()),
+            };
+            args["value"] = serde_json::json!(selected);
+        }
+        (None, Some(_)) => return Err(invalid()),
+        (_, None) => args["value"] = serde_json::json!(value),
+    }
     let read = super::sessions::request(shared, actor, &item.node, "read", &serde_json::json!({"session":item.session})).await?;
     if read["state"] != "waiting" || !read["questions"].as_array().is_some_and(|questions| questions.iter().any(|q| q["id"] == question)) {
         return Err(ServiceError { code: "invalid".into(), message: "that question was answered or replaced; read the session".into() });
     }
-    let result = super::sessions::request(shared, actor, &item.node, "answer_verified", &serde_json::json!({"session":item.session,"question":question,"value":value})).await?;
+    let result = super::sessions::request(shared, actor, &item.node, "answer_verified", &args).await?;
     if result["ok"] != true {
         return Err(ServiceError { code: "invalid".into(), message: "session answer unconfirmed".into() });
     }
@@ -268,7 +297,7 @@ mod tests {
         let shared = shared();
         let id = insert(&shared, "needs_you");
         for control in ["terminal", "revoked", "unknown"] {
-            let error = answer(&shared, &Actor::Control(control.into()), id, "Permitir".into()).await.unwrap_err();
+            let error = answer(&shared, &Actor::Control(control.into()), id, "Permitir".into(), None).await.unwrap_err();
             assert_eq!(error.message, "Apruébalo en el móvil o en el PC");
             assert!(shared.lock().unwrap().0.get_attention(id).unwrap().resolved_at.is_none());
         }

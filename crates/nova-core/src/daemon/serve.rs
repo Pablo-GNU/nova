@@ -3588,6 +3588,10 @@ fn send_presence(tx: &mpsc::Sender<crate::services::announcer::ConvEvent>, activ
     let _ = tx.try_send(crate::services::announcer::ConvEvent::Presence(active));
 }
 
+fn question_for_minor(item: &mut nova_proto::ControlAttentionItem, minor: u64) {
+    if minor < nova_proto::QUESTION_MINOR { item.question = None; }
+}
+
 fn attention_summary(item: crate::storage::Attention) -> crate::services::announcer::AttentionItemSummary {
     crate::services::announcer::AttentionItemSummary {
         id: item.id,
@@ -4868,6 +4872,8 @@ async fn control_connection(
                         }
                         speak_queue.push_back((0, text.into(), notification_voice.current_id()));
                     }
+                    let mut change = change;
+                    if let Some(item) = change.item.as_mut() { question_for_minor(item, minor); }
                     let envelope = Envelope::new("attention-changed", "core", None, Message::ControlAttentionChanged(change));
                     if !matches!(tokio::time::timeout(heartbeat_send_timeout, session.send(&envelope)).await, Ok(Ok(()))) { break "delivery failed"; }
                 },
@@ -4960,7 +4966,7 @@ async fn control_connection(
                                 #[cfg(not(unix))]
                                 let desktop_result: Option<Result<(), crate::services::ServiceError>> = None;
                                 let result = schedule_attention_answer(&shared, &schedule_wake, &actor, attention_id, &value).or(desktop_result);
-                                let confirmed = match result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value).await.is_ok() };
+                                let confirmed = match result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value, None).await.is_ok() };
                                 let _ = tx.send((generation, confirmed)).await;
                             });
                         },
@@ -5450,7 +5456,7 @@ async fn control_connection(
                                 let _transaction_permit = transaction_permit;
                                 let operation = tokio::spawn(async move {
                                     if model_panic.swap(false, std::sync::atomic::Ordering::SeqCst) { panic!("injected model transaction panic"); }
-                                    control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled).await
+                                    control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled, minor).await
                                 });
                                 let reply = match operation.await {
                                     Ok(reply) => reply,
@@ -5473,7 +5479,7 @@ async fn control_connection(
                             });
                             let _ = monitor.await;
                         } else {
-                            let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled).await;
+                            let reply = control_request(&shared, &id, envelope, client, status, fallback, &turns, cancelled, minor).await;
                             let _ = sender.send(reply).await;
                         }
                         drop(guard);
@@ -5737,7 +5743,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>) -> Envelope {
+async fn control_request(shared: &Shared, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -6078,8 +6084,8 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     Message::ControlBrainSwitch(switch) => brain::conversation(shared, client, status, &Actor::Control(id.into()), brain::ConversationRequest::Switch(switch.id)).await.map(|result| Message::ControlBrainResult(nova_proto::ControlBrainResult { result })),
                     Message::ControlAttentionList(list) => {
                         attention::control_list(shared, list.all.unwrap_or(false)).and_then(|value| {
-                            serde_json::from_value(value)
-                                .map(Message::ControlAttentionListResult)
+                            serde_json::from_value::<nova_proto::ControlAttentionListResult>(value)
+                                .map(|mut list| { for item in &mut list.items { question_for_minor(item, minor); } Message::ControlAttentionListResult(list) })
                                 .map_err(|error| ServiceError {
                                     code: "internal".into(),
                                     message: error.to_string(),
@@ -6087,7 +6093,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         })
                     }
                     Message::ControlAttentionAnswer(answer) => {
-                        attention::answer(shared, &Actor::Control(id.into()), answer.attention_id, answer.value).await
+                        attention::answer(shared, &Actor::Control(id.into()), answer.attention_id, answer.value, answer.values).await
                             .map(|()| Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }))
                     }
                     Message::ControlAttentionResolve(resolve) => {
@@ -6494,6 +6500,7 @@ fn process_inbound_authorized(
                         || old.cwd != item.cwd
                         || old.detail != item.detail
                         || old.question_id != item.question_id
+                        || old.question != item.question
                         || old.options != item.options
                         || old.since != item.since
                 });
@@ -7034,6 +7041,26 @@ mod tests {
             assert_eq!(task.await.unwrap().unwrap(), "done");
             tokio::time::timeout(Duration::from_secs(1), restart.notified()).await.unwrap();
             assert!(tokio::time::timeout(Duration::from_millis(100), restart.notified()).await.is_err());
+        }
+    }
+
+    #[test]
+    fn attention_change_question_for_minor() {
+        let item: nova_proto::ControlAttentionItem = serde_json::from_value(serde_json::json!({
+            "id":1,"node":"node","session":"s","kind":"needs_you","title":"question","cwd":"/tmp",
+            "since":1,"created_at":1,"updated_at":1,
+            "question":{"multi":true,"free_text":false,"descriptions":[null],"checked":[false]}
+        })).unwrap();
+        let change = nova_proto::ControlAttentionChanged {
+            counts: nova_proto::ControlAttentionCounts { needs_you:1, failed:0, finished:0, notice:0, attention:1 },
+            item: Some(item.clone()), resolved_ids: vec![],
+        };
+        for (minor, expected) in [(nova_proto::QUESTION_MINOR - 1, false), (nova_proto::QUESTION_MINOR, true)] {
+            let mut change = change.clone();
+            super::question_for_minor(change.item.as_mut().unwrap(), minor);
+            let mut expected_item = item.clone();
+            if !expected { expected_item.question = None; }
+            assert_eq!(change.item, Some(expected_item));
         }
     }
 
