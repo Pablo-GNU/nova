@@ -114,6 +114,38 @@ mod unix {
     }
     static BRIDGE: OnceLock<AsyncMutex<Bridge>> = OnceLock::new();
     static NOTICES: OnceLock<tokio::sync::broadcast::Sender<(String, String)>> = OnceLock::new();
+    static REPLAYING: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    static REPLAY_DONE: OnceLock<tokio::sync::broadcast::Sender<String>> = OnceLock::new();
+
+    struct Replaying(String);
+    impl Replaying {
+        fn new(session: &str) -> Self {
+            *REPLAYING.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().entry(session.to_owned()).or_default() += 1;
+            Self(session.to_owned())
+        }
+    }
+    impl Drop for Replaying {
+        fn drop(&mut self) {
+            let mut active = REPLAYING.get().unwrap().lock().unwrap();
+            let count = active.get_mut(&self.0).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.0);
+                let _ = REPLAY_DONE.get_or_init(|| tokio::sync::broadcast::channel(256).0).send(self.0.clone());
+            }
+        }
+    }
+    pub(crate) fn is_replaying(session: &str) -> bool {
+        REPLAYING.get().is_some_and(|active| active.lock().unwrap().contains_key(session))
+    }
+    pub(crate) fn replay_done() -> tokio::sync::broadcast::Receiver<String> {
+        REPLAY_DONE.get_or_init(|| tokio::sync::broadcast::channel(256).0).subscribe()
+    }
+    pub(crate) async fn has_pending_question(session: &str) -> bool {
+        let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+        let buffers = bridge.buffers.lock().unwrap();
+        buffers.get(session).is_some_and(|buffer| buffer.attached && !buffer.questions.is_empty())
+    }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn is_idle() -> bool {
@@ -131,25 +163,17 @@ mod unix {
 
     pub(crate) fn question(
         session: &str,
-    ) -> (Option<String>, Option<String>, Option<Vec<String>>, bool) {
-        let Some(bridge) = BRIDGE.get() else {
-            return (None, None, None, true);
-        };
-        let Ok(bridge) = bridge.try_lock() else {
-            return (None, None, None, true);
-        };
-        let Ok(buffers) = bridge.buffers.try_lock() else {
-            return (None, None, None, true);
-        };
-        let Some(buffer) = buffers.get(session).filter(|b| b.attached) else {
-            return (None, None, None, true);
-        };
-        let Some(question) = buffer.questions.last() else {
-            return (None, None, None, true);
-        };
+    ) -> (Option<String>, Option<String>, Option<Vec<String>>, bool, Option<(Vec<String>, nova_proto::QuestionInfo)>) {
+        let Some(bridge) = BRIDGE.get() else { return (None, None, None, true, None) };
+        let Ok(bridge) = bridge.try_lock() else { return (None, None, None, true, None) };
+        let Ok(buffers) = bridge.buffers.try_lock() else { return (None, None, None, true, None) };
+        let Some(buffer) = buffers.get(session).filter(|b| b.attached) else { return (None, None, None, true, None) };
+        let Some(question) = buffer.questions.last() else { return (None, None, None, true, None) };
         let (detail, id, options) = question_fields(question);
         let sparse = !question_complete(question, &detail, &id, &options);
-        (detail, id, options, sparse)
+        let records = buffer.records.iter().map(|record| record.record.clone()).collect::<Vec<_>>();
+        let described = (question["method"] == "select").then(|| crate::question_info::describe(question, &records)).flatten();
+        (detail, id, options, sparse, described)
     }
 
     pub(crate) fn question_complete(question: &Value, detail: &Option<String>, id: &Option<String>, options: &Option<Vec<String>>) -> bool {
@@ -592,6 +616,7 @@ mod unix {
         let wanted = r.values.clone().unwrap_or_else(|| r.value.clone().into_iter().collect());
         let mut adapter = ReplaySession { client, buffers, session: r.session.clone() };
         let result = if round(&question).is_some() {
+            let _replaying = Replaying::new(&r.session);
             crate::question_replay::answer_many(&mut adapter, &r.question, &wanted,
                 if values_present { r.value.as_deref() } else { None }, std::time::Duration::from_secs(10)).await
         } else {
@@ -747,6 +772,86 @@ mod unix {
         }
 
         #[tokio::test]
+        async fn replay_suppresses_and_reissues_pending_question() {
+            use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
+            for has_question in [true, false] {
+                let id = if has_question { "replay-next" } else { "replay-none" };
+                let guard = Replaying::new(id);
+                {
+                    let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+                    bridge.buffers.lock().unwrap().insert(id.into(), Buffer { attached: true, questions: vec![json!({"method":"select","id":"old","title":"Q","options":["A"]})], ..Buffer::default() });
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("server.sock");
+                let listener = UnixListener::bind(&path).unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let task = tokio::spawn(crate::attention::watch_socket(Arc::new(crate::Handler::new("node", tx)), Some(path)));
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(format!("{}\n", json!({"type":"sessions","sessions":[{"id":id,"title":"t","cwd":"/tmp","state":"waiting","since":1}]})).as_bytes()).await.unwrap();
+                assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err(), "sent while replaying");
+                {
+                    let bridge = BRIDGE.get().unwrap().lock().await;
+                    let mut buffers = bridge.buffers.lock().unwrap();
+                    buffers.get_mut(id).unwrap().questions = if has_question { vec![json!({"method":"select","id":"new","title":"Next","options":["B"]})] } else { vec![] };
+                }
+                drop(guard);
+                if has_question {
+                    let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
+                    assert_eq!(event.question_id.as_deref(), Some("new"));
+                }
+                assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
+                task.abort();
+                let bridge = BRIDGE.get().unwrap().lock().await;
+                bridge.buffers.lock().unwrap().remove(id);
+            }
+        }
+
+        #[tokio::test]
+        async fn waiting_select_respects_question_minor() {
+            use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
+            use std::sync::atomic::AtomicU16;
+            let id = "select-minor-test";
+            {
+                let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+                let mut buffer = Buffer { attached: true, questions: vec![json!({"method":"select","id":"q", "title":"H: Q", "options":["[ ] A","[x] B","Done"]})], ..Buffer::default() };
+                buffer.record(json!({"role":"assistant","content":[{"type":"toolCall","name":"ask_user_question","arguments":{"questions":[{"question":"Q","header":"H","options":[{"label":"A","description":"Alpha"},{"label":"B","description":"Beta"}]}]}}]}));
+                bridge.buffers.lock().unwrap().insert(id.into(), buffer);
+            }
+            for version in [19, 18] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("server.sock");
+                let listener = UnixListener::bind(&path).unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let task = tokio::spawn(crate::attention::watch_socket_inner(Arc::new(crate::Handler::new("node", tx)), Some(path), Arc::new(AtomicU16::new(version))));
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(format!("{}\n", json!({"type":"sessions","sessions":[{"id":id,"title":"t","cwd":"/tmp","state":"waiting","since":1}]})).as_bytes()).await.unwrap();
+                let Message::AttentionEvent(event) = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
+                if version == 19 {
+                    assert_eq!(event.options, Some(vec!["A".into(), "B".into()]));
+                    let info = event.question.unwrap();
+                    assert!(info.multi);
+                    assert_eq!(info.descriptions, vec![Some("Alpha".into()), Some("Beta".into())]);
+                } else {
+                    assert_eq!(event.options, Some(vec!["[ ] A".into(), "[x] B".into(), "Done".into()]));
+                    assert!(event.question.is_none());
+                }
+                task.abort();
+            }
+            let bridge = BRIDGE.get().unwrap().lock().await;
+            bridge.buffers.lock().unwrap().remove(id);
+        }
+
+        #[tokio::test]
         async fn waiting_event_carries_select_options_from_attached_session() {
             use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
             let id = "select-options-test";
@@ -817,6 +922,6 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields, refresh_snapshot};
+pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields, refresh_snapshot, is_replaying, replay_done, has_pending_question};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::is_idle;

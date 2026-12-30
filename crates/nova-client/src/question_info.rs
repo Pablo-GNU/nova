@@ -38,7 +38,11 @@ pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<Strin
         } else { Some(arguments) };
         if let Some(arguments) = arguments {
             if let Some(details) = crate::question_rounds::details_from_tool_call(arguments, title, &labels) {
-                info.header = details.header;
+                info.header = details.header.map(|header| {
+                    if header.chars().count() > 80 {
+                        format!("{}…", header.chars().take(79).collect::<String>())
+                    } else { header }
+                });
                 info.descriptions = details.descriptions.into_iter().map(|description| {
                     let description = description?;
                     let trimmed = description.trim();
@@ -52,8 +56,12 @@ pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<Strin
                         crate::question_rounds::details_from_tool_call(&serde_json::json!({"questions": [candidate]}), title, &labels).is_some()
                     });
                     if let Some(index) = index {
-                        info.text = questions[index].get("question").and_then(Value::as_str).map(str::to_owned);
-                        if questions.len() > 1 {
+                        info.text = questions[index].get("question").and_then(Value::as_str).map(|text| {
+                            let mut end = text.len().min(nova_proto::MAX_ATTENTION_DETAIL_BYTES);
+                            while !text.is_char_boundary(end) { end -= 1; }
+                            text[..end].to_owned()
+                        });
+                        if (2..=16).contains(&questions.len()) {
                             info.position = u32::try_from(index + 1).ok();
                             info.total = u32::try_from(questions.len()).ok();
                         }
@@ -118,6 +126,18 @@ mod tests {
         assert_eq!((info.position, info.total), (Some(2), Some(3)));
         assert_eq!(info.descriptions[0], Some(format!("{}…", "é".repeat(499))));
         assert_eq!(info.text.as_deref(), Some("Q"));
+    }
+    #[test]
+    fn protocol_limits_metadata_at_utf8_boundaries() {
+        let header = "é".repeat(81);
+        let text = "a".repeat(nova_proto::MAX_ATTENTION_DETAIL_BYTES - 1) + "é";
+        let mut questions = vec![item("other", "H", "", ""); 17];
+        questions[0] = item(&text, &header, "", "");
+        let title = format!("{header}: {text}");
+        let (_, info) = describe(&request(&title, json!(["A", "B"])), &[call(json!({"questions":questions}))]).unwrap();
+        assert_eq!(info.header, Some(format!("{}…", "é".repeat(79))));
+        assert_eq!(info.text, Some("a".repeat(nova_proto::MAX_ATTENTION_DETAIL_BYTES - 1)));
+        assert_eq!((info.position, info.total), (None, None));
     }
     #[test]
     fn rejects_invalid_label_counts_and_lengths() {

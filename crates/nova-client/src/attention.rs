@@ -88,7 +88,7 @@ pub(crate) async fn watch_socket(
 }
 
 #[cfg(unix)]
-async fn watch_socket_inner(
+pub(crate) async fn watch_socket_inner(
     handler: std::sync::Arc<crate::Handler>,
     socket: Option<std::path::PathBuf>,
     minor: std::sync::Arc<std::sync::atomic::AtomicU16>,
@@ -123,6 +123,7 @@ async fn watch_socket_inner(
         };
         let mut events = client.subscribe();
         let mut notices = crate::sessions::notices();
+        let mut replay_done = crate::sessions::replay_done();
         let initial = match client.list().await {
             Ok(sessions) => sessions.into_iter().filter(|s| s.parent_id.is_none()).collect::<Vec<_>>(),
             Err(_) => {
@@ -234,11 +235,22 @@ async fn watch_socket_inner(
                         && latest.get(&event.session).is_some_and(|s| s.state.as_str() == Some(expected_state)) {
                         match result {
                             Ok(fields) => {
-                                (event.detail, event.question_id, event.options) = fields;
+                                let (detail, id, options, described) = fields;
+                                (event.detail, event.question_id, event.options) = (detail, id, options);
                                 event.update_only = true;
-                                send_for_minor(&handler, event, &minor).await;
+                                send_for_minor_described(&handler, event, &minor, described).await;
                             }
                             Err(error) => eprintln!("attention retrieval failed for session {}: {error}", event.session),
+                        }
+                    }
+                },
+                replay = replay_done.recv() => if let Ok(id) = replay {
+                    generation += 1;
+                    generations.insert(id.clone(), generation);
+                    pending.remove(&id);
+                    if let Some(session) = latest.get(&id) {
+                        if !crate::sessions::is_replaying(&id) && crate::sessions::has_pending_question(&id).await {
+                            send_watched(&handler, make_event(session, AttentionKind::NeedsYou), &minor, generation, &fetched_tx, None).await;
                         }
                     }
                 },
@@ -354,7 +366,7 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
         return;
     }
     if event.kind == AttentionKind::NeedsYou && event.question_id.is_none() {
-        let (detail, question_id, options, _) = crate::sessions::question(&event.session);
+        let (detail, question_id, options, _, _) = crate::sessions::question(&event.session);
         (event.detail, event.question_id, event.options) = (detail, question_id, options);
     }
     if let Some(detail) = &mut event.detail {
@@ -407,7 +419,9 @@ async fn send(handler: &crate::Handler, mut event: AttentionEvent) {
 }
 
 #[cfg(unix)]
-type QuestionFields = (Option<String>, Option<String>, Option<Vec<String>>);
+type Described = Option<(Vec<String>, nova_proto::QuestionInfo)>;
+#[cfg(unix)]
+type QuestionFields = (Option<String>, Option<String>, Option<Vec<String>>, Described);
 #[cfg(unix)]
 type Fetched = (AttentionEvent, u64, Result<QuestionFields, String>);
 
@@ -508,11 +522,12 @@ async fn send_watched(
 ) {
     use std::sync::atomic::Ordering;
     if minor.load(Ordering::Acquire) < 4 { return; }
+    if event.kind == AttentionKind::NeedsYou && crate::sessions::is_replaying(&event.session) { return; }
     let informational = matches!(event.kind, AttentionKind::Finished | AttentionKind::Failed);
     let needs_fetch = informational
         || (event.kind == AttentionKind::NeedsYou && crate::sessions::question(&event.session).3);
     if informational { event.detail = Some(fallback_text(&event)); }
-    send(handler, event.clone()).await;
+    send_for_minor(handler, event.clone(), minor).await;
     if needs_fetch {
         let fetched = fetched.clone();
         tokio::spawn(async move {
@@ -540,7 +555,7 @@ async fn send_watched(
                         Ok(None)
                     }).await;
                     match result {
-                        Ok(Ok(Some(summary))) => { let _ = fetched.send((event, generation, Ok((Some(summary), None, None)))); return; }
+                        Ok(Ok(Some(summary))) => { let _ = fetched.send((event, generation, Ok((Some(summary), None, None, None)))); return; }
                         Ok(Ok(None)) => return,
                         Ok(Err(error)) => eprintln!("attention summary retrieval failed for session {}: {error}", event.session),
                         Err(_) => eprintln!("attention summary retrieval failed for session {}: session read timed out", event.session),
@@ -559,7 +574,11 @@ async fn send_watched(
                         match read.questions.last() {
                             Some(question) => {
                                 let fields = crate::sessions::question_fields(question);
-                                if crate::sessions::question_complete(question, &fields.0, &fields.1, &fields.2) { Ok(fields) }
+                                if crate::sessions::question_complete(question, &fields.0, &fields.1, &fields.2) {
+                                    let records = read.records.iter().map(|record| record.record.clone()).collect::<Vec<_>>();
+                                    let described = (question["method"] == "select").then(|| crate::question_info::describe(question, &records)).flatten();
+                                    Ok((fields.0, fields.1, fields.2, described))
+                                }
                                 else { Err((true, "question text, id or options unavailable".into())) }
                             }
                             None => Err((true, "no pending question in session snapshot".into())),
@@ -595,9 +614,27 @@ async fn send_for_minor(
     event: AttentionEvent,
     minor: &std::sync::atomic::AtomicU16,
 ) {
-    if minor.load(std::sync::atomic::Ordering::Acquire) >= 4 {
-        send(handler, event).await;
+    send_for_minor_described(handler, event, minor, None).await;
+}
+
+#[cfg(unix)]
+async fn send_for_minor_described(
+    handler: &crate::Handler,
+    mut event: AttentionEvent,
+    minor: &std::sync::atomic::AtomicU16,
+    mut described: Described,
+) {
+    if event.kind == AttentionKind::NeedsYou && crate::sessions::is_replaying(&event.session) { return; }
+    if event.kind == AttentionKind::NeedsYou && event.question_id.is_none() {
+        let (detail, id, options, _, info) = crate::sessions::question(&event.session);
+        (event.detail, event.question_id, event.options) = (detail, id, options);
+        described = info;
     }
+    let version = minor.load(std::sync::atomic::Ordering::Acquire);
+    if u64::from(version) >= nova_proto::QUESTION_MINOR {
+        if let Some((labels, info)) = described { event.options = Some(labels); event.question = Some(info); }
+    }
+    if version >= 4 { send(handler, event).await; }
 }
 
 #[cfg(test)]
