@@ -67,6 +67,22 @@ pub async fn ask(
     ask_with_images(shared, client, status, actor, message, Vec::new(), false, timeout_secs, events, cancel).await
 }
 
+struct PendingOffer<'a> {
+    shared: &'a Shared,
+    at: Option<i64>,
+}
+
+impl Drop for PendingOffer<'_> {
+    fn drop(&mut self) {
+        if let Some(at) = self.at {
+            let result = self.shared.lock().map_err(|_| ()).and_then(|guard| {
+                crate::services::repeats::withdraw_offer(&guard.0, at).map_err(|_| ())
+            });
+            if result.is_err() { eprintln!("failed to withdraw repeated request offer"); }
+        }
+    }
+}
+
 pub async fn ask_with_images(
     shared: &Shared,
     client: Option<BrainClient>,
@@ -106,14 +122,17 @@ pub async fn ask_with_images(
             _ => crate::services::turn_origin::TurnOrigin::new(actor.as_audit(), false),
         };
         let mut brain_message = message.to_owned();
+        let mut pending_offer = PendingOffer { shared, at: None };
         if matches!(actor, Actor::Control(_)) {
             let owner_text = message.rsplit_once("\n\n[Adjuntos: ")
                 .filter(|(_, suffix)| suffix.ends_with(']'))
                 .map_or(message, |(text, _)| text);
+            let recorded_at = now();
             let recorded = shared.lock().map_err(|_| "store lock unavailable".to_owned())
-                .and_then(|guard| crate::services::repeats::record(&guard.0, owner_text, now()).map_err(|e| e.to_string()));
+                .and_then(|guard| crate::services::repeats::record(&guard.0, owner_text, recorded_at).map_err(|e| e.to_string()));
             match recorded {
                 Ok(Some(count)) => {
+                    pending_offer.at = Some(recorded_at);
                     brain_message.push_str(crate::services::repeats::MARK);
                     brain_message.push_str(&crate::services::repeats::hint(count));
                 }
@@ -156,6 +175,8 @@ pub async fn ask_with_images(
             };
             error(code, e.to_string())
         }) };
+        if matches!(&result, Ok(answer) if !answer.aborted) { pending_offer.at = None; }
+        drop(pending_offer);
         result.map(|answer| BrainAnswer {
             text: answer.text,
             aborted: answer.aborted,
@@ -277,6 +298,27 @@ mod tests {
             tokio::sync::broadcast::channel(64).0,
             tokio::sync::mpsc::channel(256).0,
         )))
+    }
+
+    #[tokio::test]
+    async fn failed_repeat_ask_can_offer_again() {
+        let shared = shared();
+        let text = "resumen semanal tareas equipo proyecto";
+        let now = crate::daemon::serve::now();
+        {
+            let guard = shared.lock().unwrap();
+            crate::services::repeats::record(&guard.0, text, now - 1200).unwrap();
+            crate::services::repeats::record(&guard.0, text, now - 600).unwrap();
+        }
+        let (stream, peer) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(stream);
+        let client = BrainClient::new(reader, writer);
+        drop(peer);
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel, rx) = tokio::sync::oneshot::channel();
+        assert!(ask(&shared, Some(client), BrainStatus::Ready, &Actor::Control("phone".into()), text, None, events, rx).await.is_err());
+        let guard = shared.lock().unwrap();
+        assert_eq!(crate::services::repeats::record(&guard.0, text, now + 601).unwrap(), Some(4));
     }
 
     #[tokio::test]

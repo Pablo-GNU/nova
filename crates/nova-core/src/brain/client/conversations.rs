@@ -545,6 +545,15 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn titles_hide_full_and_truncated_repeat_notes() {
+        for title in ["Resumen [Nota interna de Nova] consejo", "Resumen [Nota i", "Resumen [Nota interna…"] {
+            assert_eq!(super::safe_title(&json!(title)).as_deref(), Some("Resumen"));
+        }
+        assert_eq!(super::safe_title(&json!("Resumen [Nota" )).as_deref(), Some("Resumen [Nota"));
+        assert_eq!(super::safe_title(&json!("Plan normal")).as_deref(), Some("Plan normal"));
+    }
+
+    #[test]
     fn history_hides_repeat_notes_but_preserves_assistant_text() {
         let data = json!({"messages":[
             {"role":"user","content":"mis palabras\n\n[Nota interna de Nova] consejo"},

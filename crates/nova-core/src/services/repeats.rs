@@ -5,7 +5,14 @@ use rusqlite::params;
 pub const MARK: &str = "\n\n[Nota interna de Nova] ";
 
 pub fn without_hint(text: &str) -> &str {
-    text.rsplit_once(MARK).map_or(text, |(original, _)| original)
+    const LABEL: &str = "[Nota interna de Nova]";
+    let complete = text.rfind(LABEL);
+    let tail = text.strip_suffix('…').unwrap_or(text);
+    let partial = tail.rfind('[').filter(|&i| {
+        let prefix = &tail[i..];
+        prefix.len() >= 6 && prefix.len() < LABEL.len() && LABEL.starts_with(prefix)
+    });
+    complete.into_iter().chain(partial).max().map_or(text, |i| text[..i].trim_end())
 }
 
 const DAY: i64 = 86_400;
@@ -62,6 +69,11 @@ pub fn record(store: &Store, text: &str, now: i64) -> Result<Option<u32>, storag
         store.conn.execute("DELETE FROM repeated_requests WHERE id NOT IN (SELECT id FROM repeated_requests ORDER BY created_at DESC, id DESC LIMIT 500)", [])?;
         Ok(offer.then_some(count))
     })
+}
+
+pub fn withdraw_offer(store: &Store, now: i64) -> Result<(), storage::Error> {
+    store.conn.execute("UPDATE repeated_requests SET offered_at = NULL WHERE actor = 'owner' AND created_at = ?1 AND offered_at = ?1", [now])?;
+    Ok(())
 }
 
 pub fn hint(count: u32) -> String {
