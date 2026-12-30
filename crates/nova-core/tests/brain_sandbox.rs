@@ -170,8 +170,11 @@ async fn supervisor_runs_isolated_and_connects_to_read_only_ipc() {
     let script = format!(r##"#!/bin/sh
 [ ! -r '{}/secrets.key' ] || exit 21
 (touch '{}/planted') 2>/dev/null && exit 22
+(echo planted > "$HOME/planted") 2>/dev/null && exit 24
+(echo planted > "$HOME/.gentle-shell/agent/skills/x") 2>/dev/null && exit 25
+(echo planted > "$HOME/.gentle-shell/agent/settings.json") 2>/dev/null && exit 26
 {}
-printf 'isolated\n' > "$HOME/proof"
+printf 'isolated\n' > "$HOME/work/proof"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   printf '{{"id":%s,"type":"response","success":true,"data":{{"isStreaming":false,"isCompacting":false,"autoCompactionEnabled":true}}}}\n' "$id"
@@ -185,7 +188,7 @@ done
     let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(50), Duration::from_millis(100), Duration::from_secs(300));
     let mut status = supervisor.watch_status();
     tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| *s == BrainStatus::Ready)).await.unwrap().unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("brain/root/proof")).unwrap(), "isolated\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("brain/root/work/proof")).unwrap(), "isolated\n");
     assert!(!ipc.join("planted").exists());
     if python {
         let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();

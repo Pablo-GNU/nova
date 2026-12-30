@@ -80,7 +80,7 @@ jobs:
           restore-keys: |
             rust-${{ runner.os }}-${{ runner.arch }}-
       - name: Real sandbox tests
-        run: cargo test --locked -p nova-core --test brain --test brain_sandbox --test mcp_proxy_core --test mcp_relay_sandbox --test mcp_sandbox
+        run: cargo test --locked --no-fail-fast -p nova-core --test brain --test brain_sandbox --test mcp_proxy_core --test mcp_relay_sandbox --test mcp_sandbox
       - run: cargo test --locked --workspace --no-fail-fast
 
   windows:
