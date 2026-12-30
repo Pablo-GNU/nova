@@ -1,0 +1,34 @@
+name: Feature request
+description: Propose an idea for Nova.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to change and why?
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Core and operator CLI
+        - Client
+        - Control app
+        - PWA
+        - Board
+        - Administration web
+        - Brain
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit, if relevant
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional details or logs
+      description: Remove tokens, addresses and personal data before posting. Never post a security vulnerability here.
