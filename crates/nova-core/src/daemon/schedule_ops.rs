@@ -86,7 +86,7 @@ fn next_text(schedule: &Schedule, now: i64) -> Option<String> {
 
 fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Value, Error> {
     let (mut task, baseline) = if action == "create" {
-        (ScheduledTask { id: String::new(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None }, Value::Null)
+        (ScheduledTask { id: String::new(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets: vec![], deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None }, Value::Null)
     } else {
         let task = store.get_scheduled_task(required(v,"task_id")?)?;
         let baseline = configuration(&task);
@@ -223,7 +223,7 @@ mod registered_tests {
     fn schedule_registered_rejections_preserve_previous_requester() {
         let store = Store::open_in_memory().unwrap();
         let wake = Notify::new();
-        let mut task = ScheduledTask { id:"test-4af671dc-disabled".into(), name:"test".into(), instruction:"test".into(), cron:"* * * * *".into(), enabled:false, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        let mut task = ScheduledTask { id:"test-4af671dc-disabled".into(), name:"test".into(), instruction:"test".into(), cron:"* * * * *".into(), enabled:false, deliver_ntfy:false, deliver_voice_device:None, voice_targets: vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
         store.create_scheduled_task(&task).unwrap();
         for id in [&*task.id, "test-1fd82c9a-missing"] {
             let v = json!({"action":"run_now","task_id":id});
@@ -280,7 +280,7 @@ fn request_impl(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, 
             }
             "create" => {
                 let mut bytes = [0u8;16]; getrandom::fill(&mut bytes).map_err(|e| invalid(format!("No se pudo generar identificador: {e}")))?;
-                let mut task = ScheduledTask { id: bytes.iter().map(|b| format!("{b:02x}")).collect(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None };
+                let mut task = ScheduledTask { id: bytes.iter().map(|b| format!("{b:02x}")).collect(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets: vec![], deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None };
                 apply(&mut task,v)?;
                 if actor.starts_with("control:") { if let Some(enabled) = v.get("enabled") { task.enabled = enabled.as_bool().ok_or_else(|| invalid("enabled debe ser booleano"))?; } }
                 task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None };

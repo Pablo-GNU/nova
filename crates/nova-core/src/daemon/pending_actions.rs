@@ -714,7 +714,7 @@ mod notice_tests {
             .create("TOKEN", "private-value", vec![], "test", 1).unwrap();
         let mut task = ScheduledTask { id:"t".into(), name:"Informe".into(),
             instruction:"Hazlo".into(), cron:"0 0 * * *".into(), enabled:true,
-            deliver_ntfy:true, deliver_voice_device:Some("phone".into()),
+            deliver_ntfy:true, deliver_voice_device:Some("phone".into()), voice_targets: vec![],
             deliver_conversation:true, created_at:1, updated_at:1, last_run_at:None,
             next_run_at:Some(999) };
         store.create_scheduled_task(&task).unwrap();

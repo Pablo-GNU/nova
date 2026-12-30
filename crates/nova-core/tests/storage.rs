@@ -202,14 +202,14 @@ fn pwa_session_schema_fresh_and_v21_migration() {
     let (_dir, path) = file_db();
     let store = Store::open(&path).unwrap();
     store.insert_node(&node("keep")).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 23);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
-        ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=21;").unwrap();
+        ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=21;").unwrap();
     drop(db);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 23);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(store.get_node("keep").unwrap().id, "keep");
     drop(store);
     let db = Connection::open(&path).unwrap();
@@ -263,8 +263,8 @@ fn migration_16_preserves_existing_file_transfer() {
     for (name, sql) in schema {
         if matches!(name.as_str(), "secrets" | "pending_secret_proposals" | "pending_actions"
             | "trust_confirmations" | "trust_confirmation_revoke" | "push_subscriptions"
-            | "push_subscription_revoke" | "pwa_sessions" | "pwa_session_revoke") { continue; }
-        let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else { sql };
+            | "push_subscription_revoke" | "pwa_sessions" | "pwa_session_revoke" | "voice_groups") { continue; }
+        let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else if name == "scheduled_tasks" { sql.replace(", voice_targets_json TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
     old_db.execute("INSERT INTO file_transfers(id,from_kind,to_kind,name,size,sha256,mime,state,created_at,updated_at) VALUES ('old','control','node','a',1,'hash','text/plain','receiving',1,1)", []).unwrap();
@@ -290,8 +290,8 @@ fn pending_action_migrates_v18_and_claims_once() {
     for (name, sql) in schema {
         if !matches!(name.as_str(), "pending_actions" | "trust_confirmations"
             | "trust_confirmation_revoke" | "push_subscriptions" | "push_subscription_revoke"
-            | "pwa_sessions" | "pwa_session_revoke") {
-            let sql = if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else { sql };
+            | "pwa_sessions" | "pwa_session_revoke" | "voice_groups") {
+            let sql = if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else if name == "scheduled_tasks" { sql.replace(", voice_targets_json TEXT NULL", "") } else { sql };
             old_db.execute_batch(&sql).unwrap();
         }
     }
@@ -318,7 +318,7 @@ fn push_schema_fresh_and_migrates_v20() {
     let (_dir, path) = file_db();
     let store = Store::open(&path).unwrap();
     store.insert_node(&node("keep")).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 23);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     drop(store);
     let db = Connection::open(&path).unwrap();
     let count: i64 = db.query_row("SELECT count(*) FROM push_subscriptions", [], |r| r.get(0))
@@ -326,10 +326,10 @@ fn push_schema_fresh_and_migrates_v20() {
     assert_eq!(count, 0);
     db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions; \
-        ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=20;").unwrap();
+        ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=20;").unwrap();
     drop(db);
     let migrated = Store::open(&path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 23);
+    assert_eq!(migrated.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(migrated.get_node("keep").unwrap().id, "keep");
     assert!(migrated.push_subscriptions().unwrap().is_empty());
 }
@@ -362,7 +362,7 @@ fn push_subscriptions_replace_conditional_delete_revoke_and_cascade() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 23);
+    assert_eq!(SCHEMA_VERSION, 24);
 }
 
 #[test]

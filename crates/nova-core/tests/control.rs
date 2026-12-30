@@ -5752,7 +5752,7 @@ async fn terminal_quiet_pending_notice_does_not_block_scheduled_reminder() {
     store.create_scheduled_task(&nova_core::storage::ScheduledTask {
         id: "reminder".into(), name: "reminder".into(), instruction: "recordar".into(),
         cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: false,
-        deliver_voice_device: Some("control".into()), deliver_conversation: false,
+        deliver_voice_device: Some("control".into()), voice_targets: vec![], deliver_conversation: false,
         created_at: now, updated_at: now, last_run_at: None, next_run_at: None,
     }).unwrap();
     terminal.send(&Envelope::new("run-reminder", "control", None,
@@ -5809,7 +5809,7 @@ async fn terminal_stalled_notice_yields_to_scheduled_reminder() {
     store.create_scheduled_task(&nova_core::storage::ScheduledTask {
         id: "reminder".into(), name: "reminder".into(), instruction: "recordar".into(),
         cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: false,
-        deliver_voice_device: Some("control".into()), deliver_conversation: false,
+        deliver_voice_device: Some("control".into()), voice_targets: vec![], deliver_conversation: false,
         created_at: now, updated_at: now, last_run_at: None, next_run_at: None,
     }).unwrap();
     terminal.send(&Envelope::new("run-reminder", "control", None,
@@ -5936,7 +5936,7 @@ async fn terminal_notice_retries_failed_synthesis_with_backoff() {
     store.create_scheduled_task(&nova_core::storage::ScheduledTask {
         id: "backoff-reminder".into(), name: "reminder".into(), instruction: "recordar".into(),
         cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: false,
-        deliver_voice_device: Some("control".into()), deliver_conversation: false,
+        deliver_voice_device: Some("control".into()), voice_targets: vec![], deliver_conversation: false,
         created_at: now, updated_at: now, last_run_at: None, next_run_at: None,
     }).unwrap();
     let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<Envelope>();

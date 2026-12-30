@@ -18,7 +18,7 @@ mod brain_executor_tests {
         }
     }
     fn task() -> ScheduledTask {
-        ScheduledTask { id: "one".into(), name: "Noticias".into(), instruction: "Busca".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, deliver_conversation: true, created_at: 0, updated_at: 0, last_run_at: None, next_run_at: None }
+        ScheduledTask { id: "one".into(), name: "Noticias".into(), instruction: "Busca".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, voice_targets: vec![], deliver_conversation: true, created_at: 0, updated_at: 0, last_run_at: None, next_run_at: None }
     }
     struct BlockingExecutor { started: Arc<tokio::sync::Notify>, second: Arc<tokio::sync::Notify> }
     impl Executor for BlockingExecutor {

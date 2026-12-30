@@ -1,7 +1,50 @@
 use nova_core::storage::{ScheduledRun, ScheduledTask, Store};
 
 fn sample_task() -> ScheduledTask {
-    ScheduledTask { id: "one".into(), name: "name".into(), instruction: "instruction".into(), cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: true, deliver_voice_device: None, deliver_conversation: false, created_at: 1, updated_at: 1, last_run_at: None, next_run_at: None }
+    ScheduledTask { id: "one".into(), name: "name".into(), instruction: "instruction".into(), cron: "0 7 * * *".into(), enabled: true, deliver_ntfy: true, deliver_voice_device: None, voice_targets: vec![], deliver_conversation: false, created_at: 1, updated_at: 1, last_run_at: None, next_run_at: None }
+}
+
+
+#[test]
+fn voice_targets_roundtrip_and_legacy_writes() {
+    use nova_proto::VoiceTarget::{Device, Group};
+    let store = Store::open_in_memory().unwrap();
+    let mut task = sample_task();
+    let targets = vec![Device("kitchen".into()), Device("office".into()), Group("home".into())];
+    task.set_voice_targets(targets.clone());
+    assert_eq!(task.deliver_voice_device.as_deref(), Some("kitchen"));
+    store.create_scheduled_task(&task).unwrap();
+    assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, targets);
+    let mut saved = store.get_scheduled_task("one").unwrap();
+    saved.deliver_voice_device = Some("bedroom".into());
+    store.update_scheduled_task(&saved).unwrap();
+    assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, vec![Device("bedroom".into())]);
+    saved.set_voice_targets(vec![Group("home".into())]);
+    assert_eq!(saved.deliver_voice_device, None);
+    store.update_scheduled_task(&saved).unwrap();
+    assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, vec![Group("home".into())]);
+    saved.set_voice_targets(vec![]);
+    store.update_scheduled_task(&saved).unwrap();
+    assert!(store.get_scheduled_task("one").unwrap().voice_targets.is_empty());
+    saved.deliver_voice_device = Some("legacy".into());
+    store.update_scheduled_task(&saved).unwrap();
+    assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, vec![Device("legacy".into())]);
+}
+
+#[test]
+fn v23_voice_device_migrates_to_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let store = Store::open(&path).unwrap();
+    let mut task = sample_task();
+    task.deliver_voice_device = Some("kitchen".into());
+    store.create_scheduled_task(&task).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; PRAGMA user_version=23;").unwrap();
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, vec![nova_proto::VoiceTarget::Device("kitchen".into())]);
 }
 
 #[test]

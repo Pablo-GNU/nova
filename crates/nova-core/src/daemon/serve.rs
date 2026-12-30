@@ -7331,7 +7331,7 @@ mod tests {
     #[test]
     fn schedule_maintenance_prunes_old_finished_runs_not_running_or_recent() {
         let store = Store::open_in_memory().unwrap();
-        let task = storage::ScheduledTask { id:"one".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"0 7 * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        let task = storage::ScheduledTask { id:"one".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"0 7 * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets: vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
         store.create_scheduled_task(&task).unwrap();
         for (id, started, status) in [("old", 1, "ok"), ("running", 1, "running"), ("recent", 2, "ok")] {
             store.insert_scheduled_run(&storage::ScheduledRun { id:id.into(), task_id:"one".into(), due_at:started, started_at:started, finished_at:if status == "running" { None } else { Some(started) }, status:status.into(), delayed:false, output:None, error:None }).unwrap();
@@ -7348,7 +7348,7 @@ mod tests {
         let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
         shared.lock().unwrap().7.get_mut("test").unwrap().schedule_voice = Some((voice, enabled.clone()));
         let delivery = ScheduledDelivery { executor: PendingExecutor, shared };
-        let mut task = storage::ScheduledTask { id:"ebad5172".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"* * * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        let mut task = storage::ScheduledTask { id:"ebad5172".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"* * * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets: vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
         for device in [None, Some("test".into())] {
             task.deliver_voice_device = device;
             assert_eq!(delivery.deliver_manual(&task, "run", "resultado", Some("test")), None);
@@ -7379,7 +7379,7 @@ mod tests {
         let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
         shared.lock().unwrap().7.get_mut("test").unwrap().schedule_voice = Some((voice, enabled.clone()));
         let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
-        let mut task = storage::ScheduledTask { id: "scheduled".into(), name: "Tarea".into(), instruction: "hazlo".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: true, deliver_voice_device: Some("test".into()), deliver_conversation: true, created_at: 1, updated_at: 1, last_run_at: None, next_run_at: Some(1_700_000_100) };
+        let mut task = storage::ScheduledTask { id: "scheduled".into(), name: "Tarea".into(), instruction: "hazlo".into(), cron: "* * * * *".into(), enabled: true, deliver_ntfy: true, deliver_voice_device: Some("test".into()), voice_targets: vec![], deliver_conversation: true, created_at: 1, updated_at: 1, last_run_at: None, next_run_at: Some(1_700_000_100) };
         store.lock().unwrap().create_scheduled_task(&task).unwrap();
         let mut changes = shared.lock().unwrap().8.subscribe();
         let scheduler = Scheduler { store: store.clone(), executor: Arc::new(ScheduledDelivery { executor: Fake, shared: shared.clone() }) };

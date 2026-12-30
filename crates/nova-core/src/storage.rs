@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 23;
+pub const SCHEMA_VERSION: u32 = 24;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -119,6 +119,8 @@ const MIGRATIONS: &[&str] = &[
     WHEN NEW.status = 'revoked'
     BEGIN DELETE FROM pwa_sessions WHERE node_id = NEW.id; END;",
     "ALTER TABLE attention ADD COLUMN question_json TEXT NULL;",
+    "ALTER TABLE scheduled_tasks ADD COLUMN voice_targets_json TEXT NULL;
+     CREATE TABLE voice_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, devices_json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
 ];
 
 const MIGRATION_1: &str = "
@@ -2003,7 +2005,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version=22; INSERT INTO attention(node,session,kind,title,cwd,question_id,since,created_at,updated_at,options_json) VALUES('n','s','needs_you','title','/','q',1,1,1,'[\"a\"]');").unwrap();
         let store = Store::init(conn).unwrap();
         let row = store.get_attention(1).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 23);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(row.question, None);
         assert_eq!(row.question_id.as_deref(), Some("q"));
         assert_eq!(row.options, Some(vec!["a".into()]));

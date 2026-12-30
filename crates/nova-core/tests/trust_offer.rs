@@ -68,7 +68,7 @@ fn migrates_schema_19_with_nodes_intact() {
             previous.execute_batch(&sql).unwrap();
         }
     }
-    previous.execute("ALTER TABLE attention DROP COLUMN question_json", []).unwrap();
+    previous.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json;").unwrap();
     previous.execute("INSERT INTO nodes (id, display_name, os, user, host, fingerprint, status,
         bound_at) VALUES ('existing', 'existing', 'linux', 'user', 'host', 'existing', 'offline', 1)",
         []).unwrap();
@@ -100,7 +100,7 @@ fn interrupted_schema_20_migration_rolls_back() {
     store.insert_node(&node("maple", None, NodeStatus::Offline)).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE attention DROP COLUMN question_json;\
+    db.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json;\
         DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions;\
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions;\
         DROP TRIGGER trust_confirmation_revoke; DROP TABLE trust_confirmations;\

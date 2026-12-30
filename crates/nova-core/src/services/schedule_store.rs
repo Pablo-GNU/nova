@@ -1,5 +1,6 @@
 use crate::storage::{Error, Result, Store};
 use rusqlite::{params, OptionalExtension, Row};
+use nova_proto::VoiceTarget;
 
 const MAX_OUTPUT: usize = 16 * 1024;
 const RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
@@ -13,11 +14,34 @@ pub struct ScheduledTask {
     pub enabled: bool,
     pub deliver_ntfy: bool,
     pub deliver_voice_device: Option<String>,
+    pub voice_targets: Vec<VoiceTarget>,
     pub deliver_conversation: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_run_at: Option<i64>,
     pub next_run_at: Option<i64>,
+}
+
+impl ScheduledTask {
+    pub fn set_voice_targets(&mut self, targets: Vec<VoiceTarget>) {
+        self.deliver_voice_device = targets.iter().find_map(|target| match target {
+            VoiceTarget::Device(device) => Some(device.clone()),
+            VoiceTarget::Group(_) => None,
+        });
+        self.voice_targets = targets;
+    }
+
+    fn voice_targets_json(&self) -> Result<Option<String>> {
+        let first = self.voice_targets.iter().find_map(|target| match target {
+            VoiceTarget::Device(device) => Some(device.as_str()),
+            VoiceTarget::Group(_) => None,
+        });
+        let legacy = self.deliver_voice_device.as_ref().filter(|device| first != Some(device.as_str()))
+            .map(|device| vec![VoiceTarget::Device(device.clone())]);
+        let targets = legacy.as_deref().unwrap_or(&self.voice_targets);
+        if targets.is_empty() { return Ok(None); }
+        serde_json::to_string(targets).map(Some).map_err(|e| Error::Corrupt(e.to_string()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +58,13 @@ pub struct ScheduledRun {
 }
 
 fn task_row(row: &Row<'_>) -> rusqlite::Result<ScheduledTask> {
-    Ok(ScheduledTask { id: row.get(0)?, name: row.get(1)?, instruction: row.get(2)?, cron: row.get(3)?, enabled: row.get(4)?, deliver_ntfy: row.get(5)?, deliver_voice_device: row.get(6)?, deliver_conversation: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?, last_run_at: row.get(10)?, next_run_at: row.get(11)? })
+    let device: Option<String> = row.get(6)?;
+    let json: Option<String> = row.get("voice_targets_json")?;
+    let voice_targets = match json {
+        Some(json) => serde_json::from_str(&json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(row.as_ref().column_index("voice_targets_json").unwrap(), rusqlite::types::Type::Text, Box::new(e)))?,
+        None => device.iter().cloned().map(VoiceTarget::Device).collect(),
+    };
+    Ok(ScheduledTask { voice_targets, id: row.get(0)?, name: row.get(1)?, instruction: row.get(2)?, cron: row.get(3)?, enabled: row.get(4)?, deliver_ntfy: row.get(5)?, deliver_voice_device: device, deliver_conversation: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?, last_run_at: row.get(10)?, next_run_at: row.get(11)? })
 }
 
 fn run_row(row: &Row<'_>) -> rusqlite::Result<ScheduledRun> {
@@ -72,8 +102,8 @@ impl Store {
         super::schedule::Schedule::new(&task.cron).map_err(Error::InvalidState)?;
         self.guard_write()?;
         self.conn.execute(
-            "INSERT INTO scheduled_tasks (id,name,instruction,cron,enabled,deliver_ntfy,deliver_voice_device,deliver_conversation,created_at,updated_at,last_run_at,next_run_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![task.id,task.name,task.instruction,task.cron,task.enabled,task.deliver_ntfy,task.deliver_voice_device,task.deliver_conversation,task.created_at,task.updated_at,task.last_run_at,task.next_run_at],
+            "INSERT INTO scheduled_tasks (id,name,instruction,cron,enabled,deliver_ntfy,deliver_voice_device,deliver_conversation,created_at,updated_at,last_run_at,next_run_at,voice_targets_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![task.id,task.name,task.instruction,task.cron,task.enabled,task.deliver_ntfy,task.deliver_voice_device,task.deliver_conversation,task.created_at,task.updated_at,task.last_run_at,task.next_run_at,task.voice_targets_json()?],
         )?;
         Ok(())
     }
@@ -89,7 +119,7 @@ impl Store {
     pub fn update_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
         super::schedule::Schedule::new(&task.cron).map_err(Error::InvalidState)?;
         self.guard_write()?;
-        let n = self.conn.execute("UPDATE scheduled_tasks SET name=?2,instruction=?3,cron=?4,enabled=?5,deliver_ntfy=?6,deliver_voice_device=?7,deliver_conversation=?8,updated_at=?9,last_run_at=?10,next_run_at=?11 WHERE id=?1", params![task.id,task.name,task.instruction,task.cron,task.enabled,task.deliver_ntfy,task.deliver_voice_device,task.deliver_conversation,task.updated_at,task.last_run_at,task.next_run_at])?;
+        let n = self.conn.execute("UPDATE scheduled_tasks SET name=?2,instruction=?3,cron=?4,enabled=?5,deliver_ntfy=?6,deliver_voice_device=?7,deliver_conversation=?8,updated_at=?9,last_run_at=?10,next_run_at=?11,voice_targets_json=?12 WHERE id=?1", params![task.id,task.name,task.instruction,task.cron,task.enabled,task.deliver_ntfy,task.deliver_voice_device,task.deliver_conversation,task.updated_at,task.last_run_at,task.next_run_at,task.voice_targets_json()?])?;
         if n == 0 { return Err(missing("scheduled task", &task.id)); }
         Ok(())
     }
