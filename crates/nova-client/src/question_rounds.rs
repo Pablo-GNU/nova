@@ -45,7 +45,9 @@ impl Replay {
         if title != self.title || round.options != self.expected { return Err(ReplayError::Unexpected); }
         self.steps += 1;
         self.early = false;
-        if let Some(index) = round.options.iter().zip(&self.wanted).position(|((_, checked), wanted)| checked != wanted) {
+        let mismatch = round.options.iter().zip(&self.wanted).position(|((_, checked), wanted)| *checked && !*wanted)
+            .or_else(|| round.options.iter().zip(&self.wanted).position(|((_, checked), wanted)| !*checked && *wanted));
+        if let Some(index) = mismatch {
             let reply = options[index].clone();
             self.expected[index].1 = !self.expected[index].1;
             self.early = self.expected.iter().all(|(_, checked)| *checked) && self.wanted.iter().all(|wanted| *wanted);
@@ -100,6 +102,29 @@ mod tests {
                 }
             }
             for (label, checked) in ["A", "B", "C", "D"].iter().zip(state) { assert_eq!(checked, wanted.contains(label)); }
+        }
+    }
+    #[test]
+    fn removes_unwanted_before_adding_wanted() {
+        for (initial, wanted, expected) in [
+            (vec![true, false], vec!["B"], vec!["[x] A", "[ ] B", "Done"]),
+            (vec![false, true, true], vec!["A"], vec!["[x] B", "[x] C", "[ ] A", "Done"]),
+        ] {
+            let mut state = initial;
+            let first = parse_round(&rows(&state)).unwrap();
+            let mut replay = Replay::new("Q".into(), &first, &strings(&wanted)).unwrap();
+            for expected_reply in expected {
+                let options = rows(&state);
+                match replay.next("Q", &options).unwrap() {
+                    Step::Reply(reply) => {
+                        assert_eq!(reply, expected_reply);
+                        let index = options.iter().position(|option| option == &reply).unwrap();
+                        state[index] = !state[index];
+                        assert!(!state.iter().all(|checked| *checked));
+                    }
+                    Step::Finish(reply) => assert_eq!(reply, expected_reply),
+                }
+            }
         }
     }
     #[test]
