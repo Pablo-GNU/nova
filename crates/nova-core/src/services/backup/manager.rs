@@ -1,0 +1,129 @@
+use std::{fs, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}, sync::{Mutex, TryLockError}};
+use serde::{Deserialize, Serialize};
+use crate::brain_fs::BrainRoot;
+use super::{archive::{self, BackupError, BackupInfo, Kind}, collect::Warning, policy::{self, Attempts}, seal::BackupKeys};
+
+static RUNNING: Mutex<()> = Mutex::new(());
+
+pub(crate) struct Manager { state: PathBuf }
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub(crate) struct Status { pub last_ok: Option<Done>, pub last_failure: Option<Failed>, #[serde(default)] pub attempts: Attempts }
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct Done { pub at: i64, pub file: String, pub bytes: u64, pub automatic: bool, pub warnings: Vec<String> }
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct Failed { pub at: i64, pub automatic: bool, pub message: String }
+#[derive(Debug)]
+pub(crate) enum RunError { NotConfigured, Busy, Failed(String) }
+
+impl Manager {
+    pub(crate) fn new(state: impl Into<PathBuf>) -> Self { Self { state: state.into() } }
+    fn dir(&self) -> PathBuf { self.state.join("backups") }
+    fn keys(&self) -> PathBuf { self.dir().join("keys.json") }
+    pub(crate) fn configured(&self) -> bool { self.keys().exists() }
+    pub(crate) fn set_passphrase(&self, current: Option<&str>, new: &str) -> Result<(), String> {
+        if self.configured() {
+            let keys = BackupKeys::load(&self.keys()).map_err(|_| "No se pudieron leer las claves.".to_string())?;
+            if !current.is_some_and(|p| keys.verify_passphrase(p)) { return Err("Contraseña actual incorrecta.".into()); }
+        }
+        let keys = BackupKeys::create(new).map_err(|_| "No se pudo crear la contraseña de copia.".to_string())?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(self.dir()).map_err(|_| "No se pudo guardar la contraseña.".to_string())?;
+        keys.save(&self.keys()).map_err(|_| "No se pudo guardar la contraseña.".to_string())
+    }
+    pub(crate) fn status(&self) -> Status {
+        BrainRoot::open(&self.dir()).and_then(|root| root.read(Path::new("status.json"), 1024 * 1024)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+    fn save_status(&self, status: &Status) -> Result<(), String> {
+        let data=serde_json::to_vec(status).map_err(|_| "No se pudo guardar el estado.".to_string())?;
+        BrainRoot::open(&self.dir()).and_then(|root| root.write_atomic(Path::new("status.json"), &data, 0o600)).map_err(|_| "No se pudo guardar el estado.".to_string())
+    }
+    pub(crate) fn due(&self, now: i64) -> bool { self.configured() && policy::due(&self.status().attempts, now) }
+    pub(crate) fn list(&self) -> std::io::Result<Vec<BackupInfo>> { archive::list(&self.dir()) }
+    pub(crate) fn path_of(&self, file: &str) -> Option<PathBuf> {
+        self.list().ok()?.iter().any(|info| info.file == file).then(|| self.dir().join(file))
+    }
+    pub(crate) fn delete(&self, file: &str) -> Result<(), String> {
+        let all=self.list().map_err(|_| "No se pudieron listar las copias.".to_string())?;
+        if !all.iter().any(|info| info.file == file) { return Err("Copia no encontrada.".into()); }
+        if all.len() <= 1 { return Err("No se puede borrar la última copia.".into()); }
+        fs::remove_file(self.dir().join(file)).map_err(|_| "No se pudo borrar la copia.".into())
+    }
+    pub(crate) fn run(&self, kind: Kind, now: i64) -> Result<Done, RunError> {
+        self.run_inner(kind, now, |state,keys,dest,kind,now| archive::create(state,keys,dest,kind,now,&archive::disk_space))
+    }
+    fn run_inner(&self, kind: Kind, now: i64, create: impl FnOnce(&Path, &BackupKeys, &Path, Kind, i64) -> Result<(BackupInfo, Vec<Warning>), BackupError>) -> Result<Done, RunError> {
+        let _guard=match RUNNING.try_lock() { Ok(g)=>g, Err(TryLockError::WouldBlock)=>return Err(RunError::Busy), Err(TryLockError::Poisoned(e))=>e.into_inner() };
+        if !self.configured() { return Err(RunError::NotConfigured); }
+        let automatic=kind==Kind::Automatic;
+        let mut status=self.status();
+        let result=BackupKeys::load(&self.keys()).map_err(|_| BackupError::Keys)
+            .and_then(|keys| create(&self.state,&keys,&self.dir(),kind,now));
+        match result {
+            Ok((info,warnings)) => {
+                let mut done=Done { at:now,file:info.file,bytes:info.bytes,automatic,warnings:warnings.into_iter().map(|w| match w { Warning::MemoryBusy=>"memory_busy", Warning::MemoryUnreadable=>"memory_unreadable" }.to_string()).collect() };
+                status.last_failure=None;
+                if automatic { status.attempts=policy::after(&status.attempts,now,true); }
+                status.last_ok=Some(done.clone()); self.save_status(&status).map_err(RunError::Failed)?;
+                match self.list() {
+                    Ok(all) => for file in policy::to_delete(&all,now) { if fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
+                    Err(_) => done.warnings.push("rotation".into()),
+                }
+                if done.warnings.iter().any(|w| w == "rotation") { status.last_ok=Some(done.clone()); self.save_status(&status).map_err(RunError::Failed)?; }
+                Ok(done)
+            }
+            Err(error) => {
+                let message=error.to_string(); status.last_failure=Some(Failed { at:now,automatic,message:message.clone() });
+                if automatic { status.attempts=policy::after(&status.attempts,now,false); }
+                self.save_status(&status).map_err(RunError::Failed)?; Err(RunError::Failed(message))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::backup::{archive::{Kind, BackupError, BackupInfo, tests::{fixture, PASS, NOW}}, extract, seal::BackupKeys};
+    use std::{fs, sync::Mutex};
+    static TEST: Mutex<()> = Mutex::new(());
+    fn setup() -> (tempfile::TempDir, Manager) {
+        let (t,state,_,keys)=fixture();
+        fs::create_dir(state.join("backups")).unwrap();
+        keys.save(&state.join("backups/keys.json")).unwrap();
+        (t,Manager::new(state))
+    }
+    fn simulated(m: &Manager, kind: Kind, now: i64, fail: bool) -> Result<Done,RunError> {
+        m.run_inner(kind,now,|_,_,dest,kind,now| {
+            if fail { return Err(BackupError::NoSpace); }
+            let date=chrono::DateTime::from_timestamp(now,0).unwrap().format("%Y%m%d-%H%M%S");
+            let file=format!("nova-{date}-{}.novabackup",if kind==Kind::Automatic {"auto"} else {"manual"});
+            fs::write(dest.join(&file),b"x").unwrap();
+            Ok((BackupInfo {file,bytes:1,created_at:now,kind},vec![]))
+        })
+    }
+    #[test] fn lifecycle_and_rotation() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        const NOW: i64 = 1699964000;
+        let old=simulated(&m,Kind::Automatic,NOW-86400*20,false).unwrap();
+        assert!(matches!(simulated(&m,Kind::Automatic,NOW,true),Err(RunError::Failed(_))));
+        assert!(m.path_of(&old.file).is_some()); assert_eq!(m.status().last_failure.unwrap().message,BackupError::NoSpace.to_string());
+        assert!(!m.due(NOW+3599)); assert!(m.due(NOW+3600));
+        let done=simulated(&m,Kind::Automatic,NOW+3600,false).unwrap();
+        assert!(m.status().last_failure.is_none()); assert_eq!(m.status().last_ok.unwrap().file,done.file); assert!(!m.due(NOW+7200));
+        assert!(m.path_of(&old.file).is_none()); assert!(m.path_of("../x").is_none()); assert!(m.path_of("unknown").is_none());
+        assert!(m.delete(&done.file).is_err());
+        let manual=simulated(&m,Kind::Manual,NOW+7200,false).unwrap(); assert!(m.delete(&manual.file).is_ok()); assert!(m.path_of(&done.file).is_some());
+        fs::write(m.state.join("backups/status.json"),b"bad").unwrap(); assert!(m.status().last_ok.is_none());
+    }
+    #[test] fn configuration_busy_and_restore() {
+        let _guard=TEST.lock().unwrap(); let (t,state,_,_)=fixture(); let m=Manager::new(state);
+        assert!(!m.configured()); assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::NotConfigured)));
+        fs::create_dir(m.state.join("backups")).unwrap(); BackupKeys::create_test(PASS).unwrap().save(&m.state.join("backups/keys.json")).unwrap();
+        assert!(m.set_passphrase(Some("wrong"),"another good password").is_err());
+        assert!(m.set_passphrase(Some(PASS),"another good password").is_ok());
+        assert!(BackupKeys::load(&m.state.join("backups/keys.json")).unwrap().verify_passphrase("another good password"));
+        let guard=RUNNING.lock().unwrap(); assert!(matches!(m.run(Kind::Manual,NOW),Err(RunError::Busy))); drop(guard);
+        let done=m.run(Kind::Manual,NOW).unwrap(); let path=m.path_of(&done.file).unwrap();
+        let restored=extract::extract("another good password",&path,&t.path().join("restored"),42).unwrap();
+        assert!(restored.excluded.iter().any(|s|s=="backups")); assert!(!t.path().join("restored/backups").exists());
+    }
+}
