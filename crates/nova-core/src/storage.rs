@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 22;
+pub const SCHEMA_VERSION: u32 = 23;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -118,6 +118,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER pwa_session_revoke AFTER UPDATE OF status ON nodes
     WHEN NEW.status = 'revoked'
     BEGIN DELETE FROM pwa_sessions WHERE node_id = NEW.id; END;",
+    "ALTER TABLE attention ADD COLUMN question_json TEXT NULL;",
 ];
 
 const MIGRATION_1: &str = "
@@ -368,6 +369,9 @@ pub struct Attention {
     pub question_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    // Question delivery is enabled separately from storage.
+    #[serde(skip_serializing)]
+    pub question: Option<nova_proto::QuestionInfo>,
     pub since: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -856,9 +860,10 @@ impl Store {
     pub fn upsert_attention(&self, item: &Attention) -> Result<(Attention, bool)> {
         self.transaction(|s| {
             let options = item.options.as_ref().map(serde_json::to_string).transpose().map_err(|e| Error::Corrupt(e.to_string()))?;
+            let question = item.question.as_ref().map(serde_json::to_string).transpose().map_err(|e| Error::Corrupt(e.to_string()))?;
             let existing = s.conn.query_row("SELECT * FROM attention WHERE node=?1 AND session=?2 AND kind=?3 AND resolved_at IS NULL", params![item.node, item.session, item.kind], attention_row).optional()?;
             if let Some(old) = existing {
-                s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8 WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at,options])?;
+                s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8, question_json=?9 WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at,options,question])?;
                 Ok((s.get_attention(old.id)?, false))
             } else {
                 if item.kind == "needs_you" {
@@ -877,12 +882,13 @@ impl Store {
                         if old.resolution.as_deref() == Some("cleared") && age < 600 {
                             let question_id = item.question_id.as_ref().or(old.question_id.as_ref());
                             let options = if item.question_id.is_none() { old.options.as_ref().map(serde_json::to_string).transpose().map_err(|e| Error::Corrupt(e.to_string()))? } else { options.clone() };
-                            s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8, resolved_at=NULL, resolution=NULL WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,question_id,item.since,item.updated_at,options])?;
+                            let question = if item.question_id.is_none() { old.question.as_ref().map(serde_json::to_string).transpose().map_err(|e| Error::Corrupt(e.to_string()))? } else { question.clone() };
+                            s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8, question_json=?9, resolved_at=NULL, resolution=NULL WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,question_id,item.since,item.updated_at,options,question])?;
                             return Ok((s.get_attention(old.id)?, false));
                         }
                     }
                 }
-                s.conn.execute("INSERT INTO attention(node,session,kind,title,cwd,detail,question_id,since,created_at,updated_at,options_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![item.node,item.session,item.kind,item.title,item.cwd,item.detail,item.question_id,item.since,item.created_at,item.updated_at,options])?;
+                s.conn.execute("INSERT INTO attention(node,session,kind,title,cwd,detail,question_id,since,created_at,updated_at,options_json,question_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![item.node,item.session,item.kind,item.title,item.cwd,item.detail,item.question_id,item.since,item.created_at,item.updated_at,options,question])?;
                 Ok((s.get_attention(s.conn.last_insert_rowid())?, true))
             }
         })
@@ -1856,6 +1862,7 @@ fn attention_row(r: &Row) -> rusqlite::Result<Attention> {
         detail: r.get("detail")?,
         question_id: r.get("question_id")?,
         options: r.get::<_, Option<String>>("options_json")?.map(|json| serde_json::from_str(&json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(r.as_ref().column_index("options_json").unwrap(), rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
+        question: r.get::<_, Option<String>>("question_json")?.map(|json| serde_json::from_str(&json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(r.as_ref().column_index("question_json").unwrap(), rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
         since: r.get("since")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
@@ -1982,10 +1989,66 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditEntry> {
 mod tests {
     use super::*;
 
+    fn question() -> nova_proto::QuestionInfo {
+        nova_proto::QuestionInfo { multi: true, header: Some("header".into()), text: Some("question".into()), descriptions: vec![Some("description".into())], checked: vec![true], free_text: true, position: Some(1), total: Some(2) }
+    }
+
+    fn question_item() -> Attention {
+        Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "title".into(), cwd: "/".into(), detail: None, question_id: Some("q".into()), options: Some(vec!["a".into()]), question: Some(question()), since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None }
+    }
+
+    #[test]
+    fn attention_question_migrates_v22_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..22] { conn.execute_batch(migration).unwrap(); }
+        conn.execute_batch("PRAGMA user_version=22; INSERT INTO attention(node,session,kind,title,cwd,question_id,since,created_at,updated_at,options_json) VALUES('n','s','needs_you','title','/','q',1,1,1,'[\"a\"]');").unwrap();
+        let store = Store::init(conn).unwrap();
+        let row = store.get_attention(1).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 23);
+        assert_eq!(row.question, None);
+        assert_eq!(row.question_id.as_deref(), Some("q"));
+        assert_eq!(row.options, Some(vec!["a".into()]));
+    }
+
+    #[test]
+    fn attention_question_round_trip_insert_update_and_reopen() {
+        let store = Store::open_in_memory().unwrap();
+        let mut item = question_item();
+        let (first, created) = store.upsert_attention(&item).unwrap();
+        assert!(created);
+        assert_eq!(first.question, item.question);
+        assert!(serde_json::to_value(&first).unwrap().get("question").is_none());
+        item.question.as_mut().unwrap().header = Some("updated".into());
+        let (updated, created) = store.upsert_attention(&item).unwrap();
+        assert!(!created);
+        assert_eq!(updated.question, item.question);
+        store.resolve_attention(first.id, "cleared", 2).unwrap();
+        item.created_at = 3;
+        let (reopened, created) = store.upsert_attention(&item).unwrap();
+        assert!(!created);
+        assert_eq!(reopened.id, first.id);
+        assert_eq!(reopened.question, item.question);
+    }
+
+    #[test]
+    fn attention_question_idless_reopen_preserves_metadata() {
+        let store = Store::open_in_memory().unwrap();
+        let mut item = question_item();
+        let first = store.upsert_attention(&item).unwrap().0;
+        store.resolve_attention(first.id, "cleared", 2).unwrap();
+        item.question_id = None; item.options = None; item.question = None; item.created_at = 3;
+        let (reopened, created) = store.upsert_attention(&item).unwrap();
+        assert!(!created);
+        assert_eq!(reopened.id, first.id);
+        assert_eq!(reopened.question_id, first.question_id);
+        assert_eq!(reopened.options, first.options);
+        assert_eq!(reopened.question, first.question);
+    }
+
     #[test]
     fn attention_idless_recurrence_enriches_cleared_row() {
         let store = Store::open_in_memory().unwrap();
-        let mut item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "question".into(), cwd: "/".into(), detail: Some("text".into()), question_id: Some("q".into()), options: None, since: 20, created_at: 20, updated_at: 20, resolved_at: None, resolution: None };
+        let mut item = Attention { question: None, id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "question".into(), cwd: "/".into(), detail: Some("text".into()), question_id: Some("q".into()), options: None, since: 20, created_at: 20, updated_at: 20, resolved_at: None, resolution: None };
         let first = store.upsert_attention(&item).unwrap().0;
         store.resolve_attention(first.id, "cleared", 30).unwrap();
         item.question_id = None; item.since = 29; item.created_at = 30; item.updated_at = 30;
@@ -1999,7 +2062,7 @@ mod tests {
     #[test]
     fn attention_question_repeated_after_clear_is_reopened() {
         let store = Store::open_in_memory().unwrap();
-        let mut item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "question".into(), cwd: "/".into(), detail: Some("text".into()), question_id: Some("q".into()), options: None, since: 20, created_at: 20, updated_at: 20, resolved_at: None, resolution: None };
+        let mut item = Attention { question: None, id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "question".into(), cwd: "/".into(), detail: Some("text".into()), question_id: Some("q".into()), options: None, since: 20, created_at: 20, updated_at: 20, resolved_at: None, resolution: None };
         let (first, created) = store.upsert_attention(&item).unwrap();
         assert!(created);
         item.since = 21; item.updated_at = 21; item.detail = Some("updated".into());

@@ -1651,7 +1651,7 @@ async fn home_and_activity_are_private_authenticated_and_paginated() {
     }).unwrap();
     nova_core::secret_store::SecretStore::new(&store, &dir.path().join("core"))
         .create("PRIVATE_VAULT_NAME", "private-vault-value", vec![], "operator", 1).unwrap();
-    store.upsert_attention(&Attention {
+    store.upsert_attention(&Attention { question: None,
         id: 0,
         node: "maple".into(),
         session: "magnet".into(),

@@ -203,7 +203,7 @@ fn recover_records(
             if !recorded {
                 let text = "El certificado principal nuevo se ha estropeado. Estoy preparando \
                     otro y los equipos lo recibirán solos.";
-                store.upsert_attention(&Attention {
+                store.upsert_attention(&Attention { question: None,
                     id: 0, node: "core".into(), session, kind: "notice".into(),
                     title: text.into(), cwd: String::new(), detail: None,
                     question_id: None, options: None, since: now, created_at: now,

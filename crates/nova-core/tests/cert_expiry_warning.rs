@@ -187,7 +187,7 @@ fn expiration_updates_same_row() {
 #[test]
 fn control_and_other_items() {
     let s = setup(Role::Control); cert(&s, "a", NOW + 10, Role::Control);
-    let other = Attention { id: 0, node: "node".into(), session: "other".into(), kind: "failed".into(), title: "other".into(), cwd: "".into(), detail: None, question_id: None, options: None, since: NOW, created_at: NOW, updated_at: NOW, resolved_at: None, resolution: None };
+    let other = Attention { question: None, id: 0, node: "node".into(), session: "other".into(), kind: "failed".into(), title: "other".into(), cwd: "".into(), detail: None, question_id: None, options: None, since: NOW, created_at: NOW, updated_at: NOW, resolved_at: None, resolution: None };
     let other = s.upsert_attention(&other).unwrap().0; let a = raised(&s, NOW); assert_ne!(a.id, other.id); s.set_node_status("node", NodeStatus::Revoked).unwrap(); reconcile(&s, NOW + 1).unwrap(); assert!(s.get_attention(other.id).unwrap().resolved_at.is_none());
 }
 #[test]

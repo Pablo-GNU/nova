@@ -526,7 +526,7 @@ impl<E: Executor> Scheduler<E> {
                             }
                             if task.deliver_ntfy && delivery.is_some() {
                             let text = match &outcome { Ok(text) | Err(text) => text };
-                            let item = crate::storage::Attention {
+                            let item = crate::storage::Attention { question: None,
                                 id: 0, node: "nova".into(), session: format!("nova.schedule:{id}"),
                                 kind: if outcome.is_ok() { "finished" } else { "failed" }.into(), title: task.name.clone(),
                                 cwd: marker, detail: Some(text.chars().take(300).collect()), question_id: None, options: None,

@@ -86,7 +86,7 @@ pub(super) fn apply(store: &mut Store, outcome: &Outcome, now: i64) -> storage::
                 None => Ok((None, vec![])),
             },
             Outcome::Failed(reason) => {
-                let item = Attention { id: 0, node: "core".into(), session: "nova.backup".into(), kind: "failed".into(), title: "No se pudo hacer la copia de seguridad".into(), cwd: String::new(), detail: Some(reason.clone()), question_id: None, options: None, since: open.as_ref().map_or(now, |item| item.since), created_at: now, updated_at: now, resolved_at: None, resolution: None };
+                let item = Attention { question: None, id: 0, node: "core".into(), session: "nova.backup".into(), kind: "failed".into(), title: "No se pudo hacer la copia de seguridad".into(), cwd: String::new(), detail: Some(reason.clone()), question_id: None, options: None, since: open.as_ref().map_or(now, |item| item.since), created_at: now, updated_at: now, resolved_at: None, resolution: None };
                 let (item, created) = store.upsert_attention(&item)?;
                 super::serve::audit_attention(store, &item, "core", if created { "attention.create" } else { "attention.update" }, None, now)?;
                 Ok((Some(item), vec![]))

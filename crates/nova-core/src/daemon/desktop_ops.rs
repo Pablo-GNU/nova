@@ -71,7 +71,7 @@ fn desktop_attention_create(
     let at = now();
     let text = format!("{controller} pide control remoto de {node}");
     let text = asked.map_or(text.clone(), |asked| format!("{asked}\n{text}"));
-    let item = storage::Attention { id: 0, node: node.into(), session: format!("nova.desktop:{request_id}"), kind: "needs_you".into(), title: "Control remoto solicitado".into(), cwd: crate::services::attention::DESKTOP_REQUEST_MARKER.into(), detail: Some(text), question_id: Some(crate::services::attention::DESKTOP_REQUEST_MARKER.into()), options: Some(vec!["Permitir".into(), "Rechazar".into()]), since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None };
+    let item = storage::Attention { question: None, id: 0, node: node.into(), session: format!("nova.desktop:{request_id}"), kind: "needs_you".into(), title: "Control remoto solicitado".into(), cwd: crate::services::attention::DESKTOP_REQUEST_MARKER.into(), detail: Some(text), question_id: Some(crate::services::attention::DESKTOP_REQUEST_MARKER.into()), options: Some(vec!["Permitir".into(), "Rechazar".into()]), since: at, created_at: at, updated_at: at, resolved_at: None, resolution: None };
     let (item, _) = guard.0.upsert_attention(&item)?;
     crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);
     Ok(item.id)

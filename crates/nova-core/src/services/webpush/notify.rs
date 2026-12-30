@@ -269,7 +269,7 @@ mod tests {
                     ("Nuevo dispositivo vinculado",
                         "phone se ha vinculado a Nova. Si no has sido tú, revócalo.")
                 } else { (id, id) };
-                let item = crate::storage::Attention { id: 0, node: "host".into(),
+                let item = crate::storage::Attention { question: None, id: 0, node: "host".into(),
                     session: id.into(), kind: "finished".into(),
                     title: title.into(), cwd: "/".into(),
                     detail: Some(detail.into()), question_id: None, options: None, since: now,

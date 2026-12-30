@@ -139,7 +139,7 @@ mod tests {
         db.set_setting("webpush.a.sent.old", "1").unwrap();
         let old = db.push_subscriptions().unwrap()[0].1.clone();
         assert!(db.delete_push_subscription("a", &old).unwrap());
-        let notice = crate::storage::Attention { id: 0, node: "host".into(), session: "one".into(),
+        let notice = crate::storage::Attention { question: None, id: 0, node: "host".into(), session: "one".into(),
             kind: "finished".into(), title: "title".into(), cwd: "/".into(), detail: None,
             question_id: None, options: None, since: 2, created_at: 2, updated_at: 2,
             resolved_at: None, resolution: None };

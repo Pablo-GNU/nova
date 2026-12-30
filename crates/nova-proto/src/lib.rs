@@ -221,7 +221,8 @@ fn invalid_values(values: &[String]) -> bool {
 
 fn invalid_question(question: &QuestionInfo, options: Option<&Vec<String>>) -> bool {
     let Some(options) = options else { return true; };
-    question.descriptions.len() != options.len()
+    !matches!((question.position, question.total), (None, None) | (Some(1..=16), Some(1..=16)) if question.position <= question.total)
+        || question.descriptions.len() != options.len()
         || question.checked.len() != options.len()
         || question.descriptions.iter().flatten().any(|s| s.chars().count() > 500)
         || question.header.as_ref().is_some_and(|s| s.chars().count() > 80)

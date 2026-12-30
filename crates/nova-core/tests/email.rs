@@ -48,9 +48,9 @@ async fn operator_socket_lists_attention_and_rejects_untrusted_email_requests() 
     let mut account = input(); account.account.can_send = true;
     EmailStore::new(&store, &dir).create(&account).unwrap();
     let now = fixture_now();
-    let pending = nova_core::storage::Attention { id: 0, node: "core".into(), session: "nova.email.confirm:legacy".into(), kind: "needs_you".into(), title: "private".into(), cwd: "nova.email.confirm:legacy".into(), detail: Some("private message".into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+    let pending = nova_core::storage::Attention { question: None, id: 0, node: "core".into(), session: "nova.email.confirm:legacy".into(), kind: "needs_you".into(), title: "private".into(), cwd: "nova.email.confirm:legacy".into(), detail: Some("private message".into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
     let (pending, _) = store.upsert_attention(&pending).unwrap();
-    let visible = nova_core::storage::Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "normal".into(), cwd: "/".into(), detail: Some("ordinary detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+    let visible = nova_core::storage::Attention { question: None, id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "normal".into(), cwd: "/".into(), detail: Some("ordinary detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
     let (visible, _) = store.upsert_attention(&visible).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     async fn request(dir: &std::path::Path, value: Value) -> Value {

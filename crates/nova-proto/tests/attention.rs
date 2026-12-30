@@ -17,6 +17,42 @@ fn multi_question_metadata_round_trips_and_checks_lengths() {
 }
 
 #[test]
+fn question_position_total_bounds() {
+    let base = json!({"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"options":["A"],"question":{"descriptions":[null],"checked":[false]}});
+    for (position, total, valid) in [(None,None,true), (Some(1),Some(1),true), (Some(16),Some(16),true), (Some(0),Some(1),false), (Some(2),Some(1),false), (Some(1),Some(17),false), (Some(1),None,false), (None,Some(1),false)] {
+        let mut payload = base.clone();
+        if let Some(v) = position { payload["question"]["position"] = json!(v); }
+        if let Some(v) = total { payload["question"]["total"] = json!(v); }
+        assert_eq!(decode_frame(&wire(payload)).unwrap().refusal(), if valid { None } else { Some(ErrorCode::Invalid) }, "{position:?} {total:?}");
+    }
+}
+
+#[test]
+fn controls_reject_invalid_question_metadata() {
+    let item = json!({"id":1,"node":"n","session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"created_at":42,"updated_at":42,"options":["A"],"question":{"descriptions":[],"checked":[false]}});
+    let counts = json!({"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1});
+    for (kind, payload) in [("control.attention.list.result", json!({"items":[item.clone()],"counts":counts.clone()})), ("control.attention.changed", json!({"item":item,"counts":counts,"resolved_ids":[]}))] {
+        let envelope = json!({"v":1,"id":"a","node":"core","type":kind,"ref":null,"payload":payload});
+        assert_eq!(decode_frame(&envelope.to_string()).unwrap().refusal(), Some(ErrorCode::Invalid), "{kind}");
+    }
+}
+
+#[test]
+fn values_only_and_incompatible_answer_fields() {
+    for kind in ["session.answer", "session.answer.verified", "control.session.answer"] {
+        let base = json!({"node":"n","session":"s","question":"q","values":[]});
+        let envelope = |payload| json!({"v":1,"id":"a","node":"n","type":kind,"ref":null,"payload":payload}).to_string();
+        assert_eq!(decode_frame(&envelope(base.clone())).unwrap().refusal(), None, "{kind}");
+        for field in ["confirmed", "cancelled"] {
+            let mut payload = base.clone(); payload[field] = json!(true);
+            assert_eq!(decode_frame(&envelope(payload)).unwrap().refusal(), Some(ErrorCode::Invalid), "{kind} {field}");
+        }
+    }
+    let envelope = json!({"v":1,"id":"a","node":"n","type":"control.attention.answer","ref":null,"payload":{"attention_id":1,"value":"","values":[]}});
+    assert_eq!(decode_frame(&envelope.to_string()).unwrap().refusal(), None);
+}
+
+#[test]
 fn question_metadata_bounds() {
     let base = json!({"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"options":["A"],"question":{"descriptions":["é".repeat(500)],"checked":[false],"header":"é".repeat(80),"text":"x".repeat(16384)}});
     assert_eq!(decode_frame(&wire(base.clone())).unwrap().refusal(), None);

@@ -237,7 +237,7 @@ mod tests {
     }
 
     fn insert(shared: &Shared, kind: &str) -> i64 {
-        let item = storage::Attention {
+        let item = storage::Attention { question: None,
             id: 0,
             node: "n".into(),
             session: "s".into(),

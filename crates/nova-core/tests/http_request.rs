@@ -285,7 +285,7 @@ async fn pending_action_restart_recovers_and_expires() {
     let mut ids = Vec::new();
     for (index, expires) in [(0, now - 1), (1, now + 3600), (2, now + 3600)] {
         let marker = format!("nova.action.restart{index}");
-        let item = Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title:"summary".into(), cwd:marker.clone(), detail:None, question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+        let item = Attention { question: None, id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title:"summary".into(), cwd:marker.clone(), detail:None, question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
         let id = db.upsert_attention(&item).unwrap().0.id;
         db.insert_pending_action(id, "{}", "summary", now, expires).unwrap();
         ids.push(id);

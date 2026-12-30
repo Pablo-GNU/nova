@@ -2323,7 +2323,7 @@ fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Re
                 item.node == node.id && item.session == session && item.kind == KIND
             }).is_some_and(|item| item.resolution.as_deref() == Some("dismissed")
                 && item.detail.as_deref() == Some(&text)) { continue; }
-            let item = storage::Attention {
+            let item = storage::Attention { question: None,
                 id: 0, node: node.id.clone(), session, kind: KIND.into(),
                 title: text.clone(), cwd: String::new(),
                 detail: Some(text), question_id: None, options: None,
@@ -2779,7 +2779,7 @@ fn server_cert_notice(shared: &Shared, expiry: i64, at: i64, failed: bool) {
         let date = chrono::DateTime::from_timestamp(expiry, 0)
             .ok_or_else(|| storage::Error::InvalidState("invalid certificate expiry timestamp".into()))?
             .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y");
-        let item = storage::Attention {
+        let item = storage::Attention { question: None,
             id: 0, node: NODE.into(), session: SESSION.into(), kind: KIND.into(),
             title: format!("El certificado del servidor caduca el {date}"), cwd: String::new(),
             detail: None, question_id: None, options: None, since, created_at: at,
@@ -2861,7 +2861,7 @@ pub(crate) fn pwa_linked_notice(shared: &Shared, id: &str, name: &str) {
     let result = (|| {
         let guard = shared.lock().map_err(|_| ())?;
         let at = now();
-        let item = storage::Attention {
+        let item = storage::Attention { question: None,
             id: 0, node: id.into(), session: format!("pwa:{id}"), kind: "finished".into(),
             title: "Nuevo dispositivo vinculado".into(),
             detail: Some(format!("{name} se ha vinculado a Nova. Si no has sido tú, revócalo.")),
@@ -6462,7 +6462,7 @@ fn process_inbound_authorized(
                 }
             }
             if kind != "cleared" {
-                let item = storage::Attention {
+                let item = storage::Attention { question: event.question.clone(),
                     id: 0,
                     node: node.into(),
                     session: event.session.clone(),
@@ -7221,7 +7221,7 @@ mod tests {
     }
 
     fn announcement_fixture(store: Store) -> (Shared, crate::storage::Attention, mpsc::Receiver<Envelope>) {
-        let (row, _) = store.upsert_attention(&crate::storage::Attention {
+        let (row, _) = store.upsert_attention(&crate::storage::Attention { question: None,
             id: 0, node: "node".into(), session: "session".into(), kind: "needs_you".into(),
             title: "before".into(), cwd: "/tmp".into(), detail: None,
             question_id: Some("q1".into()), options: Some(vec!["old".into(), "skip".into()]),
@@ -7500,7 +7500,7 @@ mod tests {
             }
         }
         let store = Store::open_in_memory().unwrap();
-        let (mut row, _) = store.upsert_attention(&crate::storage::Attention {
+        let (mut row, _) = store.upsert_attention(&crate::storage::Attention { question: None,
             id: 0, node: "node".into(), session: "session".into(), kind: "needs_you".into(),
             title: "before".into(), cwd: "/tmp".into(), detail: None,
             question_id: Some("q1".into()), options: Some(vec!["old".into(), "skip".into()]),

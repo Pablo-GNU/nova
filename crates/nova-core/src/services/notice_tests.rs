@@ -125,7 +125,7 @@ fn fixture_now() -> i64 {
 
 fn item(kind: &str, session: &str, detail: &str) -> Attention {
     let now = fixture_now();
-    Attention { id: 0, node: "homelab".into(), session: session.into(), kind: kind.into(), title: "Session".into(), cwd: "/".into(), detail: Some(detail.into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None }
+    Attention { question: None, id: 0, node: "homelab".into(), session: session.into(), kind: kind.into(), title: "Session".into(), cwd: "/".into(), detail: Some(detail.into()), question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None }
 }
 
 #[tokio::test(start_paused = true)]

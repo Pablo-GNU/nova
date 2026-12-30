@@ -102,7 +102,7 @@ fn attention_schema_is_current() {
 #[test]
 fn attention_upsert_resolve_and_clear() {
     let store = mem();
-    let mut item = Attention {
+    let mut item = Attention { question: None,
         id: 0,
         node: "n".into(),
         session: "s".into(),
@@ -202,14 +202,14 @@ fn pwa_session_schema_fresh_and_v21_migration() {
     let (_dir, path) = file_db();
     let store = Store::open(&path).unwrap();
     store.insert_node(&node("keep")).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 22);
+    assert_eq!(store.schema_version().unwrap(), 23);
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
-        PRAGMA user_version=21;").unwrap();
+        ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=21;").unwrap();
     drop(db);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 22);
+    assert_eq!(store.schema_version().unwrap(), 23);
     assert_eq!(store.get_node("keep").unwrap().id, "keep");
     drop(store);
     let db = Connection::open(&path).unwrap();
@@ -264,7 +264,7 @@ fn migration_16_preserves_existing_file_transfer() {
         if matches!(name.as_str(), "secrets" | "pending_secret_proposals" | "pending_actions"
             | "trust_confirmations" | "trust_confirmation_revoke" | "push_subscriptions"
             | "push_subscription_revoke" | "pwa_sessions" | "pwa_session_revoke") { continue; }
-        let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else { sql };
+        let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
     old_db.execute("INSERT INTO file_transfers(id,from_kind,to_kind,name,size,sha256,mime,state,created_at,updated_at) VALUES ('old','control','node','a',1,'hash','text/plain','receiving',1,1)", []).unwrap();
@@ -291,6 +291,7 @@ fn pending_action_migrates_v18_and_claims_once() {
         if !matches!(name.as_str(), "pending_actions" | "trust_confirmations"
             | "trust_confirmation_revoke" | "push_subscriptions" | "push_subscription_revoke"
             | "pwa_sessions" | "pwa_session_revoke") {
+            let sql = if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else { sql };
             old_db.execute_batch(&sql).unwrap();
         }
     }
@@ -300,7 +301,7 @@ fn pending_action_migrates_v18_and_claims_once() {
     let store = Store::open(&old).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(store.get_setting("keep").unwrap().as_deref(), Some("value"));
-    let item = Attention { id: 0, node: "core".into(), session: "nova.action.test".into(), kind: "needs_you".into(), title: "title".into(), cwd: "".into(), detail: None, question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+    let item = Attention { question: None, id: 0, node: "core".into(), session: "nova.action.test".into(), kind: "needs_you".into(), title: "title".into(), cwd: "".into(), detail: None, question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
     let id = store.upsert_attention(&item).unwrap().0.id;
     store.insert_pending_action(id, "{}", "summary", 1, 3601).unwrap();
     let action = store.pending_action(id).unwrap().unwrap();
@@ -317,7 +318,7 @@ fn push_schema_fresh_and_migrates_v20() {
     let (_dir, path) = file_db();
     let store = Store::open(&path).unwrap();
     store.insert_node(&node("keep")).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 22);
+    assert_eq!(store.schema_version().unwrap(), 23);
     drop(store);
     let db = Connection::open(&path).unwrap();
     let count: i64 = db.query_row("SELECT count(*) FROM push_subscriptions", [], |r| r.get(0))
@@ -325,10 +326,10 @@ fn push_schema_fresh_and_migrates_v20() {
     assert_eq!(count, 0);
     db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions; \
-        PRAGMA user_version=20;").unwrap();
+        ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=20;").unwrap();
     drop(db);
     let migrated = Store::open(&path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 22);
+    assert_eq!(migrated.schema_version().unwrap(), 23);
     assert_eq!(migrated.get_node("keep").unwrap().id, "keep");
     assert!(migrated.push_subscriptions().unwrap().is_empty());
 }
@@ -361,7 +362,7 @@ fn push_subscriptions_replace_conditional_delete_revoke_and_cascade() {
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
 }
 
 #[test]

@@ -53,7 +53,7 @@ pub fn reconcile(store: &Store, now: i64) -> storage::Result<Reconciled> {
                         && item.title.starts_with("Certificado caducado: ")
                 }) { continue; }
             }
-            let item = Attention { id: 0, node: node.id, session: SESSION.into(), kind: KIND.into(), title, cwd: String::new(), detail: Some(detail), question_id: None, options: None, since, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+            let item = Attention { question: None, id: 0, node: node.id, session: SESSION.into(), kind: KIND.into(), title, cwd: String::new(), detail: Some(detail), question_id: None, options: None, since, created_at: now, updated_at: now, resolved_at: None, resolution: None };
             let (item, _) = store.upsert_attention(&item)?;
             audit_attention(store, &item, "core", "attention.create", None, now)?;
             result.raised.push(item);

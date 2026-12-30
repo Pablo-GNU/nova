@@ -481,7 +481,7 @@ mod tests {
     }
 
     fn item(id: i64, updated_at: i64, question: &str) -> Attention {
-        Attention {
+        Attention { question: None,
             id, node: "n".into(), session: id.to_string(), kind: "needs_you".into(),
             title: "private".into(), cwd: "/".into(), detail: None,
             question_id: Some(question.into()), options: None, since: updated_at,

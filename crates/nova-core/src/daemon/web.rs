@@ -550,7 +550,7 @@ fn audit_web_count(shared: &super::serve::Shared, action: &str, outcome: &str, p
         if store.open_attention("core", "nova.web.login", "failed")?.is_some() {
             return Ok(None);
         }
-        let item = crate::storage::Attention {
+        let item = crate::storage::Attention { question: None,
             id: 0, node: "core".into(), session: "nova.web.login".into(), kind: "failed".into(),
             title: "Han intentado entrar varias veces en la web de Nova".into(),
             cwd: String::new(), detail: None, question_id: None, options: None,

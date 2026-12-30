@@ -278,7 +278,7 @@ mod tests {
     use crate::storage::Attention;
 
     fn item(session: &str) -> Attention {
-        Attention { id: 0, node: "host".into(), session: session.into(), kind: "finished".into(),
+        Attention { question: None, id: 0, node: "host".into(), session: session.into(), kind: "finished".into(),
             title: "title".into(), cwd: "/".into(), detail: Some("detail".into()),
             question_id: None, options: None, since: 10, created_at: 10, updated_at: 10,
             resolved_at: None, resolution: None }

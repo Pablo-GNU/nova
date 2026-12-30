@@ -142,7 +142,7 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
         detail.truncate(end);
         detail.push_str(MARKER);
     }
-    let item = crate::storage::Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:Some(detail), question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
+    let item = crate::storage::Attention { question: None, id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:Some(detail), question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
     let (item, _) = store.upsert_attention(&item)?;
     store.insert_pending_schedule_change(item.id, &json!({"request":v,"baseline":baseline}).to_string(), now.saturating_add(CONFIRM_TTL))?;
     audit(store, "mcp", "confirmation_requested", &change_id, now)?;

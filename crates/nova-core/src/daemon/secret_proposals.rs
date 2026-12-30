@@ -154,7 +154,7 @@ pub fn propose(store: &Store, dir: &Path, v: &Value, now: i64) -> Result<Value, 
         for (key,value) in &payload.headers {lines.push(format!("Cabecera {key}: {value}"));}
         for secret in &payload.secrets {if !secret.destinations.contains(&payload.destination) {lines.push(format!("Secreto {}: {}",secret.name,payload.destination));}}
         lines.push(format!("Motivo según Nova: «{}»",payload.purpose));
-        let item=Attention{id:0,node:"core".into(),session:marker.clone(),kind:"needs_you".into(),title,cwd:marker.clone(),detail:Some(lines.join("\n")),question_id:Some(marker),options:Some(vec!["Permitir".into(),"Rechazar".into()]),since:now,created_at:now,updated_at:now,resolved_at:None,resolution:None};
+        let item=Attention{ question: None,id:0,node:"core".into(),session:marker.clone(),kind:"needs_you".into(),title,cwd:marker.clone(),detail:Some(lines.join("\n")),question_id:Some(marker),options:Some(vec!["Permitir".into(),"Rechazar".into()]),since:now,created_at:now,updated_at:now,resolved_at:None,resolution:None};
         let (item,_)=store.upsert_attention(&item)?;
         store.conn.execute("INSERT INTO pending_secret_proposals(attention_id,payload_json,expires_at) VALUES(?1,?2,?3)",params![item.id,serde_json::to_string(&payload).map_err(|_|invalid("Propuesta inválida"))?,now.saturating_add(TTL)])?;
         audit(store,"mcp","secret.proposal_requested",item.id,now)?;

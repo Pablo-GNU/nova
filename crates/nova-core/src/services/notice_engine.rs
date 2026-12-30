@@ -283,7 +283,7 @@ mod occurrence_tests {
             let (stop, receiver) = watch::channel(false);
             let worker = tokio::spawn(run(shared.clone(), output.clone(), receiver));
             settle().await;
-            let mut input = Attention { id: 0, node: "n".into(), session: "s".into(),
+            let mut input = Attention { question: None, id: 0, node: "n".into(), session: "s".into(),
                 kind: "needs_you".into(), title: "question".into(), cwd: "/".into(),
                 detail: Some("question".into()), question_id: Some("q1".into()), options: None,
                 since: 1000, created_at: 1000, updated_at: 1000, resolved_at: None, resolution: None };

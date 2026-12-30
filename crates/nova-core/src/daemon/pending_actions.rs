@@ -790,7 +790,7 @@ mod notice_tests {
         bad.as_object_mut().unwrap().remove("cwd");
         assert!(hold_session(&store, tmp.path(), &bad, "", 1).is_err());
         assert_eq!(store.list_pending_actions().unwrap().len(), 3);
-        let attention = Attention { id:0, node:"n".into(), session:"s".into(),
+        let attention = Attention { question: None, id:0, node:"n".into(), session:"s".into(),
             kind:"notice".into(), title:"Título previo".into(), cwd:"/tmp".into(),
             detail:None, question_id:None, options:None, since:1, created_at:1,
             updated_at:1, resolved_at:None, resolution:None };
@@ -1085,7 +1085,7 @@ fn hold_action(store: &Store, request: &Value, summary: &str, title: &str, detai
             .map_err(|_| Error::InvalidState("No se pudo generar identificador".into()))?;
         let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let marker = format!("{PREFIX}{token}");
-        let item = Attention {
+        let item = Attention { question: None,
             id: 0,
             node: "core".into(),
             session: marker.clone(),
@@ -1445,7 +1445,7 @@ pub(crate) fn finish(store: &Store, attention_id: i64, summary: &str, outcome: &
         let params = if unknown { json!({"attention_id":attention_id}) } else { json!({"attention_id":attention_id,"status":status}) };
         store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: if unknown { "action.unknown" } else { "action.executed" }.into(), target_node: None, params_json: params.to_string(), outcome: if unknown { "unknown" } else if success { "ok" } else { "error" }.into() })?;
         let marker = format!("{PREFIX}outcome.{attention_id}");
-        let notice = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}{}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }, if matches!(outcome, Outcome::Busy) { " (Nova está ocupada)" } else { "" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else if let Outcome::Rejected(message) = outcome { Some(printable(message).chars().take(300).collect()) } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+        let notice = Attention { question: None, id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("{}: {summary}{}", if unknown { "No se sabe si se completó" } else if success { "Hecho" } else { "No se pudo" }, if matches!(outcome, Outcome::Busy) { " (Nova está ocupada)" } else { "" }), cwd: marker, detail: if unknown { Some("Comprueba su estado antes de pedirlo otra vez.".into()) } else if success { None } else if let Outcome::Rejected(message) = outcome { Some(printable(message).chars().take(300).collect()) } else { Some(format!("Resultado: {status}")) }, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
         store.upsert_attention(&notice)?;
         Ok(())
     })
@@ -1477,7 +1477,7 @@ pub(crate) fn recover(store: &Store, now: i64) -> Result<(), Error> {
             store.delete_pending_action(row.attention_id)?;
             store.append_audit(&NewAuditEntry { ts: now, actor: "core".into(), action: "action.unknown".into(), target_node: None, params_json: json!({"attention_id":row.attention_id}).to_string(), outcome: "unknown".into() })?;
             let marker = format!("{PREFIX}outcome.{}", row.attention_id);
-            let item = Attention { id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("No se sabe si se completó: {}", row.summary), cwd: marker, detail: None, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
+            let item = Attention { question: None, id: 0, node: "core".into(), session: marker.clone(), kind: "notice".into(), title: format!("No se sabe si se completó: {}", row.summary), cwd: marker, detail: None, question_id: None, options: None, since: now, created_at: now, updated_at: now, resolved_at: None, resolution: None };
             store.upsert_attention(&item)?;
         }
         Ok(())

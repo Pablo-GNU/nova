@@ -2050,7 +2050,7 @@ async fn control_resolve_audits_actor() {
                 revoke_reason: None,
             })
             .unwrap();
-        let item = nova_core::storage::Attention {
+        let item = nova_core::storage::Attention { question: None,
             id: 0,
             node: "control".into(),
             session: "s".into(),
@@ -9581,7 +9581,7 @@ async fn attention_list_excludes_notices_and_counts_finished() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, _node) = session_fixture().await;
         for (index, kind) in ["needs_you", "finished", "notice", "failed"].into_iter().enumerate() {
-            store.upsert_attention(&nova_core::storage::Attention {
+            store.upsert_attention(&nova_core::storage::Attention { question: None,
                 id: 0, node: "node".into(), session: format!("s{index}"), kind: kind.into(),
                 title: "title".into(), cwd: "/".into(), detail: Some("detail".into()),
                 question_id: None, options: None, since: 1, created_at: 1, updated_at: 1,
