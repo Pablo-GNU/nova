@@ -72,6 +72,9 @@ fn cleanup(scratch: &Path) {
     for name in ["raw.db", "raw.db-wal", "raw.db-shm"] { let _ = fs::remove_file(scratch.join(name)); }
 }
 pub(crate) fn copy_hostile(root: &Path, rel_dir: &str, name: &str, scratch: &Path, dest: &Path, retry: Retry) -> Result<(), DbError> {
+    copy_hostile_inner(root, rel_dir, name, scratch, dest, retry, || {})
+}
+fn copy_hostile_inner(root: &Path, rel_dir: &str, name: &str, scratch: &Path, dest: &Path, retry: Retry, mut after_copy: impl FnMut()) -> Result<(), DbError> {
     let result = (|| {
         if Path::new(name).components().count() != 1 || !matches!(Path::new(name).components().next(), Some(Component::Normal(_))) { return Err(DbError::Unreadable); }
         let root = BrainRoot::open(root).map_err(input_error)?;
@@ -84,6 +87,7 @@ pub(crate) fn copy_hostile(root: &Path, rel_dir: &str, name: &str, scratch: &Pat
             let wal_before = wal.as_ref().map(stamp).transpose()?;
             copy_raw(&mut db, &scratch.join("raw.db"), db_before.2)?;
             if let (Some(wal), Some(before)) = (&mut wal, &wal_before) { copy_raw(wal, &scratch.join("raw.db-wal"), before.2)?; }
+            after_copy();
             let db_after = stamp(&db)?;
             let wal_after = wal.as_ref().map(stamp).transpose()?;
             let fresh_db = optional(&root, &db_path)?.as_ref().map(stamp).transpose()?;
@@ -124,6 +128,14 @@ mod tests {
   let worker=std::thread::spawn(move || { let db=Connection::open(path).unwrap(); while flag.load(Ordering::Relaxed) { db.execute_batch("BEGIN; UPDATE a SET x=x+1; UPDATE b SET x=x+1; COMMIT").unwrap(); } });
   for i in 0..5 { let dest=t.path().join(format!("copy{i}")); copy_trusted(&source,&dest).unwrap(); let copy=Connection::open(dest).unwrap(); let (a,b):(i64,i64)=copy.query_row("SELECT a.x,b.x FROM a,b",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap(); assert_eq!(a,b); }
   running.store(false,Ordering::Relaxed); worker.join().unwrap();
+ }
+ #[test] fn hostile_changes_on_every_attempt_are_busy_and_cleaned() {
+  use std::io::Write;
+  let t=tempfile::tempdir().unwrap(); let root=t.path().join("root"); let scratch=t.path().join("scratch");
+  fs::create_dir(&root).unwrap(); fs::create_dir(&scratch).unwrap();
+  let source=root.join("db"); fs::write(&source,b"initial").unwrap(); let dest=t.path().join("out"); let mut calls=0;
+  let result=copy_hostile_inner(&root,"","db",&scratch,&dest,Retry { attempts: 3, delay: Duration::ZERO },|| { calls+=1; OpenOptions::new().append(true).open(&source).unwrap().write_all(b"x").unwrap(); });
+  assert_eq!(result,Err(DbError::Busy)); assert_eq!(calls,3); assert!(!dest.exists()); assert_eq!(fs::read_dir(&scratch).unwrap().count(),0);
  }
  #[test] fn hostile_wal_and_rejections() {
   let t=tempfile::tempdir().unwrap(); let root=t.path().join("root"); let scratch=t.path().join("scratch"); fs::create_dir(&root).unwrap(); fs::create_dir(&scratch).unwrap(); fs::create_dir(root.join("d")).unwrap();

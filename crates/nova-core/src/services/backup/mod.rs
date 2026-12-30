@@ -2,6 +2,10 @@ pub mod seal;
 
 #[cfg(unix)]
 #[allow(dead_code)]
+mod collect;
+
+#[cfg(unix)]
+#[allow(dead_code)]
 mod database;
 
 #[cfg(unix)]
