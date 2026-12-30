@@ -101,6 +101,8 @@ The installer bootstraps the pinned uv version in `~/.local/share/nova-speech/uv
 
 An optional [Parakeet sidecar](../deploy/linux/parakeet.md) can replace Whisper as the configured recognizer without uninstalling it.
 
+On a server shared with other heavy users, increasing the core user's CPU weight halved speech latency under load in measurement. Replace `<uid>` with that user's numeric UID: `sudo systemctl set-property user-<uid>.slice CPUWeight=1000`. Undo with `sudo systemctl revert user-<uid>.slice`; this reverts other configured slice properties too.
+
 The Whisper unit uses `--beam-size 1`: on the homelab, a 2.8 s utterance took ~2.5 s versus ~3.4 s with the default beam size, with the same transcript quality in Spanish and English.
 
 Inspect logs with `journalctl --user -u nova-whisper.service -b` and `journalctl --user -u nova-piper.service -b`. Core only wants these services; their failure does not prevent core from starting.

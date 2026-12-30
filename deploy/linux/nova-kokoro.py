@@ -17,8 +17,10 @@ PIPER = ('127.0.0.1', int(os.environ.get('NOVA_PIPER_PORT', '10200')))
 PIPER_VOICES = {'en_US-lessac-medium', 'es_ES-davefx-medium'}
 FORMAT = {'rate': 24000, 'width': 2, 'channels': 1}
 MAX_TEXT = 2000
-FIRST_PIECE = 90
+FIRST_PIECE = 45
+EARLY_PIECE = 90
 PIECE = 180
+FUNCTION_WORDS = frozenset('a al con de del e el en la las los no o para por que se sin su un una y'.split())
 INFERENCE_TIMEOUT = float(os.environ.get('NOVA_KOKORO_INFERENCE_TIMEOUT', '60'))
 QUEUE_TIMEOUT = float(os.environ.get('NOVA_KOKORO_QUEUE_TIMEOUT', '180'))
 READ_TIMEOUT = float(os.environ.get('NOVA_KOKORO_READ_TIMEOUT', '10'))
@@ -70,11 +72,12 @@ def pieces(text):
         sentence = match.group()
         if not sentence:
             continue
-        limit = FIRST_PIECE if emitted < 60 else PIECE
+        limit = FIRST_PIECE if not emitted else EARLY_PIECE if emitted < 60 else PIECE
         if len(pending) + len(sentence) <= limit:
             pending += sentence
             continue
-        if pending and len(pending) >= 24:
+        if (pending and len(pending) >= 24 and pending.strip()
+                and (emitted or len(text) > 60 or len(text) - len(pending) >= 12)):
             yield pending
             emitted += len(pending)
             pending = ''
@@ -82,23 +85,33 @@ def pieces(text):
         sentence = pending + sentence
         pending = ''
         while True:
-            limit = FIRST_PIECE if emitted < 60 else PIECE
+            limit = FIRST_PIECE if not emitted else EARLY_PIECE if emitted < 60 else PIECE
             if len(sentence) <= limit:
                 break
             prefix = sentence[:limit]
+            minimum = 12 if not emitted else 24
             cut = max((i + 1 for i, c in enumerate(prefix)
-                       if i >= 24 and c in ',;:—'
+                       if i >= minimum and c in ',;:—'
                        and not (c in ',:' and sentence[i - 1].isdigit()
                                 and i + 1 < len(sentence) and sentence[i + 1].isdigit())), default=0)
             if not cut:
                 cut = max((i + 1 for i, c in enumerate(prefix)
-                           if c.isspace() and i >= max(1, joined)), default=0)
+                           if c.isspace() and i >= max(minimum if not emitted else 1, joined)), default=0)
+                if cut and not emitted:
+                    while True:
+                        word = re.search(r'(?i)\b(\w+)\s+$', sentence[:cut])
+                        if not word or word.group(1).lower() not in FUNCTION_WORDS or word.start() < minimum:
+                            break
+                        cut = word.start()
             if not cut:
                 cut = limit
                 # Avoid ending on a numeric separator, even for a hard cut.
                 if (sentence[cut - 1] in ',:' and sentence[cut - 2].isdigit()
                         and sentence[cut].isdigit()):
                     cut -= 1
+            if ((not emitted and len(text) <= 60 and len(text) - cut < 12)
+                    or not sentence[:cut].strip() or not sentence[cut:].strip()):
+                break
             yield sentence[:cut]
             emitted += cut
             sentence = sentence[cut:]
