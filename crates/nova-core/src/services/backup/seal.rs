@@ -39,7 +39,7 @@ impl BackupKeys {
         Self::create_with(passphrase, KdfParams { memory_kib: 256 * 1024, iterations: 3, parallelism: 1 })
     }
     #[cfg(test)]
-    fn create_test(passphrase: &str) -> Result<Self, SealError> {
+    pub(super) fn create_test(passphrase: &str) -> Result<Self, SealError> {
         Self::create_with(passphrase, KdfParams { memory_kib: 32, iterations: 1, parallelism: 1 })
     }
     fn create_with(passphrase: &str, argon2: KdfParams) -> Result<Self, SealError> {

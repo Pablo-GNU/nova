@@ -11,3 +11,7 @@ mod database;
 #[cfg(unix)]
 #[allow(dead_code)]
 mod tree;
+
+#[cfg(unix)]
+#[allow(dead_code)]
+mod pack;

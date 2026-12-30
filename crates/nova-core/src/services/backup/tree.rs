@@ -1,5 +1,6 @@
 use std::path::Path;
 
+#[derive(serde::Serialize)]
 pub(crate) struct Entry { pub path: String, pub bytes: u64, pub sha256: String }
 pub(crate) struct Limits { pub entries: usize, pub depth: usize, pub file_bytes: u64 }
 impl Default for Limits { fn default() -> Self { Self { entries: 200_000, depth: 64, file_bytes: 2 * 1024 * 1024 * 1024 } } }
