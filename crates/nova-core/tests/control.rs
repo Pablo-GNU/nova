@@ -1122,6 +1122,122 @@ async fn skill_management_get_and_set() {
     server.shutdown().await;
 }
 
+fn skill_seed(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("brain/skills/weather/SKILL.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "---\nname: \"weather\"\ndescription: \"Weather help\"\nmetadata:\n  author: nova\n---\n\nCheck the forecast.\n").unwrap();
+    path
+}
+
+#[tokio::test]
+async fn skill_delete_and_invalid_requests() {
+    use nova_proto::*;
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let file = skill_seed(&tmp.path().join("state"));
+    let original = std::fs::read(&file).unwrap();
+    let audit_before = store.list_audit().unwrap().len();
+    for (id, message, code) in [
+        ("missing-set", Message::ControlSkillSet(ControlSkillSet { name: "missing".into(), enabled: false }), ErrorCode::NotFound),
+        ("missing-delete", Message::ControlSkillDelete(ControlSkillDelete { name: "missing".into() }), ErrorCode::NotFound),
+        ("invalid-set", Message::ControlSkillSet(ControlSkillSet { name: "bad/name".into(), enabled: false }), ErrorCode::Invalid),
+        ("invalid-delete", Message::ControlSkillDelete(ControlSkillDelete { name: "bad/name".into() }), ErrorCode::Invalid),
+    ] {
+        client.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let reply = voice_reply(&mut client, id).await;
+        assert!(matches!(reply.message, Message::Error(ref e) if e.code == code), "{reply:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(store.list_audit().unwrap().len(), audit_before);
+    }
+    client.send(&Envelope::new("missing-get", "control", None, Message::ControlSkillsGet(ControlSkillsGet { name: Some("missing".into()) }))).await.unwrap();
+    assert!(matches!(voice_reply(&mut client, "missing-get").await.message, Message::ControlSkillsResult(r) if r.skills.is_empty()));
+    client.send(&Envelope::new("delete", "control", None, Message::ControlSkillDelete(ControlSkillDelete { name: "weather".into() }))).await.unwrap();
+    assert!(matches!(voice_reply(&mut client, "delete").await.message, Message::ControlSkillsResult(r) if r.skills.is_empty()));
+    assert!(!file.exists());
+    let audit = store.list_audit().unwrap();
+    let entry = audit.iter().find(|e| e.action == "skill.deleted").unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&entry.params_json).unwrap(), serde_json::json!({"name":"weather"}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn skill_non_approver_reads_but_cannot_change() {
+    use nova_proto::*;
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let file = skill_seed(&tmp.path().join("state"));
+    let original = std::fs::read(&file).unwrap();
+    store.set_setting("approvals.device.control", "0").unwrap();
+    let audit_before = store.list_audit().unwrap().len();
+    client.send(&Envelope::new("read", "control", None, Message::ControlSkillsGet(ControlSkillsGet { name: Some("weather".into()) }))).await.unwrap();
+    assert!(matches!(voice_reply(&mut client, "read").await.message, Message::ControlSkillsResult(r) if r.skills.len() == 1 && r.skills[0].instructions.as_deref() == Some("Check the forecast.")));
+    for (id, message) in [
+        ("set", Message::ControlSkillSet(ControlSkillSet { name: "weather".into(), enabled: false })),
+        ("delete", Message::ControlSkillDelete(ControlSkillDelete { name: "weather".into() })),
+    ] {
+        client.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let reply = voice_reply(&mut client, id).await;
+        assert!(matches!(reply.message, Message::Error(ref e) if e.code == ErrorCode::Unknown && e.message == "Apruébalo en el móvil o en el PC"), "{reply:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert!(!tmp.path().join("state/brain/skills-disabled/weather/SKILL.md").exists());
+        assert_eq!(store.list_audit().unwrap().len(), audit_before);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn skill_version_broadcast_noop_and_restart() {
+    use nova_proto::*;
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut modern = second_control_with_minor(&tmp, &store, &server, 21).await;
+    let mut old = named_control_with_minor(&tmp, &store, &server, "skill-old", 20).await;
+    let file = skill_seed(&tmp.path().join("state"));
+    let restart = server.brain_restart_observer_for_test();
+    for (id, message) in [
+        ("old-get", Message::ControlSkillsGet(ControlSkillsGet { name: None })),
+        ("old-set", Message::ControlSkillSet(ControlSkillSet { name: "weather".into(), enabled: false })),
+        ("old-delete", Message::ControlSkillDelete(ControlSkillDelete { name: "weather".into() })),
+    ] {
+        old.send(&Envelope::new(id, "skill-old", None, message)).await.unwrap();
+        assert!(matches!(voice_reply(&mut old, id).await.message, Message::Error(e) if e.code == ErrorCode::Unsupported));
+    }
+    let before = store.list_audit().unwrap().len();
+    client.send(&Envelope::new("noop", "control", None, Message::ControlSkillSet(ControlSkillSet { name: "weather".into(), enabled: true }))).await.unwrap();
+    assert!(matches!(voice_reply(&mut client, "noop").await.message, Message::ControlSkillsResult(r) if r.skills.len() == 1 && r.skills[0].enabled));
+    assert_eq!(store.list_audit().unwrap().len(), before);
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), async { loop { if let Event::Message(e) = next_reply(&mut modern).await { if matches!(e.message, Message::ControlSkillsResult(_)) { break; } } } }).await.is_err());
+    client.send(&Envelope::new("disable", "control", None, Message::ControlSkillSet(ControlSkillSet { name: "weather".into(), enabled: false }))).await.unwrap();
+    let reply = voice_reply(&mut client, "disable").await;
+    assert!(matches!(reply.message, Message::ControlSkillsResult(ref r) if r.skills.len() == 1 && !r.skills[0].enabled && r.skills[0].instructions.is_none()));
+    let push = tokio::time::timeout(Duration::from_secs(3), async { loop { if let Event::Message(e) = next_reply(&mut modern).await { if matches!(e.message, Message::ControlSkillsResult(_)) { break e; } } } }).await.unwrap();
+    assert_eq!(push.r#ref, None);
+    assert_eq!(push.message, reply.message);
+    assert!(tokio::time::timeout(Duration::from_millis(200), async { loop { if let Event::Message(e) = next_reply(&mut old).await { if matches!(e.message, Message::ControlSkillsResult(_)) { break; } } } }).await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.expect("set restart");
+    assert!(!file.exists());
+    assert!(tmp.path().join("state/brain/skills-disabled/weather/SKILL.md").exists());
+    let audit = store.list_audit().unwrap();
+    let entry = audit.iter().find(|e| e.action == "skill.disabled").unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&entry.params_json).unwrap(), serde_json::json!({"name":"weather"}));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn skill_operator_list_with_and_without_name() {
+    let (tmp, _store, server, _client) = chat_fixture().await;
+    let dir = tmp.path().join("state");
+    skill_seed(&dir);
+    let socket = dir.join("operator.sock");
+    let all = desktop_call(&socket, serde_json::json!({"id":1,"op":"skill.list"})).await;
+    assert_eq!(all["ok"], true);
+    assert_eq!(all["skills"], serde_json::json!([{"name":"weather","description":"Weather help","enabled":true}]));
+    let one = desktop_call(&socket, serde_json::json!({"id":2,"op":"skill.list","name":"weather"})).await;
+    assert_eq!(one["ok"], true);
+    assert_eq!(one["skills"], serde_json::json!([{"name":"weather","description":"Weather help","enabled":true,"instructions":"Check the forecast."}]));
+    let missing = desktop_call(&socket, serde_json::json!({"id":3,"op":"skill.list","name":"missing"})).await;
+    assert_eq!(missing["skills"], serde_json::json!([]));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn skill_proposal_node_and_brain_cannot_answer() {
     let (tmp, store, server, _control, mut node)=session_fixture().await;
@@ -1155,9 +1271,20 @@ async fn skill_proposal_old_control_cannot_answer() {
 
 #[tokio::test]
 async fn skill_proposal_control_approves() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let (tmp, store, server, mut control) = chat_fixture().await;
     let dir = tmp.path().join("state");
-    let _trusted = trusted_brain_turn(&server, &dir).await;
+    let restart = server.brain_restart_observer_for_test();
+    let (brain, fake) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(brain);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
+    send_turn(&mut control, "skill-turn", None).await;
+    turn_event(&mut control, nova_proto::ControlTurnEventKind::Started).await;
+    let (read, mut write) = tokio::io::split(fake);
+    let mut lines = BufReader::new(read).lines();
+    let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(prompt["type"], "prompt");
+    write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
     let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"skill.propose","name":"weather","description":"Weather help","instructions":"Check the forecast.","reason":"Requested"})).await;
     let id = proposal["attention_id"].as_i64().expect("proposal attention");
     control.send(&Envelope::new("approve-skill", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { following: vec![], values: None, attention_id:id, value:"Permitir".into() }))).await.unwrap();
@@ -1165,6 +1292,11 @@ async fn skill_proposal_control_approves() {
     assert!(matches!(reply.message,Message::ControlAttentionAnswerResult(ref r) if r.ok), "{reply:?}");
     assert!(std::fs::read_to_string(dir.join("brain/skills/weather/SKILL.md")).unwrap().contains("Check the forecast."));
     assert_eq!(store.get_attention(id).unwrap().resolution.as_deref(),Some("allowed"));
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err(), "restart must wait for the running turn");
+    write.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
+    let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"done"}})).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.expect("approved skill restart");
     server.shutdown().await;
 }
 
