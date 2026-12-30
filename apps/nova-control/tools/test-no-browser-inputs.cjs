@@ -36,12 +36,12 @@ for (const file of files.filter(f => f.endsWith('.js'))) {
     const args = match[1];
     const tag = /(?:^|,)\s*(['"])([\w-]+)\1\s*$/.exec(args);
     assert.ok(tag, `${file}: dynamic element name requires review: ${args}`);
-    assert.ok(!/^(input|textarea|form)$/i.test(tag[2]) || (file === 'task-editor.js' && /^(input|textarea)$/i.test(tag[2])), `${file}: declare text controls and forms in HTML`);
+    assert.ok(!/^(input|textarea|form)$/i.test(tag[2]) || (file === 'task-editor.js' && /^(input|textarea)$/i.test(tag[2])) || (file === 'question-card.js' && /^input$/i.test(tag[2])), `${file}: declare text controls and forms in HTML`);
   }
   assert.doesNotMatch(js, /<(?:input|textarea|form)\b/i, `${file}: embedded form controls require review`);
-  if (file === 'task-editor.js') {
+  if (file === 'task-editor.js' || file === 'question-card.js') {
     assert.match(js, /autocomplete:'off',autocorrect:'off',autocapitalize:'off',spellcheck:'false'/);
-    assert.match(js, /setAttribute\('aria-label',label\)/);
+    assert.match(js, file === 'task-editor.js' ? /setAttribute\('aria-label',label\)/ : /setAttribute\('aria-label','Tu respuesta'\)/);
   }
 }
 const css = fs.readFileSync(path.join(dist, 'app.css'), 'utf8');

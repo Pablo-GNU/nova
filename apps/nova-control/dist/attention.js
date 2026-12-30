@@ -36,7 +36,7 @@
     }
     async function answer(id, value) {
       if (items.get(id)?.kind !== 'needs_you' || busy.has(id)) return;
-      busy.add(id); error = ''; message = ''; notify();
+      busy.add(id); error = ''; message = ''; errors.delete(id); notify();
       try {
         await transport.answer(id, value);
         revision++; items.delete(id); errors.delete(id); message = 'Notificación respondida.';
@@ -63,7 +63,10 @@
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
     const close = doc.getElementById('attention-close'), list = doc.getElementById('attention-items'), status = doc.getElementById('attention-status');
     let previousOpen = false, inputs = new Map(), targetId = null;
+    const cards = new Map();
     function render(state) {
+      const activeKeys = new Set(state.items.filter(item => item.kind === 'needs_you' && Array.isArray(item.options) && item.options.length).map(item => `${item.id}:${item.question_id}`));
+      for (const key of cards.keys()) if (!activeKeys.has(key)) cards.delete(key);
       const drafts = new Map(); let focused = null;
       for (const [id, input] of inputs) {
         drafts.set(id, input.value);
@@ -88,9 +91,21 @@
           button.addEventListener('click',()=>{ view.close(); void options.onSchedule(schedule[1]); }); row.append(button);
         }
         const choices = Array.isArray(item.options) ? item.options : [];
+        const useCard = !informational(item) && choices.length && item.question_id && !(typeof item.session === 'string' && item.session.startsWith('nova.')) && typeof window !== 'undefined' && window.QuestionCard && typeof window.QuestionCard.create === 'function';
         if (informational(item)) {
           const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
           button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
+        } else if (useCard) {
+          const key = `${item.id}:${item.question_id}`;
+          let card = cards.get(key);
+          if (!card) {
+            card = window.QuestionCard.create(doc, {onSubmit: answer => view.answer(item.id, answer.values === null ? answer.value : answer)});
+            cards.set(key, card);
+          }
+          card.update({key, title:item.detail || item.title, options:item.options, question:item.question});
+          if (state.errors.has(item.id)) card.setError(state.errors.get(item.id));
+          else card.setBusy(state.busy.has(item.id));
+          row.append(card.node);
         } else {
           const placeholder = value => typeof value === 'string' && ['type your answer', 'type something.', 'type something', 'escribe tu respuesta'].includes(value.trim().toLowerCase());
           const custom = option => typeof option === 'string' ? placeholder(option) : option && (placeholder(option.value) || placeholder(option.label));
@@ -109,7 +124,7 @@
             form.addEventListener('submit', event => { event.preventDefault(); if (input.value.trim()) void view.answer(item.id, input.value.trim()); }); row.append(form);
           }
         }
-        if (state.errors.has(item.id)) { const notice=doc.createElement('p'); notice.textContent=state.errors.get(item.id); notice.setAttribute('role','alert'); row.append(notice); }
+        if (state.errors.has(item.id) && !useCard) { const notice=doc.createElement('p'); notice.textContent=state.errors.get(item.id); notice.setAttribute('role','alert'); row.append(notice); }
         list.append(row);
         if (state.open && targetId !== null && item.id === targetId) {
           row.scrollIntoView({block:'center'});

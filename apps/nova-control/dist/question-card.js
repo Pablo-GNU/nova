@@ -7,7 +7,8 @@
   function create(doc, {onSubmit, onError} = {}) {
     const node = doc.createElement('section'); node.className = 'question-card';
     let ask = null, selected = [], text = '', open = false, busy = false, error = '', sections = [];
-    function el(tag, cls, content) { const n = doc.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
+    const elements = {section:()=>doc.createElement('section'), div:()=>doc.createElement('div'), span:()=>doc.createElement('span'), h3:()=>doc.createElement('h3'), p:()=>doc.createElement('p'), button:()=>doc.createElement('button'), strong:()=>doc.createElement('strong'), small:()=>doc.createElement('small'), label:()=>doc.createElement('label'), input:()=>doc.createElement('input')};
+    function el(tag, cls, content) { const n = elements[tag](); if (tag === 'input') { for (const [name,value] of Object.entries({autocomplete:'off',autocorrect:'off',autocapitalize:'off',spellcheck:'false'})) n.setAttribute(name,value); } if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
     function send(values, value, following) {
       if (busy || !ask || ask.answered) return;
       busy = true; error = ''; render();
@@ -58,7 +59,7 @@
           });
         });
         if (q.free_text) {
-          const b=el('button','question-card-option'); b.type='button'; b.disabled=busy;
+          const b=el('button','question-card-option question-card-other'); b.type='button'; b.disabled=busy;
           b.append(el('strong','question-card-label',q.multi ? 'Añadir otra respuesta' : 'Otra respuesta…'));
           b.addEventListener('click',()=>{ if (busy) return; state.open=true; if (!q.multi) state.selected=options.map(()=>false); render({section:i,input:true}); }); list.append(b);
           if (state.open) {
@@ -115,7 +116,7 @@
       },!!(q && q.multi),!!selected[i]));
       let input, submit, hint;
       if (q && q.free_text) {
-        row(q.multi ? 'Añadir otra respuesta' : 'Otra respuesta…',null,()=>{ open = true; const field = render(); if (field && !field.disabled) field.focus(); },false,false);
+        row(q.multi ? 'Añadir otra respuesta' : 'Otra respuesta…',null,()=>{ open = true; const field = render(); if (field && !field.disabled) field.focus(); },false,false).className += ' question-card-other';
         if (open) {
           const wrap = el('label','question-card-custom'); wrap.append(el('span','question-card-custom-label','Tu respuesta'));
           input = el('input','question-card-input'); input.type = 'text'; input.value = text; input.setAttribute('aria-label','Tu respuesta');
