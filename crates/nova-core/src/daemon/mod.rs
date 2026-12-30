@@ -1,5 +1,8 @@
 pub mod init;
 pub mod server_cert;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod backup_job;
 mod cert_renew;
 mod ca_preparation;
 mod ca_switch;
