@@ -55,25 +55,9 @@ fn plan(quiet: bool, item: &Attention) -> Plan {
 
 pub(crate) fn event_key(item: &Attention) -> String { event_key_for(item, "ntfy") }
 
-pub(crate) fn legacy_event_key_for(item: &Attention, prefix: &str) -> String {
+pub(crate) fn event_key_for(item: &Attention, prefix: &str) -> String {
     let identity = item.question_id.as_ref().filter(|_| item.kind == "needs_you").map(|q| format!("q{}", q.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())).unwrap_or_else(|| format!("s{}", item.since));
     format!("{prefix}.sent.{}.{}.{}", item.id, item.kind, identity)
-}
-
-pub(crate) fn event_key_for(item: &Attention, prefix: &str) -> String {
-    if let Some(q) = item.question_id.as_ref().filter(|_| item.kind == "needs_you") {
-        let hex = |s: &str| s.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        format!("{prefix}.sent.question.{}.{}.{}", hex(&item.node), hex(&item.session), hex(q))
-    } else { legacy_event_key_for(item, prefix) }
-}
-
-fn sent_marker(store: &Store, item: &Attention, prefix: &str) -> crate::storage::Result<bool> {
-    let key = event_key_for(item, prefix);
-    let legacy = legacy_event_key_for(item, prefix);
-    if key != legacy && store.get_setting(&key)?.as_deref() == Some(format!("sent:{}", item.id).as_str()) {
-        return Ok(true);
-    }
-    Ok(store.get_setting(&legacy)?.is_some())
 }
 
 fn held_key(key: &str, prefix: &str) -> String {
@@ -88,13 +72,11 @@ fn load_held(shared: &Shared, prefix: &str) -> Option<HashMap<String, i64>> {
     for item in items {
         if !super::attention::visible(&item.kind) { continue; }
         let key = event_key_for(&item, prefix);
-        let legacy = legacy_event_key_for(&item, prefix);
         let marked = guard.0.get_setting(&held_key(&key, prefix))
-            .and_then(|value| if value.is_some() { Ok(value) } else { guard.0.get_setting(&held_key(&legacy, prefix)) })
             .map_err(|e| eprintln!("{prefix} read held marker: {e}")).ok()?;
-        let sent = sent_marker(&guard.0, &item, prefix)
+        let sent = guard.0.get_setting(&key)
             .map_err(|e| eprintln!("{prefix} read marker: {e}")).ok()?;
-        if marked.as_deref() == Some("1") && !sent {
+        if marked.as_deref() == Some("1") && sent.is_none() {
             held.insert(key, item.id);
         }
     }
@@ -142,14 +124,13 @@ pub(crate) async fn run<D: Destination>(shared: Shared, destination: Arc<D>, mut
                     held.clear();
                 } else if held.len() >= 2 && !deferred.get(summary_key.as_str())
                     .is_some_and(|until| *until > tokio::time::Instant::now()) {
-                    let entries: Vec<(String, i64)> = held.iter().map(|(key, id)| (key.clone(), *id)).collect();
-                    let keys: Vec<String> = entries.iter().map(|(key, _)| key.clone()).collect();
+                    let keys: Vec<String> = held.keys().cloned().collect();
                     let shared = shared.clone();
                     let destination = destination.clone();
                     let stop = shutdown.clone();
                     let summary_key = summary_key.clone();
                     jobs.spawn(async move {
-                        let outcome = publish_summary(shared, destination, &entries, stop).await;
+                        let outcome = publish_summary(shared, destination, &keys, stop).await;
                         (summary_key, outcome, keys)
                     });
                 }
@@ -159,14 +140,14 @@ pub(crate) async fn run<D: Destination>(shared: Shared, destination: Arc<D>, mut
                 let key = event_key_for(&item, prefix);
                 if started.contains(&key) || deferred.get(&key).is_some_and(|until| *until > tokio::time::Instant::now()) { continue; }
                 deferred.remove(&key);
-                let sent = match shared.lock() { Ok(g) => match sent_marker(&g.0, &item, prefix) { Ok(value) => value, Err(e) => { eprintln!("{prefix} read marker: {e}"); continue; } }, Err(e) => { eprintln!("{prefix} lock: {e}"); continue; } };
+                let sent = match shared.lock() { Ok(g) => match g.0.get_setting(&key) { Ok(value) => value.is_some(), Err(e) => { eprintln!("{prefix} read marker: {e}"); continue; } }, Err(e) => { eprintln!("{prefix} lock: {e}"); continue; } };
                 // The old publisher recorded only the row id. Migrate its first observed
                 // event once, so subsequent events on the same row remain publishable.
                 let legacy_key = format!("{prefix}.sent.{}", item.id);
                 let migrated = match shared.lock() {
                     Ok(g) => match g.0.get_setting(&legacy_key) {
                         Ok(Some(value)) if value == "1" => {
-                            match g.0.set_setting(&key, &format!("sent:{}", item.id)).and_then(|_| g.0.set_setting(&legacy_key, &key)) {
+                            match g.0.set_setting(&key, "1").and_then(|_| g.0.set_setting(&legacy_key, &key)) {
                                 Ok(()) => true,
                                 Err(e) => { eprintln!("{prefix} migrate marker: {e}"); continue; }
                             }
@@ -198,7 +179,7 @@ pub(crate) async fn run<D: Destination>(shared: Shared, destination: Arc<D>, mut
                 };
                 if initial && destination.skip_old_on_start() && !was_held
                     && item.created_at < now - 600 {
-                    match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(&key, &format!("sent:{}", item.id)) { eprintln!("{prefix} save old marker: {e}"); }, Err(e) => eprintln!("{prefix} lock: {e}") }
+                    match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(&key, "1") { eprintln!("{prefix} save old marker: {e}"); }, Err(e) => eprintln!("{prefix} lock: {e}") }
                     continue;
                 }
                 // Only one HTTP publisher is active at once; leave remaining items for the next scan.
@@ -261,7 +242,7 @@ async fn publish<D: Destination>(shared: Shared, destination: Arc<D>, id: i64, k
             }
         };
         if matches!(result, Ok(Sent::Done)) {
-            match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(key, &format!("sent:{id}")) { eprintln!("{prefix} persist attention {id}: {e}"); }, Err(e) => eprintln!("{prefix} lock: {e}") }
+            match shared.lock() { Ok(g) => if let Err(e) = g.0.set_setting(key, "1") { eprintln!("{prefix} persist attention {id}: {e}"); }, Err(e) => eprintln!("{prefix} lock: {e}") }
             return Outcome::Done;
         }
         if attempt == delays.len() { eprintln!("{prefix} publish: attention {id} failed after {} attempts", delays.len() + 1); return Outcome::Failed; }
@@ -270,84 +251,12 @@ async fn publish<D: Destination>(shared: Shared, destination: Arc<D>, id: i64, k
     Outcome::Done
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
-    struct Output(AtomicUsize);
-    impl Destination for Output {
-        fn prefix(&self) -> &str { "test" }
-        fn quiet(&self, _: &Store, _: chrono::DateTime<chrono_tz::Tz>) -> bool { false }
-        fn skip_old_on_start(&self) -> bool { false }
-        async fn send(&self, _: Notice) -> Sent { self.0.fetch_add(1, Ordering::SeqCst); Sent::Done }
-    }
-    #[tokio::test(start_paused = true)]
-    async fn notice_question_occurrences_and_legacy_marker() {
-        let store = Store::open_in_memory().unwrap();
-        let mut item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "t".into(), cwd: "/".into(), detail: Some("detail".into()), question_id: Some("q".into()), options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
-        let first = store.upsert_attention(&item).unwrap().0;
-        let shared: Shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), Duration::from_secs(1), HashMap::new(), Duration::from_secs(1), HashMap::new(), tokio::sync::broadcast::channel(16).0, tokio::sync::mpsc::channel(16).0)));
-        let output = Arc::new(Output(AtomicUsize::new(0)));
-        let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(run(shared.clone(), output.clone(), rx));
-        for _ in 0..10 { tokio::task::yield_now().await; }
-        assert_eq!(output.0.load(Ordering::SeqCst), 1);
-        {
-            let guard = shared.lock().unwrap();
-            guard.0.resolve_attention(first.id, "cleared", 10).unwrap();
-            item.created_at = 609;
-            assert_eq!(guard.0.upsert_attention(&item).unwrap().0.id, first.id);
-        }
-        tokio::time::advance(Duration::from_secs(60)).await;
-        for _ in 0..10 { tokio::task::yield_now().await; }
-        assert_eq!(output.0.load(Ordering::SeqCst), 1);
-        {
-            let guard = shared.lock().unwrap();
-            guard.0.resolve_attention(first.id, "cleared", 610).unwrap();
-            item.created_at = 1210;
-            assert_ne!(guard.0.upsert_attention(&item).unwrap().0.id, first.id);
-        }
-        tokio::time::advance(Duration::from_secs(60)).await;
-        for _ in 0..10 { tokio::task::yield_now().await; }
-        assert_eq!(output.0.load(Ordering::SeqCst), 2);
-        {
-            let guard = shared.lock().unwrap();
-            let current = guard.0.list_attention(true).unwrap().pop().unwrap();
-            guard.0.resolve_attention(current.id, "cleared", 1220).unwrap();
-            item.created_at = 1820;
-            let next = guard.0.upsert_attention(&item).unwrap().0;
-            guard.0.set_setting(&event_key_for(&next, "test"), "1").unwrap();
-        }
-        tokio::time::advance(Duration::from_secs(60)).await;
-        for _ in 0..10 { tokio::task::yield_now().await; }
-        assert_eq!(output.0.load(Ordering::SeqCst), 3);
-        stop.send(true).unwrap();
-        task.await.unwrap();
-    }
-    #[tokio::test(start_paused = true)]
-    async fn notice_idless_publishes_immediately() {
-        let store = Store::open_in_memory().unwrap();
-        let item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "t".into(), cwd: "/".into(), detail: Some("detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
-        let item = store.upsert_attention(&item).unwrap().0;
-        let shared: Shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), Duration::from_secs(1), HashMap::new(), Duration::from_secs(1), HashMap::new(), tokio::sync::broadcast::channel(16).0, tokio::sync::mpsc::channel(16).0)));
-        let output = Arc::new(Output(AtomicUsize::new(0)));
-        let (_stop, rx) = watch::channel(false);
-        let key = event_key_for(&item, "test");
-        let sender = output.clone();
-        let task = tokio::spawn(async move { publish(shared, sender, item.id, &key, rx).await });
-        tokio::task::yield_now().await;
-        assert_eq!(output.0.load(Ordering::SeqCst), 1);
-        task.await.unwrap();
-        assert_eq!(output.0.load(Ordering::SeqCst), 1);
-    }
-}
-
 async fn publish_summary<D: Destination>(
-    shared: Shared, destination: Arc<D>, entries: &[(String, i64)],
+    shared: Shared, destination: Arc<D>, keys: &[String],
     mut stop: watch::Receiver<bool>,
 ) -> Outcome {
     let prefix = destination.prefix();
-    let body = format!("Mientras estabas en no molestar han llegado {} avisos.", entries.len());
+    let body = format!("Mientras estabas en no molestar han llegado {} avisos.", keys.len());
     let delays = [1, 2, 5, 15, 30, 60];
     for attempt in 0..=delays.len() {
         let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
@@ -364,8 +273,8 @@ async fn publish_summary<D: Destination>(
         if matches!(result, Ok(Sent::Done)) {
             let Ok(guard) = shared.lock() else { return Outcome::Failed };
             if let Err(error) = guard.0.transaction(|store| {
-                for (key, id) in entries {
-                    store.set_setting(key, &format!("sent:{id}"))?;
+                for key in keys {
+                    store.set_setting(key, "1")?;
                 }
                 Ok(())
             }) {

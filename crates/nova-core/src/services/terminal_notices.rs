@@ -91,19 +91,13 @@ fn initial_terminal(
         Err(error) => { eprintln!("terminal notice {id}: marker: {error}"); None }
     };
     let persisted = marker.is_some();
-    let mut announced = marker.unwrap_or_else(|| {
+    let announced = marker.unwrap_or_else(|| {
         let mut keys: Vec<_> = items.iter()
             .filter(|item| item.updated_at < chrono::Utc::now().timestamp() - 600)
             .map(super::notice_engine::event_key).collect();
         keys.sort();
         keys.into_iter().collect()
     });
-    // Translate legacy markers for open items; historical markers need no conversion for question keys.
-    for item in items {
-        if announced.contains(&super::notice_engine::legacy_event_key_for(item, "ntfy")) {
-            announced.insert(super::notice_engine::event_key(item));
-        }
-    }
     Terminal { announced, in_flight: HashSet::new(), connection, persisted,
         started: Default::default() }
 }
@@ -134,11 +128,6 @@ fn reconcile_announced(announced: &mut HashSet<Key>, items: &[Attention], open: 
     retained.extend(open.iter().cloned());
     for item in &eligible {
         retained.insert(format!("idless:{}", item.id));
-        if item.resolved_at.is_none() && item.question_id.is_none() {
-            let mut probe = (*item).clone(); probe.question_id = Some(String::new());
-            let prefix = super::notice_engine::event_key(&probe);
-            retained.extend(announced.iter().filter(|key| key.starts_with(&prefix)).cloned());
-        }
     }
     announced.retain(|key| retained.contains(key));
 }
@@ -434,7 +423,7 @@ mod tests {
         let mut question = item(42, chrono::Utc::now().timestamp(), "question");
         question.question_id = Some("q".into());
         let mut repeated = question.clone(); repeated.id += 1;
-        assert_eq!(super::super::notice_engine::event_key(&question), super::super::notice_engine::event_key(&repeated));
+        assert_ne!(super::super::notice_engine::event_key(&question), super::super::notice_engine::event_key(&repeated));
         let legacy = format!("ntfy.sent.{}.needs_you.q71", question.id);
         store.set_setting("terminal.notices.device", &serde_json::to_string(&vec![legacy]).unwrap()).unwrap();
         let terminal = initial_terminal(&store, "device", &[question.clone()], 1);

@@ -874,8 +874,10 @@ impl Store {
                         if old.resolution.as_deref() != Some("cleared") && age < 60 {
                             return Ok((old, false));
                         }
-                        if old.resolution.as_deref() != Some("cleared") || age < 600 {
-                            s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8, resolved_at=NULL, resolution=NULL WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at,options])?;
+                        if old.resolution.as_deref() == Some("cleared") && age < 600 {
+                            let question_id = item.question_id.as_ref().or(old.question_id.as_ref());
+                            let options = if item.question_id.is_none() { old.options.as_ref().map(serde_json::to_string).transpose().map_err(|e| Error::Corrupt(e.to_string()))? } else { options.clone() };
+                            s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8, resolved_at=NULL, resolution=NULL WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,question_id,item.since,item.updated_at,options])?;
                             return Ok((s.get_attention(old.id)?, false));
                         }
                     }
@@ -1990,7 +1992,7 @@ mod tests {
         let pending = store.upsert_attention(&item).unwrap().0;
         item.question_id = Some("q".into());
         let enriched = store.upsert_attention(&item).unwrap().0;
-        assert_eq!(pending.id, first.id); assert_eq!(enriched.id, first.id);
+        assert_eq!(pending.id, first.id); assert_eq!(pending.question_id, first.question_id); assert_eq!(enriched.id, first.id);
         assert_eq!(store.list_attention(false).unwrap().len(), 1);
     }
 
@@ -2018,7 +2020,7 @@ mod tests {
         assert!(store.upsert_attention(&item).unwrap().0.resolved_at.is_some());
         item.created_at = 96; item.updated_at = 96;
         let (reopened, created) = store.upsert_attention(&item).unwrap();
-        assert!(!created); assert_eq!(reopened.id, first.id); assert_eq!(reopened.resolved_at, None);
+        assert!(created); assert_ne!(reopened.id, first.id); assert_eq!(reopened.resolved_at, None);
     }
 }
 
