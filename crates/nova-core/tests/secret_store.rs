@@ -94,7 +94,8 @@ fn migrate_previous_version_preserves_data() {
     let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("vault.db");
     { let _db=Store::open(&path).unwrap(); }
     let conn=rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
+    conn.execute_batch("ALTER TABLE attention DROP COLUMN question_json; \
+        DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions; \
         DROP TABLE pending_actions; DROP TABLE pending_secret_proposals; DROP TABLE secrets; \
         DROP TRIGGER trust_confirmation_revoke; DROP TABLE trust_confirmations; \
@@ -105,4 +106,5 @@ fn migrate_previous_version_preserves_data() {
     assert_eq!(db.schema_version().unwrap(),SCHEMA_VERSION); assert!(s.list().unwrap().is_empty());
     let conn=rusqlite::Connection::open(&path).unwrap();
     assert_eq!(conn.query_row("SELECT value FROM settings WHERE key='preserved'",[],|r|r.get::<_,String>(0)).unwrap(),"yes");
+    assert_eq!(conn.query_row("SELECT count(*) FROM pragma_table_info('attention') WHERE name='question_json'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }

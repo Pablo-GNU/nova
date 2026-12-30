@@ -68,6 +68,7 @@ fn migrates_schema_19_with_nodes_intact() {
             previous.execute_batch(&sql).unwrap();
         }
     }
+    previous.execute("ALTER TABLE attention DROP COLUMN question_json", []).unwrap();
     previous.execute("INSERT INTO nodes (id, display_name, os, user, host, fingerprint, status,
         bound_at) VALUES ('existing', 'existing', 'linux', 'user', 'host', 'existing', 'offline', 1)",
         []).unwrap();
@@ -76,7 +77,7 @@ fn migrates_schema_19_with_nodes_intact() {
     let migrated = Store::open(&old).unwrap();
     assert_eq!(migrated.get_node("existing").unwrap().id, "existing");
     assert_eq!(migrated.trust_missing("next").unwrap().len(), 1);
-    assert_eq!(migrated.schema_version().unwrap(), 22);
+    assert_eq!(migrated.schema_version().unwrap(), nova_core::storage::SCHEMA_VERSION);
     drop(migrated);
     assert_eq!(Store::open(&old).unwrap().get_node("existing").unwrap().id, "existing");
 }
@@ -99,7 +100,8 @@ fn interrupted_schema_20_migration_rolls_back() {
     store.insert_node(&node("maple", None, NodeStatus::Offline)).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions;\
+    db.execute_batch("ALTER TABLE attention DROP COLUMN question_json;\
+        DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions;\
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions;\
         DROP TRIGGER trust_confirmation_revoke; DROP TABLE trust_confirmations;\
         PRAGMA user_version=19;").unwrap();
@@ -118,7 +120,7 @@ fn interrupted_schema_20_migration_rolls_back() {
     assert_eq!(count, 0);
     drop(db);
     let migrated = Store::open(&path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 22);
+    assert_eq!(migrated.schema_version().unwrap(), nova_core::storage::SCHEMA_VERSION);
     assert_eq!(migrated.get_node("maple").unwrap().id, "maple");
     drop(migrated);
     assert!(Store::open(&path).is_ok());

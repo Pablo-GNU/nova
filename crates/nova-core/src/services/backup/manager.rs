@@ -23,9 +23,19 @@ impl Manager {
         let file=fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(self.dir().join(".lock"))
             .map_err(|_| RunError::Failed("No se pudo bloquear la copia.".into()))?;
-        rustix::fs::flock(&file,rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|e| if e==rustix::io::Errno::AGAIN { RunError::Busy } else { RunError::Failed("No se pudo bloquear la copia.".into()) })?;
-        Ok(file)
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(1);
+        loop {
+            match rustix::fs::flock(&file,rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(file),
+                Err(e) if e==rustix::io::Errno::AGAIN => {
+                    let remaining=deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() { return Err(RunError::Busy); }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+                    if std::time::Instant::now() >= deadline { return Err(RunError::Busy); }
+                }
+                Err(_) => return Err(RunError::Failed("No se pudo bloquear la copia.".into())),
+            }
+        }
     }
     pub(crate) fn configured(&self) -> bool { self.keys().exists() }
     pub(crate) fn set_passphrase(&self, current: Option<&str>, new: &str, allow_first: bool) -> Result<(), String> {
@@ -145,6 +155,25 @@ mod tests {
             let file=format!("nova-{date}-auto.novabackup"); fs::write(dest.join(&file),b"x").unwrap();
             Ok((BackupInfo {file,bytes:1,created_at:now,kind},vec![warning]))
         }).unwrap()
+    }
+    #[test] fn lock_retries_until_released() {
+        let t=tempfile::tempdir().unwrap(); let m=Manager::new(t.path());
+        let held=m.lock().unwrap();
+        let releaser=std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(200)); drop(held); });
+        let started=std::time::Instant::now();
+        let acquired=m.lock();
+        releaser.join().unwrap();
+        assert!(acquired.is_ok());
+        assert!(started.elapsed() >= std::time::Duration::from_millis(180));
+    }
+    #[test] fn lock_times_out_when_held() {
+        let t=tempfile::tempdir().unwrap(); let m=Manager::new(t.path());
+        let _held=m.lock().unwrap();
+        let started=std::time::Instant::now();
+        assert!(matches!(m.lock(),Err(RunError::Busy)));
+        let elapsed=started.elapsed();
+        assert!(elapsed >= std::time::Duration::from_millis(950), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
     }
     #[test] fn incomplete_rotation_preserves_last_complete() {
         let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
