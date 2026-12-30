@@ -4966,7 +4966,7 @@ async fn control_connection(
                                 #[cfg(not(unix))]
                                 let desktop_result: Option<Result<(), crate::services::ServiceError>> = None;
                                 let result = schedule_attention_answer(&shared, &schedule_wake, &actor, attention_id, &value).or(desktop_result);
-                                let confirmed = match result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value, None).await.is_ok() };
+                                let confirmed = match result { Some(result) => result.is_ok(), None => crate::services::attention::answer(&shared, &actor, attention_id, value, None, vec![]).await.is_ok() };
                                 let _ = tx.send((generation, confirmed)).await;
                             });
                         },
@@ -6093,7 +6093,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         })
                     }
                     Message::ControlAttentionAnswer(answer) => {
-                        attention::answer(shared, &Actor::Control(id.into()), answer.attention_id, answer.value, answer.values).await
+                        attention::answer(shared, &Actor::Control(id.into()), answer.attention_id, answer.value, answer.values, answer.following).await
                             .map(|()| Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }))
                     }
                     Message::ControlAttentionResolve(resolve) => {

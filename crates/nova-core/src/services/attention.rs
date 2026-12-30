@@ -103,7 +103,59 @@ pub fn control_list(shared: &Shared, all: bool) -> Result<Value, ServiceError> {
     Ok(serde_json::json!({"items":items,"counts":counts}))
 }
 
-pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String, values: Option<Vec<String>>) -> Result<(), ServiceError> {
+#[derive(Debug, PartialEq)]
+struct Resolved { values: Option<Vec<String>>, value: Option<String> }
+
+fn resolve_answer(question: Option<&nova_proto::QuestionInfo>, options: &[String], value: &str, values: Option<Vec<String>>) -> Option<Resolved> {
+    let text = value.trim();
+    match (question, values) {
+        (Some(q), values) if q.multi => {
+            let values = match values {
+                Some(v) => { if !text.is_empty() && !q.free_text { return None; } v }
+                None if options.iter().any(|v| v == value) => vec![value.to_string()],
+                None if q.free_text && !text.is_empty() => vec![],
+                None => return None,
+            };
+            let text = if options.iter().any(|v| v == value) && values.len() == 1 && values[0] == value { "" } else { text };
+            let unique: std::collections::HashSet<_> = values.iter().collect();
+            if unique.len() != values.len() || values.iter().any(|v| !options.contains(v)) || (values.is_empty() && text.is_empty()) { return None; }
+            Some(Resolved { values: Some(values), value: (!text.is_empty()).then(|| text.to_string()) })
+        }
+        (Some(q), Some(v)) => {
+            let selected = match v.as_slice() {
+                [one] if text.is_empty() && options.contains(one) => one.as_str(),
+                [] if !text.is_empty() && (q.free_text || options.iter().any(|v| v == value)) => value,
+                _ => return None,
+            };
+            Some(Resolved { values: None, value: Some(selected.to_string()) })
+        }
+        (None, Some(_)) => None,
+        (Some(q), None) if !q.free_text && !options.iter().any(|v| v == value) => None,
+        (_, None) => Some(Resolved { values: None, value: Some(value.to_string()) }),
+    }
+}
+
+fn answer_args(session: &str, id: &str, question: Option<&nova_proto::QuestionInfo>, options: &[String], value: &str, values: Option<Vec<String>>, following: &[nova_proto::QuestionAnswer]) -> Option<Value> {
+    let resolved = resolve_answer(question, options, value, values)?;
+    let mut args = serde_json::json!({"session":session,"question":id});
+    if let Some(values) = resolved.values { args["values"] = serde_json::json!(values); }
+    if let Some(value) = resolved.value { args["value"] = serde_json::json!(value); }
+    if !following.is_empty() {
+        let questions = &question?.following;
+        if questions.len() != following.len() { return None; }
+        let mut answers = Vec::with_capacity(following.len());
+        for (q, a) in questions.iter().zip(following) {
+            let r = resolve_answer(Some(&q.question), &q.options, &a.value, Some(a.values.clone()))?;
+            let values = r.values.or_else(|| r.value.clone().filter(|v| q.options.contains(v)).map(|v| vec![v])).unwrap_or_default();
+            let text = r.value.filter(|v| !q.options.contains(v)).unwrap_or_default();
+            answers.push(serde_json::json!({"values":values,"value":text}));
+        }
+        args["following"] = serde_json::json!(answers);
+    }
+    Some(args)
+}
+
+pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String, values: Option<Vec<String>>, following: Vec<nova_proto::QuestionAnswer>) -> Result<(), ServiceError> {
     static ANSWERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, i64), std::sync::Weak<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
     let answer_lock = {
         let mut locks = ANSWERS.get_or_init(Default::default).lock().map_err(|_| lock_error())?;
@@ -131,35 +183,7 @@ pub async fn answer(shared: &Shared, actor: &Actor, id: i64, value: String, valu
     };
     if crate::daemon::secret_proposals::is_proposal(&item.session) { return Err(ServiceError { code:"invalid".into(), message:"Esta solicitud requiere confirmación en Control".into() }); }
     let question = item.question_id.as_deref().ok_or_else(|| ServiceError { code: "invalid".into(), message: "pending question is unavailable; read the session".into() })?;
-    let invalid = || ServiceError { code: "invalid".into(), message: "Respuesta no válida para esta pregunta".into() };
-    let text = value.trim();
-    let options = item.options.clone().unwrap_or_default();
-    let mut args = serde_json::json!({"session":item.session,"question":question});
-    match (&item.question, values) {
-        (Some(q), values) if q.multi => {
-            let values = match values {
-                Some(v) => { if !text.is_empty() && !q.free_text { return Err(invalid()); } v }
-                None if options.contains(&value) => vec![value.clone()],
-                None if q.free_text && !text.is_empty() => vec![],
-                None => return Err(invalid()),
-            };
-            let text = if options.contains(&value) && values.len() == 1 && values[0] == value { "" } else { text };
-            let unique: std::collections::HashSet<_> = values.iter().collect();
-            if unique.len() != values.len() || values.iter().any(|v| !options.contains(v)) || (values.is_empty() && text.is_empty()) { return Err(invalid()); }
-            args["values"] = serde_json::json!(values);
-            if !text.is_empty() { args["value"] = serde_json::json!(text); }
-        }
-        (Some(_), Some(v)) => {
-            let selected = match v.as_slice() {
-                [one] if text.is_empty() && options.contains(one) => one.as_str(),
-                [] if !text.is_empty() => value.as_str(),
-                _ => return Err(invalid()),
-            };
-            args["value"] = serde_json::json!(selected);
-        }
-        (None, Some(_)) => return Err(invalid()),
-        (_, None) => args["value"] = serde_json::json!(value),
-    }
+    let args = answer_args(&item.session, question, item.question.as_ref(), &item.options.clone().unwrap_or_default(), &value, values, &following).ok_or_else(|| ServiceError { code: "invalid".into(), message: "Respuesta no válida para esta pregunta".into() })?;
     let read = super::sessions::request(shared, actor, &item.node, "read", &serde_json::json!({"session":item.session})).await?;
     if read["state"] != "waiting" || !read["questions"].as_array().is_some_and(|questions| questions.iter().any(|q| q["id"] == question)) {
         return Err(ServiceError { code: "invalid".into(), message: "that question was answered or replaced; read the session".into() });
@@ -250,6 +274,54 @@ mod tests {
         time::Duration,
     };
 
+    #[test]
+    fn answer_resolution_rules() {
+        let options = vec!["A".to_string(), "B".to_string()];
+        let multi = nova_proto::QuestionInfo { multi: true, free_text: true, ..Default::default() };
+        let strict_multi = nova_proto::QuestionInfo { free_text: false, ..multi.clone() };
+        let single = nova_proto::QuestionInfo { free_text: true, ..Default::default() };
+        let strict_single = nova_proto::QuestionInfo::default();
+        let v = |items: &[&str]| Some(items.iter().map(|s| s.to_string()).collect());
+        let expected = |values: Option<Vec<String>>, value: Option<&str>| Some(Resolved { values, value: value.map(str::to_string) });
+        let cases = [
+            (Some(&multi), "", v(&["A", "B"]), expected(v(&["A", "B"]), None)),
+            (Some(&multi), "A", None, expected(v(&["A"]), None)),
+            (Some(&multi), "other", None, expected(v(&[]), Some("other"))),
+            (Some(&strict_multi), "other", None, None),
+            (Some(&multi), "", v(&[]), None),
+            (Some(&multi), "", v(&["X"]), None),
+            (Some(&multi), "", v(&["A", "A"]), None),
+            (Some(&single), "", v(&["A"]), expected(None, Some("A"))),
+            (Some(&single), "", v(&["A", "B"]), None),
+            (Some(&single), "other", v(&[]), expected(None, Some("other"))),
+            (Some(&strict_single), "other", v(&[]), None),
+            (Some(&strict_single), "other", None, None),
+            (None, "other", None, expected(None, Some("other"))),
+            (None, "", v(&["A"]), None),
+        ];
+        for (question, value, values, expected) in cases {
+            assert_eq!(resolve_answer(question, &options, value, values), expected, "value={value}");
+        }
+    }
+
+    #[test]
+    fn questionnaire_arguments_and_refusals() {
+        let single = nova_proto::QuestionInfo::default();
+        let multi = nova_proto::QuestionInfo { multi: true, free_text: true, ..Default::default() };
+        let options = vec!["A".into(), "B".into()];
+        let question = nova_proto::QuestionInfo { following: vec![
+            nova_proto::FollowingQuestion { options: options.clone(), question: multi },
+            nova_proto::FollowingQuestion { options: options.clone(), question: single },
+        ], ..Default::default() };
+        let answers = vec![nova_proto::QuestionAnswer { values: vec!["A".into()], value: "extra".into() }, nova_proto::QuestionAnswer { values: vec!["B".into()], value: String::new() }];
+        let args = answer_args("session", "id", Some(&question), &options, "A", None, &answers).unwrap();
+        assert_eq!(args, serde_json::json!({"session":"session","question":"id","value":"A","following":[{"values":["A"],"value":"extra"},{"values":["B"],"value":""}]}));
+        assert!(answer_args("session", "id", Some(&question), &options, "A", None, &answers[..1]).is_none());
+        let mut bad = answers.clone(); bad[1].values = vec!["X".into()];
+        assert!(answer_args("session", "id", Some(&question), &options, "A", None, &bad).is_none());
+        assert!(answer_args("session", "id", None, &options, "A", None, &answers).is_none());
+    }
+
     fn shared() -> Shared {
         Arc::new(Mutex::new((
             storage::Store::open_in_memory().unwrap(),
@@ -297,7 +369,7 @@ mod tests {
         let shared = shared();
         let id = insert(&shared, "needs_you");
         for control in ["terminal", "revoked", "unknown"] {
-            let error = answer(&shared, &Actor::Control(control.into()), id, "Permitir".into(), None).await.unwrap_err();
+            let error = answer(&shared, &Actor::Control(control.into()), id, "Permitir".into(), None, vec![]).await.unwrap_err();
             assert_eq!(error.message, "Apruébalo en el móvil o en el PC");
             assert!(shared.lock().unwrap().0.get_attention(id).unwrap().resolved_at.is_none());
         }

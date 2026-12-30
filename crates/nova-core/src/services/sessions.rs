@@ -11,6 +11,16 @@ use nova_proto::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+fn audit_arrays(params: &mut Value, args: &Value) {
+    for field in ["values", "following"] {
+        if let Some(value) = args.get(field) {
+            let count = value.as_array().map_or(0, Vec::len);
+            let digest = format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
+            params[field] = serde_json::json!({"count":count,"sha256":&digest[..16]});
+        }
+    }
+}
+
 fn answer_deadline(values: Option<&Value>, following: Option<&Value>) -> std::time::Duration {
     let count = |value: Option<&Value>| value.and_then(Value::as_array).map_or(0u64, |v| v.len() as u64);
     let following = following.and_then(Value::as_array);
@@ -95,7 +105,7 @@ pub(crate) async fn request_marked(
     {
         let mut params =
             serde_json::json!({"node":node,"session":args.get("session"),"action":action});
-        if let Some(values) = args.get("values").and_then(Value::as_array) { params["values"] = serde_json::json!({"count":values.len()}); }
+        audit_arrays(&mut params, args);
         for field in ["cwd", "title", "prompt", "message", "question", "value"] {
             if let Some(text) = args[field].as_str() {
                 let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -212,7 +222,7 @@ pub(crate) async fn request_marked(
     if matches!(action, "open" | "send" | "answer" | "answer_verified" | "close") {
         let mut params =
             serde_json::json!({"node":node,"session":args.get("session"),"action":action});
-        if let Some(values) = args.get("values").and_then(Value::as_array) { params["values"] = serde_json::json!({"count":values.len()}); }
+        audit_arrays(&mut params, args);
         for field in ["cwd", "title", "prompt", "message", "question", "value"] {
             if let Some(text) = args[field].as_str() {
                 let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -242,6 +252,19 @@ pub(crate) async fn request_marked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_answer_arrays_hash_json_without_text() {
+        let args = serde_json::json!({"values":["secret"],"following":[{"values":["private"],"value":"text"}]});
+        let mut params = serde_json::json!({});
+        audit_arrays(&mut params, &args);
+        for field in ["values", "following"] {
+            let digest = format!("{:x}", Sha256::digest(args[field].to_string().as_bytes()));
+            assert_eq!(params[field], serde_json::json!({"count":1,"sha256":&digest[..16]}));
+        }
+        assert!(!params.to_string().contains("secret"));
+        assert!(!params.to_string().contains("private"));
+    }
     use std::{
         collections::{HashMap, HashSet},
         sync::{Arc, Mutex},

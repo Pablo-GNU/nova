@@ -369,6 +369,7 @@ pub struct Attention {
     pub question_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<nova_proto::QuestionInfo>,
     pub since: i64,
     pub created_at: i64,
