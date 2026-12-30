@@ -85,6 +85,13 @@ async fn request_bytes(
     headers: &str,
     body: &str,
 ) -> (String, Vec<u8>) {
+    request_bytes_with_timeout(address, method, path, headers, body, Duration::from_secs(5)).await
+}
+
+async fn request_bytes_with_timeout(
+    address: std::net::SocketAddr, method: &str, path: &str, headers: &str, body: &str,
+    timeout: Duration,
+) -> (String, Vec<u8>) {
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap()
         .dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate))
@@ -96,7 +103,7 @@ async fn request_bytes(
         Connection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len());
     tls.write_all(request.as_bytes()).await.unwrap();
     let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut bytes)).await.unwrap()
+    tokio::time::timeout(timeout, tls.read_to_end(&mut bytes)).await.unwrap()
         .unwrap();
     let split = bytes.windows(4).position(|part| part == b"\r\n\r\n").unwrap();
     let head = String::from_utf8(bytes[..split].to_vec()).unwrap();
@@ -975,6 +982,82 @@ async fn every_provider_post_rejects_bad_origin_host_size_and_anonymous_requests
         let (head, _) = request(address, "POST", path, &headers, &oversized).await;
         assert!(head.starts_with("HTTP/1.1 413"), "{path}: {head}");
     }
+    server.shutdown().await;
+}
+
+async fn backup_request(address: std::net::SocketAddr, method: &str, path: &str, headers: &str,
+    body: &str) -> (String, serde_json::Value) {
+    let (head, bytes) = request_bytes_with_timeout(address, method, path, headers, body,
+        Duration::from_secs(30)).await;
+    (head, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backups_https_lifecycle_and_protections() {
+    const PASS: &str = "Distinctive backup passphrase 123";
+    const WRONG: &str = "Distinctive wrong passphrase 456";
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let anonymous = format!("Origin: https://{address}\r\nContent-Type: application/json\r\n");
+    for (method, path, body) in [
+        ("GET", "/api/backups", ""), ("GET", "/api/backups/download?file=x", ""),
+        ("POST", "/api/backups/passphrase", "{}"), ("POST", "/api/backups/run", "{}"),
+        ("POST", "/api/backups/delete", "{}"),
+    ] {
+        let (head, _) = backup_request(address, method, path, &anonymous, body).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{path}: {head}");
+        if method == "POST" {
+            let bad = headers.replace(&format!("Origin: https://{address}"), "Origin: https://wrong.test");
+            let (head, _) = backup_request(address, method, path, &bad, body).await;
+            assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+            let (head, _) = backup_request(address, method, path, &headers, r#"{"extra":1}"#).await;
+            assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+        }
+    }
+    let (head, result) = backup_request(address, "POST", "/api/backups/run", &headers, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
+    assert_eq!(result["error"], "not_configured");
+    let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers,
+        &serde_json::json!({"new":PASS}).to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+    assert_eq!(result, serde_json::json!({}));
+    let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers,
+        &serde_json::json!({"current":WRONG,"new":PASS}).to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head} {result}");
+    assert_eq!(result["error"], "wrong_passphrase");
+    let (head, result) = backup_request(address, "POST", "/api/backups/run", &headers, "{}").await;
+    assert!(head.starts_with("HTTP/1.1 202"), "{head} {result}");
+    let view = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (_, view) = backup_request(address, "GET", "/api/backups", &headers, "").await;
+            assert!(!view.to_string().contains(PASS) && !view.to_string().contains(WRONG));
+            if view["items"].as_array().is_some_and(|items| !items.is_empty()) { break view; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let name = view["items"][0]["file"].as_str().unwrap();
+    let (head, bytes) = request_bytes_with_timeout(address, "GET", &format!("/api/backups/download?file={name}"), &headers, "", Duration::from_secs(30)).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/octet-stream"));
+    assert!(lower.contains(&format!("content-length: {}", bytes.len())));
+    assert!(head.contains(&format!("filename=\"{name}\"")));
+    assert!(lower.contains("cache-control: no-store") && lower.contains("x-content-type-options: nosniff"));
+    assert_eq!(bytes, std::fs::read(dir.path().join("core/backups").join(name)).unwrap());
+    for bad in ["../keys.json", "%2e%2e%2fkeys.json", "unknown"] {
+        let (head, _) = backup_request(address, "GET", &format!("/api/backups/download?file={bad}"), &headers, "").await;
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    }
+    let (head, result) = backup_request(address, "POST", "/api/backups/delete", &headers,
+        &serde_json::json!({"file":name}).to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 409"), "{head} {result}");
+    assert_eq!(result["error"], "last_copy");
+    let audits = format!("{:?}", store.list_audit().unwrap());
+    assert!(!audits.contains(PASS) && !audits.contains(WRONG));
     server.shutdown().await;
 }
 

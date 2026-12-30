@@ -142,6 +142,36 @@ pub(crate) type RestartOverride = Arc<Mutex<Option<Arc<crate::restart::RestartSe
 #[cfg(unix)]
 pub(crate) type ProvidersOverride = Arc<Mutex<Option<Arc<super::web_providers::WebProviders>>>>;
 
+#[cfg(unix)]
+#[derive(Clone)]
+struct Download(Arc<Mutex<Option<std::fs::File>>>, u64);
+
+#[cfg(unix)]
+struct DownloadBody { file: tokio::fs::File, remaining: u64 }
+
+#[cfg(unix)]
+impl hyper::body::Body for DownloadBody {
+    type Data = Bytes;
+    type Error = io::Error;
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>)
+        -> Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
+        if self.remaining == 0 { return Poll::Ready(None); }
+        let mut bytes = vec![0; self.remaining.min(65536) as usize];
+        let mut buf = ReadBuf::new(&mut bytes);
+        match Pin::new(&mut self.file).poll_read(cx, &mut buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Ok(())) => {
+                let n = buf.filled().len();
+                if n == 0 { self.remaining = 0; return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "backup truncated")))); }
+                self.remaining -= n as u64;
+                bytes.truncate(n);
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from(bytes)))))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PendingRestart(Arc<Mutex<Option<crate::restart::RestartPermit>>>);
 
@@ -266,6 +296,16 @@ enum WebOperation {
     #[cfg(unix)]
     Providers,
     #[cfg(unix)]
+    Backups,
+    #[cfg(unix)]
+    BackupDownload,
+    #[cfg(unix)]
+    BackupPassphrase,
+    #[cfg(unix)]
+    BackupRun,
+    #[cfg(unix)]
+    BackupDelete,
+    #[cfg(unix)]
     ProviderLogin,
     #[cfg(unix)]
     ProviderAnswer,
@@ -313,6 +353,10 @@ impl WebOperation {
             Self::ProviderCancel => &["id"],
             #[cfg(unix)]
             Self::ProviderLogout => &["provider"],
+            #[cfg(unix)]
+            Self::BackupPassphrase => &["current", "new"],
+            #[cfg(unix)]
+            Self::BackupDelete => &["file"],
             _ => &[],
         }
     }
@@ -326,7 +370,10 @@ impl WebOperation {
             Self::ProviderAnswer => Some("web.provider.answer"),
             Self::ProviderCancel => Some("web.provider.cancel"),
             Self::ProviderLogout => Some("web.provider.logout"),
-            Self::Providers => None,
+            Self::BackupPassphrase => Some("web.backup.passphrase"),
+            Self::BackupRun => Some("web.backup.run"),
+            Self::BackupDelete => Some("web.backup.delete"),
+            Self::Backups | Self::BackupDownload | Self::Providers => None,
             Self::Revoke => Some("web.revoke"),
             Self::PwaCode => Some("web.pwa_code"),
             Self::PwaCancel => Some("web.pwa_code_cancel"),
@@ -356,7 +403,9 @@ impl WebOperation {
             Self::PairCancel | Self::PwaCancel => &[],
             #[cfg(unix)]
             Self::BrainJob | Self::Restart | Self::Providers | Self::ProviderLogin
-                | Self::ProviderAnswer | Self::ProviderCancel | Self::ProviderLogout => &[],
+                | Self::ProviderAnswer | Self::ProviderCancel | Self::ProviderLogout
+                | Self::Backups | Self::BackupDownload | Self::BackupPassphrase
+                | Self::BackupRun | Self::BackupDelete => &[],
             Self::Login | Self::Logout | Self::Session | Self::Activity | Self::Brain
                 | Self::RestartState => &[],
         }
@@ -388,6 +437,16 @@ const WEB_ROUTES: &[WebRoute] = &[
         writes: false },
     WebRoute { method: "GET", path: "/api/brain", operation: WebOperation::Brain,
         writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "GET", path: "/api/backups", operation: WebOperation::Backups, writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "GET", path: "/api/backups/download", operation: WebOperation::BackupDownload, writes: false },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/backups/passphrase", operation: WebOperation::BackupPassphrase, writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/backups/run", operation: WebOperation::BackupRun, writes: true },
+    #[cfg(unix)]
+    WebRoute { method: "POST", path: "/api/backups/delete", operation: WebOperation::BackupDelete, writes: true },
     #[cfg(unix)]
     WebRoute { method: "GET", path: "/api/providers", operation: WebOperation::Providers,
         writes: false },
@@ -432,6 +491,8 @@ const WEB_ROUTES: &[WebRoute] = &[
 ];
 
 struct WebState {
+    #[cfg(unix)]
+    backups: Arc<super::web_backups::WebBackups>,
     auth: Arc<Mutex<crate::services::web_auth::WebAuth>>,
     started_at: i64,
     brain: watch::Receiver<Option<crate::brain::client::BrainClient>>,
@@ -726,6 +787,21 @@ fn restart_brain_running(job: bool, turn: bool) -> Vec<serde_json::Value> {
     }
 }
 
+#[cfg(unix)]
+fn backup_error(refusal: super::web_backups::Refusal) -> Response<Full<Bytes>> {
+    use super::web_backups::Refusal::*;
+    let (status, code) = match refusal {
+        Invalid => (StatusCode::BAD_REQUEST, "invalid"),
+        WrongPassphrase => (StatusCode::FORBIDDEN, "wrong_passphrase"),
+        NotConfigured => (StatusCode::CONFLICT, "not_configured"),
+        Busy => (StatusCode::CONFLICT, "busy"),
+        NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        LastCopy => (StatusCode::CONFLICT, "last_copy"),
+        Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    error(status, code)
+}
+
 async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
     -> Response<Full<Bytes>> {
     use crate::services::web_auth::{self, LoginError};
@@ -867,6 +943,66 @@ async fn route(request: Request<Incoming>, peer: IpAddr, state: &Arc<WebState>)
         None
     };
     match operation.map(|entry| entry.operation) {
+        #[cfg(unix)]
+        Some(op @ (WebOperation::Backups | WebOperation::BackupDownload)) => {
+            let session = credentials.as_ref().and_then(|credentials| token.as_deref()
+                .and_then(|token| state.auth.lock().ok()?.check(credentials.generation, token)));
+            let Some(session) = session else { return error(StatusCode::UNAUTHORIZED, "session"); };
+            if op == WebOperation::Backups {
+                return match state.backups.view().await {
+                    Ok(view) => json(StatusCode::OK, view), Err(e) => backup_error(e),
+                };
+            }
+            let name = query.as_deref().and_then(|q| q.strip_prefix("file="))
+                .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
+            let result = match name {
+                Some(name) => state.backups.open(name.to_owned()).await,
+                None => Err(super::web_backups::Refusal::NotFound),
+            };
+            audit_web(&state.shared, "web.backup.download", if result.is_ok() { "ok" } else { "refused" }, peer, Some(&session.user), false);
+            match result {
+                Ok((file, len)) => {
+                    let mut response = respond(StatusCode::OK, Bytes::new(), "application/octet-stream");
+                    response.headers_mut().insert(hyper::header::CONTENT_LENGTH, len.to_string().parse().unwrap());
+                    response.headers_mut().insert(hyper::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{}\"", name.unwrap()).parse().unwrap());
+                    response.extensions_mut().insert(Download(Arc::new(Mutex::new(Some(file))), len));
+                    response
+                }
+                Err(e) => backup_error(e),
+            }
+        }
+        #[cfg(unix)]
+        Some(op @ (WebOperation::BackupPassphrase | WebOperation::BackupRun | WebOperation::BackupDelete)) => {
+            use super::web_backups::Refusal;
+            use zeroize::Zeroizing;
+            let user = change_user.expect("validated change session");
+            let action = op.audit_action().unwrap();
+            let mut input = change_input.take().expect("validated body");
+            let result = match op {
+                WebOperation::BackupPassphrase => {
+                    let current = input.as_object_mut().unwrap().remove("current");
+                    let new = input.as_object_mut().unwrap().remove("new");
+                    let current = match current { None => Ok(None), Some(serde_json::Value::String(s)) => Ok(Some(Zeroizing::new(s))), _ => Err(Refusal::Invalid) };
+                    let new = match new { Some(serde_json::Value::String(s)) => Ok(Zeroizing::new(s)), _ => Err(Refusal::Invalid) };
+                    match (current, new) {
+                        (Ok(current), Ok(mut new)) => {
+                            let current = current.map(|mut s| std::mem::take(&mut *s));
+                            state.backups.set_passphrase(current, std::mem::take(&mut *new)).await
+                        }
+                        _ => Err(Refusal::Invalid),
+                    }
+                }
+                WebOperation::BackupRun => state.backups.start((state.clock)() as i64).await,
+                WebOperation::BackupDelete => match input.get("file").and_then(|v| v.as_str()) {
+                    Some(file) => state.backups.delete(file.to_owned()).await,
+                    None => Err(Refusal::Invalid),
+                },
+                _ => unreachable!(),
+            };
+            audit_web(&state.shared, action, if result.is_ok() { "ok" } else { "refused" }, peer, Some(&user), false);
+            match result { Ok(()) => json(if op == WebOperation::BackupRun { StatusCode::ACCEPTED } else { StatusCode::OK }, serde_json::json!({})), Err(e) => backup_error(e) }
+        }
         #[cfg(unix)]
         Some(WebOperation::Providers) => {
             let session = credentials.as_ref().and_then(|credentials| token.as_deref()
@@ -1966,6 +2102,8 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
         INSTANCE.get_or_init(|| value)
     };
     let state = Arc::new(WebState { auth: Arc::new(Mutex::new(auth)),
+        #[cfg(unix)]
+        backups: Arc::new(super::web_backups::WebBackups::new(cfg.state_dir.clone())),
         hash_slots: Arc::new(Semaphore::new(2)),
         hash_observer_for_test: cfg.admin.limits.hash_observer_for_test.clone(),
         clock: cfg.admin.limits.clock.clone(), wait_audits: Mutex::new(HashMap::new()),
@@ -2067,6 +2205,17 @@ pub(crate) async fn run(cfg: WebConfig, shared: super::serve::Shared,
                                     *pending.lock().unwrap() = restart.0.lock().unwrap().take();
                                     notify.notify_one();
                                 }
+                                #[cfg(unix)]
+                                let response = {
+                                    let download = response.extensions_mut().remove::<Download>();
+                                    response.map(|body| match download {
+                                        Some(Download(file, remaining)) => {
+                                            let file = file.lock().unwrap().take().expect("download file");
+                                            http_body_util::Either::Left(DownloadBody { file: tokio::fs::File::from_std(file), remaining })
+                                        }
+                                        None => http_body_util::Either::Right(body.map_err(|never| match never {})),
+                                    })
+                                };
                                 Ok::<_, Infallible>(response)
                             }
                         });

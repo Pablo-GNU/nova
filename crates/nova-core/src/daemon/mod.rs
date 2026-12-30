@@ -3,7 +3,6 @@ pub mod server_cert;
 #[cfg(unix)]
 mod backup_job;
 #[cfg(unix)]
-#[allow(dead_code)]
 pub(crate) mod web_backups;
 mod cert_renew;
 mod ca_preparation;
