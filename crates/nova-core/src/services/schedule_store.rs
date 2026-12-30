@@ -1,6 +1,22 @@
 use crate::storage::{Error, Result, Store};
 use rusqlite::{params, OptionalExtension, Row};
 use nova_proto::VoiceTarget;
+use std::collections::{HashMap, HashSet};
+
+pub fn resolve_voice_devices(targets: &[VoiceTarget], groups: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut devices = Vec::new();
+    for target in targets {
+        let members: &[String] = match target {
+            VoiceTarget::Device(device) => std::slice::from_ref(device),
+            VoiceTarget::Group(id) => groups.get(id).map(Vec::as_slice).unwrap_or(&[]),
+        };
+        for device in members {
+            if seen.insert(device.clone()) { devices.push(device.clone()); }
+        }
+    }
+    devices
+}
 
 const MAX_OUTPUT: usize = 16 * 1024;
 const RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
@@ -36,6 +52,7 @@ impl ScheduledTask {
             VoiceTarget::Device(device) => Some(device.as_str()),
             VoiceTarget::Group(_) => None,
         });
+        if self.deliver_voice_device.is_none() && first.is_some() { return Ok(None); }
         let legacy = self.deliver_voice_device.as_ref().filter(|device| first != Some(device.as_str()))
             .map(|device| vec![VoiceTarget::Device(device.clone())]);
         let targets = legacy.as_deref().unwrap_or(&self.voice_targets);
@@ -82,6 +99,17 @@ fn cap(text: &str) -> &str {
 }
 
 impl Store {
+    pub fn voice_group_devices(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare("SELECT id, devices_json FROM voice_groups")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut groups = HashMap::new();
+        for row in rows {
+            let (id, json) = row?;
+            groups.insert(id, serde_json::from_str(&json).map_err(|e| Error::Corrupt(e.to_string()))?);
+        }
+        Ok(groups)
+    }
+
     pub fn insert_pending_schedule_change(&self, attention_id: i64, request_json: &str, expires_at: i64) -> Result<()> {
         self.guard_write()?;
         self.conn.execute("INSERT INTO pending_schedule_changes(attention_id, request_json, expires_at) VALUES (?1, ?2, ?3)", params![attention_id, request_json, expires_at])?;

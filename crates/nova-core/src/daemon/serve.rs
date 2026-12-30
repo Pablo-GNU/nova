@@ -3324,24 +3324,41 @@ impl<E> ScheduledDelivery<E> {
             for control in guard.7.values() {
                 if let Err(error) = control.sender.try_send(event.clone()) {
                     eprintln!("schedule {id}: control {} push: {error}", control.id);
-                    if !notes.contains(&"conversación: no entregado") { notes.push("conversación: no entregado"); }
+                    if !notes.iter().any(|note| note == "conversación: no entregado") { notes.push("conversación: no entregado".to_owned()); }
                 }
             }
         }
-        for (device, configured) in task.deliver_voice_device.as_deref().map(|d| (d, true)).into_iter().chain(requester.filter(|r| Some(*r) != task.deliver_voice_device.as_deref()).map(|r| (r, false))) {
+        let groups = match guard.0.voice_group_devices() {
+            Ok(groups) => groups,
+            Err(error) => { notes.push(format!("voz: {error}")); Default::default() }
+        };
+        let first = task.voice_targets.iter().find_map(|target| match target { nova_proto::VoiceTarget::Device(id) => Some(id.as_str()), _ => None });
+        let targets = match task.deliver_voice_device.as_deref() {
+            Some(id) if first != Some(id) => vec![nova_proto::VoiceTarget::Device(id.to_owned())],
+            None if first.is_some() => vec![],
+            _ => task.voice_targets.clone(),
+        };
+        let devices = crate::services::schedule_store::resolve_voice_devices(&targets, &groups);
+        let mut spoken = false;
+        let mut voice_notes = Vec::new();
+        for (device, configured) in devices.iter().map(|d| (d.as_str(), true)).chain(requester.filter(|r| !devices.iter().any(|d| d == r)).map(|r| (r, false))) {
             let note = match guard.7.get(device) {
-                None => Some("voice: dispositivo no conectado"),
+                None => Some("sin conexión"),
                 Some(control) => match &control.schedule_voice {
                     Some((sender, enabled)) if enabled.load(std::sync::atomic::Ordering::SeqCst) => match sender.try_send(ScheduledVoice::Scheduled(text.into())) {
-                        Ok(()) => None,
-                        Err(mpsc::error::TrySendError::Closed(_)) => Some("voice: dispositivo no conectado"),
-                        Err(mpsc::error::TrySendError::Full(_)) => Some("voice: cola llena"),
+                        Ok(()) => { if configured { spoken = true; } None },
+                        Err(mpsc::error::TrySendError::Closed(_)) => Some("sin conexión"),
+                        Err(mpsc::error::TrySendError::Full(_)) => Some("ocupado"),
                     },
-                    _ => Some("voz: salida de voz desactivada en el dispositivo"),
+                    _ => Some("con la voz desactivada"),
                 }
             };
-            if let Some(note) = note { if configured { notes.push(note); } }
+            if configured { if let Some(note) = note {
+                let name = guard.0.get_node(device).ok().map(|n| n.display_name).filter(|n| !n.is_empty()).unwrap_or_else(|| device.to_owned());
+                voice_notes.push(format!("{name} {note}"));
+            } }
         }
+        for note in voice_notes { notes.push(format!("{}{}", if spoken { "voz parcial: " } else { "voz: " }, note)); }
         if notes.is_empty() { None } else { Some(notes.join("\n")) }
     }
 }
@@ -7363,6 +7380,32 @@ mod tests {
         assert!(spoken.try_recv().is_err());
     }
 
+    #[test]
+    fn scheduled_multiple_voice_targets_and_groups() {
+        use crate::daemon::scheduler::{Executor, PendingExecutor};
+        use nova_proto::VoiceTarget::{Device, Group};
+        let (shared, _, _chat) = announcement_fixture(Store::open_in_memory().unwrap());
+        let (one, mut one_rx) = mpsc::channel(4);
+        let (two, mut two_rx) = mpsc::channel(4);
+        let (sender, _other_chat) = mpsc::channel(4);
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.0.conn.execute("INSERT INTO voice_groups(id,name,devices_json,updated_at) VALUES ('home','Home','[\"test\",\"two\"]',0)", []).unwrap();
+            guard.7.get_mut("test").unwrap().schedule_voice = Some((one, Arc::new(std::sync::atomic::AtomicBool::new(true))));
+            guard.7.insert("two".into(), ControlEntry { id:"two".into(), minor:8, quiet_last:None, sender, file_replies:HashMap::new(), replaced:Arc::new(Notify::new()), revoked:Arc::new(Notify::new()), desktop_drop_logged:false, lag_test:Arc::new(LagTest::default()), schedule_voice:Some((two, Arc::new(std::sync::atomic::AtomicBool::new(true)))), notice_connection:0, notice_started:Default::default() });
+        }
+        let delivery = ScheduledDelivery { executor: PendingExecutor, shared: shared.clone() };
+        let mut task = storage::ScheduledTask { id:"one".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"* * * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets:vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        task.set_voice_targets(vec![Group("home".into()), Device("test".into()), Device("two".into()), Device("absent".into()), Group("unknown".into())]);
+        assert_eq!(delivery.deliver_manual(&task, "run", "resultado", Some("test")).as_deref(), Some("voz parcial: absent sin conexión"));
+        assert!(matches!(one_rx.try_recv(), Ok(ScheduledVoice::Scheduled(text)) if text == "resultado"));
+        assert!(matches!(two_rx.try_recv(), Ok(ScheduledVoice::Scheduled(text)) if text == "resultado"));
+        assert!(one_rx.try_recv().is_err());
+        assert!(two_rx.try_recv().is_err());
+        task.set_voice_targets(vec![Device("absent".into())]);
+        assert_eq!(delivery.deliver(&task, "run", "resultado").as_deref(), Some("voz: absent sin conexión"));
+    }
+
     #[tokio::test]
     async fn scheduled_delivery_pushes_and_queues_only_for_selected_control() {
         use crate::daemon::scheduler::{Executor, Scheduler};
@@ -7405,7 +7448,7 @@ mod tests {
         assert!(chat.try_recv().is_err());
         assert!(spoken.try_recv().is_err());
         let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
-        assert_eq!(run.error.as_deref(), Some("voice: dispositivo no conectado"));
+        assert_eq!(run.error.as_deref(), Some("voz: absent sin conexión"));
         task.deliver_voice_device = Some("test".into());
         task.deliver_conversation = true;
         task.next_run_at = Some(1_700_000_300);
@@ -7414,7 +7457,7 @@ mod tests {
         store.lock().unwrap().update_scheduled_task(&task).unwrap();
         scheduler.tick(1_700_000_300, false).await.unwrap();
         let run = store.lock().unwrap().list_scheduled_runs("scheduled", 1).unwrap().remove(0);
-        assert_eq!(run.error.as_deref(), Some("conversación: no entregado\nvoz: salida de voz desactivada en el dispositivo"));
+        assert_eq!(run.error.as_deref(), Some("conversación: no entregado\nvoz: test con la voz desactivada"));
     }
 
     async fn discover_once(shared: Shared) -> crate::services::announcer::ItemEvent {

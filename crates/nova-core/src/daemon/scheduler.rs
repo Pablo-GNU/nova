@@ -316,7 +316,7 @@ pub trait Executor: Send + Sync + 'static {
     fn deliver_manual(&self, task: &ScheduledTask, id: &str, text: &str, _requester: Option<&str>) -> Option<String> { self.deliver(task, id, text) }
     fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>>;
     fn deliver(&self, task: &ScheduledTask, _id: &str, _text: &str) -> Option<String> {
-        task.deliver_voice_device.as_ref().map(|_| "voice: dispositivo no conectado".into())
+        (!task.voice_targets.is_empty()).then(|| "voice: dispositivo no conectado".into())
     }
     fn attention_changed(&self, _item: Option<&crate::storage::Attention>, _resolved: Vec<i64>) {}
     /// Notify consumers after a persisted schedule or run change.
@@ -554,7 +554,11 @@ impl<E: Executor> Scheduler<E> {
                     }
                     drop(store_guard);
                     if attention.is_some() || !resolved.is_empty() { executor.attention_changed(attention.as_ref(), resolved); }
-                    let note_result = if let Some(note) = delivery.as_deref().and_then(|text| match &manual { Some(requester) => executor.deliver_manual(&task, &id, text, requester.as_deref()), None => executor.deliver(&task, &id, text) }) {
+                    let mut delivery_task = task.clone();
+                    let groups = store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into()))?.voice_group_devices()?;
+                    let devices = crate::services::schedule_store::resolve_voice_devices(&task.voice_targets, &groups);
+                    delivery_task.set_voice_targets(devices.into_iter().map(nova_proto::VoiceTarget::Device).collect());
+                    let note_result = if let Some(note) = delivery.as_deref().and_then(|text| match &manual { Some(requester) => executor.deliver_manual(&delivery_task, &id, text, requester.as_deref()), None => executor.deliver(&delivery_task, &id, text) }) {
                         store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &note))
                     } else { Ok(()) };
                     executor.schedule_changed();

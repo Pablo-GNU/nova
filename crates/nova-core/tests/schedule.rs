@@ -19,6 +19,10 @@ fn voice_targets_roundtrip_and_legacy_writes() {
     saved.deliver_voice_device = Some("bedroom".into());
     store.update_scheduled_task(&saved).unwrap();
     assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, vec![Device("bedroom".into())]);
+    saved = store.get_scheduled_task("one").unwrap();
+    saved.deliver_voice_device = None;
+    store.update_scheduled_task(&saved).unwrap();
+    assert!(store.get_scheduled_task("one").unwrap().voice_targets.is_empty());
     saved.set_voice_targets(vec![Group("home".into())]);
     assert_eq!(saved.deliver_voice_device, None);
     store.update_scheduled_task(&saved).unwrap();
