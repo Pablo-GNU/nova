@@ -386,11 +386,17 @@ function refreshAsks() {
       count++;
       if (focusedAsk && ask !== focusedAsk) continue;
       const group = document.createElement('div'); group.className = 'ask-group';
+      if (!ask.answered && Array.isArray(ask.question?.following) && ask.question.following.length) {
+        const count = 1 + ask.question.following.length;
+        const title = document.createElement('div'); title.textContent = `${count} preguntas de ${ask.node}`; group.append(title);
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'choice'; button.textContent = `Responder las ${count} preguntas`;
+        button.addEventListener('click', () => window.openAttentionItem?.(ask.attention_id)); group.append(button); list.append(group); continue;
+      }
       if (ask.question && !ask.answered && window.QuestionCard && typeof window.QuestionCard.create === 'function') {
         const key = `${ask.attention_id}:${ask.question_id}`;
         let saved = questionCards.get(key);
         if (!saved || saved.ask !== ask) {
-          saved = {card: window.QuestionCard.create(document, {onSubmit: answer => entry.onAnswer(ask, answer)}), ask, busy: undefined, error: undefined};
+          saved = {card: window.QuestionCard.create(document, {frame:false, onSubmit: answer => entry.onAnswer(ask, answer)}), ask, busy: undefined, error: undefined};
           questionCards.set(key, saved);
           saved.card.update({key, title:ask.title, options:ask.options, question:ask.question});
         }

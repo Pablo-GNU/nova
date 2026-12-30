@@ -4,8 +4,8 @@
   if (root) root.QuestionCard = api;
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
-  function create(doc, {onSubmit, onError} = {}) {
-    const node = doc.createElement('section'); node.className = 'question-card';
+  function create(doc, {onSubmit, onError, frame = true} = {}) {
+    const node = doc.createElement('section'); node.className = 'question-card' + (frame === false ? ' question-card-plain' : '');
     let ask = null, selected = [], text = '', open = false, busy = false, error = '', sections = [];
     const elements = {section:()=>doc.createElement('section'), div:()=>doc.createElement('div'), span:()=>doc.createElement('span'), h3:()=>doc.createElement('h3'), p:()=>doc.createElement('p'), button:()=>doc.createElement('button'), strong:()=>doc.createElement('strong'), small:()=>doc.createElement('small'), label:()=>doc.createElement('label'), input:()=>doc.createElement('input')};
     function el(tag, cls, content) { const n = elements[tag](); if (tag === 'input') { for (const [name,value] of Object.entries({autocomplete:'off',autocorrect:'off',autocapitalize:'off',spellcheck:'false'})) n.setAttribute(name,value); } if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }

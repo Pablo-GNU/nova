@@ -8,7 +8,9 @@ class Element {
   replaceChildren(...nodes) { this.children=nodes; }
   setAttribute(k,v) { this.attrs[k]=String(v); }
   addEventListener(k,v) { this.handlers[k]=v; }
-  focus() {}
+  focus() { this.focused=true; }
+  scrollIntoView(options) { this.scrolled=options; }
+  querySelector() { return all(this).find(n=>n.tag==='button' || n.tag==='input') || null; }
 }
 const all = n => [n,...n.children.flatMap(all)];
 const button = (n,s) => all(n).find(x=>x.tag==='button' && all(x).some(y=>y.textContent===s));
@@ -58,3 +60,6 @@ test('answer error appears in card',async()=>{
   click(button(root,'A')); click(button(root,'Responder · 1')); await new Promise(setImmediate);
   assert(all(root).some(n=>n.textContent.includes('Falló')));
 });
+
+test('card suppresses duplicate detail but retains origin and plain frame',async()=>{ const {root}=await setup([{...multi,node:'desk',session:'agent',question:{text:'Otra pregunta'}}]); assert(all(root).some(n=>n.textContent==='desk / agent')); assert(!all(root).some(n=>n.tag==='p' && n.textContent==='Pregunta')); assert(all(root).some(n=>n.className && n.className.includes('question-card-plain'))); });
+test('openItem scrolls and focuses after loading and unknown simply opens',async()=>{ const {view,root}=await setup([multi]); view.openItem(1); await new Promise(setImmediate); const row=root.children[0]; assert(row.scrolled); assert(all(row).some(n=>n.focused)); view.close(); view.openItem(999); await new Promise(setImmediate); assert(view.state().open); });

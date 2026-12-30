@@ -231,7 +231,7 @@
         if (rich && !ask.answered) {
           const title=doc.createElement('span'); title.textContent=ask.title || ''; choices.append(title);
           const button=doc.createElement('button'); button.type='button'; button.textContent='Responder…';
-          button.addEventListener('click',()=>{ const badge=doc.getElementById('attention-badge'); if (badge) badge.click(); });
+          button.addEventListener('click',()=>{ if (typeof window !== 'undefined' && window.openAttentionItem) window.openAttentionItem(ask.attention_id); else { const badge=doc.getElementById('attention-badge'); if (badge) badge.click(); } });
           choices.append(button);
           continue;
         }

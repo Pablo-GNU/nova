@@ -44,3 +44,13 @@ const answer={values:['A'],value:''}; card.onSubmit(answer); assert.equal(sent[1
 ask.error='Se han contestado 1 de 3'; comic.refreshAsks(); assert.equal(card.error,ask.error);
 console.log('comic reuses card and restores focus: passed');
 `,{require,__dirname,console});
+
+vm.runInNewContext(fixture+`
+let opened, created=0, options;
+window.openAttentionItem=id=>opened=id;
+window.QuestionCard={create(doc,opts){created++;options=opts;return {node:new El('section'),update(){},setBusy(){},setError(){}};}};
+const group={attention_id:7,node:'desk',question_id:'g',title:'G',options:['A'],question:{following:[{question:{},options:['B']}]}};
+comic.setCurrent({text:'Question',asks:[group],onAnswer(){}});
+assert.equal(created,0); assert.equal(current.querySelector('.ask-group').children[0].textContent,'2 preguntas de desk'); const b=current.querySelector('button'); assert.equal(b.textContent,'Responder las 2 preguntas'); b.click(); assert.equal(opened,7);
+comic.setCurrent({text:'Question',asks:[{...group,attention_id:8,question_id:'single',question:{multi:true,descriptions:['desc']}}],onAnswer(){}}); assert.equal(created,1); assert.equal(options.frame,false);
+`,{require,__dirname,console});

@@ -57,7 +57,7 @@
       } catch (e) { reportItemError(id, e, 'dismiss'); }
       finally { busy.delete(id); notify(); }
     }
-    return {state, refresh, changed, answer, dismiss, open(){open=true;notify();void refresh();}, close(){open=false;notify();}};
+    return {state, refresh, changed, answer, dismiss, open(){open=true;notify();return refresh();}, close(){open=false;notify();}};
   }
   async function mount(doc, transport, listen, options = {}) {
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
@@ -84,7 +84,7 @@
         const row = doc.createElement('section'), heading = doc.createElement('strong'), detail = doc.createElement('p');
         heading.textContent = [item.node, item.session].filter(Boolean).join(' / ');
         detail.textContent = item.detail || item.title || 'Pregunta no disponible';
-        row.append(heading, detail);
+        row.append(heading);
         const schedule = typeof item.session === 'string' && /^nova\.schedule:([A-Za-z0-9_-]+)$/.exec(item.session);
         if (schedule && options.onSchedule) {
           const button=doc.createElement('button'); button.type='button'; button.className='comic-button'; button.textContent='Ver ejecución';
@@ -92,6 +92,7 @@
         }
         const choices = Array.isArray(item.options) ? item.options : [];
         const useCard = !informational(item) && choices.length && item.question_id && !(typeof item.session === 'string' && item.session.startsWith('nova.')) && typeof window !== 'undefined' && window.QuestionCard && typeof window.QuestionCard.create === 'function';
+        if (!useCard || !(item.question?.text || detail.textContent === (item.detail || item.title))) row.append(detail);
         if (informational(item)) {
           const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
           button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
@@ -99,7 +100,7 @@
           const key = `${item.id}:${item.question_id}`;
           let card = cards.get(key);
           if (!card) {
-            card = window.QuestionCard.create(doc, {onSubmit: answer => view.answer(item.id, answer.values === null ? answer.value : answer)});
+            card = window.QuestionCard.create(doc, {frame:false, onSubmit: answer => view.answer(item.id, answer.values === null ? answer.value : answer)});
             cards.set(key, card);
           }
           card.update({key, title:item.detail || item.title, options:item.options, question:item.question});
@@ -127,7 +128,10 @@
         if (state.errors.has(item.id) && !useCard) { const notice=doc.createElement('p'); notice.textContent=state.errors.get(item.id); notice.setAttribute('role','alert'); row.append(notice); }
         list.append(row);
         if (state.open && targetId !== null && item.id === targetId) {
-          row.scrollIntoView({block:'center'});
+          const reduced = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          row.scrollIntoView({block:'center', behavior:reduced ? 'auto' : 'smooth'});
+          const control = row.querySelector('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)');
+          if (control) control.focus({preventScroll:true});
           targetId = null;
         }
       }
@@ -138,7 +142,8 @@
     }
     const view = create(transport, render);
     const open = view.open;
-    view.open = id => { targetId = Number.isSafeInteger(id) ? id : null; open(); };
+    view.open = id => { targetId = Number.isSafeInteger(id) ? id : null; return open(); };
+    view.openItem = async id => { targetId = null; await open(); if (!view.state().open) return; targetId = Number.isSafeInteger(id) ? id : null; render(view.state()); targetId = null; };
     badge.addEventListener('click', () => view.open());
     close.addEventListener('click', () => view.close());
     doc.addEventListener('keydown', event => { if (event.key === 'Escape' && view.state().open) { event.preventDefault(); view.close(); } });

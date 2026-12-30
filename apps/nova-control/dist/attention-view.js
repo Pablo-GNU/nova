@@ -11,6 +11,7 @@
     if (!widget) return;
     window.dispatchEvent(new CustomEvent('attention-modal', {detail:{open}}));
   }});
+  window.openAttentionItem = id => view.then(attention => attention.openItem(id));
   view.catch(error => console.warn('No se pudieron cargar las notificaciones', error));
   if (!widget) {
     const deepLink = window.__TAURI__.deepLink;
