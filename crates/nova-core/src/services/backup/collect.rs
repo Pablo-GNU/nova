@@ -4,18 +4,23 @@ use super::{database::{self, DbError, Retry}, tree::{self, Entry, Limits}};
 
 pub(crate) struct Collected { pub files: Vec<Entry>, pub excluded: Vec<String>, pub skipped: u64, pub warnings: Vec<Warning> }
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Warning { MemoryBusy, MemoryUnreadable }
+pub(crate) enum Warning { MemoryBusy, MemoryUnreadable, Incomplete(&'static str) }
+impl Warning {
+    pub(crate) fn code(&self) -> String { match self { Self::MemoryBusy => "memory_busy".into(), Self::MemoryUnreadable => "memory_unreadable".into(), Self::Incomplete(path) => format!("incomplete:{path}") } }
+}
 #[derive(Debug)]
 pub(crate) enum CollectError { Database, Tree, Io }
 impl std::fmt::Display for CollectError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self) } }
 
 const PATHS: &[&str] = &[
     "secrets.key", "ca", "server", "web", "pwa", "settings.json", "speech.json",
-    "brain/root/sessions", "brain/root/work", "brain/root/.agents/skills",
     "brain/root/.gentle-shell/config", "brain/root/.engram-brain/.instance-id",
     "brain/root/.gentle-shell/agent/auth.json", "brain/root/.gentle-shell/agent/mcp-auth.json",
     "brain/root/.gentle-shell/agent/settings.json", "brain/root/.gentle-shell/agent/subagents.json",
     "brain/root/.gentle-shell/agent/trust.json", "brain/root/.gentle-shell/agent/models.json",
+];
+const AGENT_PATHS: &[&str] = &[
+    "brain/root/sessions", "brain/root/work", "brain/root/.agents/skills",
     "brain/root/.gentle-shell/agent/skills", "brain/root/.gentle-shell/agent/agents",
 ];
 const MEMORY: &str = "brain/root/.engram-brain/engram.db";
@@ -26,6 +31,9 @@ fn entry(path: &Path, name: &str) -> Result<Entry, CollectError> {
     Ok(Entry { path: name.to_owned(), bytes, sha256: format!("{:x}", hash.finalize()) })
 }
 pub(crate) fn collect(state: &Path, staging: &Path, scratch: &Path) -> Result<Collected, CollectError> {
+    collect_with_limits(state, staging, scratch, &Limits::default())
+}
+fn collect_with_limits(state: &Path, staging: &Path, scratch: &Path, limits: &Limits) -> Result<Collected, CollectError> {
     let scratch_real = fs::canonicalize(scratch).map_err(|_| CollectError::Io)?;
     let staging_real = fs::canonicalize(staging).map_err(|_| CollectError::Io)?;
     if scratch_real.starts_with(&staging_real) { return Err(CollectError::Io); }
@@ -34,15 +42,30 @@ pub(crate) fn collect(state: &Path, staging: &Path, scratch: &Path) -> Result<Co
     database::copy_trusted(&state.join("core.db"), &core).map_err(|_| CollectError::Database)?;
     result.files.push(entry(&core, "core.db")?);
     let skip = |p: &str| p == "server/renew.lock" || p == "pwa/files";
-    let limits = Limits::default();
-    for path in PATHS { tree::copy(state, path, staging, &skip, &limits, &mut result.files, &mut result.skipped).map_err(|_| CollectError::Tree)?; }
+    for path in PATHS { tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped).map_err(|_| CollectError::Tree)?; }
+    for &path in AGENT_PATHS {
+        let count = result.files.len(); let skipped = result.skipped;
+        if tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped).is_err() {
+            let target = staging.join(path);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|_| CollectError::Io)?,
+                Ok(_) => fs::remove_file(&target).map_err(|_| CollectError::Io)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(_) => return Err(CollectError::Io),
+            }
+            result.files.truncate(count); result.skipped = skipped;
+            if super::archive::disk_space(staging).map_err(|_| CollectError::Io)?.0 < 64 * 1024 * 1024 { return Err(CollectError::Io); }
+            result.warnings.push(Warning::Incomplete(path));
+        }
+    }
     let dest = staging.join(MEMORY);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dest.parent().ok_or(CollectError::Io)?).map_err(|_| CollectError::Io)?;
     match database::copy_hostile(state, "brain/root/.engram-brain", "engram.db", scratch, &dest, Retry::default()) {
         Ok(()) => result.files.push(entry(&dest, MEMORY)?),
         Err(DbError::Missing) => (),
         Err(DbError::Busy) => result.warnings.push(Warning::MemoryBusy),
-        Err(DbError::Unreadable | DbError::Io) => result.warnings.push(Warning::MemoryUnreadable),
+        Err(DbError::Unreadable) => result.warnings.push(Warning::MemoryUnreadable),
+        Err(DbError::Io) => return Err(CollectError::Io),
     }
     for item in fs::read_dir(state).map_err(|_| CollectError::Io)? {
         let name = item.map_err(|_| CollectError::Io)?.file_name().into_string().map_err(|_| CollectError::Io)?;
@@ -81,6 +104,28 @@ mod tests {
         rusqlite::Connection::open(state.join("core.db")).unwrap().execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(42)").unwrap();
         rusqlite::Connection::open(state.join("brain/root/.engram-brain/engram.db")).unwrap().execute_batch("CREATE TABLE t(x)").unwrap();
         (t,state,staging)
+    }
+    #[test] fn agent_limit_round_trip_and_trusted_failure() {
+        let (t,state,staging)=fixture(); let scratch=t.path().join("scratch"); fs::create_dir(&scratch).unwrap();
+        let path="brain/root/sessions"; put(&state, &format!("{path}/a")); fs::write(state.join(format!("{path}/z")), vec![0; 128]).unwrap();
+        let limits=Limits { file_bytes: 64, ..Limits::default() };
+        let result=collect_with_limits(&state,&staging,&scratch,&limits).unwrap();
+        assert_eq!(result.warnings,[Warning::Incomplete(path)]); assert!(!staging.join(path).exists());
+        assert!(!result.files.iter().any(|e| e.path.starts_with(path)));
+        assert!(result.files.iter().any(|e| e.path=="core.db")); assert!(result.files.iter().any(|e| e.path=="secrets.key"));
+        let archive=t.path().join("archive"); let mut out=fs::OpenOptions::new().read(true).write(true).create_new(true).open(&archive).unwrap();
+        let keys=super::super::seal::BackupKeys::create_test("correct horse battery staple").unwrap();
+        let meta=super::super::pack::Meta { created_at: 123, schema: 0, excluded: &result.excluded, skipped: result.skipped, warnings: &result.warnings };
+        super::super::pack::pack(&staging,&result.files,&meta,&keys,&mut out).unwrap(); drop(out);
+        let restored=t.path().join("restored"); let info=super::super::extract::extract("correct horse battery staple",&archive,&restored,42).unwrap();
+        assert_eq!(info.warnings,[format!("incomplete:{path}")]); assert!(restored.join("core.db").exists()); assert!(restored.join("secrets.key").exists()); assert!(!restored.join(path).exists());
+        let staging2=t.path().join("staging2"); fs::create_dir(&staging2).unwrap(); fs::write(state.join("ca/cert"),vec![0;128]).unwrap();
+        assert!(matches!(collect_with_limits(&state,&staging2,&scratch,&limits),Err(CollectError::Tree)));
+    }
+    #[test] fn memory_local_io_is_fatal() {
+        let (t,state,staging)=fixture(); let scratch=t.path().join("scratch"); fs::create_dir(&scratch).unwrap();
+        fs::create_dir(scratch.join("raw.db")).unwrap();
+        assert!(matches!(collect(&state,&staging,&scratch),Err(CollectError::Io)));
     }
     #[test] fn complete_inventory_and_hashes() {
         let (t,state,staging)=fixture(); let scratch=t.path().join("scratch"); fs::create_dir(&scratch).unwrap(); let result=collect(&state,&staging,&scratch).unwrap();

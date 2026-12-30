@@ -45,7 +45,7 @@ fn archive_file(file: &Path, state_dir: Option<&Path>) -> Result<(fs::File, bool
 fn report(info: &extract::Restored) {
     let date=chrono::DateTime::from_timestamp(info.created_at,0).map(|d| d.to_rfc3339()).unwrap_or_else(|| "desconocida".into());
     println!("Fecha: {date}\nVersión de core: {}\nArchivos: {}",info.core_version,info.files);
-    for warning in &info.warnings { println!("Aviso: {}",match warning.as_str() { "memory_busy"=>"la memoria estaba ocupada y no se incluyó", "memory_unreadable"=>"no se pudo leer la memoria y no se incluyó", other=>other }); }
+    for warning in &info.warnings { println!("Aviso: {}",crate::services::backup::warning_text(warning)); }
 }
 
 struct TerminalGuard(Option<Termios>);
@@ -106,7 +106,7 @@ pub fn run(command: BackupCommand) -> Result<(), String> {
             let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "No se pudo leer la fecha.".to_string())?.as_secs() as i64;
             let done=Manager::new(state_dir).run(Kind::Manual,now).map_err(|e|match e { RunError::NotConfigured=>"Configure primero la contraseña.".into(), RunError::Busy=>"Ya hay una copia en curso.".into(), RunError::Failed(s)=>s })?;
             println!("Archivo: {}\nTamaño: {} bytes",done.file,done.bytes);
-            for warning in done.warnings { println!("Aviso: {warning}"); }
+            for warning in done.warnings { println!("Aviso: {}", crate::services::backup::warning_text(&warning)); }
         }
         BackupCommand::List { state_dir } => {
             for item in Manager::new(state_dir).list().map_err(|_| "No se pudieron listar las copias.".to_string())? {

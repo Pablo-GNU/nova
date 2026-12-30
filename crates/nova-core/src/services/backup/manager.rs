@@ -81,7 +81,7 @@ impl Manager {
             .and_then(|keys| create(&self.state,&keys,&self.dir(),kind,now));
         match result {
             Ok((info,warnings)) => {
-                let mut done=Done { at:now,file:info.file,bytes:info.bytes,automatic,warnings:warnings.into_iter().map(|w| match w { Warning::MemoryBusy=>"memory_busy", Warning::MemoryUnreadable=>"memory_unreadable" }.to_string()).collect() };
+                let mut done=Done { at:now,file:info.file,bytes:info.bytes,automatic,warnings:warnings.into_iter().map(|w| w.code()).collect() };
                 status.last_failure=None;
                 if automatic { status.attempts=policy::after(&status.attempts,now,true); }
                 status.last_ok=Some(done.clone()); self.save_status(&status).map_err(RunError::Failed)?;

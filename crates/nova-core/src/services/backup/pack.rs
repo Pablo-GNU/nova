@@ -45,7 +45,7 @@ impl serde::Serialize for Warnings<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for warning in self.0 { seq.serialize_element(match warning { Warning::MemoryBusy => "memory_busy", Warning::MemoryUnreadable => "memory_unreadable" })?; }
+        for warning in self.0 { seq.serialize_element(&warning.code())?; }
         seq.end()
     }
 }

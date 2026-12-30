@@ -22,7 +22,7 @@ impl WebBackups {
             let failure = status.last_failure.filter(|failure| status.last_ok.as_ref().is_none_or(|ok| failure.at > ok.at));
             Ok(serde_json::json!({
                 "configured": manager.configured(), "running": running.load(Ordering::SeqCst),
-                "lastOk": status.last_ok.map(|ok| serde_json::json!({"at":ok.at,"bytes":ok.bytes,"automatic":ok.automatic,"warnings":ok.warnings})),
+                "lastOk": status.last_ok.map(|ok| serde_json::json!({"at":ok.at,"bytes":ok.bytes,"automatic":ok.automatic,"warnings":ok.warnings.iter().map(|w| crate::services::backup::warning_text(w)).collect::<Vec<_>>()})),
                 "lastFailure": failure.map(|f| serde_json::json!({"at":f.at,"automatic":f.automatic,"message":f.message})),
                 "items": items
             }))
@@ -87,6 +87,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         rusqlite::Connection::open(dir.path().join("core.db")).unwrap().execute_batch("CREATE TABLE t(x)").unwrap();
         let web = WebBackups::new(dir.path().to_owned()); (dir, web)
+    }
+    #[tokio::test]
+    async fn view_translates_warnings() {
+        let (dir, web) = setup(); fs::create_dir(dir.path().join("backups")).unwrap();
+        fs::write(dir.path().join("backups/status.json"), serde_json::json!({"last_ok":{"at":1,"file":"x","bytes":1,"automatic":false,"warnings":["incomplete:brain/root/work"]},"last_failure":null}).to_string()).unwrap();
+        assert_eq!(web.view().await.unwrap()["lastOk"]["warnings"], serde_json::json!(["No se pudo copiar la carpeta de trabajo"]));
     }
     #[tokio::test]
     async fn passphrase_and_view() {
