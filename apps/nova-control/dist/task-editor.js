@@ -4,11 +4,11 @@
   if (root) root.TaskEditor = api;
 })(typeof window === 'undefined' ? null : window, function (ScheduleTime) {
   'use strict';
-  function create({doc, task, parts = ['when','what','where'], targets = [], multiple = false, showUnknown = true, onSave, onCancel, onDelete}) {
+  function create({doc, task, parts = ['when','what','where'], targets = [], multiple = false, typed = false, showUnknown = true, groups = null, onSave, onCancel, onDelete}) {
     const base = task || {name:'', instruction:'', cron:'*/30 * * * *', deliver:{conversation:true, ntfy:false, voice_devices:[]}};
     const delivery = base.deliver || {};
     let voices = Array.isArray(delivery.voice_devices) ? [...delivery.voice_devices] : delivery.voice_device ? [delivery.voice_device] : [];
-    const typedTargets = multiple && targets.some(t => t.kind === 'device' || t.kind === 'group');
+    let typedTargets = multiple && (typed || targets.some(t => t.kind === 'device' || t.kind === 'group'));
     let selectedTargets = Array.isArray(delivery.voice_targets) ? delivery.voice_targets.map(t => t.device !== undefined ? {kind:'device',id:t.device} : {kind:'group',id:t.group}) : voices.map(id => ({kind:'device',id}));
     let conversation = !!delivery.conversation, ntfy = !!delivery.ntfy, busy = false;
     const allParts = ['when','what','where'].every(p => parts.includes(p));
@@ -30,7 +30,7 @@
       const error = node('span','task-editor-error'); error.setAttribute('role','alert');
       wrap.append(input,error); parent.append(wrap); controls.push(input); return {input,error};
     }
-    let nameField, instructionField, timeField, cronField, preview, daysBox, intervalBox, radioBox, timeBox, cronBox, whereBox, note;
+    let nameField, instructionField, timeField, cronField, preview, daysBox, intervalBox, radioBox, timeBox, cronBox, whereBox, voiceBox, note;
     if (parts.includes('what')) {
       if (allParts) nameField = field(left,'Nombre',false,base.name);
       instructionField = field(left,'Qué tiene que hacer',true,base.instruction);
@@ -59,23 +59,27 @@
       cronBox=node('div','task-editor-cron');section.append(cronBox);cronField=field(cronBox,'Horario (cron de cinco campos)',false,cronText);cronField.input.addEventListener('input',()=>{cronText=cronField.input.value;updateSchedule();});
       preview=node('p','task-editor-preview');preview.setAttribute('aria-live','polite');section.append(preview);updateSchedule();
     }
-    function updateWhere() {
-      whereBox.replaceChildren();
-      function toggle(label, checked, action) { const b=btn(label,()=>{action();updateWhere();}); b.className='task-editor-toggle'; b.setAttribute('role','checkbox'); b.setAttribute('aria-checked',String(checked)); const mark=node('span','task-editor-check',checked?'✓':'');mark.setAttribute('aria-hidden','true');b.append(mark);whereBox.append(b); }
-      toggle('Conversación',conversation,()=>{conversation=!conversation;});toggle('Aviso en el móvil',ntfy,()=>{ntfy=!ntfy;});whereBox.append(node('strong',null,'Leer en voz alta en'));
+    function updateWhere(rowsOnly=false) {
+      if (!rowsOnly) whereBox.replaceChildren();
+      function toggle(label, checked, action, parent=whereBox) { const b=btn(label,()=>{action();updateWhere();}); b.className='task-editor-toggle'; b.setAttribute('role','checkbox'); b.setAttribute('aria-checked',String(checked)); const mark=node('span','task-editor-check',checked?'✓':'');mark.setAttribute('aria-hidden','true');b.append(mark);parent.append(b); }
+      if (!rowsOnly) {
+        toggle('Conversación',conversation,()=>{conversation=!conversation;});toggle('Aviso en el móvil',ntfy,()=>{ntfy=!ntfy;});whereBox.append(node('strong',null,'Leer en voz alta en'));
+        voiceBox=node('div','task-editor-voice-rows'); whereBox.append(voiceBox);
+      } else voiceBox.replaceChildren();
       if (typedTargets) {
         const has = t => selectedTargets.some(s => s.kind===t.kind && s.id===t.id);
         const rows=[...targets.filter(t=>t.kind==='group'),...targets.filter(t=>t.kind==='device'),...selectedTargets.filter(s=>!targets.some(t=>t.kind===s.kind && t.id===s.id)).map(s=>({...s,name:s.id,missing:true}))];
         rows.forEach(t=>{
           const group=t.kind==='device' && targets.find(g=>g.kind==='group' && has(g) && (g.devices || []).includes(t.id));
           const suffix=t.missing?' · ya no existe':t.kind==='group'?` · ${(t.devices || []).length} dispositivos`:group?` · incluido en ${group.name}`:t.this_device?' · este dispositivo':t.online===false?' · sin conexión':t.voice===false?' · voz desactivada':'';
-          toggle(`${t.name}${suffix}`,has(t) || !!group,()=>{selectedTargets=has(t)?selectedTargets.filter(s=>s.kind!==t.kind || s.id!==t.id):[...selectedTargets,{kind:t.kind,id:t.id}];});
-          if (group) whereBox.children[whereBox.children.length-1].disabled=true;
+          toggle(`${t.name}${suffix}`,has(t) || !!group,()=>{selectedTargets=has(t)?selectedTargets.filter(s=>s.kind!==t.kind || s.id!==t.id):[...selectedTargets,{kind:t.kind,id:t.id}];},voiceBox);
+          if (group) voiceBox.children[voiceBox.children.length-1].disabled=true;
         });
       } else {
         const rows=[...targets,...(showUnknown ? voices.filter(id=>!targets.some(t=>t.id===id)).map(id=>({id,name:id,online:true})) : [])];
-        rows.forEach(t=>toggle(`${t.name}${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];}));
+        rows.forEach(t=>toggle(`${t.name}${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];},voiceBox));
       }
+      if (groups && !rowsOnly) { const b=btn('Grupos…',()=>{groups.hidden=!groups.hidden; b.setAttribute('aria-expanded',String(!groups.hidden));}); b.setAttribute('aria-expanded',String(!groups.hidden)); whereBox.append(b,groups); }
       note.hidden=conversation || ntfy || (typedTargets ? selectedTargets.length : voices.length)>0;
     }
     if (parts.includes('where')) { const section=node('section','task-editor-section');right.append(section);section.append(node('strong',null,'Dónde'));whereBox=node('div','task-editor-targets');section.append(whereBox);note=node('p','task-editor-note','No te avisará; el resultado queda en el historial');section.append(note);updateWhere(); }
@@ -95,7 +99,7 @@
     }
     const actions=node('div','task-editor-actions');element.append(actions);const saveButton=btn('Guardar',save);saveButton.className+=' task-editor-save';actions.append(saveButton,btn('Cancelar',()=>{if(onCancel)onCancel();}));if(onDelete && allParts){const d=btn('Borrar tarea',onDelete);d.className+=' task-editor-delete';actions.append(d);}
     element.addEventListener('keydown',e=>{if(busy)return;if(e.key==='Escape'){e.preventDefault();e.stopPropagation?.();if(onCancel)onCancel();}else if(e.key==='Enter' && String(e.target.tagName).toLowerCase()==='input'){e.preventDefault();save();}});
-    return {element,isDirty(){return snapshot()!==initialSnapshot;},focus(){const target=nameField?.input || instructionField?.input || radioBox?.children[0] || whereBox?.children[0] || saveButton;target.focus();},setBusy(value){busy=!!value;controls.forEach(c=>{c.disabled=busy;});element.setAttribute('aria-busy',String(busy));},setError(text){status.textContent=text || '';}};
+    return {element,setTargets(next){ if (!typedTargets) selectedTargets=voices.map(id=>({kind:'device',id})); targets=next; multiple=true; typedTargets=true; if (whereBox) updateWhere(true); },isDirty(){return snapshot()!==initialSnapshot;},focus(){const target=nameField?.input || instructionField?.input || radioBox?.children[0] || whereBox?.children[0] || saveButton;target.focus();},setBusy(value){busy=!!value;controls.forEach(c=>{c.disabled=busy;});element.setAttribute('aria-busy',String(busy));},setError(text){status.textContent=text || '';}};
   }
   return {create};
 });

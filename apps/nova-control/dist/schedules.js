@@ -18,7 +18,10 @@
       delete: id => invoke('schedule_delete', {id}),
       enable: (id, enabled) => invoke('schedule_enable', {id, enabled}),
       runNow: id => invoke('schedule_run_now', {id}),
-      runs: (id, limit) => invoke('schedule_runs', {id, limit})
+      runs: (id, limit) => invoke('schedule_runs', {id, limit}),
+      voiceTargetsGet: () => invoke('voice_targets_get'),
+      voiceGroupPut: ({id,name,devices}) => invoke('voice_group_put', {id,name,devices}),
+      voiceGroupDelete: id => invoke('voice_group_delete', {id})
     };
   }
   function presetToCron(preset) {
@@ -50,7 +53,24 @@
     const el = id => doc.getElementById(id);
     const dialog=el('schedules-dialog'), title=el('schedules-title'), status=el('schedules-status');
     const items=el('schedules-items'), back=el('schedules-back');
-    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, active=null, controlId=null, targetRun=null;
+    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, active=null, controlId=null, targetRun=null, voiceData=null, voiceRevision=0;
+    const voiceTargets=()=>[...voiceData.groups.map(g=>({...g,kind:'group'})),...voiceData.devices.map(d=>({...d,kind:'device',this_device:d.id===controlId}))];
+    let groupsView=null;
+    function applyVoiceData(data) {
+      if (!data || !Array.isArray(data.devices) || !Array.isArray(data.groups)) return false;
+      voiceData={devices:data.devices,groups:data.groups}; voiceRevision++;
+      groupsView?.setData(voiceData); active?.editor.setTargets(voiceTargets()); render(); return true;
+    }
+    async function loadVoiceData() {
+      if (typeof transport.voiceTargetsGet!=='function') return null;
+      const before=voiceRevision;
+      try { const result=await transport.voiceTargetsGet(); if (result?.ok===false) throw new Error('voice targets unavailable'); if (before===voiceRevision) applyVoiceData(result); return voiceData; }
+      catch (_) { return null; }
+    }
+    if (typeof window!=='undefined' && window.VoiceGroups) {
+      groupsView=window.VoiceGroups.create({doc,load:loadVoiceData,put:async value=>{const result=await transport.voiceGroupPut(value); if (result?.ok===false) throw new Error(result.error?.message || 'No se pudo guardar el grupo.'); return result;},remove:async id=>{const result=await transport.voiceGroupDelete(id); if (result?.ok===false) throw new Error(result.error?.message || 'No se pudo borrar el grupo.'); return result;},onChange:applyVoiceData});
+      groupsView.element.hidden=true;
+    }
     const pendingRuns=new Set(), expandedRuns=new Set();
     const confirmDelete=options.confirm || (message=>window.confirm(message));
     const element = (tag, text, className) => {
@@ -111,7 +131,8 @@
       const addDestination=(label,path)=>{ const chip=element('span',undefined,'task-destination'); chip.append(icon(path),element('span',label)); destinations.append(chip); };
       if (task.deliver?.conversation) addDestination('Conversación',icons.chat);
       if (task.deliver?.ntfy) addDestination('Aviso en el móvil',icons.phone);
-      const devices=task.deliver?.voice_devices || task.deliver?.voice_device; for (const id of (Array.isArray(devices) ? devices : devices ? [devices] : [])) addDestination(id===controlId ? 'Este dispositivo' : id,icons.device);
+      const delivery=task.deliver || {}, targets=delivery.voice_targets?.length ? delivery.voice_targets : (delivery.voice_devices || (delivery.voice_device ? [delivery.voice_device] : [])).map(id=>({device:id}));
+      for (const target of targets) { const id=target.device ?? target.group, name=target.device===controlId ? 'Este dispositivo' : (target.device!==undefined ? voiceData?.devices : voiceData?.groups)?.find(item=>item.id===id)?.name || id; addDestination(name,icons.device); }
       if (!destinations.children.length) addDestination('Solo queda guardado',icons.note);
       where.append(destinations);
       if (active?.id===task.id) { card.append(active.editor.element); }
@@ -170,14 +191,14 @@
     function openEditor(task, part) {
       if (active && active.editor.isDirty() && !confirmDelete('Hay cambios sin guardar. ¿Descartarlos?')) return;
       active=null;
-      const multiple=typeof transport.voiceTargets==='function';
-      const targets=multiple ? transport.voiceTargets() : [{id:controlId,name:'Este dispositivo',online:true,this_device:true}];
+      const multiple=!!voiceData || typeof transport.voiceTargets==='function';
+      const targets=voiceData ? voiceTargets() : multiple ? transport.voiceTargets() : [{id:controlId,name:'Este dispositivo',online:true,this_device:true}];
       const state={id:task?.id ?? null,isNew:!task,part,card:null,editor:null}; active=state; status.textContent='';
-      state.editor=TaskEditor.create({doc,task,parts:part?[part]:['when','what','where'],targets,multiple,showUnknown:multiple,
+      state.editor=TaskEditor.create({doc,task,parts:part?[part]:['when','what','where'],targets,multiple,typed:!!voiceData,showUnknown:multiple,groups:groupsView?.element,
         onCancel:()=>closeEditor(),
         onSave:async value=>{
-          const voices=value.deliver.voice_devices;
-          const deliver=multiple ? value.deliver : {conversation:value.deliver.conversation,ntfy:value.deliver.ntfy,voice_device:voices[0] || null};
+          const voices=value.deliver.voice_devices || [];
+          const deliver=value.deliver.voice_targets || multiple ? value.deliver : {conversation:value.deliver.conversation,ntfy:value.deliver.ntfy,voice_device:voices[0] || null};
           const payload={...(state.id!==null ? {id:state.id} : {}),...value,deliver};
           state.editor.setBusy(true); const before=revision, result=await action(()=>transport.upsert(payload)); state.editor.setBusy(false);
           if (!result) { state.editor.setError(status.textContent); return; }
@@ -207,9 +228,12 @@
       if (typeof window !== 'undefined' && window.settingsView) await window.settingsView.openTab('schedules');
       dialog.hidden=false; selected=null; targetRun=null; const request=++detailRevision; status.textContent=''; render();
       const before=revision;
+      const loadingVoice=loadVoiceData();
       const result=await action(()=>transport.list());
+      await loadingVoice;
       if (result && request===detailRevision && !dialog.hidden) {
         controlId=typeof result.control_id==='string' ? result.control_id : null;
+        if (voiceData) active?.editor.setTargets(voiceTargets());
         if (before===revision) { tasks=Array.isArray(result.tasks) ? result.tasks : []; render(); }
       }
       return !!result && request===detailRevision && !dialog.hidden;
@@ -237,6 +261,7 @@
     if (openButton) openButton.addEventListener('click',()=>{ void open(); });
     if (closeButton) closeButton.addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
     back.addEventListener('click',()=>{ if (active) closeEditor(); else { selected=null; detailRevision++; status.textContent=''; render(); } });
+    await listen('voice-targets-changed',event=>{ if (!applyVoiceData(event?.payload)) void loadVoiceData(); });
     await listen('schedule-changed',event=>{
       if (!Array.isArray(event.payload)) return;
       revision++; tasks=event.payload; render();
