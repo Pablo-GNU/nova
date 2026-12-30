@@ -36,9 +36,22 @@ fn schedule_voice_targets_api() {
         assert_eq!(bad["ok"], false); assert!(bad["error"]["message"].as_str().unwrap().contains("missing"));
         assert_eq!(store.get_scheduled_task(&task.id).unwrap(), before); assert_eq!(store.list_audit().unwrap().len(), audit);
     }
+    for (targets, message) in [(json!(vec![json!({"device":"a"}); 17]), "Demasiados destinos de voz"), (json!([{"device":"a"},{"device":"a"}]), "Destino de voz duplicado")] {
+        let before = store.get_scheduled_task(&task.id).unwrap();
+        let audit = store.list_audit().unwrap().len();
+        let bad = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_targets":targets}}), "control:a", 103);
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["message"], message);
+        assert_eq!(store.get_scheduled_task(&task.id).unwrap(), before);
+        assert_eq!(store.list_audit().unwrap().len(), audit);
+    }
+    let precedence = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_device":"missing","voice_targets":[{"device":"a"}]}}), "control:a", 104);
+    assert_eq!(precedence["ok"], true);
+    assert_eq!(precedence["task"]["deliver"]["voice_targets"], json!([{"device":"a"}]));
+    assert_eq!(precedence["task"]["deliver"]["voice_device"], "a");
     let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_device":"b"}}), "control:a", 104);
     assert_eq!(update["task"]["deliver"]["voice_targets"], json!([{"device":"b"}]));
-    for clear in [json!(null), json!([])] {
+    for clear in [json!([]), json!(null)] {
         let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_targets":clear}}), "control:a", 105);
         assert_eq!(update["task"]["deliver"]["voice_device"], json!(null));
         assert!(update["task"]["deliver"].get("voice_targets").is_none());

@@ -724,7 +724,7 @@ mod notice_tests {
         assert_eq!(notice.title, "Ejecutar ahora la tarea «Informe»");
         assert_eq!(notice.detail.as_deref(), Some(concat!("Ejecutar ahora la tarea «Informe»\n",
             "Pedido\nTarea: Informe\nInstrucción: Hazlo\n",
-            "Entrega: notificación, voz en phone, conversación")));
+            "Entrega: en la conversación, por voz en phone, por notificación")));
         assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "Otro", 2).unwrap(), id);
         let hash = schedule_hash(&task);
         task.last_run_at = Some(2);
@@ -745,6 +745,46 @@ mod notice_tests {
         assert_eq!(hold_schedule_run(&store, tmp.path(), &unknown, "", 2).unwrap_err(),
             "No conozco esa tarea");
         assert_eq!(store.list_pending_actions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_schedule_multi_target_notice_and_changed_approval() {
+        use crate::storage::{Node, NodeStatus, Role, ScheduledTask};
+        use nova_proto::VoiceTarget::{Device, Group};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        for (id, name) in [("a", "Cocina"), ("b", "Salón"), ("c", "Despacho")] {
+            store.insert_node(&Node { id:id.into(), display_name:name.into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:id.into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+        }
+        let group = crate::services::voice_groups::put(&store, None, "Planta baja", &[], "operator", 1).unwrap();
+        let mut task = ScheduledTask { id:"t".into(), name:"Informe".into(), instruction:"Hazlo".into(), cron:"0 0 * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets:vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:Some(999) };
+        task.set_voice_targets(vec![Device("a".into()), Device("b".into()), Group(group.id.clone())]);
+        store.create_scheduled_task(&task).unwrap();
+        let request = json!({"op":"schedule","action":"run_now","task_id":"t"});
+        let id = hold_schedule_run(&store, tmp.path(), &request, "", 1).unwrap();
+        let detail = store.get_attention(id).unwrap().detail.unwrap();
+        assert!(detail.contains("Entrega: por voz en Cocina, Salón y el grupo Planta baja"), "{detail}");
+        crate::services::voice_groups::delete(&store, &group.id, "operator", 2).unwrap();
+        let held = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
+        let shared = email_shared(store);
+        let wake = tokio::sync::Notify::new();
+        let before = shared.lock().unwrap().0.get_scheduled_task("t").unwrap();
+        assert!(matches!(run_schedule(&shared, &held, &wake), Outcome::Rejected(message) if message == "La tarea ha cambiado desde que se pidió; pídela otra vez."));
+        assert_eq!(shared.lock().unwrap().0.get_scheduled_task("t").unwrap(), before);
+        let guard = shared.lock().unwrap();
+        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", 3).unwrap();
+        let mut changed = guard.0.get_scheduled_task("t").unwrap();
+        changed.set_voice_targets(vec![Device("a".into()), Device("b".into()), Device("c".into())]);
+        guard.0.update_scheduled_task(&changed).unwrap();
+        let held = decide(&guard.0, id, "Permitir", "operator", 3).unwrap().unwrap();
+        drop(guard);
+        assert!(matches!(run_schedule(&shared, &held, &wake), Outcome::Rejected(message) if message == "La tarea ha cambiado desde que se pidió; pídela otra vez."));
+        assert_eq!(shared.lock().unwrap().0.get_scheduled_task("t").unwrap(), changed);
+        let guard = shared.lock().unwrap();
+        changed.set_voice_targets(vec![]);
+        guard.0.update_scheduled_task(&changed).unwrap();
+        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", 4).unwrap();
+        assert!(guard.0.get_attention(id).unwrap().detail.unwrap().contains("Entrega: sin voz"));
     }
 
     #[test]
@@ -1378,14 +1418,9 @@ pub(crate) fn hold_schedule_run(store: &Store, dir: &std::path::Path, request: &
     lines.push(format!("Tarea: {name}"));
     let instruction = visible_limit(&task.instruction, &secrets, &mut incomplete, 2000);
     lines.push(format!("Instrucción: {instruction}"));
-    let mut targets = Vec::new();
-    if task.deliver_ntfy { targets.push("notificación".to_owned()); }
-    if let Some(device) = &task.deliver_voice_device {
-        targets.push(format!("voz en {}", visible(device, &secrets, &mut incomplete)));
-    }
-    if task.deliver_conversation { targets.push("conversación".to_owned()); }
-    if targets.is_empty() { targets.push("ningún destino".into()); }
-    lines.push(format!("Entrega: {}", targets.join(", ")));
+    let delivery = super::schedule_ops::delivery(store, &task)
+        .map_err(|_| "No se pudo consultar la entrega")?;
+    lines.push(format!("Entrega: {}", visible_limit(&delivery, &secrets, &mut incomplete, 2000)));
     if incomplete { lines.push("Aviso: parte del texto no se muestra completa.".into()); }
     hold_action(store, &request, &title, &title, &lines.join("\n"), now).map_err(|error| {
         if error == QUEUE_FULL { error } else { "No se pudo guardar la solicitud de aprobación".into() }

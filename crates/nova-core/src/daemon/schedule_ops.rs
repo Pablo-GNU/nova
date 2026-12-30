@@ -97,7 +97,7 @@ fn clean(text: &str) -> String {
     text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect::<String>().split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-fn delivery(store: &Store, task: &ScheduledTask) -> Result<String, Error> {
+pub(super) fn delivery(store: &Store, task: &ScheduledTask) -> Result<String, Error> {
     use nova_proto::VoiceTarget;
     let groups = crate::services::voice_groups::list(store)?;
     let mut names = Vec::new();
