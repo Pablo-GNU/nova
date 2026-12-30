@@ -94,7 +94,7 @@ fn migrate_previous_version_preserves_data() {
     let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("vault.db");
     { let _db=Store::open(&path).unwrap(); }
     let conn=rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; \
+    conn.execute_batch("DROP TABLE pending_skill_proposals; DROP TABLE repeated_requests; ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; \
         DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions; \
         DROP TABLE pending_actions; DROP TABLE pending_secret_proposals; DROP TABLE secrets; \

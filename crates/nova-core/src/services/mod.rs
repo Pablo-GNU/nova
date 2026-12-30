@@ -37,6 +37,7 @@ pub mod schedule;
 pub mod schedule_store;
 pub mod secrets;
 pub mod secret_store;
+pub mod skills;
 pub mod sessions;
 pub mod speech;
 pub(crate) mod settings;

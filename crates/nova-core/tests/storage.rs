@@ -206,7 +206,7 @@ fn pwa_session_schema_fresh_and_v21_migration() {
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
-        ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=21;").unwrap();
+        DROP TABLE pending_skill_proposals; DROP TABLE repeated_requests; ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=21;").unwrap();
     drop(db);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
@@ -263,7 +263,7 @@ fn migration_16_preserves_existing_file_transfer() {
     for (name, sql) in schema {
         if matches!(name.as_str(), "secrets" | "pending_secret_proposals" | "pending_actions"
             | "trust_confirmations" | "trust_confirmation_revoke" | "push_subscriptions"
-            | "push_subscription_revoke" | "pwa_sessions" | "pwa_session_revoke" | "voice_groups") { continue; }
+            | "push_subscription_revoke" | "pwa_sessions" | "pwa_session_revoke" | "voice_groups" | "pending_skill_proposals" | "repeated_requests" | "repeated_requests_actor") { continue; }
         let sql = if name == "file_transfers" { sql.replace(", session TEXT NULL", "").replace(", note TEXT NULL", "") } else if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else if name == "scheduled_tasks" { sql.replace(", voice_targets_json TEXT NULL", "") } else { sql };
         old_db.execute_batch(&sql).unwrap();
     }
@@ -290,7 +290,7 @@ fn pending_action_migrates_v18_and_claims_once() {
     for (name, sql) in schema {
         if !matches!(name.as_str(), "pending_actions" | "trust_confirmations"
             | "trust_confirmation_revoke" | "push_subscriptions" | "push_subscription_revoke"
-            | "pwa_sessions" | "pwa_session_revoke" | "voice_groups") {
+            | "pwa_sessions" | "pwa_session_revoke" | "voice_groups" | "pending_skill_proposals" | "repeated_requests" | "repeated_requests_actor") {
             let sql = if name == "attention" { sql.replace(", question_json TEXT NULL", "") } else if name == "scheduled_tasks" { sql.replace(", voice_targets_json TEXT NULL", "") } else { sql };
             old_db.execute_batch(&sql).unwrap();
         }
@@ -326,7 +326,7 @@ fn push_schema_fresh_and_migrates_v20() {
     assert_eq!(count, 0);
     db.execute_batch("DROP TRIGGER pwa_session_revoke; DROP TABLE pwa_sessions; \
         DROP TRIGGER push_subscription_revoke; DROP TABLE push_subscriptions; \
-        ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=20;").unwrap();
+        DROP TABLE pending_skill_proposals; DROP TABLE repeated_requests; ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json; PRAGMA user_version=20;").unwrap();
     drop(db);
     let migrated = Store::open(&path).unwrap();
     assert_eq!(migrated.schema_version().unwrap(), SCHEMA_VERSION);
@@ -359,10 +359,34 @@ fn push_subscriptions_replace_conditional_delete_revoke_and_cascade() {
 }
 
 #[test]
+fn migrate_v24_preserves_rows_and_creates_skill_tables() {
+    let (_dir, path) = file_db();
+    let store = Store::open(&path).unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE IF EXISTS pending_skill_proposals; DROP TABLE IF EXISTS repeated_requests;
+        INSERT INTO settings(key,value) VALUES ('v24-keep','value'); PRAGMA user_version=24;").unwrap();
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 25);
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(db.query_row("SELECT value FROM settings WHERE key='v24-keep'", [], |r| r.get::<_, String>(0)).unwrap(), "value");
+    db.execute_batch("INSERT INTO attention(id,node,session,kind,title,cwd,since,created_at,updated_at) VALUES (42,'n','s','k','t','/',1,1,1);
+        INSERT INTO pending_skill_proposals VALUES (42,'{}',100);
+        INSERT INTO repeated_requests(actor,words_json,created_at,offered_at) VALUES ('person','[]',1,NULL);").unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM pending_skill_proposals", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM repeated_requests", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='repeated_requests_actor'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    drop(db);
+    assert!(Store::open(&path).is_ok());
+}
+
+#[test]
 fn fresh_db_is_migrated_to_current_version() {
     let s = mem();
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 24);
+    assert_eq!(SCHEMA_VERSION, 25);
 }
 
 #[test]

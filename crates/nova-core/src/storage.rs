@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Schema version produced by the last migration in [`MIGRATIONS`].
-pub const SCHEMA_VERSION: u32 = 24;
+pub const SCHEMA_VERSION: u32 = 25;
 
 /// `prev_hash` of the first audit entry: 64 ASCII `0` characters.
 pub const GENESIS_PREV_HASH: &str =
@@ -121,6 +121,9 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE attention ADD COLUMN question_json TEXT NULL;",
     "ALTER TABLE scheduled_tasks ADD COLUMN voice_targets_json TEXT NULL;
      CREATE TABLE voice_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, devices_json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+    "CREATE TABLE pending_skill_proposals (attention_id INTEGER PRIMARY KEY REFERENCES attention(id), payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL);
+     CREATE TABLE repeated_requests (id INTEGER PRIMARY KEY, actor TEXT NOT NULL, words_json TEXT NOT NULL, created_at INTEGER NOT NULL, offered_at INTEGER NULL);
+     CREATE INDEX repeated_requests_actor ON repeated_requests(actor, created_at);",
 ];
 
 const MIGRATION_1: &str = "
@@ -825,16 +828,18 @@ impl Store {
                 }
             }
         }
-        let index_sql = |c: &Connection| -> Result<Option<String>> {
+        let index_sql = |c: &Connection, name: &str| -> Result<Option<String>> {
             Ok(c.query_row(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name='attention_open'",
-                [],
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+                [name],
                 |r| r.get(0),
             )
             .optional()?)
         };
-        if index_sql(&self.conn)? != index_sql(&reference)? {
-            return Err(drift("index attention_open is missing or differs".into()));
+        for name in ["attention_open", "repeated_requests_actor"] {
+            if index_sql(&self.conn, name)? != index_sql(&reference, name)? {
+                return Err(drift(format!("index {name} is missing or differs")));
+            }
         }
         let have = tables(&self.conn, "trigger")?;
         for want in tables(&reference, "trigger")? {

@@ -741,7 +741,7 @@ mod tests {
         let path = d.path().join("core.db");
         drop(Store::open(&path).unwrap());
         let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json;").unwrap();
+        raw.execute_batch("DROP TABLE pending_skill_proposals; DROP TABLE repeated_requests; ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json;").unwrap();
         raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at", []).unwrap();
         raw.execute("ALTER TABLE file_transfers DROP COLUMN session", []).unwrap();
         raw.execute("ALTER TABLE file_transfers DROP COLUMN note", []).unwrap();
@@ -769,7 +769,7 @@ mod tests {
             let d=tempfile::tempdir().unwrap(); let path=d.path().join("core.db");
             drop(Store::open(&path).unwrap());
             let raw=rusqlite::Connection::open(&path).unwrap();
-            raw.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json;").unwrap();
+            raw.execute_batch("DROP TABLE pending_skill_proposals; DROP TABLE repeated_requests; ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; ALTER TABLE attention DROP COLUMN question_json;").unwrap();
             raw.execute("ALTER TABLE file_transfers DROP COLUMN session",[]).unwrap();
             raw.execute("ALTER TABLE file_transfers DROP COLUMN note",[]).unwrap();
             if existing { raw.execute("ALTER TABLE file_fetches DROP COLUMN created_at",[]).unwrap(); raw.execute("INSERT INTO file_fetches VALUES ('keep','source','core',NULL,NULL)",[]).unwrap(); }
