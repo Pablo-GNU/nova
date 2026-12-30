@@ -760,7 +760,8 @@ pub(super) mod server {
                             let copies = manager.list().map_err(|_| ())?;
                             let failure = status.last_failure.as_ref().filter(|failure| status.last_ok.as_ref().is_none_or(|ok| failure.at > ok.at));
                             let incomplete = status.last_ok.as_ref().is_some_and(|ok| ok.warnings.iter().any(|w| w.starts_with("incomplete:") || w == "memory_busy" || w == "memory_unreadable"));
-                            Ok::<_, ()>(serde_json::json!({"configured": manager.configured(), "last_ok_at": status.last_ok.as_ref().map(|ok| ok.at), "last_error_at": failure.map(|f| f.at), "last_error": failure.map(|_| "No se pudo hacer la copia de seguridad."), "incomplete": incomplete, "copies": copies.len(), "total_bytes": copies.iter().fold(0u64, |sum, item| sum.saturating_add(item.bytes))}))
+                            let local_time = |ts| chrono::DateTime::from_timestamp(ts, 0).map(|date| serde_json::json!({"unix":ts,"madrid":super::super::schedule_ops::madrid_text(date)}));
+                            Ok::<_, ()>(serde_json::json!({"configured": manager.configured(), "last_ok_at": status.last_ok.as_ref().and_then(|ok| local_time(ok.at)), "last_error_at": failure.and_then(|f| local_time(f.at)), "last_error": failure.map(|_| "No se pudo hacer la copia de seguridad."), "incomplete": incomplete, "copies": copies.len(), "total_bytes": copies.iter().fold(0u64, |sum, item| sum.saturating_add(item.bytes))}))
                         }).await;
                         let response = match result {
                             Ok(Ok(mut data)) => { data["id"] = id; data["ok"] = serde_json::json!(true); data },

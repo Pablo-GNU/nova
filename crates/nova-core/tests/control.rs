@@ -1267,20 +1267,20 @@ async fn backup_status_brain_reports_redacted_summary() {
     std::fs::write(backups.join("keys.json"), b"configured").unwrap();
     std::fs::write(backups.join(file), b"backup bytes").unwrap();
     let mut status = json!({
-        "last_ok":{"at":100,"file":file,"bytes":12,"automatic":true,"warnings":["incomplete:brain/root/work"]},
-        "last_failure":{"at":200,"automatic":true,"message":format!("failed at {private_path}")},
+        "last_ok":{"at":1704067200,"file":file,"bytes":12,"automatic":true,"warnings":["incomplete:brain/root/work"]},
+        "last_failure":{"at":1719792000,"automatic":true,"message":format!("failed at {private_path}")},
         "last_complete":null
     });
     std::fs::write(backups.join("status.json"), status.to_string()).unwrap();
     let (raw, populated) = call(&socket).await;
     assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
-    assert_eq!(populated, json!({"id":1,"ok":true,"configured":true,"last_ok_at":100,"last_error_at":200,"last_error":"No se pudo hacer la copia de seguridad.","incomplete":true,"copies":1,"total_bytes":12}));
+    assert_eq!(populated, json!({"id":1,"ok":true,"configured":true,"last_ok_at":{"unix":1704067200,"madrid":"01/01/2024 01:00 CET"},"last_error_at":{"unix":1719792000,"madrid":"01/07/2024 02:00 CEST"},"last_error":"No se pudo hacer la copia de seguridad.","incomplete":true,"copies":1,"total_bytes":12}));
 
-    status["last_failure"]["at"] = json!(99);
+    status["last_failure"]["at"] = json!(1704067199);
     std::fs::write(backups.join("status.json"), status.to_string()).unwrap();
     let (raw, older) = call(&socket).await;
     assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
-    assert_eq!(older, json!({"id":1,"ok":true,"configured":true,"last_ok_at":100,"last_error_at":null,"last_error":null,"incomplete":true,"copies":1,"total_bytes":12}));
+    assert_eq!(older, json!({"id":1,"ok":true,"configured":true,"last_ok_at":{"unix":1704067200,"madrid":"01/01/2024 01:00 CET"},"last_error_at":null,"last_error":null,"incomplete":true,"copies":1,"total_bytes":12}));
     server.shutdown().await;
 }
 

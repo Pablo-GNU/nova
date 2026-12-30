@@ -165,7 +165,7 @@ async fn run(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 _ = shutdown.wait_for(|v| *v) => break,
-                _ = restart.notified() => {},
+                _ = restart.notified() => { attempted.clear(); },
             }
             continue;
         }
@@ -184,7 +184,7 @@ async fn run(
                 super::sandbox::check(&env, &mounts).await
             } => result,
             _ = shutdown.wait_for(|v| *v) => break,
-            _ = restart.notified() => continue,
+            _ = restart.notified() => { attempted.clear(); continue; },
         };
         if let Err(reason) = checked {
             status.send_if_modified(|current| { if *current == BrainStatus::SandboxFailed { false } else { *current = BrainStatus::SandboxFailed; true } });
@@ -195,7 +195,7 @@ async fn run(
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {},
                 _ = shutdown.wait_for(|v| *v) => break,
-                _ = restart.notified() => {},
+                _ = restart.notified() => { attempted.clear(); },
             }
             backoff = backoff.saturating_mul(2).min(max);
             continue;
@@ -204,7 +204,7 @@ async fn run(
         if *status.borrow() == BrainStatus::SandboxFailed { status.send_replace(BrainStatus::Starting); }
         match prepare_version(&env, &mut attempted, &mut shutdown, &restart, &status, Duration::from_secs(300), initial, max).await {
             Preparation::Continue => {},
-            Preparation::Restart => continue,
+            Preparation::Restart => { attempted.clear(); continue; },
             Preparation::Shutdown => break,
         }
         let mut initialized = false;
@@ -258,6 +258,7 @@ async fn run(
                         _ = restart.notified() => {
                             eprintln!("restarting unsettled brain");
                             requested_restart = true;
+                            attempted.clear();
                             failed_starts = 0;
                             early_exits = 0;
                             backoff = initial;
@@ -312,7 +313,7 @@ async fn run(
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {},
             _ = shutdown.wait_for(|v| *v) => break,
-            _ = restart.notified() => {},
+            _ = restart.notified() => { attempted.clear(); },
         }
         backoff = backoff.saturating_mul(2).min(max);
     }
@@ -347,33 +348,34 @@ async fn prepare_version(env: &BrainEnv, attempted: &mut std::collections::HashS
     })();
     let version = match version { Ok(v) => v, Err(error) => { eprintln!("brain preparation skipped: {error}"); return Preparation::Continue; } };
     let brain = match env.root.parent().and_then(|p| crate::brain_fs::BrainRoot::open(p).ok()) {
-        Some(brain) => brain, None => { eprintln!("brain preparation skipped: brain directory unavailable"); return Preparation::Continue; }
+        Some(brain) => brain, None => { eprintln!("brain preparation skipped: {version}: brain directory unavailable"); return Preparation::Continue; }
     };
     if brain.read(Path::new("provisioned"), 128).is_ok_and(|v| v == version.as_bytes()) || !attempted.insert(version.clone()) { return Preparation::Continue; }
+    eprintln!("brain preparation started: {version}");
     let skills = env.root.parent().unwrap().join("skills");
     let mounts = super::sandbox::Mounts { read_only: vec![skills.clone()], read_write: vec![] };
     let args = vec!["--mode".into(), "rpc".into(), "--no-skills".into(), "--skill".into(), skills.into_os_string(), "--no-prompt-templates".into(), "--no-context-files".into(), "--no-approve".into()];
     let result = super::sandbox::command(env, super::sandbox::Mode::Prepare, &env.launcher(), &args, &env.root.join("work"), &mounts);
-    let mut command = match result { Ok(c) => tokio::process::Command::from(c), Err(error) => { eprintln!("brain preparation failed: {error}"); return Preparation::Continue; } };
+    let mut command = match result { Ok(c) => tokio::process::Command::from(c), Err(error) => { eprintln!("brain preparation failed: {version}: {error}"); return Preparation::Continue; } };
     command.current_dir(env.root.join("work")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
     status.send_replace(BrainStatus::Starting);
-    let mut child = match retry_busy(|| command.spawn()) { Ok(child) => child, Err(error) => { eprintln!("brain preparation failed: {error}"); return Preparation::Continue; } };
+    let mut child = match retry_busy(|| command.spawn()) { Ok(child) => child, Err(error) => { eprintln!("brain preparation failed: {version}: {error}"); return Preparation::Continue; } };
     log_stderr(child.stderr.take().expect("piped stderr"));
     let mut wait_failed = false;
     let outcome = tokio::select! {
         result = child.wait() => match result {
             Ok(exit) if exit.success() => {
-                if let Err(error) = brain.write_atomic(Path::new("provisioned"), version.as_bytes(), 0o600) { eprintln!("brain preparation record failed: {error}"); }
+                if let Err(error) = brain.write_atomic(Path::new("provisioned"), version.as_bytes(), 0o600) { eprintln!("brain preparation record failed: {version}: {error}"); } else { eprintln!("brain preparation finished: {version}"); }
                 return Preparation::Continue;
             },
-            Ok(exit) => { eprintln!("brain preparation failed: {exit}"); return Preparation::Continue; },
+            Ok(exit) => { eprintln!("brain preparation failed: {version}: {exit}"); return Preparation::Continue; },
             Err(error) => {
-                eprintln!("brain preparation wait failed; refusing respawn: {error}");
+                eprintln!("brain preparation wait failed for {version}; refusing respawn: {error}");
                 wait_failed = true;
                 Preparation::Continue
             },
         },
-        _ = tokio::time::sleep(timeout) => { eprintln!("brain preparation timed out"); Preparation::Continue },
+        _ = tokio::time::sleep(timeout) => { eprintln!("brain preparation timed out: {version}"); Preparation::Continue },
         _ = shutdown.wait_for(|v| *v) => Preparation::Shutdown,
         _ = restart.notified() => Preparation::Restart,
     };
@@ -383,7 +385,7 @@ async fn prepare_version(env: &BrainEnv, attempted: &mut std::collections::HashS
         return if retry_child_exit(&mut child, |child| Box::pin(async move { child.kill().await }), shutdown, restart, initial, max).await { Preparation::Continue } else { Preparation::Shutdown };
     }
     if let Err(error) = child.kill().await {
-        eprintln!("brain preparation termination failed; refusing respawn: {error}");
+        eprintln!("brain preparation termination failed for {version}; refusing respawn: {error}");
         status.send_replace(BrainStatus::Failing);
         if !retry_child_exit(&mut child, |child| Box::pin(async move { child.kill().await }), shutdown, restart, initial, max).await { return Preparation::Shutdown; }
     }

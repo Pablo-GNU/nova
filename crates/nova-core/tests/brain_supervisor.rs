@@ -169,7 +169,7 @@ async fn prepares_once_per_version() {
 }
 
 #[tokio::test]
-async fn failed_preparation_is_not_repeated_and_sealed_start_continues() {
+async fn failed_preparation_retries_only_after_requested_restart() {
     use std::os::unix::fs::symlink;
     tokio::time::timeout(Duration::from_secs(8), async {
         let dir = tempfile::tempdir().unwrap();
@@ -185,11 +185,16 @@ async fn failed_preparation_is_not_repeated_and_sealed_start_continues() {
         some(&mut clients).await;
         assert!(!dir.path().join("brain/provisioned").exists());
         assert_eq!(fs::read_to_string(root.join("preparations")).unwrap().lines().count(), 1);
-        supervisor.restart();
+        let _ = supervisor.client().unwrap().command(json!({"type":"crash"})).await;
         clients.wait_for(|v| v.is_none()).await.unwrap();
         some(&mut clients).await;
         assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 2);
         assert_eq!(fs::read_to_string(root.join("preparations")).unwrap().lines().count(), 1);
+        supervisor.restart();
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        some(&mut clients).await;
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 3);
+        assert_eq!(fs::read_to_string(root.join("preparations")).unwrap().lines().count(), 2);
         assert!(!dir.path().join("brain/provisioned").exists());
         shutdown.send(true).unwrap();
     }).await.unwrap();
