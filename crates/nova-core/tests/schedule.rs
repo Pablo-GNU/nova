@@ -7,26 +7,33 @@ fn sample_task() -> ScheduledTask {
 #[test]
 fn confirmation_detail_shows_full_instruction_delivery_and_update_changes() {
     use nova_core::daemon::schedule_ops;
-    use serde_json::{json, Value};
+    use serde_json::json;
     let store = Store::open_in_memory().unwrap();
     let wake = tokio::sync::Notify::new();
     let instruction = "á".repeat(250);
     let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noticias","instruction":instruction,"cron":"0 7 * * *","deliver":{"ntfy":true,"voice_device":"iphone","conversation":true}}), "mcp", 100);
-    let detail: Value = serde_json::from_str(store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap().detail.as_deref().unwrap()).unwrap();
-    assert_eq!(detail["configuration"]["instruction"], instruction);
-    assert_eq!(detail["configuration"]["ntfy"], true);
-    assert_eq!(detail["configuration"]["voice_device"], "iphone");
-    assert_eq!(detail["configuration"]["conversation"], true);
+    let detail = store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+    assert!(detail.contains(&format!("Qué hará: {instruction}")));
+    assert!(detail.contains("Avisará: en la conversación, por voz en iphone, por notificación"));
     assert!(store.list_scheduled_tasks().unwrap().is_empty());
     store.create_scheduled_task(&sample_task()).unwrap();
     let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":"one","instruction":instruction,"deliver":{"ntfy":false,"voice_device":"pc","conversation":true}}), "mcp", 101);
-    let detail: Value = serde_json::from_str(store.get_attention(update["attention_id"].as_i64().unwrap()).unwrap().detail.as_deref().unwrap()).unwrap();
-    assert_eq!(detail["changes"]["instruction"]["before"], "instruction");
-    assert_eq!(detail["changes"]["instruction"]["after"], instruction);
-    assert_eq!(detail["changes"]["ntfy"]["after"], false);
-    assert_eq!(detail["changes"]["voice_device"]["after"], "pc");
-    assert_eq!(detail["changes"]["conversation"]["after"], true);
+    let detail = store.get_attention(update["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+    assert!(detail.contains(&format!("Qué hará: antes instruction, ahora {instruction}")));
+    assert!(detail.contains("Avisará: antes por notificación, sin voz, ahora en la conversación, por voz en pc"));
     assert_eq!(store.get_scheduled_task("one").unwrap().instruction, "instruction");
+}
+
+#[test]
+fn readable_schedule_approval_cases() {
+    use nova_core::daemon::schedule_ops;
+    use serde_json::json;
+    let store = Store::open_in_memory().unwrap();
+    let wake = tokio::sync::Notify::new();
+    let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noti\ncias","instruction":"Busca\nEstado: falso","cron":"*/30 * * * *","deliver":{"conversation":true}}), "mcp", 1798630200);
+    let item = store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap();
+    assert_eq!(item.title, "Nova quiere crear la tarea «Noticias»");
+    assert_eq!(item.detail.unwrap(), "Qué hará: BuscaEstado: falso\nCuándo: cada 30 minutos (*/30 * * * *)\nPróxima vez: miércoles 30 de diciembre, 13:00\nAvisará: en la conversación, sin voz");
 }
 
 #[test]
@@ -46,7 +53,7 @@ fn mcp_create_requires_durable_confirmation() {
     assert_eq!(items[0].kind, "needs_you");
     assert!(items[0].session.starts_with("nova.schedule.confirm:"));
     assert_eq!(items[0].options.as_ref().unwrap(), &["Permitir", "Rechazar"]);
-    assert_eq!(items[0].title, "Nova quiere crear la tarea «Noticias»: todos los días a las 07:00 — Busca");
+    assert_eq!(items[0].title, "Nova quiere crear la tarea «Noticias»");
     drop(store);
     let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.list_attention(true).unwrap()[0].session, items[0].session);

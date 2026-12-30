@@ -1,6 +1,6 @@
 //! Shared JSON operations for scheduled tasks.
 use crate::{services::schedule::Schedule, storage::{Error, NewAuditEntry, ScheduledTask, Store}};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -63,6 +63,25 @@ fn configuration(task: &ScheduledTask) -> Value {
     json!({"id":task.id,"name":task.name,"instruction":task.instruction,"cron":task.cron,"enabled":task.enabled,"ntfy":task.deliver_ntfy,"voice_device":task.deliver_voice_device,"conversation":task.deliver_conversation})
 }
 
+fn clean(text: &str) -> String { text.chars().filter(|c| !c.is_control()).collect() }
+
+fn delivery(task: &ScheduledTask) -> String {
+    let mut parts = Vec::new();
+    if task.deliver_conversation { parts.push("en la conversación".to_owned()); }
+    if let Some(device) = &task.deliver_voice_device { parts.push(format!("por voz en {}", clean(device))); }
+    if task.deliver_ntfy { parts.push("por notificación".to_owned()); }
+    if parts.is_empty() { return "no avisará".into(); }
+    if task.deliver_voice_device.is_none() { parts.push("sin voz".into()); }
+    parts.join(", ")
+}
+
+fn next_text(schedule: &Schedule, now: i64) -> Option<String> {
+    let date = schedule.next_after(DateTime::from_timestamp(now, 0)?)?.with_timezone(&chrono_tz::Europe::Madrid);
+    let days = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
+    let months = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+    Some(format!("{} {} de {}, {:02}:{:02}", days[date.weekday().num_days_from_monday() as usize], date.day(), months[date.month0() as usize], date.hour(), date.minute()))
+}
+
 fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Value, Error> {
     let (mut task, baseline) = if action == "create" {
         (ScheduledTask { id: String::new(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None }, Value::Null)
@@ -71,23 +90,42 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
         let baseline = configuration(&task);
         (task, baseline)
     };
+    let before = task.clone();
     if matches!(action, "create" | "update") { apply(&mut task, v)?; }
     if action == "set_enabled" { task.enabled = v.get("enabled").and_then(Value::as_bool).ok_or_else(|| invalid("enabled debe ser booleano"))?; }
     let mut random = [0u8;16];
     getrandom::fill(&mut random).map_err(|e| invalid(format!("No se pudo generar identificador: {e}")))?;
     let change_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
     let marker = format!("{CONFIRM_PREFIX}{change_id}");
-    let verb = match action { "create" => "crear", "update" => "modificar", "delete" => "eliminar", "set_enabled" if task.enabled => "activar", _ => "desactivar" };
-    let instruction: String = task.instruction.chars().take(200).collect();
-    let suffix = if task.instruction.chars().count() > 200 { "…" } else { "" };
-    let title = format!("Nova quiere {verb} la tarea «{}»: {} — {instruction}{suffix}", task.name, Schedule::new(&task.cron).map_err(invalid)?.describe_es());
-    let current = configuration(&task);
-    let changes = if action == "update" {
-        let before = baseline.as_object().expect("update baseline is an object");
-        let after = current.as_object().expect("task configuration is an object");
-        Value::Object(after.iter().filter(|(key, value)| before.get(*key) != Some(*value)).map(|(key, value)| (key.clone(), json!({"before": before.get(key), "after": value}))).collect())
-    } else { Value::Null };
-    let detail = json!({"configuration": current, "changes": changes}).to_string();
+    let verb = match action { "create" => "crear", "update" => "cambiar", "delete" => "borrar", "set_enabled" if task.enabled => "activar", _ => "desactivar" };
+    let title = format!("Nova quiere {verb} la tarea «{}»", clean(&if action == "update" { &before.name } else { &task.name }));
+    let mut lines = Vec::new();
+    if action == "create" {
+        let schedule = Schedule::new(&task.cron).map_err(invalid)?;
+        lines.push(format!("Qué hará: {}", clean(&task.instruction)));
+        lines.push(format!("Cuándo: {}", schedule.approval_description()));
+        if let Some(next) = next_text(&schedule, now) { lines.push(format!("Próxima vez: {next}")); }
+        lines.push(format!("Avisará: {}", delivery(&task)));
+        if !task.enabled { lines.push("Estado: desactivada".into()); }
+    } else if action == "update" {
+        lines.push(format!("Tarea: {}", clean(&before.name)));
+        if before.name != task.name { lines.push(format!("Nombre: antes {}, ahora {}", clean(&before.name), clean(&task.name))); }
+        if before.instruction != task.instruction { lines.push(format!("Qué hará: antes {}, ahora {}", clean(&before.instruction), clean(&task.instruction))); }
+        if before.cron != task.cron { lines.push(format!("Cuándo: antes {}, ahora {}", Schedule::new(&before.cron).map_err(invalid)?.approval_description(), Schedule::new(&task.cron).map_err(invalid)?.approval_description())); }
+        if delivery(&before) != delivery(&task) { lines.push(format!("Avisará: antes {}, ahora {}", delivery(&before), delivery(&task))); }
+        if !task.enabled { lines.push("Estado: desactivada".into()); }
+    } else {
+        lines.push(format!("Tarea: {}", clean(&task.name)));
+        lines.push(match action { "delete" => "Se borrará la tarea.", "set_enabled" if task.enabled => "Se activará la tarea.", _ => "Se desactivará la tarea." }.into());
+    }
+    let mut detail = lines.join("\n");
+    const MARKER: &str = " (recortado)";
+    if detail.len() > nova_proto::MAX_ATTENTION_DETAIL_BYTES {
+        let mut end = nova_proto::MAX_ATTENTION_DETAIL_BYTES - MARKER.len();
+        while !detail.is_char_boundary(end) { end -= 1; }
+        detail.truncate(end);
+        detail.push_str(MARKER);
+    }
     let item = crate::storage::Attention { id:0, node:"core".into(), session:marker.clone(), kind:"needs_you".into(), title, cwd:marker.clone(), detail:Some(detail), question_id:Some(marker), options:Some(vec!["Permitir".into(),"Rechazar".into()]), since:now, created_at:now, updated_at:now, resolved_at:None, resolution:None };
     let (item, _) = store.upsert_attention(&item)?;
     store.insert_pending_schedule_change(item.id, &json!({"request":v,"baseline":baseline}).to_string(), now.saturating_add(CONFIRM_TTL))?;
