@@ -3,6 +3,7 @@ const assert=require('node:assert/strict');
 const {mount}=require('../dist/schedules.js');
 class Element {
  constructor(tag,doc){Object.assign(this,{tagName:tag,doc,children:[],handlers:{},attrs:{},textContent:'',value:'',hidden:false});}
+ get textContent(){return this._textContent+this.children.map(n=>n.textContent).join('');} set textContent(value){this._textContent=String(value);}
  append(...nodes){this.children.push(...nodes);} replaceChildren(...nodes){this.children=nodes;}
  addEventListener(k,f){(this.handlers[k] ||= []).push(f);} setAttribute(k,v){this.attrs[k]=String(v);} getAttribute(k){return this.attrs[k]??null;} focus(){this.doc.activeElement=this;}
  fire(k,extra={}){for(const f of this.handlers[k]||[]) f({target:this,preventDefault(){},stopPropagation(){},...extra});}

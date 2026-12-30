@@ -16,8 +16,8 @@
     let kind = initial.kind, every = initial.kind === 'every' ? initial.every : 30, unit = initial.kind === 'every' ? initial.unit : 'minutes';
     let time = initial.time || '09:00', days = initial.days ? [...initial.days] : [], cronText = initial.kind === 'cron' ? initial.cron : (base.cron || '*/30 * * * *');
     const element = doc.createElement('div'); element.className = 'task-editor';
-    const grid = doc.createElement('div'); grid.className = 'task-editor-grid'; element.append(grid);
-    const left = doc.createElement('div'), right = doc.createElement('div'); left.className = 'task-editor-column'; right.className = 'task-editor-column'; grid.append(left,right);
+    const grid = doc.createElement('div'); grid.className = 'task-editor-grid' + (parts.length === 1 ? ' task-editor-single' : ''); element.append(grid);
+    const left = doc.createElement('div'), right = parts.length === 1 ? left : doc.createElement('div'); left.className = 'task-editor-column'; right.className = 'task-editor-column'; grid.append(left); if (right !== left) grid.append(right);
     const controls = [];
     function node(tag, cls, text) { const n = {div:()=>doc.createElement('div'), section:()=>doc.createElement('section'), label:()=>doc.createElement('label'), span:()=>doc.createElement('span'), strong:()=>doc.createElement('strong'), p:()=>doc.createElement('p'), button:()=>doc.createElement('button')}[tag](); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; }
     function btn(label, handler) { const b = node('button','task-editor-button',label); b.type = 'button'; b.addEventListener('click', () => { if (!busy) handler(); }); controls.push(b); return b; }
@@ -61,7 +61,7 @@
     }
     function updateWhere(rowsOnly=false) {
       if (!rowsOnly) whereBox.replaceChildren();
-      function toggle(label, checked, action, parent=whereBox) { const b=btn(label,()=>{action();updateWhere();}); b.className='task-editor-toggle'; b.setAttribute('role','checkbox'); b.setAttribute('aria-checked',String(checked)); const mark=node('span','task-editor-check',checked?'✓':'');mark.setAttribute('aria-hidden','true');b.append(mark);parent.append(b); }
+      function toggle(label, checked, action, parent=whereBox, suffix='') { const b=btn('',()=>{action();updateWhere();}); b.className='task-editor-toggle'; b.setAttribute('role','checkbox'); b.setAttribute('aria-checked',String(checked)); const mark=node('span','task-editor-check',checked?'✓':'');mark.setAttribute('aria-hidden','true'); const copy=node('span','task-editor-copy',label); if (suffix) copy.append(node('span','task-editor-muted',suffix)); b.append(mark,copy);parent.append(b); }
       if (!rowsOnly) {
         toggle('Conversación',conversation,()=>{conversation=!conversation;});toggle('Aviso en el móvil',ntfy,()=>{ntfy=!ntfy;});whereBox.append(node('strong',null,'Leer en voz alta en'));
         voiceBox=node('div','task-editor-voice-rows'); whereBox.append(voiceBox);
@@ -72,12 +72,12 @@
         rows.forEach(t=>{
           const group=t.kind==='device' && targets.find(g=>g.kind==='group' && has(g) && (g.devices || []).includes(t.id));
           const suffix=t.missing?' · ya no existe':t.kind==='group'?` · ${(t.devices || []).length} dispositivos`:group?` · incluido en ${group.name}`:t.this_device?' · este dispositivo':t.online===false?' · sin conexión':t.voice===false?' · voz desactivada':'';
-          toggle(`${t.name}${suffix}`,has(t) || !!group,()=>{selectedTargets=has(t)?selectedTargets.filter(s=>s.kind!==t.kind || s.id!==t.id):[...selectedTargets,{kind:t.kind,id:t.id}];},voiceBox);
+          toggle(t.name,has(t) || !!group,()=>{selectedTargets=has(t)?selectedTargets.filter(s=>s.kind!==t.kind || s.id!==t.id):[...selectedTargets,{kind:t.kind,id:t.id}];},voiceBox,suffix);
           if (group) voiceBox.children[voiceBox.children.length-1].disabled=true;
         });
       } else {
         const rows=[...targets,...(showUnknown ? voices.filter(id=>!targets.some(t=>t.id===id)).map(id=>({id,name:id,online:true})) : [])];
-        rows.forEach(t=>toggle(`${t.name}${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];},voiceBox));
+        rows.forEach(t=>toggle(t.name,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];},voiceBox,`${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`));
       }
       if (groups && !rowsOnly) { const b=btn('Grupos…',()=>{groups.hidden=!groups.hidden; b.setAttribute('aria-expanded',String(!groups.hidden));}); b.setAttribute('aria-expanded',String(!groups.hidden)); whereBox.append(b,groups); }
       note.hidden=conversation || ntfy || (typedTargets ? selectedTargets.length : voices.length)>0;

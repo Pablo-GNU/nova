@@ -54,7 +54,7 @@
         if (!data.groups.length) element.append(el('p',null,'Todavía no hay grupos.'));
         for (const group of data.groups) {
           const item=el('div','voice-groups-item'); item.append(el('strong',null,group.name));
-          for (const id of group.devices) { const device=data.devices.find(d=>d.id===id); item.append(el('span',null,device ? device.name : id)); }
+          item.append(el('span',null,group.devices.map(id=>{ const device=data.devices.find(d=>d.id===id); return device ? device.name : id; }).join(', ')));
           const actions=el('div','voice-groups-actions'); actions.append(action('Editar',()=>{ form={id:group.id,name:group.name,selected:new Set(group.devices)}; deleting=null; error=''; render(); },''),action('Borrar',()=>{ deleting=group.id; error=''; render(true); },'')); item.append(actions);
           if (deleting === group.id) { item.append(el('p',null,'¿Borrar este grupo? Se quitará de las tareas que lo usan.')); const confirm=el('div','voice-groups-actions'); const no=action('Cancelar',cancel); confirm.append(action('Borrar',()=>write(()=>remove(group.id))),no); item.append(confirm); if (focusCancel) cancelFocus=no; }
           element.append(item);
