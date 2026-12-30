@@ -11,6 +11,7 @@ const attentionCss = fs.readFileSync(path.join(__dirname, '../dist/attention.css
 const attentionView = fs.readFileSync(path.join(__dirname, '../dist/attention.js'), 'utf8');
 assert.match(attentionView, /detail\.textContent\s*=\s*item\.detail\s*\|\|\s*item\.title[\s\S]*?row\.append\(detail\)/);
 assert.match(attentionCss, /#attention-items\s*>\s*section\s*>\s*strong\s*\+\s*p\s*\{(?=[^}]*white-space\s*:\s*pre-line)(?=[^}]*overflow-wrap\s*:\s*anywhere)[^}]*\}/);
+assert.match(attentionCss, /\.skill-confirm-detail\s*\{(?=[^}]*max-height\s*:)(?=[^}]*overflow-y\s*:\s*auto)(?=[^}]*white-space\s*:\s*pre-wrap)(?=[^}]*overflow-wrap\s*:\s*anywhere)[^}]*\}/);
 (async () => {
   const item = {id: 7, kind:'needs_you', node: 'n', session: 's', detail: 'Question?', options: ['yes', 'no']};
   let snapshot = [item];
@@ -57,7 +58,7 @@ assert.match(attentionCss, /#attention-items\s*>\s*section\s*>\s*strong\s*\+\s*p
   await view.refresh(); view.changed({resolved_ids:[7]});
   assert.equal(view.state().count, 0); assert.equal(view.state().open, true);
   class Element {
-    constructor() { this.children=[]; this.handlers={}; this.hidden=true; this.textContent=''; this.value=''; }
+    constructor(tag = '') { this.tag=tag; this.children=[]; this.handlers={}; this.hidden=true; this.textContent=''; this.value=''; }
     addEventListener(type, cb) { this.handlers[type]=cb; }
     setAttribute() {}
     append(...children) { this.children.push(...children); }
@@ -66,12 +67,35 @@ assert.match(attentionCss, /#attention-items\s*>\s*section\s*>\s*strong\s*\+\s*p
   }
   const elements=Object.fromEntries(['attention-badge','attention-dialog','attention-close','attention-items','attention-status'].map(id=>[id,new Element()]));
   const docHandlers={};
-  const doc={getElementById:id=>elements[id],createElement:()=>new Element(),addEventListener(type, cb){docHandlers[type]=cb;},activeElement:null,hidden:false,documentElement:{classList:{contains:name=>name==='platform-mobile'}}};
+  const doc={getElementById:id=>elements[id],createElement:tag=>new Element(tag),addEventListener(type, cb){docHandlers[type]=cb;},activeElement:null,hidden:false,documentElement:{classList:{contains:name=>name==='platform-mobile'}}};
   const makeForm=()=>{ const form=new Element(), input=new Element(), button=new Element(); input.focus=()=>{doc.activeElement=input;}; input.setSelectionRange=(start,end,direction)=>{input.selectionStart=start;input.selectionEnd=end;input.selectionDirection=direction;}; form.querySelector=selector=>selector==='input'?input:button; return form; };
   elements['attention-free-text']={content:{firstElementChild:{cloneNode:makeForm}}};
   const handlers={}, sent=[]; let fails=true, listed=[item], listCalls=0;
   const sentinelItem = {...item, options:['Type something.', 'TYPE YOUR ANSWER', 'type something', 'Escribe tu respuesta', 'yes']};
   const mounted=await require('../dist/attention.js').mount(doc, {list: async()=>{listCalls++;return {items:listed};}, answer: async(id,value)=>{sent.push([id,value]);if(fails)throw Error('refused');}}, async(type,cb)=>{handlers[type]=cb;});
+  for (const [session, kind, title, expected] of [
+    ['nova.skill.confirm:abcd', 'needs_you', 'Nova propone aprender «resumen-semanal»', 'Nova propone aprender «resumen-semanal»'],
+    ['nova.secret.confirm:abcd', 'needs_you', 'Guardar secreto', 'Guardar secreto'],
+    ['nova.skill.confirm:abcd', 'needs_you', '', 'Nova pide tu permiso'],
+    ['nova.secret.confirm:abcd', 'needs_you', undefined, 'Nova pide tu permiso'],
+    ['nova.skill.confirm:abcd', 'finished', 'Título', 'core / nova.skill.confirm:abcd'],
+    ['nova.other:abcd', 'needs_you', 'Título', 'core / nova.other:abcd'],
+  ]) {
+    handlers['attention-changed']({payload:{item:{id:99,kind,node:'core',session,title,detail:'Detalle',options:['Permitir','Rechazar']}}});
+    const row = elements['attention-items'].children[1];
+    assert.equal(row.children[0].textContent, expected);
+    assert.deepEqual(row.children.slice(0,2).map(child => child.tag), ['strong','p']);
+    assert.equal(row.children[1].textContent, 'Detalle');
+    handlers['attention-changed']({payload:{resolved_ids:[99]}});
+  }
+  assert.equal(elements['attention-items'].children[0].children[0].textContent, 'n / s');
+  const longDetail = 'Motivo\nCuándo se usa\nInstrucciones\n' + 'x'.repeat(14000) + '\nÚltima línea <segura>';
+  handlers['attention-changed']({payload:{item:{id:99,kind:'needs_you',session:'nova.skill.confirm:abcd',detail:longDetail,options:['Permitir','Rechazar']}}});
+  const skillRow = elements['attention-items'].children.find(row => row.children[1]?.textContent === longDetail);
+  assert.ok(skillRow, 'complete skill detail is assigned as textContent');
+  assert.equal(skillRow.children[1].className, 'skill-confirm-detail');
+  assert.deepEqual(skillRow.children.slice(2).map(child => child.textContent), ['Permitir', 'Rechazar']);
+  handlers['attention-changed']({payload:{resolved_ids:[99]}});
   handlers['attention-changed']({payload:{item:sentinelItem}});
   assert.deepEqual(elements['attention-items'].children[0].children.slice(2).map(el=>el.textContent), ['yes', '']);
   listed=[]; doc.hidden=true; docHandlers.visibilitychange(); await new Promise(resolve=>setImmediate(resolve)); assert.equal(listCalls,1);

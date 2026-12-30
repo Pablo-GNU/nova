@@ -51,6 +51,7 @@ pub fn is_permission(session: &str) -> bool {
         || session.starts_with("nova.desktop:")
         || session.starts_with("nova.secret.confirm:")
         || session.starts_with("nova.schedule.confirm:")
+        || session.starts_with("nova.skill.confirm:")
 }
 
 #[cfg(test)]
@@ -67,6 +68,7 @@ mod tests {
             "nova.desktop:1",
             "nova.secret.confirm:x",
             "nova.schedule.confirm:1",
+            "nova.skill.confirm:abcdef",
         ] {
             assert_eq!(quiet.plan(session, 99), Plan::ShowSilent);
         }

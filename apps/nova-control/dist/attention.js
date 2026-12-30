@@ -82,8 +82,14 @@
       list.replaceChildren();
       for (const item of state.items) {
         const row = doc.createElement('section'), heading = doc.createElement('strong'), detail = doc.createElement('p');
-        heading.textContent = [item.node, item.session].filter(Boolean).join(' / ');
+        const permissionHeading = item.kind === 'needs_you' && typeof item.session === 'string' &&
+          (item.session.startsWith('nova.skill.confirm:') || item.session.startsWith('nova.secret.confirm:'));
+        heading.textContent = permissionHeading ? (item.title || 'Nova pide tu permiso') : [item.node, item.session].filter(Boolean).join(' / ');
         detail.textContent = item.detail || item.title || 'Pregunta no disponible';
+        if (item.kind === 'needs_you' && typeof item.session === 'string' && item.session.startsWith('nova.skill.confirm:')) {
+          detail.className = 'skill-confirm-detail';
+          detail.tabIndex = 0;
+        }
         row.append(heading);
         const schedule = typeof item.session === 'string' && /^nova\.schedule:([A-Za-z0-9_-]+)$/.exec(item.session);
         if (schedule && options.onSchedule) {
