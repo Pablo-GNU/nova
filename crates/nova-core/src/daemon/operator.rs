@@ -373,6 +373,12 @@ pub(super) mod server {
         for name in names { if vault.mark_used(name,super::super::serve::now()).is_err() { eprintln!("mcp: no se pudo registrar el uso del secreto"); } }
     }
 
+    fn local_secret_values(store:&crate::storage::Store,dir:&Path,server:&crate::storage::McpServer) -> Result<Vec<Vec<u8>>,String> {
+        let vault=crate::services::secret_store::SecretStore::new(store,dir);
+        let names:std::collections::BTreeSet<_>=server.env.iter().flat_map(|entry|entry.refs.iter()).collect();
+        names.into_iter().map(|name| Ok(vault.open(name)?.1.expose().as_bytes().to_vec())).collect()
+    }
+
     #[cfg(test)]
     #[test]
     fn local_launch_records_referenced_secret_use() {
@@ -381,6 +387,22 @@ pub(super) mod server {
         let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap(); let vault=SecretStore::new(&db,dir.path()); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
         let input=McpInput { id:"one".into(),name:"one".into(),kind:"local".into(),description:String::new(),enabled:true,command:Some("tool".into()),args:vec![],url:None,env:BTreeMap::from([("TOKEN".into(),Some("${secret:TOKEN}".into()))]),headers:BTreeMap::new(),network:true,binds:vec![],created_at:1,updated_at:1 };
         let server=McpStore::new(&db,dir.path()).create(&input).unwrap(); record_local_secret_usage(&db,dir.path(),&server); let first=vault.get("TOKEN").unwrap().last_used_at.expect("usage timestamp"); record_local_secret_usage(&db,dir.path(),&server); assert_eq!(vault.get("TOKEN").unwrap().last_used_at,Some(first));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_secret_values_deduplicate_and_report_missing() {
+        use crate::{services::secret_store::SecretStore,storage::{McpInput,McpStore,Store}};
+        use std::collections::BTreeMap;
+        let dir=tempfile::tempdir().unwrap(); let db=Store::open_in_memory().unwrap();
+        SecretStore::new(&db,dir.path()).create("TOKEN","private-value",vec![],"test",1).unwrap();
+        let input=McpInput { id:"one".into(),name:"one".into(),kind:"local".into(),description:String::new(),enabled:true,command:Some("tool".into()),args:vec![],url:None,env:BTreeMap::from([("A".into(),Some("${secret:TOKEN}".into())),("B".into(),Some("${secret:TOKEN}".into()))]),headers:BTreeMap::new(),network:true,binds:vec![],created_at:1,updated_at:1 };
+        let mut server=McpStore::new(&db,dir.path()).create(&input).unwrap();
+        assert_eq!(local_secret_values(&db,dir.path(),&server).unwrap(),vec![b"private-value".to_vec()]);
+        for entry in &mut server.env { entry.refs.clear(); }
+        assert!(local_secret_values(&db,dir.path(),&server).unwrap().is_empty());
+        server.env[0].refs.push("MISSING".into());
+        assert!(local_secret_values(&db,dir.path(),&server).is_err());
     }
 
     #[derive(Clone, Copy)]
@@ -676,7 +698,19 @@ pub(super) mod server {
                         let args = super::super::mcp_ops::local_args(&state_dir, server);
                         match (executable, args) {
                             (Ok(executable), Ok(args)) => {
-                                if let Ok(guard)=shared.lock() { record_local_secret_usage(&guard.0,&state_dir,&server_view); }
+                                let secrets = shared.lock().map_err(|_| "Almacenamiento no disponible".to_owned()).and_then(|guard| {
+                                    let secrets=local_secret_values(&guard.0,&state_dir,&server_view)?;
+                                    record_local_secret_usage(&guard.0,&state_dir,&server_view);
+                                    Ok(secrets)
+                                });
+                                let secrets = match secrets {
+                                    Ok(secrets) => secrets,
+                                    Err(_) => {
+                                        eprintln!("mcp relay: no se pudieron leer los secretos");
+                                        let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo iniciar el servidor MCP"}})).await;
+                                        break;
+                                    }
+                                };
                                 let watch = brain.clone(); let client_override = brain_override.clone();
                                 let trust_shared = shared.clone();
                                 let trusted = Arc::new(move || {
@@ -690,7 +724,7 @@ pub(super) mod server {
                                 });
                                 let audit_shared = shared.clone();
                                 let audit = Arc::new(move |name: Option<&str>| super::super::serve::audit_mcp_blocked(&audit_shared, name));
-                                match super::super::mcp_relay::relay_filtered(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id, trusted, audit).await {
+                                match super::super::mcp_relay::relay_filtered(&executable, &args, &mut reader, &mut writer, shutdown.clone(), &id, trusted, audit, secrets).await {
                                     Ok(result) => super::super::mcp_relay::log_result(&server_view.id, &result),
                                     Err(_) => eprintln!("mcp relay: server {}: spawn failed", server_view.id),
                                 }

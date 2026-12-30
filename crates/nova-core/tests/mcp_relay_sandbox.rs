@@ -144,7 +144,7 @@ fn real_core_mcp_relay_sandbox() {
         return;
     }
     let (mut stream, ok, reply) = request(&core.socket, "echo"); assert_eq!(reply["ok"], true); assert!(!ok.contains(&secret));
-    ready(&mut stream, format!("{secret}\n").as_bytes()); no_secret(&core, &secret);
+    ready(&mut stream, format!("{}\n", "*".repeat(secret.len())).as_bytes()); no_secret(&core, &secret);
     { let db=Store::open(state.join("core.db")).unwrap(); assert!(SecretStore::new(&db,&state).get("TOKEN").unwrap().last_used_at.is_some()); }
     let mut ping = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"ping","params":{"data":""}});
     let overhead = serde_json::to_vec(&ping).unwrap().len() + 1;
@@ -158,7 +158,7 @@ fn real_core_mcp_relay_sandbox() {
     drop(stream);
 
     let (mut stream, _, reply) = request(&state.join("operator.sock"), "echo"); assert_eq!(reply["ok"], true);
-    ready(&mut stream, format!("{secret}\n").as_bytes());
+    ready(&mut stream, format!("{}\n", "*".repeat(secret.len())).as_bytes());
     // The relay forwards whole lines, as MCP over stdio does.
     let mut payload: Vec<u8> = (0..300 * 1024).map(|i| (i % 256) as u8).collect();
     *payload.last_mut().unwrap() = b'\n';
@@ -176,13 +176,13 @@ fn real_core_mcp_relay_sandbox() {
         let until = Instant::now() + Duration::from_secs(8);
         loop {
             let (mut s, _, r) = request(&core.socket, "echo");
-            if r["ok"] == true { ready(&mut s, format!("{secret}\n").as_bytes()); clients.push(s); break; }
+            if r["ok"] == true { ready(&mut s, format!("{}\n", "*".repeat(secret.len())).as_bytes()); clients.push(s); break; }
             assert_eq!(r["error"]["code"], "busy"); assert!(Instant::now() < until); thread::sleep(Duration::from_millis(50));
         }
     }
     let (_, _, busy) = request(&core.socket, "echo"); assert_eq!(busy["error"]["code"], "busy");
     drop(clients.pop()); let until = Instant::now() + Duration::from_secs(8);
-    loop { let (mut s, _, r) = request(&core.socket, "echo"); if r["ok"] == true { ready(&mut s, format!("{secret}\n").as_bytes()); break; } assert_eq!(r["error"]["code"], "busy"); assert!(Instant::now() < until); thread::sleep(Duration::from_millis(50)); }
+    loop { let (mut s, _, r) = request(&core.socket, "echo"); if r["ok"] == true { ready(&mut s, format!("{}\n", "*".repeat(secret.len())).as_bytes()); break; } assert_eq!(r["error"]["code"], "busy"); assert!(Instant::now() < until); thread::sleep(Duration::from_millis(50)); }
     drop(clients); no_secret(&core, &secret);
     for signal in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
         let until = Instant::now() + Duration::from_secs(8);
