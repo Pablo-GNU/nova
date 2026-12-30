@@ -1,5 +1,6 @@
 //! Version 1 sealed backup stream. Callers must discard output on any error.
-use std::io::{self, Read, Write};
+use std::{fs::File, io::{self, Read, Seek, SeekFrom, Write}, path::Path};
+use crate::brain_fs::BrainRoot;
 use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::{digest, hkdf, kem};
 use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Nonce};
@@ -60,10 +61,40 @@ impl BackupKeys {
         let key = derive(passphrase, &self.salt, &self.argon2)?;
         let cipher = ChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| SealError::Corrupt)?;
         let private = Zeroizing::new(cipher.decrypt(Nonce::from_slice(&self.nonce), self.wrapped_key.as_ref()).map_err(|_| SealError::WrongPassphrase)?);
-        kem::DecapsulationKey::new(&kem::ML_KEM_1024, &private).map_err(|_| SealError::Corrupt)
+        // ML-KEM-1024 decapsulation keys encode the encapsulation key after the
+        // 1536-byte PKE secret. aws-lc cannot export it from imported keys.
+        if private.get(1536..3104) != Some(self.public_key.as_slice()) { return Err(SealError::Corrupt); }
+        let private = kem::DecapsulationKey::new(&kem::ML_KEM_1024, &private).map_err(|_| SealError::Corrupt)?;
+        let public = kem::EncapsulationKey::new(&kem::ML_KEM_1024, &self.public_key).map_err(|_| SealError::Corrupt)?;
+        let (ciphertext, expected) = public.encapsulate().map_err(|_| SealError::Corrupt)?;
+        let actual = private.decapsulate(kem::Ciphertext::from(ciphertext.as_ref())).map_err(|_| SealError::Corrupt)?;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(expected.as_ref(), actual.as_ref())) { return Err(SealError::Corrupt); }
+        Ok(private)
+    }
+    pub fn save(&self, path: &Path) -> Result<(), SealError> {
+        let data = serde_json::to_vec(self).map_err(|_| SealError::Corrupt)?;
+        let checksum = digest::digest(&digest::SHA512, &data);
+        let envelope = KeyFile { data, checksum: checksum.as_ref().to_vec() };
+        let bytes = serde_json::to_vec(&envelope).map_err(|_| SealError::Corrupt)?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = path.file_name().ok_or(SealError::Io)?;
+        BrainRoot::open(parent)?.write_atomic(Path::new(name), &bytes, 0o600)?;
+        Ok(())
+    }
+    pub fn load(path: &Path) -> Result<Self, SealError> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = path.file_name().ok_or(SealError::Io)?;
+        let bytes = BrainRoot::open(parent)?.read(Path::new(name), 256 * 1024).map_err(|e| if e.kind() == io::ErrorKind::InvalidData { SealError::Corrupt } else { SealError::Io })?;
+        let envelope: KeyFile = serde_json::from_slice(&bytes).map_err(|_| SealError::Corrupt)?;
+        if digest::digest(&digest::SHA512, &envelope.data).as_ref() != envelope.checksum { return Err(SealError::Corrupt); }
+        let keys: Self = serde_json::from_slice(&envelope.data).map_err(|_| SealError::Corrupt)?;
+        if keys.version != 1 || keys.public_key.len() != 1568 || keys.wrapped_key.len() != 3184 { return Err(SealError::Corrupt); }
+        Ok(keys)
     }
     pub fn verify_passphrase(&self, passphrase: &str) -> bool { self.unwrap(passphrase).is_ok() }
 }
+#[derive(Serialize, Deserialize)]
+struct KeyFile { data: Vec<u8>, checksum: Vec<u8> }
 fn derive(passphrase: &str, salt: &[u8;16], p: &KdfParams) -> Result<Zeroizing<[u8;32]>, SealError> {
     if p.memory_kib > 1024*1024 || p.iterations > 10 || p.parallelism > 4 { return Err(SealError::Unsupported); }
     let params = Params::new(p.memory_kib, p.iterations, p.parallelism, Some(32)).map_err(|_| SealError::Unsupported)?;
@@ -95,7 +126,12 @@ fn exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), SealError> {
     if read_full_or_eof(r, buf)? != buf.len() { return Err(SealError::Corrupt); } Ok(())
 }
 /// Writes a stream of authenticated chunks and returns the plaintext byte count.
-pub fn seal(keys: &BackupKeys, mut reader: impl Read, mut writer: impl Write) -> Result<u64, SealError> {
+pub fn seal(keys: &BackupKeys, reader: impl Read, writer: impl Write) -> Result<u64, SealError> {
+    Ok(seal_inner(keys, reader, writer)?.0.bytes)
+}
+#[derive(Debug)]
+pub struct Sealed { pub bytes: u64, pub sha256: [u8; 32] }
+fn seal_inner(keys: &BackupKeys, mut reader: impl Read, mut writer: impl Write) -> Result<(Sealed, Zeroizing<[u8; 32]>, Vec<u8>), SealError> {
     if keys.version != 1 { return Err(SealError::Unsupported); }
     let public = kem::EncapsulationKey::new(&kem::ML_KEM_1024, &keys.public_key).map_err(|_| SealError::Corrupt)?;
     let (ciphertext, secret) = public.encapsulate().map_err(|_| SealError::Unsupported)?;
@@ -108,20 +144,47 @@ pub fn seal(keys: &BackupKeys, mut reader: impl Read, mut writer: impl Write) ->
     let key = data_key(secret.as_ref(), &header)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| SealError::Unsupported)?;
     writer.write_all(&header)?;
+    let mut hash = digest::Context::new(&digest::SHA256);
     let mut buf = Zeroizing::new(vec![0;CHUNK]); let mut counter = 0u64; let mut total = 0u64;
     loop {
         let n = read_full_or_eof(&mut reader, &mut buf)?;
         // A full chunk is non-final; exact multiples have an empty final chunk.
         let final_chunk = n < CHUNK;
+        hash.update(&buf[..n]);
         let n32 = n as u32;
         let mut record = n32.to_be_bytes(); if final_chunk { record[0] |= 0x80; }
         let nonce_bytes = nonce(counter, final_chunk);
         let encrypted = cipher.encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &buf[..n], aad: &record }).map_err(|_| SealError::Unsupported)?;
         writer.write_all(&record)?; writer.write_all(&encrypted)?;
         total = total.checked_add(n as u64).ok_or(SealError::Unsupported)?;
-        if final_chunk { return Ok(total); }
+        if final_chunk {
+            let mut sha256 = [0; 32]; sha256.copy_from_slice(hash.finish().as_ref());
+            return Ok((Sealed { bytes: total, sha256 }, key, header));
+        }
         counter = counter.checked_add(1).ok_or(SealError::Unsupported)?;
     }
+}
+/// Write, sync, and authenticate the complete file using the in-memory data key.
+pub fn seal_verified(keys: &BackupKeys, reader: impl Read, file: &mut File) -> Result<Sealed, SealError> {
+    seal_verified_inner(keys, reader, file, |_| Ok(()))
+}
+fn seal_verified_inner(keys: &BackupKeys, reader: impl Read, file: &mut File, after_sync: impl FnOnce(&mut File) -> io::Result<()>) -> Result<Sealed, SealError> {
+    file.seek(SeekFrom::Start(0))?; file.set_len(0)?;
+    let (sealed, key, header) = seal_inner(keys, reader, &mut *file)?;
+    file.sync_all()?;
+    after_sync(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut actual = vec![0; header.len()]; exact(file, &mut actual)?;
+    if actual != header { return Err(SealError::Corrupt); }
+    let mut hash = HashWriter(digest::Context::new(&digest::SHA256));
+    let count = decrypt_chunks(file, &mut hash, &key)?;
+    if count != sealed.bytes || hash.0.finish().as_ref() != sealed.sha256 { return Err(SealError::Corrupt); }
+    Ok(sealed)
+}
+struct HashWriter(digest::Context);
+impl Write for HashWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.0.update(data); Ok(data.len()) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 /// On error the writer may contain an authenticated prefix, not a complete archive.
 pub fn open(passphrase: &str, mut reader: impl Read, mut writer: impl Write) -> Result<u64, SealError> {
@@ -137,6 +200,9 @@ pub fn open(passphrase: &str, mut reader: impl Read, mut writer: impl Write) -> 
     let private = parsed.keys.unwrap(passphrase)?;
     let secret = private.decapsulate(kem::Ciphertext::from(parsed.ciphertext.as_slice())).map_err(|_| SealError::Corrupt)?;
     let key = data_key(secret.as_ref(), &header)?;
+    decrypt_chunks(&mut reader, &mut writer, &key)
+}
+fn decrypt_chunks(mut reader: impl Read, mut writer: impl Write, key: &[u8; 32]) -> Result<u64, SealError> {
     let cipher = ChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| SealError::Corrupt)?;
     let mut counter = 0u64; let mut total = 0u64;
     loop {
@@ -158,6 +224,58 @@ pub fn open(passphrase: &str, mut reader: impl Read, mut writer: impl Write) -> 
 mod tests {
     use super::*;
     const PASS: &str = "correct horse battery staple";
+    #[test]
+    fn backup_key_file_and_verified_readback() {
+        use std::{fs::OpenOptions, io::{Seek, SeekFrom, Write}};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys");
+        let keys = BackupKeys::create_test(PASS).unwrap();
+        keys.save(&path).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(BackupKeys::load(&path).unwrap().verify_passphrase(PASS));
+        let mut contents = std::fs::read(&path).unwrap();
+        let last = contents.len() - 2; contents[last] ^= 1;
+        std::fs::write(&path, contents).unwrap();
+        assert!(matches!(BackupKeys::load(&path), Err(SealError::Corrupt)));
+        #[cfg(unix)] {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link"); symlink(&path, &link).unwrap();
+            assert!(BackupKeys::load(&link).is_err());
+        }
+        let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(dir.path().join("archive")).unwrap();
+        let result = seal_verified(&keys, &b"payload"[..], &mut file).unwrap();
+        assert_eq!(result.bytes, 7);
+        assert_eq!(result.sha256.as_slice(), digest::digest(&digest::SHA256, b"payload").as_ref());
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut plain = Vec::new(); open(PASS, &mut file, &mut plain).unwrap(); assert_eq!(plain, b"payload");
+        file.set_len(0).unwrap(); file.seek(SeekFrom::Start(0)).unwrap();
+        assert!(matches!(seal_verified_inner(&keys, &b"payload"[..], &mut file, |f| {
+            f.seek(SeekFrom::End(-1))?; let mut byte = [0]; f.read_exact(&mut byte)?; byte[0] ^= 1;
+            f.seek(SeekFrom::End(-1))?; f.write_all(&byte)?; Ok(())
+        }), Err(SealError::Corrupt)));
+    }
+    #[test]
+    fn backup_corrupt_private_key_is_rejected() {
+        let mut keys = BackupKeys::create_test(PASS).unwrap();
+        let key = derive(PASS, &keys.salt, &keys.argon2).unwrap();
+        let cipher = ChaCha20Poly1305::new_from_slice(&key[..]).unwrap();
+        let mut private = Zeroizing::new(cipher.decrypt(Nonce::from_slice(&keys.nonce), keys.wrapped_key.as_ref()).unwrap());
+        private[0] ^= 1;
+        keys.wrapped_key = cipher.encrypt(Nonce::from_slice(&keys.nonce), private.as_ref()).unwrap();
+        assert!(!keys.verify_passphrase(PASS));
+    }
+    #[test]
+    fn backup_mismatched_public_key_is_rejected() {
+        let mut keys = BackupKeys::create_test(PASS).unwrap();
+        keys.public_key = BackupKeys::create_test(PASS).unwrap().public_key;
+        assert!(!keys.verify_passphrase(PASS));
+        let mut archive = Vec::new();
+        seal(&keys, &b"data"[..], &mut archive).unwrap();
+        assert!(matches!(open(PASS, &archive[..], Vec::new()), Err(SealError::Corrupt)));
+    }
     #[test]
     fn backup_real_parameters_and_boundaries() {
         let keys = BackupKeys::create(PASS).unwrap();
