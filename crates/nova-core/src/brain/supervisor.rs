@@ -95,6 +95,28 @@ impl BrainSupervisor {
     }
 }
 
+async fn retry_child_exit<T, F>(child: &mut T, mut attempt: F, shutdown: &mut watch::Receiver<bool>, restart: &Notify, mut backoff: Duration, max: Duration) -> bool
+where
+    F: for<'a> FnMut(&'a mut T) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>,
+{
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|v| *v) => return false,
+            _ = tokio::time::sleep(backoff) => {},
+            _ = restart.notified() => {},
+        }
+        let result = tokio::select! {
+            _ = shutdown.wait_for(|v| *v) => return false,
+            result = attempt(child) => result,
+        };
+        match result {
+            Ok(()) => return true,
+            Err(error) => eprintln!("brain termination failed; refusing respawn: {error}"),
+        }
+        backoff = backoff.saturating_mul(2).min(max);
+    }
+}
+
 async fn run(
     mut env: BrainEnv,
     mut shutdown: watch::Receiver<bool>,
@@ -235,7 +257,7 @@ async fn run(
                                 Err(error) => {
                                     eprintln!("brain wait failed; refusing respawn: {error}");
                                     tx.send_replace(None); client.close_stdin(); status.send_replace(BrainStatus::Failing);
-                                    return;
+                                    if !retry_child_exit(&mut child, |child| Box::pin(async move { child.kill().await }), &mut shutdown, &restart, backoff, max).await { break; }
                                 }
                             }
                             false
@@ -250,7 +272,7 @@ async fn run(
                             if let Err(error) = child.kill().await {
                                 eprintln!("brain restart kill failed; refusing respawn: {error}");
                                 tx.send_replace(None); client.close_stdin(); status.send_replace(BrainStatus::Failing);
-                                return;
+                                if !retry_child_exit(&mut child, |child| Box::pin(async move { child.kill().await }), &mut shutdown, &restart, backoff, max).await { break; }
                             }
                             false
                         }
@@ -424,6 +446,24 @@ fn rpc_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_child_exit_retries_and_shutdown_interrupts() {
+        let (shutdown_tx, mut shutdown) = watch::channel(false);
+        let restart = Notify::new();
+        let mut attempts = 0;
+        restart.notify_one();
+        let result = retry_child_exit(&mut attempts, |n| Box::pin(async move {
+            *n += 1;
+            if *n < 2 { Err(std::io::Error::other("still running")) } else { Ok(()) }
+        }), &mut shutdown, &restart, Duration::from_millis(1), Duration::from_millis(2)).await;
+        assert!(result);
+        assert_eq!(attempts, 2);
+        shutdown_tx.send_replace(true);
+        let result = retry_child_exit(&mut attempts, |n| Box::pin(async move { *n += 1; Ok(()) }), &mut shutdown, &restart, Duration::from_secs(60), Duration::from_secs(60)).await;
+        assert!(!result);
+        assert_eq!(attempts, 2);
+    }
 
     #[cfg(unix)]
     fn fake_bwrap(env: BrainEnv) -> BrainEnv {

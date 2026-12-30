@@ -31,14 +31,14 @@ pub enum Mode { Daemon, Operator }
 #[derive(Default)]
 pub struct Mounts { pub read_only: Vec<PathBuf>, pub read_write: Vec<PathBuf> }
 #[derive(Debug)]
-pub enum SandboxError { Missing, Unsafe(&'static str), Io(std::io::Error) }
+pub enum SandboxError { Missing, Unsafe(&'static str), Prepare(&'static str, std::io::Error), Io(std::io::Error) }
 impl std::fmt::Display for SandboxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Missing => write!(f, "bubblewrap is not installed at /usr/bin/bwrap"), Self::Unsafe(reason) => write!(f, "unsafe sandbox path: {reason}"), Self::Io(error) => error.fmt(f) }
+        match self { Self::Missing => write!(f, "bubblewrap is not installed at /usr/bin/bwrap"), Self::Unsafe(reason) => write!(f, "unsafe sandbox path: {reason}"), Self::Prepare(path, error) => write!(f, "cannot prepare {path}: {error}"), Self::Io(error) => error.fmt(f) }
     }
 }
 impl std::error::Error for SandboxError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { match self { Self::Io(error) => Some(error), _ => None } }
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { match self { Self::Io(error) | Self::Prepare(_, error) => Some(error), _ => None } }
 }
 impl From<std::io::Error> for SandboxError { fn from(error: std::io::Error) -> Self { Self::Io(error) } }
 
@@ -46,34 +46,41 @@ const WRITABLE: &[&str] = &["work", "sessions", ".engram-brain", ".cache", ".con
 const DIRS: &[&str] = &["npm", "agents", "chains", "skills", "prompts", "extensions", "themes"];
 const FILES: &[&str] = &["settings.json", "trust.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"];
 
+fn prepare_error(path: &'static str, error: std::io::Error) -> SandboxError {
+    use std::io::ErrorKind;
+    if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::NotADirectory | ErrorKind::IsADirectory)
+        || matches!(error.raw_os_error(), Some(40)) // ELOOP on Linux
+    { SandboxError::Unsafe(path) } else { SandboxError::Prepare(path, error) }
+}
+
 pub(crate) fn prepare_daemon(env: &BrainEnv) -> Result<(), SandboxError> {
     use crate::brain_fs::BrainRoot;
     if !std::fs::symlink_metadata(&env.root)?.file_type().is_dir() { return Err(SandboxError::Unsafe("root is not a real directory")); }
     let canonical = env.root.canonicalize()?;
     if !env.root.is_absolute() || overlaps_system(&env.root) || overlaps_system(&canonical) { return Err(SandboxError::Unsafe("root overlaps system paths")); }
     let root = BrainRoot::open(&env.root)?;
-    for &path in WRITABLE { root.private_dir(Path::new(path)).map_err(|_| SandboxError::Unsafe(path))?; }
-    let agent = root.private_dir(Path::new(".gentle-shell/agent")).map_err(|_| SandboxError::Unsafe(".gentle-shell/agent"))?;
-    for &path in DIRS { agent.private_dir(Path::new(path)).map_err(|_| SandboxError::Unsafe(path))?; }
+    for &path in WRITABLE { root.private_dir(Path::new(path)).map_err(|e| prepare_error(path, e))?; }
+    let agent = root.private_dir(Path::new(".gentle-shell/agent")).map_err(|e| prepare_error(".gentle-shell/agent", e))?;
+    for &path in DIRS { agent.private_dir(Path::new(path)).map_err(|e| prepare_error(path, e))?; }
     for &path in FILES {
         match agent.open_file(Path::new(path)) {
             Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => agent.write_atomic(Path::new(path), if ["settings.json", "trust.json", "mcp.json"].contains(&path) { b"{}" } else { b"" }, 0o600).map_err(|_| SandboxError::Unsafe(path))?,
-            Err(_) => return Err(SandboxError::Unsafe(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => agent.write_atomic(Path::new(path), if ["settings.json", "trust.json", "mcp.json"].contains(&path) { b"{}" } else { b"" }, 0o600).map_err(|e| prepare_error(path, e))?,
+            Err(e) => return Err(prepare_error(path, e)),
         }
     }
     let brain = BrainRoot::open(env.root.parent().ok_or(SandboxError::Unsafe("brain"))?)?;
-    brain.private_dir(Path::new("skills")).map_err(|_| SandboxError::Unsafe("skills"))?;
-    let sealed = brain.private_dir(Path::new("sealed")).map_err(|_| SandboxError::Unsafe("sealed"))?;
-    let empty = sealed.private_dir(Path::new("empty")).map_err(|_| SandboxError::Unsafe("sealed/empty"))?;
-    if !empty.list(Path::new("")).map_err(|_| SandboxError::Unsafe("sealed/empty"))?.is_empty() { return Err(SandboxError::Unsafe("sealed/empty")); }
+    brain.private_dir(Path::new("skills")).map_err(|e| prepare_error("skills", e))?;
+    let sealed = brain.private_dir(Path::new("sealed")).map_err(|e| prepare_error("sealed", e))?;
+    let empty = sealed.private_dir(Path::new("empty")).map_err(|e| prepare_error("sealed/empty", e))?;
+    if !empty.list(Path::new("")).map_err(|e| prepare_error("sealed/empty", e))?.is_empty() { return Err(SandboxError::Unsafe("sealed/empty")); }
     match sealed.open_file(Path::new("blank")) {
         Ok(file) => {
-            if file.metadata()?.len() != 0 { return Err(SandboxError::Unsafe("sealed/blank")); }
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o400))?; }
+            if file.metadata().map_err(|e| prepare_error("sealed/blank", e))?.len() != 0 { return Err(SandboxError::Unsafe("sealed/blank")); }
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o400)).map_err(|e| prepare_error("sealed/blank", e))?; }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => sealed.write_atomic(Path::new("blank"), b"", 0o400).map_err(|_| SandboxError::Unsafe("sealed/blank"))?,
-        Err(_) => return Err(SandboxError::Unsafe("sealed/blank")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => sealed.write_atomic(Path::new("blank"), b"", 0o400).map_err(|e| prepare_error("sealed/blank", e))?,
+        Err(e) => return Err(prepare_error("sealed/blank", e)),
     }
     Ok(())
 }
@@ -145,7 +152,7 @@ pub async fn check(env: &BrainEnv, mounts: &Mounts) -> Result<(), String> {
     fn one_line(text: &str) -> String {
         text.split('\n').next().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect()
     }
-    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "touch work/.nova-sandbox-probe && rm work/.nova-sandbox-probe && ! touch .gentle-shell/agent/skills/x".into()], &env.root, mounts)
+    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "f=$(mktemp work/.nova-probe.XXXXXX) && rm -f \"$f\" && ! mkdir .gentle-shell/agent/skills/x".into()], &env.root, mounts)
         .map_err(|error| one_line(&error.to_string()))?;
     let mut command = tokio::process::Command::from(command);
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
@@ -207,11 +214,43 @@ mod tests {
         check(&env, &daemon_mounts(&env, &nova)).await.unwrap();
         let args = fs::read_to_string(env.root.join("probe-args")).unwrap();
         let args: Vec<_> = args.lines().collect();
-        assert!(args.contains(&"touch work/.nova-sandbox-probe && rm work/.nova-sandbox-probe && ! touch .gentle-shell/agent/skills/x"));
+        assert!(args.contains(&"f=$(mktemp work/.nova-probe.XXXXXX) && rm -f \"$f\" && ! mkdir .gentle-shell/agent/skills/x"));
         for path in [&ipc, &prompt, &nova] {
             let canonical = path.canonicalize().unwrap();
             assert!(args.windows(3).any(|a| a == ["--ro-bind", canonical.to_str().unwrap(), path.to_str().unwrap()]));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_survives_old_planted_directory() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("work/.nova-sandbox-probe")).unwrap();
+        let skills = temp.path().join(".gentle-shell/agent/skills");
+        fs::create_dir_all(&skills).unwrap();
+        // Root bypasses permissions, so use an existing entry only in that case.
+        if rustix::process::geteuid().is_root() { fs::create_dir(skills.join("x")).unwrap(); }
+        fs::set_permissions(&skills, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = Command::new("/bin/sh").args(["-c", "f=$(mktemp work/.nova-probe.XXXXXX) && rm -f \"$f\" && ! mkdir .gentle-shell/agent/skills/x"]).current_dir(temp.path()).output().unwrap();
+        fs::set_permissions(&skills, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.status.success());
+        assert!(temp.path().join("work/.nova-sandbox-probe").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparation_reports_permission_cause() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        if rustix::process::geteuid().is_root() { return; }
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        fs::create_dir_all(&env.root).unwrap();
+        fs::set_permissions(&env.root, fs::Permissions::from_mode(0o500)).unwrap();
+        let error = prepare_daemon(&env).unwrap_err();
+        fs::set_permissions(&env.root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.to_string().starts_with("cannot prepare work: "), "{error}");
+        assert!(error.to_string().contains("Permission denied"), "{error}");
     }
 
     #[cfg(unix)]
