@@ -251,6 +251,78 @@ async fn publish<D: Destination>(shared: Shared, destination: Arc<D>, id: i64, k
     Outcome::Done
 }
 
+#[cfg(test)]
+mod occurrence_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Output(Mutex<Vec<String>>);
+    impl Destination for Output {
+        fn prefix(&self) -> &str { "occurrence" }
+        fn quiet(&self, _: &Store, _: chrono::DateTime<chrono_tz::Tz>) -> bool { false }
+        fn skip_old_on_start(&self) -> bool { false }
+        async fn send(&self, notice: Notice) -> Sent {
+            self.0.lock().unwrap().push(notice.identity);
+            Sent::Done
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..100 { tokio::task::yield_now().await; }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notice_storage_occurrences_are_published_once_each() {
+        for scenario in 0..4 {
+            let store = Store::open_in_memory().unwrap();
+            let (changes, _) = tokio::sync::broadcast::channel(16);
+            let shared: Shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(),
+                HashSet::new(), Duration::from_secs(1), HashMap::new(), Duration::from_secs(1),
+                HashMap::new(), changes, tokio::sync::mpsc::channel(8).0)));
+            let output = Arc::new(Output(Mutex::new(Vec::new())));
+            let (stop, receiver) = watch::channel(false);
+            let worker = tokio::spawn(run(shared.clone(), output.clone(), receiver));
+            settle().await;
+            let mut input = Attention { id: 0, node: "n".into(), session: "s".into(),
+                kind: "needs_you".into(), title: "question".into(), cwd: "/".into(),
+                detail: Some("question".into()), question_id: Some("q1".into()), options: None,
+                since: 1000, created_at: 1000, updated_at: 1000, resolved_at: None, resolution: None };
+            let first = {
+                let guard = shared.lock().unwrap();
+                let row = guard.0.upsert_attention(&input).unwrap().0;
+                super::super::attention::broadcast_change(&guard.0, &guard.8, Some(&row), vec![]); row
+            };
+            settle().await;
+            assert_eq!(output.0.lock().unwrap().len(), 1, "scenario {scenario} first");
+            {
+                let guard = shared.lock().unwrap();
+                guard.0.resolve_attention(first.id, if scenario == 1 { "resolved" } else { "cleared" }, 1001).unwrap();
+                super::super::attention::broadcast_change(&guard.0, &guard.8, None, vec![first.id]);
+            }
+            settle().await;
+            let at = 1001 + match scenario { 1 => 61, 2 => 601, _ => 1 };
+            input.since = at; input.created_at = at; input.updated_at = at;
+            if scenario == 0 || scenario == 3 { input.question_id = None; }
+            let reopened = {
+                let guard = shared.lock().unwrap();
+                let row = guard.0.upsert_attention(&input).unwrap().0;
+                super::super::attention::broadcast_change(&guard.0, &guard.8, Some(&row), vec![]); row
+            };
+            settle().await;
+            if scenario == 0 || scenario == 3 {
+                assert_eq!(reopened.id, first.id);
+                input.question_id = Some(if scenario == 3 { "q2" } else { "q1" }.into());
+                let guard = shared.lock().unwrap();
+                assert_eq!(guard.0.upsert_attention(&input).unwrap().0.id, first.id);
+                super::super::attention::broadcast_change(&guard.0, &guard.8, None, vec![]);
+            } else { assert_ne!(reopened.id, first.id); }
+            settle().await;
+            assert_eq!(output.0.lock().unwrap().len(), if scenario == 0 { 1 } else { 2 }, "scenario {scenario}");
+            stop.send(true).unwrap(); worker.await.unwrap();
+        }
+    }
+}
+
 async fn publish_summary<D: Destination>(
     shared: Shared, destination: Arc<D>, keys: &[String],
     mut stop: watch::Receiver<bool>,

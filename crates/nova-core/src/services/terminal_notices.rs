@@ -289,6 +289,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notice_storage_occurrences_are_announced_once_each() {
+        for scenario in 0..4 {
+            let store = crate::storage::Store::open_in_memory().unwrap();
+            let clock = Instant::now();
+            let mut input = item(0, 1000, "q1");
+            let first = store.upsert_attention(&input).unwrap().0;
+            let mut announced = HashSet::new();
+            let mut count = 0;
+            let mut announce = |row: &Attention, at: i64, announced: &mut HashSet<Key>| {
+                let key = super::super::notice_engine::event_key(row);
+                let open = HashSet::from([key.clone()]);
+                let items = store.list_attention_since(at - 600).unwrap();
+                reconcile_announced(announced, &items, &open, at);
+                let seen = HashMap::from([(key.clone(), clock)]);
+                let ready = plan(&[key], announced, &HashSet::new(), &seen, false, true,
+                    clock + Duration::from_secs(10)).0;
+                count += ready.len();
+                announced.extend(ready);
+            };
+            announce(&first, 1000, &mut announced);
+            store.resolve_attention(first.id, if scenario == 1 { "resolved" } else { "cleared" }, 1001).unwrap();
+            let closed = store.list_attention_since(401).unwrap();
+            reconcile_announced(&mut announced, &closed, &HashSet::new(), 1001);
+            let at = 1001 + match scenario { 1 => 61, 2 => 601, _ => 1 };
+            input.since = at; input.created_at = at; input.updated_at = at;
+            if scenario == 0 || scenario == 3 { input.question_id = None; }
+            let reopened = store.upsert_attention(&input).unwrap().0;
+            if scenario == 0 || scenario == 3 { assert_eq!(reopened.id, first.id); }
+            else { assert_ne!(reopened.id, first.id); }
+            announce(&reopened, at, &mut announced);
+            if scenario == 0 || scenario == 3 {
+                input.question_id = Some(if scenario == 3 { "q2" } else { "q1" }.into());
+                let enriched = store.upsert_attention(&input).unwrap().0;
+                assert_eq!(enriched.id, first.id);
+                announce(&enriched, at, &mut announced);
+            }
+            assert_eq!(count, if scenario == 0 { 1 } else { 2 }, "scenario {scenario}");
+        }
+    }
+
+    #[test]
     fn notice_storage_returns_only_open_and_recently_resolved() {
         let store = crate::storage::Store::open_in_memory().unwrap();
         let mut a = item(0, 1, "a"); a.session = "a".into();
