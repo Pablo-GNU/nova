@@ -45,10 +45,10 @@ impl Schedule {
         let daily = f[2] == "*" && f[3] == "*" && f[4] == "*";
         let words = if daily && f[1] == "*" && f[0] == "*" {
             Some("cada minuto".to_owned())
-        } else if daily && f[1] == "*" {
-            f[0].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(|n| format!("cada {n} minutos"))
         } else if daily && f[0] == "0" && f[1] == "*" {
             Some("cada hora".into())
+        } else if daily && f[1] == "*" {
+            f[0].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(|n| format!("cada {n} minutos"))
         } else if daily && f[0] == "0" {
             f[1].strip_prefix("*/").and_then(|n| n.parse::<u8>().ok()).filter(|n| *n > 0).map(|n| format!("cada {n} horas"))
         } else if f[2] == "*" && f[3] == "*" && f[4].contains(',') {
