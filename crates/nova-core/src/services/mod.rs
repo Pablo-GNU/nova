@@ -5,6 +5,8 @@ pub(crate) mod announcer;
 pub mod attachment_retention;
 pub mod attention;
 pub mod attention_voice;
+#[allow(dead_code)]
+pub(crate) mod backup;
 pub(crate) mod notice_engine;
 #[cfg(test)]
 mod notice_tests;
