@@ -2,6 +2,12 @@ use std::collections::BTreeSet;
 use crate::storage::{self, Store};
 use rusqlite::params;
 
+pub const MARK: &str = "\n\n[Nota interna de Nova] ";
+
+pub fn without_hint(text: &str) -> &str {
+    text.rsplit_once(MARK).map_or(text, |(original, _)| original)
+}
+
 const DAY: i64 = 86_400;
 const STOP: &[&str] = &["hey", "nova", "de", "la", "el", "los", "las", "un", "una", "que", "y", "a", "en", "por", "para", "con", "mi", "me", "te", "se", "lo", "al", "del", "es", "favor", "gracias", "hola", "puedes", "podrias", "quiero", "dime", "hazme", "hacerme", "haz", "hacer", "porfavor"];
 
@@ -123,6 +129,12 @@ mod tests {
         }
         let count: i64 = s.conn.query_row("SELECT count(*) FROM repeated_requests", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 500);
+    }
+
+    #[test]
+    fn without_hint_uses_last_marker() {
+        assert_eq!(without_hint("hola"), "hola");
+        assert_eq!(without_hint("a\n\n[Nota interna de Nova] b\n\n[Nota interna de Nova] c"), "a\n\n[Nota interna de Nova] b");
     }
 
     #[test]

@@ -105,8 +105,24 @@ pub async fn ask_with_images(
             ).with_request(message).spoken(spoken),
             _ => crate::services::turn_origin::TurnOrigin::new(actor.as_audit(), false),
         };
+        let mut brain_message = message.to_owned();
+        if matches!(actor, Actor::Control(_)) {
+            let owner_text = message.rsplit_once("\n\n[Adjuntos: ")
+                .filter(|(_, suffix)| suffix.ends_with(']'))
+                .map_or(message, |(text, _)| text);
+            let recorded = shared.lock().map_err(|_| "store lock unavailable".to_owned())
+                .and_then(|guard| crate::services::repeats::record(&guard.0, owner_text, now()).map_err(|e| e.to_string()));
+            match recorded {
+                Ok(Some(count)) => {
+                    brain_message.push_str(crate::services::repeats::MARK);
+                    brain_message.push_str(&crate::services::repeats::hint(count));
+                }
+                Ok(None) => {}
+                Err(_) => eprintln!("failed to record repeated request"),
+            }
+        }
         let ask = client.ask_with_events(
-            message,
+            &brain_message,
             images,
             std::time::Duration::from_secs(timeout),
             origin,
@@ -261,6 +277,36 @@ mod tests {
             tokio::sync::broadcast::channel(64).0,
             tokio::sync::mpsc::channel(256).0,
         )))
+    }
+
+    #[tokio::test]
+    async fn repeats_control_hint_and_operator_preservation() {
+        let shared = shared();
+        let text = "resumen semanal tareas equipo proyecto";
+        let now = crate::daemon::serve::now();
+        {
+            let guard = shared.lock().unwrap();
+            crate::services::repeats::record(&guard.0, text, now - 1200).unwrap();
+            crate::services::repeats::record(&guard.0, text, now - 600).unwrap();
+        }
+        for (actor, expected_hint) in [(Actor::Operator, false), (Actor::Control("phone".into()), true), (Actor::Control("pc".into()), false)] {
+            let (stream, peer) = tokio::io::duplex(8192);
+            let (reader, writer) = tokio::io::split(stream);
+            let client = BrainClient::new(reader, writer);
+            let mut lines = BufReader::new(peer).lines();
+            let original = format!("{text}\n\n[Adjuntos: archivo]");
+            let task = tokio::spawn({ let shared = shared.clone(); let client = client.clone(); let original = original.clone(); async move {
+                let (events, _) = tokio::sync::mpsc::unbounded_channel();
+                let (_cancel, rx) = tokio::sync::oneshot::channel();
+                ask(&shared, Some(client), BrainStatus::Ready, &actor, &original, None, events, rx).await
+            }});
+            let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let expected = if expected_hint { format!("{original}\n\n[Nota interna de Nova] {}", crate::services::repeats::hint(3)) } else { original.clone() };
+            assert_eq!(prompt["message"], expected);
+            assert_eq!(client.effective_origin().request.as_deref(), Some("resumen semanal tareas equipo proyecto  [Adjuntos: archivo]"));
+            assert!(shared.try_lock().is_ok());
+            task.abort(); let _ = task.await;
+        }
     }
 
     #[tokio::test]

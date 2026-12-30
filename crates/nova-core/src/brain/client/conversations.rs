@@ -174,7 +174,7 @@ fn find_entry(dir: &Path, id: &str) -> Result<Entry, BrainError> {
     found.ok_or_else(invalid)
 }
 fn safe_title(value: &Value) -> Option<String> {
-    let title = value.as_str()?.trim();
+    let title = crate::services::repeats::without_hint(value.as_str()?).trim();
     if title.is_empty()
         || title.len() > MAX_TITLE_BYTES
         || title.contains(" · ")
@@ -302,16 +302,9 @@ fn decode_cursor(cursor: &str) -> Result<(u64, String), BrainError> {
     }
     Ok((time, id.to_owned()))
 }
-fn message_text(content: &Value, include_hidden: bool) -> String {
+fn message_text(content: &Value, include_hidden: bool, user: bool) -> String {
     let mut text = String::new();
-    let mut append = |part: &str| {
-        let remaining = nova_proto::MAX_BRAIN_MESSAGE_BYTES - text.len();
-        let mut end = part.len().min(remaining);
-        while !part.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.push_str(&part[..end]);
-    };
+    let mut append = |part: &str| text.push_str(part);
     if let Some(content) = content.as_str() {
         append(content);
     } else if let Some(blocks) = content.as_array() {
@@ -325,6 +318,12 @@ fn message_text(content: &Value, include_hidden: bool) -> String {
             }
         }
     }
+    if user {
+        text.truncate(crate::services::repeats::without_hint(&text).len());
+    }
+    let mut end = text.len().min(nova_proto::MAX_BRAIN_MESSAGE_BYTES);
+    while !text.is_char_boundary(end) { end -= 1; }
+    text.truncate(end);
     text
 }
 
@@ -345,14 +344,14 @@ fn public_messages(data: &Value) -> Result<Vec<Value>, BrainError> {
             Some("assistant") => "assistant",
             _ => continue,
         };
-        if role == "user" && message_text(&message["content"], true).starts_with(ANNOUNCEMENT) {
+        if role == "user" && message_text(&message["content"], true, true).starts_with(ANNOUNCEMENT) {
             announcement = true;
             continue;
         }
         if message["hidden"] == true || message["display"] == false {
             continue;
         }
-        let text = message_text(&message["content"], false);
+        let text = message_text(&message["content"], false, role == "user");
         if role == "user" {
             announcement = false;
         } else if announcement {
@@ -545,6 +544,20 @@ mod tests {
         .await
         .unwrap();
     }
+    #[test]
+    fn history_hides_repeat_notes_but_preserves_assistant_text() {
+        let data = json!({"messages":[
+            {"role":"user","content":"mis palabras\n\n[Nota interna de Nova] consejo"},
+            {"role":"user","content":[{"type":"text","text":"otras palabras"},{"type":"text","text":"\n\n[Nota interna de Nova] consejo"}]},
+            {"role":"assistant","content":"respuesta\n\n[Nota interna de Nova] literal"}
+        ]});
+        assert_eq!(super::public_messages(&data).unwrap(), vec![
+            json!({"role":"user","text":"mis palabras"}),
+            json!({"role":"user","text":"otras palabras"}),
+            json!({"role":"assistant","text":"respuesta\n\n[Nota interna de Nova] literal"})
+        ]);
+    }
+
     #[tokio::test]
     async fn pages_inventory_without_content_or_paths() {
         let (temp, client, _, _) = setup();
