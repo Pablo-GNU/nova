@@ -80,17 +80,24 @@ mod unix {
                 _ => {}
             }
         }
-        fn snapshot(&mut self, s: Snapshot) {
-            self.state = s.state.as_str().unwrap_or("idle").to_owned();
-            self.questions = s.questions;
-            if self.initialized {
-                self.record(json!({"type":"nova_reattached"}));
-            } else {
-                for m in s.messages {
+        fn snapshot_messages(&mut self, messages: Vec<Value>) {
+            let newest = messages.iter().rev().find_map(crate::attention::message_timestamp);
+            let previous = self.records.iter().rev().find_map(|r| crate::attention::message_timestamp(&r.record));
+            let newer = newest.is_some_and(|new| previous.is_none_or(|old| new > old));
+            if !self.initialized || newer {
+                self.records.clear();
+                for m in messages {
                     self.record(m);
                 }
                 self.initialized = true;
+            } else {
+                self.record(json!({"type":"nova_reattached"}));
             }
+        }
+        fn snapshot(&mut self, s: Snapshot) {
+            self.state = s.state.as_str().unwrap_or("idle").to_owned();
+            self.snapshot_messages(s.messages);
+            self.questions = s.questions;
             self.attached = true;
             for v in std::mem::take(&mut self.pending) {
                 self.event(v);
@@ -555,9 +562,39 @@ mod unix {
         }
         result
     }
+    pub(crate) async fn refresh_snapshot(session: &str) -> Result<(), (ErrorCode, String)> {
+        let client = GssClient::connect_with_start(None, || async {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "server unavailable"))
+        }).await.map_err(error)?;
+        let snapshot = client.attach(session).await.map_err(error)?;
+        let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+        let mut buffers = bridge.buffers.lock().unwrap();
+        if let Some(buffer) = buffers.get_mut(session) {
+            // The refresh uses another connection: its snapshot is not ordered
+            // with question and state events on the bridge connection.
+            let questions = std::mem::take(&mut buffer.questions);
+            buffer.snapshot_messages(snapshot.messages);
+            buffer.questions = questions;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn reattachment_replaces_older_snapshot_and_authoritative_questions() {
+            let mut buffer = Buffer::default();
+            buffer.snapshot(Snapshot { messages: vec![json!({"role":"assistant","timestamp":1000,"content":"old"})], state: json!("idle"), questions: vec![json!({"id":"q"})] });
+            buffer.snapshot(Snapshot { messages: vec![json!({"role":"assistant","timestamp":2000,"content":"new"})], state: json!("idle"), questions: vec![] });
+            assert!(buffer.records.iter().any(|r| r.record["content"] == "new"));
+            assert!(!buffer.records.iter().any(|r| r.record["content"] == "old"));
+            assert!(buffer.questions.is_empty());
+            buffer.snapshot(Snapshot { messages: vec![], state: json!("waiting"), questions: vec![json!({"id":"old"})] });
+            buffer.snapshot(Snapshot { messages: vec![], state: json!("waiting"), questions: vec![json!({"id":"new"})] });
+            assert_eq!(buffer.questions, vec![json!({"id":"new"})]);
+        }
+
         #[tokio::test(start_paused = true)]
         async fn busy_bridge_does_not_block_waiting_event() {
             use tokio::{
@@ -685,6 +722,6 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields};
+pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields, refresh_snapshot};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::is_idle;

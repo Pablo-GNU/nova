@@ -134,6 +134,7 @@ async fn watch_socket_inner(
         let mut latest: HashMap<String, SessionInfo> = HashMap::new();
         let mut pending: HashMap<String, (SessionInfo, Instant, Instant, bool)> = HashMap::new();
         let mut generations: HashMap<String, u64> = HashMap::new();
+        let mut run_starts: HashMap<String, u64> = HashMap::new();
         let mut generation = 0u64;
         let (fetched_tx, mut fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         for session in initial {
@@ -143,7 +144,7 @@ async fn watch_socket_inner(
                 let already_sent = event.kind == AttentionKind::Failed
                     && committed.get(&session.id).is_some_and(|old| old.state == session.state && old.since == session.since);
                 if !already_sent {
-                    send_watched(&handler, event, &minor, generation, &fetched_tx).await;
+                    send_watched(&handler, event, &minor, generation, &fetched_tx, None).await;
                 }
             }
             latest.insert(session.id.clone(), session.clone());
@@ -163,7 +164,15 @@ async fn watch_socket_inner(
                             delay = Duration::from_secs(5);
                             let mut next = HashMap::new();
                             for session in sessions.into_iter().filter(|s| s.parent_id.is_none()) {
+                                let previous = latest.get(&session.id).and_then(|old| old.state.as_str());
                                 let changed = latest.get(&session.id).is_none_or(|old| old.state != session.state);
+                                if changed && previous == Some("idle") && session.state.as_str() != Some("working") {
+                                    run_starts.remove(&session.id);
+                                }
+                                if changed && session.state.as_str() == Some("working") && (previous == Some("idle") || !run_starts.contains_key(&session.id)) {
+                                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
+                                    run_starts.insert(session.id.clone(), now);
+                                }
                                 if changed {
                                     generation += 1;
                                     generations.insert(session.id.clone(), generation);
@@ -187,6 +196,7 @@ async fn watch_socket_inner(
                             committed.retain(|id, _| next.contains_key(id));
                             pending.retain(|id, _| next.contains_key(id));
                             generations.retain(|id, _| next.contains_key(id));
+                            run_starts.retain(|id, _| next.contains_key(id));
                             latest = next;
                         }
                     }
@@ -203,11 +213,12 @@ async fn watch_socket_inner(
                             }
                         }
                         generations.clear();
+                        run_starts.clear();
                         for session in &sessions {
                             generation += 1;
                             generations.insert(session.id.clone(), generation);
                             for event in baseline_changes(std::slice::from_ref(session)) {
-                                send_watched(&handler, event, &minor, generation, &fetched_tx).await;
+                                send_watched(&handler, event, &minor, generation, &fetched_tx, None).await;
                             }
                         }
                         latest = sessions.into_iter().map(|session| (session.id.clone(), session)).collect();
@@ -241,7 +252,7 @@ async fn watch_socket_inner(
                     let now = Instant::now();
                     let due: Vec<_> = pending.iter().filter(|(_, (_, deadline, _, _))| *deadline <= now).map(|(id, _)| id.clone()).collect();
                     for id in due {
-                        flush_pending(&handler, &minor, &fetched_tx, &mut committed, &generations, pending.remove(&id).unwrap()).await;
+                        flush_pending(&handler, &minor, &fetched_tx, &mut committed, &generations, &run_starts, pending.remove(&id).unwrap()).await;
                     }
                 }
             }
@@ -259,7 +270,7 @@ async fn watch_socket_inner(
         terminal.sort_by_key(|(_, deadline, _, _)| *deadline);
         for entry in terminal {
             sleep_until(entry.1).await;
-            flush_pending(&handler, &minor, &fetched_tx, &mut committed, &generations, entry).await;
+            flush_pending(&handler, &minor, &fetched_tx, &mut committed, &generations, &run_starts, entry).await;
         }
         drop(fetched_rx);
         sleep_until(reconnect_at).await;
@@ -274,16 +285,17 @@ async fn flush_pending(
     fetched: &tokio::sync::mpsc::UnboundedSender<Fetched>,
     committed: &mut std::collections::HashMap<String, SessionInfo>,
     generations: &std::collections::HashMap<String, u64>,
+    run_starts: &std::collections::HashMap<String, u64>,
     (session, _, _, saw_nonwaiting): (SessionInfo, tokio::time::Instant, tokio::time::Instant, bool),
 ) {
     let Some(&version) = generations.get(&session.id) else { return };
     let before: Vec<_> = committed.get(&session.id).cloned().into_iter().collect();
     if saw_nonwaiting && session.state.as_str() == Some("waiting") && before.first().is_some_and(|s| s.state.as_str() == Some("waiting")) {
         send_for_minor(handler, make_event(&session, AttentionKind::Cleared), minor).await;
-        send_watched(handler, make_event(&session, AttentionKind::NeedsYou), minor, version, fetched).await;
+        send_watched(handler, make_event(&session, AttentionKind::NeedsYou), minor, version, fetched, None).await;
     } else {
         for event in attention_changes(&before, std::slice::from_ref(&session)) {
-            send_watched(handler, event, minor, version, fetched).await;
+            send_watched(handler, event, minor, version, fetched, run_starts.get(&session.id).copied()).await;
         }
     }
     committed.insert(session.id.clone(), session);
@@ -405,20 +417,68 @@ fn fallback_text(event: &AttentionEvent) -> String {
 }
 
 #[cfg(unix)]
-fn finished_summary(records: &[nova_proto::SessionRecord]) -> Option<String> {
-    let text = records.iter().rev().find_map(|record| {
+pub(crate) fn message_timestamp(value: &serde_json::Value) -> Option<u64> {
+    let message = if value["type"] == "message_end" { &value["message"] } else { value };
+    if let Some(timestamp) = message["timestamp"].as_u64() { return Some(timestamp); }
+    let s = value["timestamp"].as_str()?;
+    // Parse RFC 3339 timestamps without depending on the local timezone.
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' { return None; }
+    let num = |start: usize, end: usize| -> Option<i64> { s.get(start..end)?.parse().ok() };
+    let (year, month, day, hour, minute, second) = (num(0,4)?, num(5,7)?, num(8,10)?, num(11,13)?, num(14,16)?, num(17,19)?);
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 { return None; }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=month_days[(month - 1) as usize]).contains(&day) { return None; }
+    let mut pos = 19;
+    let mut millis = 0i64;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while b.get(pos).is_some_and(u8::is_ascii_digit) { pos += 1; }
+        if start == pos { return None; }
+        for (i, digit) in b[start..pos].iter().take(3).enumerate() { millis += i64::from(digit - b'0') * [100,10,1][i]; }
+    }
+    let offset = match b.get(pos) {
+        Some(b'Z') if pos + 1 == b.len() => 0,
+        Some(sign @ (b'+' | b'-')) if pos + 6 == b.len() && b[pos+3] == b':' => {
+            let h = num(pos+1,pos+3)?; let m = num(pos+4,pos+6)?;
+            if h > 23 || m > 59 { return None; }
+            (h * 60 + m) * 60 * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719468;
+    u64::try_from(((days * 24 + hour) * 60 * 60 + minute * 60 + second - offset) * 1000 + millis).ok()
+}
+
+#[cfg(unix)]
+fn finished_summary(records: &[nova_proto::SessionRecord], not_before: u64) -> Option<String> {
+    let mut candidate = None;
+    for record in records.iter().rev() {
         let value = &record.record;
         let message = if value["type"] == "message_end" { &value["message"] } else { value };
-        if message["role"] != "assistant" { return None; }
+        if message["role"] == "user" { break; }
+        if message["role"] != "assistant" || candidate.is_some() { continue; }
+        if message_timestamp(value)? < not_before.saturating_sub(5_000) { return None; }
         let text = match &message["content"] {
             serde_json::Value::String(text) => text.clone(),
             serde_json::Value::Array(blocks) => blocks.iter().filter(|block| block["type"] == "text")
                 .filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n"),
             _ => String::new(),
         };
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
-    })?;
+        candidate = Some(text);
+    }
+    let boundary = records.iter().rev().any(|record| {
+        let value = &record.record;
+        let message = if value["type"] == "message_end" { &value["message"] } else { value };
+        message["role"] == "user"
+    });
+    let text = candidate.filter(|text| !text.trim().is_empty()).filter(|_| boundary)?.trim().to_owned();
     const LIMIT: usize = 400;
     if text.chars().count() <= LIMIT { return Some(text); }
     let boundary = text.char_indices().nth(LIMIT).map(|(index, _)| index).unwrap_or(text.len());
@@ -430,12 +490,22 @@ fn finished_summary(records: &[nova_proto::SessionRecord]) -> Option<String> {
 }
 
 #[cfg(unix)]
+fn summary_looks_old(records: &[nova_proto::SessionRecord], not_before: u64) -> bool {
+    records.iter().rev().find_map(|record| {
+        let value = &record.record;
+        let message = if value["type"] == "message_end" { &value["message"] } else { value };
+        (message["role"] == "assistant").then(|| message_timestamp(value).is_none_or(|ts| ts < not_before.saturating_sub(5_000)))
+    }).unwrap_or(false)
+}
+
+#[cfg(unix)]
 async fn send_watched(
     handler: &crate::Handler,
     mut event: AttentionEvent,
     minor: &std::sync::atomic::AtomicU16,
     generation: u64,
     fetched: &tokio::sync::mpsc::UnboundedSender<Fetched>,
+    run_started: Option<u64>,
 ) {
     use std::sync::atomic::Ordering;
     if minor.load(Ordering::Acquire) < 4 { return; }
@@ -447,17 +517,45 @@ async fn send_watched(
     if needs_fetch {
         let fetched = fetched.clone();
         tokio::spawn(async move {
+            if informational {
+                let lower = run_started.unwrap_or_else(|| event.since.saturating_sub(600_000));
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let read = || nova_proto::Message::SessionRead(nova_proto::SessionRead {
+                        session: event.session.clone(), since_seq: None, max: Some(500),
+                    });
+                    let expected = if event.kind == AttentionKind::Failed { "error" } else { "idle" };
+                    let first = match crate::sessions::dispatch(read()).await {
+                        Ok(nova_proto::Message::SessionReadResult(read)) if read.state == expected => read,
+                        Ok(nova_proto::Message::SessionReadResult(_)) => return Err("session state changed"),
+                        Ok(_) => return Err("unexpected session read result"),
+                        Err(_) => return Err("session read failed"),
+                    };
+                    if let Some(summary) = finished_summary(&first.records, lower) { return Ok(Some(summary)); }
+                    if summary_looks_old(&first.records, lower) {
+                        crate::sessions::refresh_snapshot(&event.session).await.map_err(|_| "snapshot refresh failed")?;
+                        return match crate::sessions::dispatch(read()).await {
+                            Ok(nova_proto::Message::SessionReadResult(read)) if read.state == expected => Ok(finished_summary(&read.records, lower)),
+                            Ok(nova_proto::Message::SessionReadResult(_)) => Err("session state changed"),
+                            Ok(_) => Err("unexpected session read result"),
+                            Err(_) => Err("session read failed"),
+                        };
+                    }
+                    Ok(None)
+                }).await;
+                match result {
+                    Ok(Ok(Some(summary))) => { let _ = fetched.send((event, generation, Ok((Some(summary), None, None)))); }
+                    Ok(Ok(None)) => {},
+                    Ok(Err(error)) => eprintln!("attention summary retrieval failed for session {}: {error}", event.session),
+                    Err(_) => eprintln!("attention summary retrieval failed for session {}: session read timed out", event.session),
+                }
+                return;
+            }
             for attempt in 0..3 {
                 if fetched.is_closed() { return; }
-                // The bridge retains at most 500 records; request all of them to find the latest message.
                 let request = nova_proto::Message::SessionRead(nova_proto::SessionRead {
                     session: event.session.clone(), since_seq: None, max: Some(500),
                 });
                 let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
-                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if informational && read.state == if event.kind == AttentionKind::Failed { "error" } else { "idle" } => {
-                        let detail = finished_summary(&read.records).unwrap_or_else(|| fallback_text(&event));
-                        Ok((Some(detail), None, None))
-                    }
                     Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::NeedsYou && read.state == "waiting" => {
                         match read.questions.last() {
                             Some(question) => {
@@ -508,6 +606,40 @@ mod tests {
     use super::*;
     use nova_proto::AttentionKind;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_summary_respects_latest_user_boundary() {
+        let records = vec![
+            nova_proto::SessionRecord { seq: 1, record: json!({"role":"assistant","content":"old answer"}) },
+            nova_proto::SessionRecord { seq: 2, record: json!({"type":"message_end","message":{"role":"user","content":"new question"}}) },
+            nova_proto::SessionRecord { seq: 3, record: json!({"role":"assistant","content":[{"type":"toolCall"}]}) },
+        ];
+        assert_eq!(finished_summary(&records, 0), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_summary_rejects_missing_timestamp() {
+        let records = vec![
+            nova_proto::SessionRecord { seq: 1, record: json!({"role":"user","content":"question"}) },
+            nova_proto::SessionRecord { seq: 2, record: json!({"role":"assistant","content":"old answer"}) },
+        ];
+        assert_eq!(finished_summary(&records, 0), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_summary_requires_recent_message_and_accepts_iso() {
+        let records = |timestamp| vec![
+            nova_proto::SessionRecord { seq: 1, record: json!({"role":"user","content":"question"}) },
+            nova_proto::SessionRecord { seq: 2, record: json!({"timestamp":timestamp,"role":"assistant","content":"answer"}) },
+        ];
+        assert_eq!(finished_summary(&records(json!("2024-01-01T00:00:00Z")), 1_704_067_200_000).as_deref(), Some("answer"));
+        assert_eq!(finished_summary(&records(json!(1_704_067_200_000u64)), 1_704_067_205_000).as_deref(), Some("answer"));
+        assert_eq!(finished_summary(&records(json!(1_704_067_200_000u64)), 1_704_067_205_001), None);
+        assert_eq!(finished_summary(&records(json!("2024-02-31T00:00:00Z")), 0), None);
+    }
 
     fn session(state: &str) -> SessionInfo {
         SessionInfo {
