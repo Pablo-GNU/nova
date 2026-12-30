@@ -61,7 +61,19 @@ impl Manager {
         self.run_inner(kind, now, |state,keys,dest,kind,now| archive::create(state,keys,dest,kind,now,&archive::disk_space))
     }
     fn run_inner(&self, kind: Kind, now: i64, create: impl FnOnce(&Path, &BackupKeys, &Path, Kind, i64) -> Result<(BackupInfo, Vec<Warning>), BackupError>) -> Result<Done, RunError> {
-        let _guard=self.lock()?;
+        let _guard=match self.lock() {
+            Ok(guard) => guard,
+            Err(RunError::Failed(message)) => {
+                if kind==Kind::Automatic && self.configured() {
+                    let mut status=self.status();
+                    status.last_failure=Some(Failed { at:now,automatic:true,message:message.clone() });
+                    status.attempts=policy::after(&status.attempts,now,false);
+                    self.save_status(&status).map_err(RunError::Failed)?;
+                }
+                return Err(RunError::Failed(message));
+            }
+            Err(error) => return Err(error),
+        };
         if !self.configured() { return Err(RunError::NotConfigured); }
         let automatic=kind==Kind::Automatic;
         let mut status=self.status();
@@ -109,6 +121,14 @@ mod tests {
             fs::write(dest.join(&file),b"x").unwrap();
             Ok((BackupInfo {file,bytes:1,created_at:now,kind},vec![]))
         })
+    }
+    #[test] fn backup_lock_failure_records_automatic_attempt() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        fs::create_dir(m.dir().join(".lock")).unwrap();
+        assert!(matches!(m.run(Kind::Automatic,NOW),Err(RunError::Failed(_))));
+        let status=m.status();
+        assert_eq!(status.attempts.failures,1);
+        assert!(status.last_failure.unwrap().automatic);
     }
     #[test] fn lifecycle_and_rotation() {
         let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
