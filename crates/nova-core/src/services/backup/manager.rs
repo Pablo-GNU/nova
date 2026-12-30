@@ -68,7 +68,7 @@ impl Manager {
                     let mut status=self.status();
                     status.last_failure=Some(Failed { at:now,automatic:true,message:message.clone() });
                     status.attempts=policy::after(&status.attempts,now,false);
-                    self.save_status(&status).map_err(RunError::Failed)?;
+                    if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); }
                 }
                 return Err(RunError::Failed(message));
             }
@@ -84,18 +84,18 @@ impl Manager {
                 let mut done=Done { at:now,file:info.file,bytes:info.bytes,automatic,warnings:warnings.into_iter().map(|w| w.code()).collect() };
                 status.last_failure=None;
                 if automatic { status.attempts=policy::after(&status.attempts,now,true); }
-                status.last_ok=Some(done.clone()); self.save_status(&status).map_err(RunError::Failed)?;
+                status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); }
                 match self.list() {
                     Ok(all) => for file in policy::to_delete(&all,now) { if fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
                     Err(_) => done.warnings.push("rotation".into()),
                 }
-                if done.warnings.iter().any(|w| w == "rotation") { status.last_ok=Some(done.clone()); self.save_status(&status).map_err(RunError::Failed)?; }
+                if done.warnings.iter().any(|w| w == "rotation") { status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); } }
                 Ok(done)
             }
             Err(error) => {
                 let message=error.to_string(); status.last_failure=Some(Failed { at:now,automatic,message:message.clone() });
                 if automatic { status.attempts=policy::after(&status.attempts,now,false); }
-                self.save_status(&status).map_err(RunError::Failed)?; Err(RunError::Failed(message))
+                if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); } Err(RunError::Failed(message))
             }
         }
     }
@@ -129,6 +129,15 @@ mod tests {
         let status=m.status();
         assert_eq!(status.attempts.failures,1);
         assert!(status.last_failure.unwrap().automatic);
+    }
+    #[test] fn backup_status_write_failure_preserves_result_and_rotation() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        let old=simulated(&m,Kind::Automatic,NOW-86400*20,false).unwrap();
+        fs::remove_file(m.dir().join("status.json")).unwrap();
+        fs::create_dir(m.dir().join("status.json")).unwrap();
+        assert!(simulated(&m,Kind::Automatic,NOW,false).is_ok());
+        assert!(!m.dir().join(old.file).exists());
+        assert!(matches!(simulated(&m,Kind::Automatic,NOW+1,true),Err(RunError::Failed(message)) if message==BackupError::NoSpace.to_string()));
     }
     #[test] fn lifecycle_and_rotation() {
         let _guard=TEST.lock().unwrap(); let (_t,m)=setup();

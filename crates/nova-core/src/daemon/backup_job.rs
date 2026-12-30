@@ -37,6 +37,10 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
     let mut day = String::new();
     let mut failures = 0u32;
     let mut last_ok: Option<i64> = None;
+    let mut good_day = String::new();
+    let mut first_failure: Option<i64> = None;
+    let mut memory_failure: Option<i64> = None;
+    let mut notice_day = String::new();
     loop {
         tokio::select! { biased; _ = stopped(&mut shutdown) => return, _ = timer.tick() => {} }
         let now = clock();
@@ -44,15 +48,26 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
         let today = date.with_timezone(&chrono_tz::Europe::Madrid).format("%Y-%m-%d").to_string();
         if day != today { day = today; failures = 0; }
         let status = copies.status();
-        if let Some(ok) = status.last_ok {
+        if let Some(ok) = &status.last_ok {
             if status.last_failure.as_ref().is_none_or(|failure| ok.at > failure.at)
+                && memory_failure.is_none_or(|failure| ok.at > failure)
                 && last_ok.is_none_or(|last| ok.at > last) {
                 last_ok = Some(ok.at);
+                first_failure = None;
                 notify(Outcome::Recovered, now);
             }
         }
+        let due = copies.due(now);
+        let newest_ok = status.last_ok.as_ref().map(|ok| ok.at).into_iter().chain(last_ok).max();
+        let newest_failure = status.last_failure.as_ref().map(|failure| failure.at).into_iter().chain(memory_failure).max();
+        if (due || status.last_ok.is_some() || status.last_failure.is_some()) && notice_day != day
+            && newest_failure.is_some_and(|failure| newest_ok.is_none_or(|ok| failure > ok))
+            && newest_ok.or(first_failure).is_some_and(|start| now.saturating_sub(start) > 48*3600) {
+            notice_day = day.clone();
+            notify(Outcome::Failed("Hace más de dos días que no se completa una copia de seguridad.".into()), now);
+        }
         if status.attempts.day == day { failures = failures.max(status.attempts.failures); }
-        if failures >= 3 || !copies.due(now) { continue; }
+        if failures >= 3 || good_day == day || !due { continue; }
         let worker = copies.clone();
         let mut task = tokio::task::spawn_blocking(move || worker.run(now));
         let result = tokio::select! {
@@ -61,11 +76,13 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
             result = &mut task => result,
         };
         match result {
-            Ok(Ok(done)) => { last_ok = Some(last_ok.map_or(done.at, |last| last.max(done.at))); notify(Outcome::Recovered, now); }
+            Ok(Ok(done)) => { last_ok = Some(last_ok.map_or(done.at, |last| last.max(done.at))); good_day = day.clone(); first_failure = None; memory_failure = None; notify(Outcome::Recovered, now); }
             Ok(Err(RunError::Busy | RunError::NotConfigured)) => {}
             failure => {
                 let message = match failure { Ok(Err(RunError::Failed(message))) => message, Err(error) => format!("backup task failed: {error}"), _ => unreachable!() };
                 eprintln!("backup failed: {message}");
+                first_failure.get_or_insert(now);
+                memory_failure = Some(now);
                 failures = failures.saturating_add(1);
                 if failures == 3 { notify(Outcome::Failed(reason(&message).into()), now); }
             }
@@ -128,6 +145,7 @@ mod tests {
                 2 => Err(RunError::Busy),
                 3 => Err(RunError::NotConfigured),
                 4 => panic!("private path"),
+                6 => { self.mode.store(0, Ordering::SeqCst); Err(RunError::Failed("private /path".into())) },
                 _ => Err(RunError::Failed("private /path".into())),
             }
         }
@@ -138,8 +156,8 @@ mod tests {
         let fake = scenario(0);
         {
             let mut status = fake.status.lock().unwrap();
-            status.last_ok = Some(Done { at: 1, file: String::new(), bytes: 0, automatic: true, warnings: vec![] });
-            status.last_failure = Some(crate::services::backup::manager::Failed { at: 2, automatic: true, message: String::new() });
+            status.last_ok = Some(Done { at: 1699999997, file: String::new(), bytes: 0, automatic: true, warnings: vec![] });
+            status.last_failure = Some(crate::services::backup::manager::Failed { at: 1699999998, automatic: true, message: String::new() });
         }
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = tokio::sync::watch::channel(false);
@@ -147,10 +165,43 @@ mod tests {
         let task = tokio::spawn(run_loop(fake.clone(), || 1700000000, move |o, _| events.lock().unwrap().push(o), Duration::ZERO, Duration::from_millis(10), rx));
         tokio::time::sleep(Duration::from_millis(35)).await;
         assert!(seen.lock().unwrap().is_empty());
-        fake.status.lock().unwrap().last_ok = Some(Done { at: 3, file: String::new(), bytes: 0, automatic: false, warnings: vec![] });
+        fake.status.lock().unwrap().last_ok = Some(Done { at: 1699999999, file: String::new(), bytes: 0, automatic: false, warnings: vec![] });
         tokio::time::sleep(Duration::from_millis(35)).await;
         tx.send(true).unwrap(); task.await.unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![Outcome::Recovered]);
+    }
+    #[tokio::test]
+    async fn backup_job_unpersisted_success_once_per_day() {
+        let fake = scenario(1);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_loop(fake.clone(), || 1700000000, |_, _| {}, Duration::ZERO, Duration::from_millis(10), rx));
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        tx.send(true).unwrap(); task.await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn backup_job_stale_failure_notice_and_recovery() {
+        use std::sync::atomic::AtomicI64;
+        let fake = scenario(6);
+        let now = Arc::new(AtomicI64::new(1700000000));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let n=now.clone(); let s=seen.clone();
+        let task=tokio::spawn(run_loop(fake.clone(), move || n.load(Ordering::SeqCst), move |o,_| s.lock().unwrap().push(o), Duration::ZERO, Duration::from_millis(10), rx));
+        for day in 0..3 {
+            now.store(1700000000 + day*86401, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            fake.mode.store(0, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if day < 2 { assert!(seen.lock().unwrap().is_empty()); fake.mode.store(6, Ordering::SeqCst); }
+        }
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+        let notice=Outcome::Failed("Hace más de dos días que no se completa una copia de seguridad.".into());
+        assert_eq!(*seen.lock().unwrap(), vec![notice]);
+        fake.mode.store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        tx.send(true).unwrap(); task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().last(), Some(&Outcome::Recovered));
     }
     #[tokio::test]
     async fn backup_job_modes_and_recovery() {
@@ -224,7 +275,7 @@ mod tests {
         let fake = scenario(5);
         { let mut s = fake.status.lock().unwrap();
           s.attempts.day = "2023-11-14".into(); s.attempts.failures = 2;
-          s.last_ok = Some(Done { at: 1, file: String::new(), bytes: 0, automatic: false, warnings: vec![] }); }
+          s.last_ok = Some(Done { at: 1699999999, file: String::new(), bytes: 0, automatic: false, warnings: vec![] }); }
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = tokio::sync::watch::channel(false); let s = seen.clone();
         let task = tokio::spawn(run_loop(fake.clone(), || 1700000000, move |o, _| s.lock().unwrap().push(o), Duration::ZERO, Duration::from_millis(10), rx));

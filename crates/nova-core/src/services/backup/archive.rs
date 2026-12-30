@@ -8,6 +8,7 @@ impl std::fmt::Display for BackupError {
         f.write_str(match self { Self::NoSpace => "No hay espacio suficiente.", Self::Database => "No se pudo copiar la base de datos.", Self::Files => "No se pudieron copiar los archivos.", Self::Keys => "No se pudieron usar las claves.", Self::Verify => "No se pudo verificar la copia.", Self::Io => "No se pudo guardar la copia." })
     }
 }
+fn log<E: std::fmt::Display>(stage: &str, error: E) -> E { eprintln!("backup: {stage}: {error}"); error }
 struct WorkDir(PathBuf);
 impl Drop for WorkDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 fn partial(name: &str) -> bool { name.strip_prefix(".partial-").is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())) }
@@ -45,36 +46,36 @@ pub(crate) fn disk_space(path: &Path) -> io::Result<(u64,u64)> {
     Ok((v.f_bavail.saturating_mul(v.f_frsize),v.f_blocks.saturating_mul(v.f_frsize)))
 }
 pub(crate) fn create(state: &Path, keys: &BackupKeys, dest: &Path, kind: Kind, now: i64, space: &dyn Fn(&Path) -> io::Result<(u64,u64)>) -> Result<(BackupInfo,Vec<Warning>),BackupError> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dest).map_err(|_|BackupError::Io)?;
-    for entry in fs::read_dir(dest).map_err(|_|BackupError::Io)? {
-        let entry=entry.map_err(|_|BackupError::Io)?;
-        if entry.file_name().to_str().is_some_and(partial) && entry.file_type().map_err(|_|BackupError::Io)?.is_dir() { fs::remove_dir_all(entry.path()).map_err(|_|BackupError::Io)?; }
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dest).map_err(|e| { log("create destination", e); BackupError::Io })?;
+    for entry in fs::read_dir(dest).map_err(|e| { log("read destination", e); BackupError::Io })? {
+        let entry=entry.map_err(|e| { log("read destination entry", e); BackupError::Io })?;
+        if entry.file_name().to_str().is_some_and(partial) && entry.file_type().map_err(|e| { log("partial type", e); BackupError::Io })?.is_dir() { fs::remove_dir_all(entry.path()).map_err(|e| { log("remove partial", e); BackupError::Io })?; }
     }
-    let estimate=estimate(state)?; let (free,total)=space(dest).map_err(|_|BackupError::Io)?;
+    let estimate=estimate(state)?; let (free,total)=space(dest).map_err(|e| { log("disk space", e); BackupError::Io })?;
     if u128::from(free) < u128::from(estimate)*3+512*1024*1024 || u128::from(free)*50 < u128::from(total) { return Err(BackupError::NoSpace); }
     let dt=chrono::DateTime::from_timestamp(now,0).ok_or(BackupError::Io)?;
     let date=dt.format("%Y%m%d-%H%M%S").to_string();
     if date.len()!=15 || !date.bytes().enumerate().all(|(i,b)| if i==8 { b==b'-' } else { b.is_ascii_digit() }) { return Err(BackupError::Io); }
     let work=loop {
-        let mut random=[0u8;16]; getrandom::fill(&mut random).map_err(|_|BackupError::Io)?;
+        let mut random=[0u8;16]; getrandom::fill(&mut random).map_err(|e| { log("random", e); BackupError::Io })?;
         let name=format!(".partial-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>()); let path=dest.join(name);
-        match fs::DirBuilder::new().mode(0o700).create(&path) { Ok(()) => break WorkDir(path), Err(e) if e.kind()==io::ErrorKind::AlreadyExists => continue, Err(_) => return Err(BackupError::Io) }
+        match fs::DirBuilder::new().mode(0o700).create(&path) { Ok(()) => break WorkDir(path), Err(e) if e.kind()==io::ErrorKind::AlreadyExists => continue, Err(e) => { log("create partial", e); return Err(BackupError::Io) } }
     };
     let staging=work.0.join("staging"); let scratch=work.0.join("scratch");
-    for path in [&staging,&scratch] { fs::DirBuilder::new().mode(0o700).create(path).map_err(|_|BackupError::Io)?; }
+    for path in [&staging,&scratch] { fs::DirBuilder::new().mode(0o700).create(path).map_err(|e| { log("create staging", e); BackupError::Io })?; }
     let collected=collect::collect(state,&staging,&scratch).map_err(|e|match e { collect::CollectError::Database => BackupError::Database, collect::CollectError::Tree => BackupError::Files, collect::CollectError::Io => BackupError::Io })?;
-    let db=rusqlite::Connection::open_with_flags(staging.join("core.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_|BackupError::Database)?;
-    let schema=db.query_row("PRAGMA user_version",[],|row|row.get(0)).map_err(|_|BackupError::Database)?; drop(db);
-    let path=work.0.join("archive"); let mut out=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).map_err(|_|BackupError::Io)?;
+    let db=rusqlite::Connection::open_with_flags(staging.join("core.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| { log("open core.db", e); BackupError::Database })?;
+    let schema=db.query_row("PRAGMA user_version",[],|row|row.get(0)).map_err(|e| { log("schema core.db", e); BackupError::Database })?; drop(db);
+    let path=work.0.join("archive"); let mut out=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).map_err(|e| { log("create archive", e); BackupError::Io })?;
     let meta=pack::Meta { created_at:now,schema,excluded:&collected.excluded,skipped:collected.skipped,warnings:&collected.warnings };
-    pack::pack(&staging,&collected.files,&meta,keys,&mut out).map_err(|e|match e { pack::PackError::Io=>BackupError::Io,pack::PackError::Keys=>BackupError::Keys,pack::PackError::Verify=>BackupError::Verify })?;
-    out.sync_all().map_err(|_|BackupError::Io)?; let bytes=out.metadata().map_err(|_|BackupError::Io)?.len(); drop(out);
+    pack::pack(&staging,&collected.files,&meta,keys,&mut out).map_err(|e|match log("pack", e) { pack::PackError::Io=>BackupError::Io,pack::PackError::Keys=>BackupError::Keys,pack::PackError::Verify=>BackupError::Verify })?;
+    out.sync_all().map_err(|e| { log("sync archive", e); BackupError::Io })?; let bytes=out.metadata().map_err(|e| { log("archive metadata", e); BackupError::Io })?.len(); drop(out);
     let label=match kind { Kind::Automatic=>"auto", Kind::Manual=>"manual" };
     for n in 1..=9 {
         let suffix=if n==1 { String::new() } else { format!("-{n}") }; let file=format!("nova-{date}-{label}{suffix}.novabackup");
         match fs::hard_link(&path,dest.join(&file)) {
-            Ok(()) => { if let Err(e)=fs::remove_file(&path) { eprintln!("backup: remove temporary archive: {e}"); } File::open(dest).and_then(|f|f.sync_all()).map_err(|_|BackupError::Io)?; return Ok((BackupInfo { file,bytes,created_at:now,kind },collected.warnings)); }
-            Err(e) if e.kind()==io::ErrorKind::AlreadyExists => (), Err(_) => return Err(BackupError::Io),
+            Ok(()) => { if let Err(e)=fs::remove_file(&path) { eprintln!("backup: remove temporary archive: {e}"); } File::open(dest).and_then(|f|f.sync_all()).map_err(|e| { log("sync destination", e); BackupError::Io })?; return Ok((BackupInfo { file,bytes,created_at:now,kind },collected.warnings)); }
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists => (), Err(e) => { log(&format!("link {file}"), e); return Err(BackupError::Io) }, 
         }
     }
     Err(BackupError::Io)

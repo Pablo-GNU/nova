@@ -24,22 +24,23 @@ pub(super) const AGENT_PATHS: &[&str] = &[
     "brain/root/.gentle-shell/agent/skills", "brain/root/.gentle-shell/agent/agents",
 ];
 const MEMORY: &str = "brain/root/.engram-brain/engram.db";
+fn log<E: std::fmt::Display>(stage: &str, error: E) -> E { eprintln!("backup: {stage}: {error}"); error }
 fn entry(path: &Path, name: &str) -> Result<Entry, CollectError> {
-    let mut file = fs::File::open(path).map_err(|_| CollectError::Io)?;
+    let mut file = fs::File::open(path).map_err(|e| { log(&format!("open {name}"), e); CollectError::Io })?;
     let mut hash = Sha256::new(); let mut bytes = 0u64; let mut buf = [0; 65536];
-    loop { let n = file.read(&mut buf).map_err(|_| CollectError::Io)?; if n == 0 { break; } hash.update(&buf[..n]); bytes = bytes.checked_add(n as u64).ok_or(CollectError::Io)?; }
+    loop { let n = file.read(&mut buf).map_err(|e| { log(&format!("read {name}"), e); CollectError::Io })?; if n == 0 { break; } hash.update(&buf[..n]); bytes = bytes.checked_add(n as u64).ok_or(CollectError::Io)?; }
     Ok(Entry { path: name.to_owned(), bytes, sha256: format!("{:x}", hash.finalize()) })
 }
 pub(crate) fn collect(state: &Path, staging: &Path, scratch: &Path) -> Result<Collected, CollectError> {
     collect_with_limits(state, staging, scratch, &Limits::default())
 }
 fn collect_with_limits(state: &Path, staging: &Path, scratch: &Path, limits: &Limits) -> Result<Collected, CollectError> {
-    let scratch_real = fs::canonicalize(scratch).map_err(|_| CollectError::Io)?;
-    let staging_real = fs::canonicalize(staging).map_err(|_| CollectError::Io)?;
+    let scratch_real = fs::canonicalize(scratch).map_err(|e| { log("scratch", e); CollectError::Io })?;
+    let staging_real = fs::canonicalize(staging).map_err(|e| { log("staging", e); CollectError::Io })?;
     if scratch_real.starts_with(&staging_real) { return Err(CollectError::Io); }
     let mut result = Collected { files: Vec::new(), excluded: Vec::new(), skipped: 0, warnings: Vec::new() };
     let core = staging.join("core.db");
-    database::copy_trusted(&state.join("core.db"), &core).map_err(|_| CollectError::Database)?;
+    database::copy_trusted(&state.join("core.db"), &core).map_err(|e| { log("database core.db", e); CollectError::Database })?;
     result.files.push(entry(&core, "core.db")?);
     let skip = |p: &str| p == "server/renew.lock" || p == "pwa/files";
     for path in PATHS { tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped).map_err(|e| { eprintln!("backup: collect {path}: {e:?}"); CollectError::Tree })?; }
@@ -49,33 +50,33 @@ fn collect_with_limits(state: &Path, staging: &Path, scratch: &Path, limits: &Li
             eprintln!("backup: collect {path}: {e:?}");
             let target = staging.join(path);
             match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|_| CollectError::Io)?,
-                Ok(_) => fs::remove_file(&target).map_err(|_| CollectError::Io)?,
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|e| { log(&format!("remove {path}"), e); CollectError::Io })?,
+                Ok(_) => fs::remove_file(&target).map_err(|e| { log(&format!("remove {path}"), e); CollectError::Io })?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(_) => return Err(CollectError::Io),
+                Err(e) => { log(&format!("metadata {path}"), e); return Err(CollectError::Io) },
             }
             result.files.truncate(count); result.skipped = skipped;
-            if super::archive::disk_space(staging).map_err(|_| CollectError::Io)?.0 < 64 * 1024 * 1024 { return Err(CollectError::Io); }
+            if super::archive::disk_space(staging).map_err(|e| { log("disk space", e); CollectError::Io })?.0 < 64 * 1024 * 1024 { return Err(CollectError::Io); }
             result.warnings.push(Warning::Incomplete(path));
         }
     }
     let dest = staging.join(MEMORY);
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(dest.parent().ok_or(CollectError::Io)?).map_err(|_| CollectError::Io)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dest.parent().ok_or(CollectError::Io)?).map_err(|e| { log("create memory directory", e); CollectError::Io })?;
     match database::copy_hostile(state, "brain/root/.engram-brain", "engram.db", scratch, &dest, Retry::default()) {
         Ok(()) => result.files.push(entry(&dest, MEMORY)?),
         Err(DbError::Missing) => (),
         Err(DbError::Busy) => result.warnings.push(Warning::MemoryBusy),
         Err(DbError::Unreadable) => result.warnings.push(Warning::MemoryUnreadable),
-        Err(DbError::Io) => return Err(CollectError::Io),
+        Err(e @ DbError::Io) => { log(&format!("database {MEMORY}"), e); return Err(CollectError::Io) },
     }
-    for item in fs::read_dir(state).map_err(|_| CollectError::Io)? {
-        let name = item.map_err(|_| CollectError::Io)?.file_name().into_string().map_err(|_| CollectError::Io)?;
+    for item in fs::read_dir(state).map_err(|e| { log("read state", e); CollectError::Io })? {
+        let name = item.map_err(|e| { log("read state entry", e); CollectError::Io })?.file_name().into_string().map_err(|_| { log("state entry", "non-UTF-8 name"); CollectError::Io })?;
         if !matches!(name.as_str(), "core.db" | "secrets.key" | "ca" | "server" | "web" | "pwa" | "settings.json" | "speech.json" | "brain") { result.excluded.push(name); }
     }
     match fs::symlink_metadata(state.join("brain/root/.gentle-shell")) {
         Ok(_) => result.excluded.push("brain/root/.gentle-shell (runtime)".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(_) => return Err(CollectError::Io),
+        Err(e) => { log("metadata brain/root/.gentle-shell", e); return Err(CollectError::Io) },
     }
     result.files.sort_by(|a,b| a.path.cmp(&b.path)); result.excluded.sort();
     Ok(result)
