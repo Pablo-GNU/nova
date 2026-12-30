@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -59,14 +60,15 @@ class Model:
   if samples and samples[0] == -0.5: raise ValueError('PRIVATE AUDIO')
   assert lock.acquire(blocking=False), 'overlapping inference'
   try:
-   time.sleep(0.03)
-   return 'sí, ' + ','.join(str(round(x * 32768)) for x in samples[:3])
+   time.sleep(0.25 if samples and samples[0] == 4 / 32768 else 0.03)
+   return 'sí, ' + ','.join(str(round(x * 32768)) for x in samples[:3]) + ('; 480000' if len(samples) == 480000 else '')
   finally: lock.release()
 ''')
         self.port = free_port()
         self.env = dict(os.environ, HOME=self.tmp.name, PYTHONPATH=self.tmp.name,
                         NOVA_PARAKEET_PORT=str(self.port), NOVA_PARAKEET_INFERENCE_TIMEOUT='0.4',
                         NOVA_PARAKEET_READ_TIMEOUT='0.3', NOVA_PARAKEET_QUEUE_TIMEOUT='2',
+                        NOVA_PARAKEET_REQUEST_TIMEOUT='0.8',
                         PYTHONDONTWRITEBYTECODE='1')
         self.proc = subprocess.Popen([sys.executable, str(SCRIPT)], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(100):
@@ -113,6 +115,73 @@ class Model:
             self.start(sock); event(sock, 'audio-stop')
             self.assertEqual(self.result(sock), '')
 
+    def test_empty_chunk_rejected_and_slot_released(self):
+        with self.connect() as sock:
+            self.start(sock)
+            event(sock, 'audio-chunk', FORMAT)
+            event(sock, 'audio-stop')
+            self.assertIsNone(self.result(sock))
+        with self.connect() as sock:
+            self.start(sock); event(sock, 'audio-stop')
+            self.assertEqual(self.result(sock), '')
+
+    def test_dribbled_headers_hit_absolute_deadline_and_release_slots(self):
+        time.sleep(0.1)  # let the startup health check release its slot
+        clients = [self.connect() for _ in range(4)]
+        try:
+            started = time.monotonic()
+            for sock in clients: sock.sendall(b'{')
+            closed = set()
+            while time.monotonic() - started < 1.4 and len(closed) < 4:
+                for i, sock in enumerate(clients):
+                    if i in closed: continue
+                    readable, _, _ = select.select([sock], [], [], 0)
+                    if readable:
+                        self.assertEqual(sock.recv(1), b'')
+                        closed.add(i)
+                    else:
+                        try: sock.sendall(b' ')
+                        except (BrokenPipeError, ConnectionResetError): closed.add(i)
+                time.sleep(0.04)
+            self.assertEqual(len(closed), 4, 'dribbled headers retained connections past deadline')
+            with self.connect() as sock:
+                self.start(sock); event(sock, 'audio-stop')
+                self.assertEqual(self.result(sock), '')
+        finally:
+            for sock in clients: sock.close()
+
+    def test_invalid_configuration_is_static_and_private(self):
+        cases = {'NOVA_PARAKEET_PORT': ('PRIVATE CONFIG', '0', '65536', '-1'),
+                 'NOVA_PARAKEET_READ_TIMEOUT': ('PRIVATE CONFIG', '0', '-1', 'nan', 'inf'),
+                 'NOVA_PARAKEET_INFERENCE_TIMEOUT': ('0', 'nan', 'inf'),
+                 'NOVA_PARAKEET_QUEUE_TIMEOUT': ('-1', 'nan', 'inf'),
+                 'NOVA_PARAKEET_REQUEST_TIMEOUT': ('PRIVATE CONFIG', '0', '-1', 'nan', 'inf')}
+        for key, values in cases.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    proc = subprocess.run([sys.executable, str(SCRIPT)], env=dict(self.env, **{key: value}),
+                                          capture_output=True, timeout=3)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, b'')
+                    self.assertEqual(proc.stderr, b'parakeet: invalid configuration\n')
+
+    def test_inference_queue_is_outside_receive_deadline(self):
+        time.sleep(0.1)
+        clients = [self.connect() for _ in range(4)]
+        try:
+            for sock in clients:
+                self.start(sock); event(sock, 'audio-chunk', FORMAT, b'\x04\x00'); event(sock, 'audio-stop')
+            self.assertEqual([self.result(sock) for sock in clients], ['sí, 4'] * 4)
+        finally:
+            for sock in clients: sock.close()
+
+    def test_core_maximum_request(self):
+        with self.connect() as sock:
+            self.start(sock)
+            for _ in range(1500): event(sock, 'audio-chunk', FORMAT, b'\x01\x00' * 320)
+            event(sock, 'audio-stop')
+            self.assertEqual(self.result(sock), 'sí, 1,1,1; 480000')
+
     def test_invalid_and_limits(self):
         cases = [lambda s: event(s, 'audio-start', FORMAT),
                  lambda s: (self.start(s), event(s, 'audio-chunk', FORMAT, b'x')),
@@ -130,7 +199,7 @@ class Model:
             self.start(sock)
             for _ in range(30): event(sock, 'audio-chunk', FORMAT, b'\x01\x00' * 16000)
             event(sock, 'audio-stop')
-            self.assertEqual(self.result(sock), 'sí, 1,1,1')
+            self.assertEqual(self.result(sock), 'sí, 1,1,1; 480000')
 
     def test_health_and_concurrent_clients(self):
         with self.connect(): pass

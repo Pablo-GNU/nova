@@ -38,7 +38,7 @@ Add or merge this entry into core's `speech.json`, preserving other entries:
 
 Restart core to apply it. For rollback, remove only the `stt` entry and restart core; the existing Whisper installation remains in place. Stop and disable the optional unit with `systemctl --user disable --now nova-parakeet.service` if no longer needed.
 
-Four connections are allowed, with one inference at a time. Socket reads and the inference queue have timeouts; an inference watchdog exits the process for systemd to restart. Errors use static messages without audio, transcript or exception contents. Inspect `journalctl --user -u nova-parakeet.service -b` for diagnostics.
+Four connections are allowed, with one inference at a time. Requests have a 60-second absolute receive deadline from acceptance through `audio-stop` and a separate socket inactivity timeout; empty audio chunks are rejected. The request deadline excludes time in the inference queue and inference itself. The queue also has a timeout; an inference watchdog exits the process for systemd to restart. `NOVA_PARAKEET_REQUEST_TIMEOUT` can override the receive deadline in seconds. Errors use static messages without audio, transcript or exception contents. Inspect `journalctl --user -u nova-parakeet.service -b` for diagnostics.
 
 ## Evidence and licence
 
