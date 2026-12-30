@@ -124,7 +124,7 @@ pub fn brain_operation_decision(
         || matches!(
             (op, action),
             (
-                "node.list" | "voice_devices" | "inventory" | "secret.list" | "style.get" | "style.set"
+                "node.list" | "voice_devices" | "inventory" | "secret.list" | "backup.status" | "style.get" | "style.set"
                     | "quiet.get" | "weather.get" | "quiet.set" | "http.request" | "mcp.run",
                 _
             )
@@ -146,6 +146,15 @@ pub fn brain_operation_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_status_is_read_only_for_untrusted_turns() {
+        for running in [false, true] {
+            assert_eq!(brain_operation_decision("backup.status", None, false, running), BrainDecision::Allow);
+            assert_eq!(brain_operation_decision("backup.run", None, false, running), BrainDecision::Refuse);
+        }
+        assert_eq!(brain_operation_decision("node.list", None, false, false), BrainDecision::Allow);
+    }
 
     fn origin(actor_id: &str, trusted: bool) -> TurnOrigin {
         TurnOrigin::new(actor_id, trusted)

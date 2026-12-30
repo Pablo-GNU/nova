@@ -52,6 +52,8 @@ pub enum Op {
     SkillPropose,
     #[serde(rename = "skill.list")]
     SkillList,
+    #[serde(rename = "backup.status")]
+    BackupStatus,
     #[serde(rename = "http.request")]
     HttpRequest,
     #[serde(rename = "speech")]
@@ -387,7 +389,7 @@ pub(super) mod server {
     fn brain_allowed(op: Option<Op>, value: &Value) -> bool {
         let action = value["action"].as_str();
         match op {
-            Some(Op::NodeList | Op::VoiceDevices | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::SkillList | Op::SkillPropose | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
+            Some(Op::NodeList | Op::VoiceDevices | Op::Inventory | Op::McpRun | Op::SecretList | Op::SecretPropose | Op::SkillList | Op::SkillPropose | Op::BackupStatus | Op::HttpRequest | Op::StyleGet | Op::StyleSet | Op::QuietGet | Op::WeatherGet) => true,
             Some(Op::QuietSet | Op::QuietScheduleSave | Op::QuietScheduleRemove) => true,
             Some(Op::Fs) => matches!(action, Some("list" | "stat" | "read")),
             Some(Op::Session) => matches!(action, Some("list" | "read" | "open" | "send" | "answer" | "close")),
@@ -747,6 +749,24 @@ pub(super) mod server {
                     }
                     if op == Some(Op::HttpRequest) {
                         http_request(value, &shared, &state_dir, &http_requests, &http_replies, &mut reader, &mut writer, &mut shutdown).await;
+                        break;
+                    }
+                    if op == Some(Op::BackupStatus) {
+                        let id = value.get("id").cloned().unwrap_or(Value::Null);
+                        let dir = state_dir.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let manager = crate::services::backup::manager::Manager::new(dir);
+                            let status = manager.status();
+                            let copies = manager.list().map_err(|_| ())?;
+                            let failure = status.last_failure.as_ref().filter(|failure| status.last_ok.as_ref().is_none_or(|ok| failure.at > ok.at));
+                            let incomplete = status.last_ok.as_ref().is_some_and(|ok| ok.warnings.iter().any(|w| w.starts_with("incomplete:") || w == "memory_busy" || w == "memory_unreadable"));
+                            Ok::<_, ()>(serde_json::json!({"configured": manager.configured(), "last_ok_at": status.last_ok.as_ref().map(|ok| ok.at), "last_error_at": failure.map(|f| f.at), "last_error": failure.map(|_| "No se pudo hacer la copia de seguridad."), "incomplete": incomplete, "copies": copies.len(), "total_bytes": copies.iter().fold(0u64, |sum, item| sum.saturating_add(item.bytes))}))
+                        }).await;
+                        let response = match result {
+                            Ok(Ok(mut data)) => { data["id"] = id; data["ok"] = serde_json::json!(true); data },
+                            _ => serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo consultar el estado de las copias."}}),
+                        };
+                        let _ = write_json(&mut writer, &response).await;
                         break;
                     }
                     if matches!(op, Some(Op::SecretList | Op::SecretPropose | Op::SkillList | Op::SkillPropose)) {

@@ -69,7 +69,7 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
     command.arg("--state-dir").arg(dir.path()).arg("mcp");
-    if name.starts_with("file_") || name.starts_with("secret_") || name.starts_with("skill_") || name.starts_with("email_") || name == "http_request" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+    if name.starts_with("file_") || name.starts_with("secret_") || name.starts_with("skill_") || name.starts_with("email_") || name == "http_request" || name == "backup_status" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let params = if args.is_null() {
         json!({"name":name})
@@ -208,7 +208,12 @@ fn skill_tools_gate_schema_forward_and_validate() {
         let out = wait_with_deadline(child); assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
         let lines: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let tools = lines[0]["result"]["tools"].as_array().unwrap();
-        for name in ["skill_propose", "skill_list"] { assert_eq!(tools.iter().any(|t| t["name"] == name), token == Some("test-token")); }
+        for name in ["skill_propose", "skill_list", "backup_status"] { assert_eq!(tools.iter().any(|t| t["name"] == name), token == Some("test-token")); }
+        if token == Some("test-token") {
+            let backup = tools.iter().find(|t| t["name"] == "backup_status").unwrap();
+            assert_eq!(backup["description"], "How the server's backups are going: whether they are set up, the last good copy, the last failure, and how many copies are kept. Read-only.");
+            assert_eq!(backup["inputSchema"], json!({"type":"object","properties":{},"additionalProperties":false}));
+        }
         for response in &lines[1..] { assert_eq!(response["result"]["content"][0]["text"], "tool unavailable"); assert_eq!(response["result"]["isError"], true); }
         if token == Some("test-token") {
             let propose = tools.iter().find(|t| t["name"] == "skill_propose").unwrap();
@@ -219,12 +224,12 @@ fn skill_tools_gate_schema_forward_and_validate() {
             assert_eq!(list["inputSchema"], json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}));
         }
     }
-    for (name, args, op) in [("skill_propose", json!({"name":"test","description":"Prueba","instructions":"Hazlo","reason":"Petición"}), "skill.propose"), ("skill_list", json!({}), "skill.list"), ("skill_list", json!({"name":"test"}), "skill.list")] {
+    for (name, args, op) in [("backup_status", json!({}), "backup.status"), ("skill_propose", json!({"name":"test","description":"Prueba","instructions":"Hazlo","reason":"Petición"}), "skill.propose"), ("skill_list", json!({}), "skill.list"), ("skill_list", json!({"name":"test"}), "skill.list")] {
         let (result, request) = run(name, args.clone(), Some(json!({"id":1,"ok":true,"message":"pending"})));
         assert_eq!(result["structuredContent"], json!({"message":"pending"}));
         let mut expected = args; expected["id"] = json!(1); expected["actor"] = json!("mcp"); expected["op"] = json!(op); assert_eq!(request.unwrap(), expected);
     }
-    for (name, args, expected) in [("skill_propose", json!({}), "missing argument: name"), ("skill_propose", json!({"name":"x","description":"x","instructions":"x"}), "missing argument: reason"), ("skill_propose", json!({"name":"x","description":"x","instructions":"x","reason":"x","extra":1}), "unknown argument: extra"), ("skill_list", json!({"name":1}), "invalid argument: name"), ("skill_list", json!({"extra":1}), "unknown argument: extra")] {
+    for (name, args, expected) in [("backup_status", json!({"extra":1}), "unknown argument: extra"), ("skill_propose", json!({}), "missing argument: name"), ("skill_propose", json!({"name":"x","description":"x","instructions":"x"}), "missing argument: reason"), ("skill_propose", json!({"name":"x","description":"x","instructions":"x","reason":"x","extra":1}), "unknown argument: extra"), ("skill_list", json!({"name":1}), "invalid argument: name"), ("skill_list", json!({"extra":1}), "unknown argument: extra")] {
         let (result, _) = run(name, args, None); assert_eq!(result["isError"], true); assert_eq!(result["content"][0]["text"], expected);
     }
     let (result, _) = run("skill_list", json!({}), Some(json!({"id":1,"error":{"message":"Error específico"}})));

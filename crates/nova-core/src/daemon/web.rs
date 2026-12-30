@@ -2349,6 +2349,7 @@ mod tests {
             (Op::SecretPropose, "secret proposals are forbidden"),
             (Op::SkillPropose, "skill proposals are forbidden"),
             (Op::SkillList, "skill contents are not exposed"),
+            (Op::BackupStatus, "backup status uses the web backups route"),
             (Op::HttpRequest, "arbitrary network requests are not exposed"),
             (Op::Speech, "speech is not exposed"),
             (Op::WebStatus, "operator status is not exposed"),
