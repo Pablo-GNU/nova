@@ -48,6 +48,7 @@ fn collect_with_limits(state: &Path, staging: &Path, scratch: &Path, limits: &Li
         let count = result.files.len(); let skipped = result.skipped;
         if let Err(e) = tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped) {
             eprintln!("backup: collect {path}: {e:?}");
+            let free = super::archive::disk_space(staging).map_err(|e| { log("disk space", e); CollectError::Io })?.0;
             let target = staging.join(path);
             match fs::symlink_metadata(&target) {
                 Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|e| { log(&format!("remove {path}"), e); CollectError::Io })?,
@@ -56,7 +57,7 @@ fn collect_with_limits(state: &Path, staging: &Path, scratch: &Path, limits: &Li
                 Err(e) => { log(&format!("metadata {path}"), e); return Err(CollectError::Io) },
             }
             result.files.truncate(count); result.skipped = skipped;
-            if super::archive::disk_space(staging).map_err(|e| { log("disk space", e); CollectError::Io })?.0 < 64 * 1024 * 1024 { return Err(CollectError::Io); }
+            if free < 64 * 1024 * 1024 { return Err(CollectError::Io); }
             result.warnings.push(Warning::Incomplete(path));
         }
     }

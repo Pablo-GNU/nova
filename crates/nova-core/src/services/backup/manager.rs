@@ -5,7 +5,7 @@ use super::{archive::{self, BackupError, BackupInfo, Kind}, collect::Warning, po
 
 pub(crate) struct Manager { state: PathBuf }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub(crate) struct Status { pub last_ok: Option<Done>, pub last_failure: Option<Failed>, #[serde(default)] pub attempts: Attempts }
+pub(crate) struct Status { pub last_ok: Option<Done>, pub last_failure: Option<Failed>, #[serde(default)] pub attempts: Attempts, #[serde(default)] pub last_complete: Option<String> }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct Done { pub at: i64, pub file: String, pub bytes: u64, pub automatic: bool, pub warnings: Vec<String> }
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -82,12 +82,16 @@ impl Manager {
         match result {
             Ok((info,warnings)) => {
                 let mut done=Done { at:now,file:info.file,bytes:info.bytes,automatic,warnings:warnings.into_iter().map(|w| w.code()).collect() };
+                let incomplete=done.warnings.iter().any(|w| w.starts_with("incomplete:") || w=="memory_busy" || w=="memory_unreadable");
+                if !incomplete { status.last_complete=Some(done.file.clone()); }
                 status.last_failure=None;
                 if automatic { status.attempts=policy::after(&status.attempts,now,true); }
                 status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); }
-                match self.list() {
-                    Ok(all) => for file in policy::to_delete(&all,now) { if fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
-                    Err(_) => done.warnings.push("rotation".into()),
+                if !incomplete || status.last_complete.is_some() {
+                    match self.list() {
+                        Ok(all) => for file in policy::to_delete(&all,now) { if status.last_complete.as_deref()!=Some(&file) && fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
+                        Err(_) => done.warnings.push("rotation".into()),
+                    }
                 }
                 if done.warnings.iter().any(|w| w == "rotation") { status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); } }
                 Ok(done)
@@ -121,6 +125,32 @@ mod tests {
             fs::write(dest.join(&file),b"x").unwrap();
             Ok((BackupInfo {file,bytes:1,created_at:now,kind},vec![]))
         })
+    }
+    fn incomplete(m: &Manager, now: i64, warning: Warning) -> Done {
+        m.run_inner(Kind::Automatic,now,|_,_,dest,kind,now| {
+            let date=chrono::DateTime::from_timestamp(now,0).unwrap().format("%Y%m%d-%H%M%S");
+            let file=format!("nova-{date}-auto.novabackup"); fs::write(dest.join(&file),b"x").unwrap();
+            Ok((BackupInfo {file,bytes:1,created_at:now,kind},vec![warning]))
+        }).unwrap()
+    }
+    #[test] fn incomplete_rotation_preserves_last_complete() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        let old=simulated(&m,Kind::Automatic,NOW,false).unwrap();
+        for day in 1..=10 {
+            let warning=match day%3 { 0 => Warning::MemoryBusy, 1 => Warning::MemoryUnreadable, _ => Warning::Incomplete("brain/root/work") };
+            incomplete(&m,NOW+day*86400,warning);
+        }
+        assert!(m.path_of(&old.file).is_some());
+        assert_eq!(m.list().unwrap().len(),8);
+        let new=simulated(&m,Kind::Automatic,NOW+11*86400,false).unwrap();
+        assert!(m.path_of(&old.file).is_none()); assert!(m.path_of(&new.file).is_some());
+    }
+    #[test] fn legacy_status_incomplete_does_not_rotate() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        let old=simulated(&m,Kind::Automatic,NOW,false).unwrap();
+        fs::write(m.dir().join("status.json"), br#"{"last_ok":null,"last_failure":null}"#).unwrap();
+        incomplete(&m,NOW+20*86400,Warning::MemoryBusy);
+        assert!(m.path_of(&old.file).is_some()); assert_eq!(m.list().unwrap().len(),2);
     }
     #[test] fn backup_lock_failure_records_automatic_attempt() {
         let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
