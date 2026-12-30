@@ -1,4 +1,4 @@
-use std::{fs, io::{self, Read}, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}};
+use std::{fs, io::{self, Read}, os::unix::fs::DirBuilderExt, path::Path};
 use sha2::{Digest, Sha256};
 use super::{database::{self, DbError, Retry}, tree::{self, Entry, Limits}};
 
@@ -25,23 +25,10 @@ fn entry(path: &Path, name: &str) -> Result<Entry, CollectError> {
     loop { let n = file.read(&mut buf).map_err(|_| CollectError::Io)?; if n == 0 { break; } hash.update(&buf[..n]); bytes = bytes.checked_add(n as u64).ok_or(CollectError::Io)?; }
     Ok(Entry { path: name.to_owned(), bytes, sha256: format!("{:x}", hash.finalize()) })
 }
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(staging: &Path) -> Result<Self, CollectError> {
-        let base = std::env::temp_dir();
-        let base_real = fs::canonicalize(&base).map_err(|_| CollectError::Io)?;
-        let staging_real = fs::canonicalize(staging).map_err(|_| CollectError::Io)?;
-        if base_real.starts_with(&staging_real) { return Err(CollectError::Io); }
-        let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(|_| CollectError::Io)?;
-        let name = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let path = base.join(format!("nova-backup-{name}"));
-        fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_| CollectError::Io)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
-
-pub(crate) fn collect(state: &Path, staging: &Path) -> Result<Collected, CollectError> {
+pub(crate) fn collect(state: &Path, staging: &Path, scratch: &Path) -> Result<Collected, CollectError> {
+    let scratch_real = fs::canonicalize(scratch).map_err(|_| CollectError::Io)?;
+    let staging_real = fs::canonicalize(staging).map_err(|_| CollectError::Io)?;
+    if scratch_real.starts_with(&staging_real) { return Err(CollectError::Io); }
     let mut result = Collected { files: Vec::new(), excluded: Vec::new(), skipped: 0, warnings: Vec::new() };
     let core = staging.join("core.db");
     database::copy_trusted(&state.join("core.db"), &core).map_err(|_| CollectError::Database)?;
@@ -51,8 +38,7 @@ pub(crate) fn collect(state: &Path, staging: &Path) -> Result<Collected, Collect
     for path in PATHS { tree::copy(state, path, staging, &skip, &limits, &mut result.files, &mut result.skipped).map_err(|_| CollectError::Tree)?; }
     let dest = staging.join(MEMORY);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dest.parent().ok_or(CollectError::Io)?).map_err(|_| CollectError::Io)?;
-    let scratch = Scratch::new(staging)?;
-    match database::copy_hostile(state, "brain/root/.engram-brain", "engram.db", &scratch.0, &dest, Retry::default()) {
+    match database::copy_hostile(state, "brain/root/.engram-brain", "engram.db", scratch, &dest, Retry::default()) {
         Ok(()) => result.files.push(entry(&dest, MEMORY)?),
         Err(DbError::Missing) => (),
         Err(DbError::Busy) => result.warnings.push(Warning::MemoryBusy),
@@ -97,7 +83,7 @@ mod tests {
         (t,state,staging)
     }
     #[test] fn complete_inventory_and_hashes() {
-        let (_t,state,staging)=fixture(); let result=collect(&state,&staging).unwrap();
+        let (t,state,staging)=fixture(); let scratch=t.path().join("scratch"); fs::create_dir(&scratch).unwrap(); let result=collect(&state,&staging,&scratch).unwrap();
         let mut expected=ITEMS.to_vec(); expected.extend(["core.db", "brain/root/.engram-brain/engram.db"]); expected.sort();
         assert_eq!(result.files.iter().map(|e|e.path.as_str()).collect::<Vec<_>>(),expected);
         assert_eq!(result.excluded,["brain/root/.gentle-shell (runtime)","core.db.bak","other"]);
@@ -108,7 +94,7 @@ mod tests {
     #[test] fn links_and_missing_core() {
         let (t,state,staging)=fixture(); fs::rename(state.join("brain/root/work"),t.path().join("outside")).unwrap(); symlink(t.path().join("outside"),state.join("brain/root/work")).unwrap();
         fs::remove_file(state.join("brain/root/.engram-brain/engram.db")).unwrap(); symlink(state.join("core.db"),state.join("brain/root/.engram-brain/engram.db")).unwrap();
-        let result=collect(&state,&staging).unwrap(); assert_eq!(result.warnings,[Warning::MemoryUnreadable]); assert!(!result.files.iter().any(|e|e.path.starts_with("brain/root/work") || e.path.ends_with("engram.db"))); assert!(result.files.iter().any(|e|e.path=="core.db"));
-        let missing=t.path().join("missing"); let dest=t.path().join("dest"); fs::create_dir(&missing).unwrap(); fs::create_dir(&dest).unwrap(); assert!(collect(&missing,&dest).is_err());
+        let scratch=t.path().join("scratch"); fs::create_dir(&scratch).unwrap(); let result=collect(&state,&staging,&scratch).unwrap(); assert_eq!(result.warnings,[Warning::MemoryUnreadable]); assert!(!result.files.iter().any(|e|e.path.starts_with("brain/root/work") || e.path.ends_with("engram.db"))); assert!(result.files.iter().any(|e|e.path=="core.db"));
+        let missing=t.path().join("missing"); let dest=t.path().join("dest"); fs::create_dir(&missing).unwrap(); fs::create_dir(&dest).unwrap(); assert!(collect(&missing,&dest,&scratch).is_err());
     }
 }
