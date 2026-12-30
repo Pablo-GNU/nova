@@ -9,7 +9,7 @@ assert.doesNotMatch(html, /id="schedules-open"/);
 assert.doesNotMatch(panel('general'), /settings-persona|settings-brain-model/);
 assert.match(panel('brain'), /settings-persona/);
 assert.match(panel('brain'), /settings-brain-model/);
-assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-schedules[\s\S]*settings-tab-quiet[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp[\s\S]*settings-tab-secrets/);
+assert.match(html, /settings-tab-general[\s\S]*settings-tab-brain[\s\S]*settings-tab-voice[\s\S]*settings-tab-skills[\s\S]*settings-tab-schedules[\s\S]*settings-tab-quiet[\s\S]*settings-tab-mail[\s\S]*settings-tab-mcp[\s\S]*settings-tab-secrets/);
 assert.match(panel('general'), /settings-core-alternative/);
 assert.match(panel('voice'), /settings-test-tone/);
 assert.match(panel('voice'), /settings-test-microphone/);
@@ -18,7 +18,7 @@ assert.match(panel('mail'), /id="email-form"/);
 assert.match(panel('mcp'), /id="mcp-form"/);
 assert.match(panel('secrets'), /id="secret-form"/);
 assert.match(html, /role="tablist"/);
-for (const name of ['general','brain','voice','schedules','quiet','mail','mcp','secrets']) {
+for (const name of ['general','brain','voice','skills','schedules','quiet','mail','mcp','secrets']) {
  assert.match(html, new RegExp(`id="settings-tab-${name}" role="tab" aria-controls="settings-panel-${name}"`));
  assert.match(html, new RegExp(`id="settings-panel-${name}" role="tabpanel" aria-labelledby="settings-tab-${name}"`));
 }
@@ -27,7 +27,7 @@ assert.doesNotMatch(css, /\.settings-tabs\{[^}]*overflow-x\s*:\s*auto/);
 assert.match(html, /role="tablist" aria-orientation="vertical"/);
 assert.match(html, /id="settings-sections-toggle"[^>]*aria-expanded="false"/);
 for (const name of namesForIcons()) assert.match(html, new RegExp(`id="settings-tab-${name}"[^>]*><svg[^>]*aria-hidden="true"`));
-function namesForIcons() { return ['general','brain','voice','schedules','quiet','mail','mcp','secrets']; }
+function namesForIcons() { return ['general','brain','voice','skills','schedules','quiet','mail','mcp','secrets']; }
 assert.match(css, /\.comic-panel\{(?=[^}]*display\s*:\s*flex)(?=[^}]*flex-direction\s*:\s*column)[^}]*\}/);
 assert.match(css, /\.platform-mobile\s+\.mobile-sheet>div\{[^}]*overflow:auto/);
 class Element {
@@ -43,7 +43,7 @@ class Element {
   contains(node) { return node === this || this.children.includes(node); }
   querySelector() { return this.label; }
 }
-const names=['general','brain','voice','schedules','quiet','mail','mcp','secrets'];
+const names=['general','brain','voice','skills','schedules','quiet','mail','mcp','secrets'];
 const ids=['open','dialog','close','widget','voice','autostart','status','core-alternative','core-alternative-save','input','output','refresh-devices','test-tone','tone-diagnostic','test-microphone','microphone-diagnostic','brain-model','brain-level','brain-apply','brain-status','persona-gentleman','persona-neutral','persona-error',...names.flatMap(n=>[`tab-${n}`,`panel-${n}`])];
 const nodes=Object.fromEntries(ids.map(id=>[`settings-${id}`,new Element()]));
 nodes['settings-dialog'].hidden=true;
@@ -72,6 +72,8 @@ vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window
  nodes['settings-tab-voice'].handlers.click();
  assert.equal(nodes['settings-panel-general'].hidden,true); assert.equal(nodes['settings-panel-voice'].hidden,false); assert.equal(saved,'voice');
  nodes['settings-tab-voice'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
+ assert.equal(document.activeElement,nodes['settings-tab-skills']); assert.equal(nodes['settings-tab-skills']['aria-selected'],'true');
+ nodes['settings-tab-skills'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
  assert.equal(document.activeElement,nodes['settings-tab-schedules']); assert.equal(nodes['settings-tab-schedules']['aria-selected'],'true');
  await Promise.resolve(); assert.equal(opens,1);
  nodes['settings-tab-schedules'].handlers.keydown({key:'ArrowRight',preventDefault(){}});

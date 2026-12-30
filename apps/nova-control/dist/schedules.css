@@ -44,6 +44,8 @@
 #secret-items .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere;border:3px solid var(--ink);padding:12px;background:var(--paper);box-shadow:4px 4px 0 var(--ink)}#secret-items .schedule-card p{flex-basis:100%}.platform-mobile #secret-items button{min-height:44px}
 #secret-form > div:last-child{display:flex;flex-wrap:wrap;gap:8px}
 #secret-status{overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
+#settings-panel-skills > p:first-child{margin-bottom:12px}#skill-items .schedule-chip.skill-disabled{background:var(--paper);border:2px dashed var(--ink)}
+#skill-items{display:flex;flex-direction:column;gap:12px;min-width:0}#skill-items .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;overflow-wrap:anywhere;border:3px solid var(--ink);padding:12px;background:var(--paper);box-shadow:4px 4px 0 var(--ink)}#skill-items .schedule-card p{flex-basis:100%}#skill-items .schedule-chip{display:inline-block;padding:3px 8px;border:2px solid var(--ink);border-radius:1em;background:var(--user)}#skill-items button{min-height:44px}.skill-instructions{flex-basis:100%;min-width:0;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}#skill-status{overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}#skill-status:empty{margin:0}
 #secret-status:empty{margin:0}
 #secret-status:not(:empty){margin:12px 0}
 
