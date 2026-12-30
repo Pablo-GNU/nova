@@ -10,6 +10,10 @@ mod archive;
 
 #[cfg(unix)]
 #[allow(dead_code)]
+mod policy;
+
+#[cfg(unix)]
+#[allow(dead_code)]
 mod collect;
 
 #[cfg(unix)]
