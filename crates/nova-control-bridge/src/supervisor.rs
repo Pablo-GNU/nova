@@ -12,6 +12,7 @@ pub trait ConnectionSync: Send + Sync + 'static {
     fn conversation(&self) -> SyncFuture<'_>;
     fn persona(&self) -> SyncFuture<'_>;
     fn location(&self) -> SyncFuture<'_> { Box::pin(async {}) }
+    fn voice_devices(&self) -> SyncFuture<'_> { Box::pin(async {}) }
     fn style(&self) -> SyncFuture<'_>;
     fn quiet(&self) -> SyncFuture<'_>;
     fn brain(&self);
@@ -69,6 +70,7 @@ pub async fn run_connected(
             sync.conversation().await;
             sync.persona().await;
             sync.location().await;
+            sync.voice_devices().await;
             sync.style().await;
             sync.quiet().await;
             sync.brain();

@@ -278,7 +278,30 @@ pub trait AuxiliarySource: Send + Sync + 'static {
     fn location(&self) -> crate::conversations::ConversationFuture<'_> {
         Box::pin(async { Err("location unavailable".into()) })
     }
+    fn voice_devices(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async { Err("voice devices unavailable".into()) })
+    }
     fn style(&self) -> crate::conversations::ConversationFuture<'_>;
+}
+
+pub async fn resync_voice_devices(session: &OwnedSession, source: &dyn AuxiliarySource) {
+    if let Ok(result) = source.voice_devices().await { session.view().emit("voice-targets-changed", result); }
+}
+
+pub fn start_voice_devices_subscriber<L: Clone + Serialize + Send + 'static>(
+    session: Arc<OwnedSession>, source: Arc<dyn AuxiliarySource>, mut changes: tokio::sync::broadcast::Receiver<L>,
+) -> SubscriptionHandle {
+    use tokio::sync::broadcast::error::RecvError;
+    let runtime = session.runtime.clone();
+    SubscriptionHandle(vec![runtime.spawn(async move {
+        loop {
+            match changes.recv().await {
+                Ok(change) => session.view().emit("voice-targets-changed", json!(change)),
+                Err(RecvError::Lagged(_)) => resync_voice_devices(&session, &*source).await,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle()])
 }
 
 pub async fn resync_location(session: &OwnedSession, source: &dyn AuxiliarySource) {

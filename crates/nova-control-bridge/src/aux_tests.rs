@@ -23,6 +23,7 @@ impl AuxiliarySource for FakeSource {
     fn received_snapshot(&self) -> Result<Value, String> { Ok(self.0.lock().unwrap().clone()) }
     fn persona(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("gentleman")) }) }
     fn location(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("Villa Ejemplo")) }) }
+    fn voice_devices(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!({"devices":[], "groups":[]})) }) }
     fn style(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("pablo")) }) }
 }
 async fn wait_for(host: &FakeHost, event: &str, payload: &Value) {
@@ -33,6 +34,20 @@ async fn wait_for(host: &FakeHost, event: &str, payload: &Value) {
     }).await.unwrap();
 }
 fn outgoing(value: &Vec<Value>) -> Value { json!(value) }
+
+#[tokio::test]
+async fn voice_devices_events_and_resync() {
+    let host = Arc::new(FakeHost::default());
+    let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()), host: host.clone(), runtime: tokio::runtime::Handle::current() });
+    let source = Arc::new(FakeSource(Mutex::new(json!([]))));
+    let (tx, rx) = broadcast::channel::<Value>(4);
+    let _handle = crate::subscribe::start_voice_devices_subscriber(session.clone(), source.clone(), rx);
+    let push = json!({"devices":[{"id":"one"}],"groups":[]});
+    tx.send(push.clone()).unwrap();
+    wait_for(&host, "voice-targets-changed", &push).await;
+    crate::subscribe::resync_voice_devices(&session, &*source).await;
+    wait_for(&host, "voice-targets-changed", &json!({"devices":[], "groups":[]})).await;
+}
 
 #[tokio::test]
 async fn location_events_and_resync() {

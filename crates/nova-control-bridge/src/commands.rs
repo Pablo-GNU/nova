@@ -11,7 +11,7 @@ pub const COMMANDS: &[&str] = &[
     "secret_list", "secret_upsert", "secret_delete", "email_accounts", "email_upsert",
     "email_delete", "email_test", "files_targets", "files_sessions", "schedule_upsert",
     "schedule_delete", "schedule_enable", "schedule_run_now", "schedule_runs",
-    "conversation_list", "persona_set", "location_get", "location_set", "style_get", "style_set", "brain_options_get",
+    "conversation_list", "persona_set", "location_get", "location_set", "voice_targets_get", "voice_group_put", "voice_group_delete", "style_get", "style_set", "brain_options_get",
     "brain_model_set", "quiet_get", "quiet_set", "quiet_schedule_save", "quiet_schedule_remove",
 ];
 
@@ -72,6 +72,9 @@ pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Va
         "schedule_runs" => json(client.schedule_runs(
             &arg::<String>(args, "id")?, optional(args, "limit")?).await),
         "conversation_list" => json(client.conversation_list(optional(args, "cursor")?).await),
+        "voice_targets_get" => json(client.voice_devices().await.map_err(brain_error)),
+        "voice_group_put" => json(client.voice_group_put(optional(args, "id")?, arg(args, "name")?, arg(args, "devices")?).await.map_err(brain_error)),
+        "voice_group_delete" => json(client.voice_group_delete(arg(args, "id")?).await.map_err(brain_error)),
         "location_get" => json(client.location().await),
         "location_set" => json(client.set_location(&arg::<String>(args, "location")?).await),
         "persona_set" => {
@@ -147,6 +150,13 @@ async fn dispatch_inner(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn voice_target_commands_are_registered() {
+        for command in ["voice_targets_get", "voice_group_put", "voice_group_delete"] {
+            assert!(COMMANDS.contains(&command), "missing {command}");
+        }
+    }
 
     #[test]
     fn location_commands_are_registered_and_require_string_location() {
