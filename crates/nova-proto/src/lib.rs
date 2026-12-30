@@ -33,6 +33,11 @@ fn valid_voice_devices(devices: &[String]) -> bool {
 fn valid_voice_group(name: &str, devices: &[String]) -> bool {
     (1..=40).contains(&name.trim().chars().count()) && valid_voice_devices(devices)
 }
+/// Whether skill-management messages require a newer negotiated minor.
+pub fn skills_unsupported(message: &Message, minor: u64) -> bool {
+    minor < SKILLS_MINOR && matches!(message, Message::ControlSkillsGet(_) | Message::ControlSkillsResult(_) | Message::ControlSkillSet(_) | Message::ControlSkillDelete(_))
+}
+fn valid_skill_name(name: &str) -> bool { !name.is_empty() && name.len() <= 64 }
 /// Whether voice-target messages require a newer negotiated minor.
 pub fn voice_targets_unsupported(message: &Message, minor: u64) -> bool {
     minor < VOICE_TARGETS_MINOR && matches!(message, Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceDevicesResult(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_))
@@ -100,9 +105,11 @@ pub fn launch_unverified(message: &str) -> bool {
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.20).
+/// Highest minor version this crate speaks (wire 1.21).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 20;
+pub const PROTOCOL_MINOR: u64 = 21;
+/// Minimum negotiated minor for skill-management messages.
+pub const SKILLS_MINOR: u64 = 21;
 /// Minimum negotiated minor for voice target messages.
 pub const VOICE_TARGETS_MINOR: u64 = 20;
 /// Minimum negotiated minor for structured questions.
@@ -374,6 +381,10 @@ impl Envelope {
             return Some(ErrorCode::Unsupported);
         }
         let invalid = match &self.message {
+            Message::ControlSkillsGet(r) => r.name.as_ref().is_some_and(|n| !valid_skill_name(n)),
+            Message::ControlSkillSet(r) => !valid_skill_name(&r.name),
+            Message::ControlSkillDelete(r) => !valid_skill_name(&r.name),
+            Message::ControlSkillsResult(r) => r.skills.len() > 50 || r.skills.iter().any(|s| !valid_skill_name(&s.name) || s.description.len() > 4096 || s.instructions.as_ref().is_some_and(|i| i.len() > 8192)),
             Message::ControlVoiceGroupPut(r) => r.id.as_ref().is_some_and(String::is_empty) || !valid_voice_group(&r.name, &r.devices),
             Message::ControlVoiceGroupDelete(r) => r.id.is_empty(),
             Message::ControlVoiceDevicesResult(r) => r.groups.len() > 32 || r.groups.iter().any(|g| g.id.is_empty() || !valid_voice_group(&g.name, &g.devices)),

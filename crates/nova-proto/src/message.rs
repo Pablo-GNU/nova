@@ -123,6 +123,10 @@ messages! {
     ControlSpeakCancel(ControlSpeakCancel) = "control.speak.cancel" ["stream_id"],
     ControlSpeakDone(ControlSpeakDone) = "control.speak.done" ["stream_id"],
     ControlVoiceSet(ControlVoiceSet) = "control.voice.set" ["speak"],
+    ControlSkillsGet(ControlSkillsGet) = "control.skills.get" ["name"],
+    ControlSkillsResult(ControlSkillsResult) = "control.skills.result" ["skills"],
+    ControlSkillSet(ControlSkillSet) = "control.skill.set" ["name", "enabled"],
+    ControlSkillDelete(ControlSkillDelete) = "control.skill.delete" ["name"],
     ControlVoiceDevicesGet(ControlVoiceDevicesGet) = "control.voice.devices.get" [],
     ControlVoiceDevicesResult(ControlVoiceDevicesResult) = "control.voice.devices.result" ["devices", "groups"],
     ControlVoiceGroupPut(ControlVoiceGroupPut) = "control.voice.group.put" ["id", "name", "devices"],
@@ -1080,6 +1084,27 @@ pub struct ControlScheduleRuns {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSkillsGet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSkillsResult { pub skills: Vec<SkillInfo> }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSkillSet { pub name: String, pub enabled: bool }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSkillDelete { pub name: String }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

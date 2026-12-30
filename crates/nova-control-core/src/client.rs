@@ -895,6 +895,27 @@ impl ControlClient {
         Err(ClientError::Protocol("unexpected style reply".into()))
     }
 
+    pub async fn skills_get(&self, name: Option<String>) -> Result<nova_proto::ControlSkillsResult, ClientError> {
+        self.skills_request(Message::ControlSkillsGet(nova_proto::ControlSkillsGet { name })).await
+    }
+
+    pub async fn skill_set(&self, name: String, enabled: bool) -> Result<nova_proto::ControlSkillsResult, ClientError> {
+        self.skills_request(Message::ControlSkillSet(nova_proto::ControlSkillSet { name, enabled })).await
+    }
+
+    pub async fn skill_delete(&self, name: String) -> Result<nova_proto::ControlSkillsResult, ClientError> {
+        self.skills_request(Message::ControlSkillDelete(nova_proto::ControlSkillDelete { name })).await
+    }
+
+    async fn skills_request(&self, message: Message) -> Result<nova_proto::ControlSkillsResult, ClientError> {
+        if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() { return Err(refusal_error(code)); }
+        let reply = self.request(message).await?;
+        if Envelope::new("", "", None, reply.clone()).refusal().is_none() {
+            if let Message::ControlSkillsResult(result) = reply { return Ok(result); }
+        }
+        Err(ClientError::Protocol("unexpected skills reply".into()))
+    }
+
     pub async fn voice_devices(&self) -> Result<nova_proto::ControlVoiceDevicesResult, ClientError> {
         self.voice_devices_request(Message::ControlVoiceDevicesGet(nova_proto::ControlVoiceDevicesGet {})).await
     }
@@ -2131,7 +2152,10 @@ async fn run(
                         req = rx.recv() => match req {
                             None => { renewer.disconnected(renewal_now()); return; },
                             Some(req) if req.reply.is_closed() => {},
-                            Some(req) if nova_proto::voice_targets_unsupported(&req.message, accepted_minor) => {
+                            Some(req) if nova_proto::skills_unsupported(&req.message, accepted_minor) => {
+                                 req.reply.fail(ClientError::Core { code: "unsupported".into(), message: "skills require protocol minor 21".into() });
+                             },
+                             Some(req) if nova_proto::voice_targets_unsupported(&req.message, accepted_minor) => {
                                 req.reply.fail(ClientError::Core { code: "unsupported".into(), message: "Actualiza Nova en el servidor para elegir varios dispositivos.".into() });
                             },
                             Some(req) if location_unsupported(&req.message, accepted_minor) => {
@@ -2953,6 +2977,33 @@ mod tests {
             assert_eq!(client.style_get().await.unwrap(), StyleAvatar::Gentleman);
             assert_eq!(client.style_set(StyleAvatar::Gentleman).await.unwrap(), StyleAvatar::Gentleman);
             assert!(client.style_set(StyleAvatar::Unknown).await.is_err());
+        };
+        tokio::join!(server, calls);
+    }
+
+    #[tokio::test]
+    async fn skills_requests_validate_and_return_results() {
+        let (client, mut requests, _) = chat_test_client();
+        let result = nova_proto::ControlSkillsResult { skills: vec![] };
+        let server = async {
+            for expected in [
+                Message::ControlSkillsGet(nova_proto::ControlSkillsGet { name: None }),
+                Message::ControlSkillsGet(nova_proto::ControlSkillsGet { name: Some("x".into()) }),
+                Message::ControlSkillSet(nova_proto::ControlSkillSet { name: "x".into(), enabled: false }),
+                Message::ControlSkillDelete(nova_proto::ControlSkillDelete { name: "x".into() }),
+            ] {
+                let request = requests.recv().await.unwrap();
+                assert_eq!(request.message, expected);
+                let Reply::Single(tx) = request.reply else { panic!("expected single reply") };
+                tx.send(Ok(Message::ControlSkillsResult(result.clone()))).unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(client.skills_get(None).await.unwrap(), result);
+            assert_eq!(client.skills_get(Some("x".into())).await.unwrap(), result);
+            assert_eq!(client.skill_set("x".into(), false).await.unwrap(), result);
+            assert_eq!(client.skill_delete("x".into()).await.unwrap(), result);
+            assert!(client.skill_delete("".into()).await.is_err());
         };
         tokio::join!(server, calls);
     }

@@ -646,6 +646,18 @@ pub async fn location_set(app: tauri::AppHandle, location: String) -> Result<Str
     client(&app)?.set_location(&location).await.map_err(|error| error.to_string())
 }
 #[tauri::command]
+pub async fn skills_get(app: tauri::AppHandle, name: Option<String>) -> Result<Value, String> {
+    Ok(json!(client(&app)?.skills_get(name).await.map_err(|error| error.to_string())?))
+}
+#[tauri::command]
+pub async fn skill_set(app: tauri::AppHandle, name: String, enabled: bool) -> Result<Value, String> {
+    Ok(json!(client(&app)?.skill_set(name, enabled).await.map_err(|error| error.to_string())?))
+}
+#[tauri::command]
+pub async fn skill_delete(app: tauri::AppHandle, name: String) -> Result<Value, String> {
+    Ok(json!(client(&app)?.skill_delete(name).await.map_err(|error| error.to_string())?))
+}
+#[tauri::command]
 pub async fn voice_targets_get(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(json!(client(&app)?.voice_devices().await.map_err(|error| error.to_string())?))
 }

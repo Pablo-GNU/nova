@@ -7,7 +7,7 @@ fn envelope(kind: &str, payload: Value) -> nova_proto::Envelope {
 
 #[test]
 fn voice_messages_round_trip_and_minor() {
-    assert_eq!(PROTOCOL_MINOR, 20);
+    assert_eq!(PROTOCOL_MINOR, 21);
     for (kind, payload) in [
         ("control.voice.devices.get", json!({})),
         ("control.voice.devices.result", json!({"devices":[{"id":"d","name":"D","online":true,"voice":true}],"groups":[{"id":"g","name":"G","devices":["d"]}]})),

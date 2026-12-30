@@ -8,7 +8,7 @@ fn envelope(kind: &str, payload: Value) -> nova_proto::Envelope {
 
 #[test]
 fn trust_wire_and_bounds() {
-    assert_eq!(nova_proto::PROTOCOL_MINOR, 20);
+    assert_eq!(nova_proto::PROTOCOL_MINOR, 21);
     assert_eq!(nova_proto::TRUST_MINOR, 17);
     assert_eq!(nova_proto::MAX_TRUST_CA_HEX, 2 * 16384);
     assert_eq!(nova_proto::MAX_TRUST_SIGNATURE_HEX, 2 * 8192);

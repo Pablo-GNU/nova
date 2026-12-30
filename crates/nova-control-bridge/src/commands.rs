@@ -11,7 +11,7 @@ pub const COMMANDS: &[&str] = &[
     "secret_list", "secret_upsert", "secret_delete", "email_accounts", "email_upsert",
     "email_delete", "email_test", "files_targets", "files_sessions", "schedule_upsert",
     "schedule_delete", "schedule_enable", "schedule_run_now", "schedule_runs",
-    "conversation_list", "persona_set", "location_get", "location_set", "voice_targets_get", "voice_group_put", "voice_group_delete", "style_get", "style_set", "brain_options_get",
+    "conversation_list", "persona_set", "location_get", "location_set", "voice_targets_get", "voice_group_put", "voice_group_delete", "skills_get", "skill_set", "skill_delete", "style_get", "style_set", "brain_options_get",
     "brain_model_set", "quiet_get", "quiet_set", "quiet_schedule_save", "quiet_schedule_remove",
 ];
 
@@ -72,6 +72,9 @@ pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Va
         "schedule_runs" => json(client.schedule_runs(
             &arg::<String>(args, "id")?, optional(args, "limit")?).await),
         "conversation_list" => json(client.conversation_list(optional(args, "cursor")?).await),
+        "skills_get" => json(client.skills_get(optional(args, "name")?).await.map_err(brain_error)),
+        "skill_set" => json(client.skill_set(arg(args, "name")?, arg(args, "enabled")?).await.map_err(brain_error)),
+        "skill_delete" => json(client.skill_delete(arg(args, "name")?).await.map_err(brain_error)),
         "voice_targets_get" => json(client.voice_devices().await.map_err(brain_error)),
         "voice_group_put" => json(client.voice_group_put(optional(args, "id")?, arg(args, "name")?, arg(args, "devices")?).await.map_err(brain_error)),
         "voice_group_delete" => json(client.voice_group_delete(arg(args, "id")?).await.map_err(brain_error)),
