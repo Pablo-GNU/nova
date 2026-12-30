@@ -82,8 +82,9 @@ The CA rotation is described in the [CA rotation design](design/ca-rotation.md).
 ## Backups
 
 Backups contain the core database, keys and certificates, settings, brain memory, sessions,
-credentials and custom skills. They exclude received files, reproducible runtime files, voice
-models, sockets and locks. The service environment file `~/.config/nova/core.env` and the speech
+credentials and custom skills, including approved and disabled skills in `brain/skills` and
+`brain/skills-disabled`. They exclude `brain/sealed`, received files, reproducible runtime files,
+voice models, sockets and locks. The service environment file `~/.config/nova/core.env` and the speech
 services are outside the archive; save them separately.
 
 First set a passphrase as the core user. Losing it makes the copies unrecoverable.

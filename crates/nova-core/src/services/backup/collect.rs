@@ -14,6 +14,7 @@ impl std::fmt::Display for CollectError { fn fmt(&self, f: &mut std::fmt::Format
 
 pub(super) const PATHS: &[&str] = &[
     "secrets.key", "ca", "server", "web", "pwa", "settings.json", "speech.json",
+    "brain/skills", "brain/skills-disabled",
     "brain/root/.gentle-shell/config", "brain/root/.engram-brain/.instance-id",
     "brain/root/.gentle-shell/agent/auth.json", "brain/root/.gentle-shell/agent/mcp-auth.json",
     "brain/root/.gentle-shell/agent/settings.json", "brain/root/.gentle-shell/agent/subagents.json",
@@ -91,6 +92,7 @@ mod tests {
 
     const ITEMS: &[&str] = &[
         "secrets.key", "ca/cert", "server/cert", "web/key", "pwa/key", "settings.json", "speech.json",
+        "brain/skills/approved/SKILL.md", "brain/skills-disabled/disabled/SKILL.md",
         "brain/root/sessions/session", "brain/root/work/workfile", "brain/root/.agents/skills/skill",
         "brain/root/.gentle-shell/config/config", "brain/root/.engram-brain/.instance-id",
         "brain/root/.gentle-shell/agent/auth.json", "brain/root/.gentle-shell/agent/mcp-auth.json",
@@ -103,7 +105,7 @@ mod tests {
         let t=tempfile::tempdir().unwrap(); let state=t.path().join("state"); let staging=t.path().join("staging");
         fs::create_dir(&state).unwrap(); fs::create_dir(&staging).unwrap();
         for p in ITEMS { put(&state,p); }
-        for p in ["server/renew.lock", "pwa/files/received", "core.db.bak", "other/file", "brain/root/.gentle-shell/runtime/socket"] { put(&state,p); }
+        for p in ["server/renew.lock", "pwa/files/received", "core.db.bak", "other/file", "brain/root/.gentle-shell/runtime/socket", "brain/sealed/private"] { put(&state,p); }
         rusqlite::Connection::open(state.join("core.db")).unwrap().execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(42)").unwrap();
         rusqlite::Connection::open(state.join("brain/root/.engram-brain/engram.db")).unwrap().execute_batch("CREATE TABLE t(x)").unwrap();
         (t,state,staging)
@@ -137,7 +139,34 @@ mod tests {
         assert_eq!(result.excluded,["brain/root/.gentle-shell (runtime)","core.db.bak","other"]);
         assert_eq!(result.skipped,2); assert!(result.warnings.is_empty());
         for entry in result.files { let bytes=fs::read(staging.join(&entry.path)).unwrap(); assert_eq!(entry.bytes,bytes.len() as u64); assert_eq!(entry.sha256,format!("{:x}",Sha256::digest(&bytes))); }
-        assert!(!staging.join("pwa/files").exists()); assert!(!staging.join("server/renew.lock").exists());
+        assert!(!staging.join("pwa/files").exists()); assert!(!staging.join("server/renew.lock").exists()); assert!(!staging.join("brain/sealed").exists());
+    }
+    #[test] fn skills_restore_and_required_failures() {
+        let (t,state,staging)=fixture(); let scratch=t.path().join("scratch"); fs::create_dir(&scratch).unwrap();
+        let result=collect(&state,&staging,&scratch).unwrap();
+        let archive=t.path().join("archive"); let mut out=fs::OpenOptions::new().read(true).write(true).create_new(true).open(&archive).unwrap();
+        let keys=super::super::seal::BackupKeys::create_test("correct horse battery staple").unwrap();
+        let meta=super::super::pack::Meta { created_at: 123, schema: 0, excluded: &result.excluded, skipped: result.skipped, warnings: &result.warnings };
+        super::super::pack::pack(&staging,&result.files,&meta,&keys,&mut out).unwrap(); drop(out);
+        let restored=t.path().join("restored"); super::super::extract::extract("correct horse battery staple",&archive,&restored,42).unwrap();
+        for path in ["brain/skills/approved/SKILL.md", "brain/skills-disabled/disabled/SKILL.md"] {
+            assert_eq!(fs::read(state.join(path)).unwrap(),fs::read(restored.join(path)).unwrap());
+        }
+        assert!(!restored.join("brain/sealed").exists());
+        for path in ["brain/skills/approved/SKILL.md", "brain/skills-disabled/disabled/SKILL.md"] {
+            fs::write(state.join(path),vec![0;128]).unwrap();
+            let dest=t.path().join(path.replace('/', "_")); fs::create_dir(&dest).unwrap();
+            let limits=Limits { file_bytes: 64, ..Limits::default() };
+            assert!(matches!(collect_with_limits(&state,&dest,&scratch,&limits),Err(CollectError::Tree)),"{path}");
+            fs::write(state.join(path),path).unwrap();
+        }
+    }
+    #[test] fn absent_skills_are_optional() {
+        let t=tempfile::tempdir().unwrap(); let state=t.path().join("state"); let staging=t.path().join("staging"); let scratch=t.path().join("scratch");
+        fs::create_dir(&state).unwrap(); fs::create_dir(&staging).unwrap(); fs::create_dir(&scratch).unwrap();
+        rusqlite::Connection::open(state.join("core.db")).unwrap().execute_batch("CREATE TABLE t(x)").unwrap();
+        let result=collect(&state,&staging,&scratch).unwrap(); assert!(result.warnings.is_empty());
+        assert!(!result.files.iter().any(|e| e.path.starts_with("brain/skills")));
     }
     #[test] fn links_and_missing_core() {
         let (t,state,staging)=fixture(); fs::rename(state.join("brain/root/work"),t.path().join("outside")).unwrap(); symlink(t.path().join("outside"),state.join("brain/root/work")).unwrap();
