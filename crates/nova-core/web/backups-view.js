@@ -10,19 +10,27 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
     node.setAttribute('role', 'alert');
     return node;
   }
+  function note() {
+    return element('p', 'No incluyen los archivos recibidos ni los programas de voz. Para restaurar hay que entrar en el servidor: está explicado en la documentación.', 'muted');
+  }
   function makeForm(configured) {
     const form = element('form');
     const inputs = [];
     function field(label, type, autocomplete) {
-      const wrapper = element('label', label);
+      const wrapper = element('label', type === 'checkbox' ? '' : label);
       const input = element('input');
       input.type = type;
       if (autocomplete) input.autocomplete = autocomplete;
-      wrapper.append(input); form.append(wrapper); inputs.push(input);
+      wrapper.append(input);
+      if (type === 'checkbox') wrapper.append(element('span', label));
+      form.append(wrapper); inputs.push(input);
       return input;
     }
     const current = configured ? field('Contraseña actual', 'password', 'current-password') : null;
     const next = field('Contraseña nueva', 'password', 'new-password');
+    const hint = element('p', 'Mínimo 12 caracteres.', 'muted');
+    hint.id = 'backup-passphrase-hint'; next.setAttribute('aria-describedby', hint.id);
+    form.append(hint);
     const repeat = field('Repite la contraseña', 'password', 'new-password');
     const saved = field('He guardado esta contraseña fuera de Nova', 'checkbox');
     errorNode = errorParagraph(); form.append(errorNode);
@@ -49,19 +57,19 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
     }
     if (mode === 'setup') {
       const section = card('Copias de seguridad', 'Guardan la base de datos, las claves, los ajustes, la memoria y las conversaciones de Nova. Van cifradas con una contraseña: si la pierdes, nadie podrá recuperarlas.');
-      section.append(makeForm(false)); page.replaceChildren(section); return;
+      section.append(makeForm(false), note()); page.replaceChildren(section); return;
     }
     const status = card('Copias de seguridad', '');
     lastNode = element('p'); alerts = element('div');
     const statusError = errorParagraph();
     runButton = button('Hacer copia ahora', action('run', () => flow.run()));
-    status.append(lastNode, alerts, element('p', 'Cada día a partir de las 4:00. Se guardan los últimos 7 días.'), statusError, runButton);
+    status.append(lastNode, alerts, element('p', 'Cada día a partir de las 4:00. Se guardan los últimos 7 días.'), statusError, runButton, note());
     const savedCard = card('Copias guardadas', ''); rows = element('div');
     const deleteError = errorParagraph(); savedCard.append(rows, deleteError);
-    const changeCard = card('', ''); const details = element('details');
+    const changeCard = card('', ''); const details = element('details', '', 'backup-change');
     details.append(element('summary', 'Cambiar contraseña'), makeForm(true), element('p', 'Las copias antiguas se abren con la contraseña que tenían cuando se hicieron.'));
     changeCard.append(details);
-    page.replaceChildren(status, savedCard, changeCard, element('p', 'No incluyen los archivos recibidos ni los programas de voz. Para restaurar hay que entrar en el servidor: está explicado en la documentación.', 'muted'));
+    page.replaceChildren(status, savedCard, changeCard);
     status.errorNode = statusError; rows.errorNode = deleteError;
     lastNode.status = status;
   }
@@ -73,7 +81,7 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
     for (const item of items) {
       const row = element('div', '', 'backup-row'); const label = itemLabel(item, now());
       const link = element('a', 'Descargar', 'backup-download'); link.href = downloadHref(item.file); link.download = item.file;
-      row.append(element('p', label.when), element('p', `${label.size} · ${label.kind}`), link);
+      row.append(element('p', label.when.replace(/^(hoy|ayer)/, day => day[0].toUpperCase() + day.slice(1))), element('p', `${label.size} · ${label.kind}`), link);
       if (view.confirming === item.file && items.length > 1) {
         const confirm = button('Borrar', action('delete', () => flow.confirmDelete()));
         const cancel = button('Cancelar', () => flow.cancelDelete());
@@ -82,6 +90,7 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
         if (previousConfirming !== item.file) focusCancel = cancel;
       } else {
         const remove = button('Borrar', action('delete', () => flow.askDelete(item.file)));
+        remove.className = 'secondary';
         remove.disabled = items.length === 1 || !!view.busy; row.append(remove);
         if (items.length === 1) row.append(element('p', 'No se puede borrar la única copia.'));
       }

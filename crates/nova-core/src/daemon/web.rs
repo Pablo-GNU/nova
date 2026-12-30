@@ -245,6 +245,8 @@ assets!(
     ("/activity.js", "activity.js", "text/javascript; charset=utf-8"),
     ("/devices.js", "devices.js", "text/javascript; charset=utf-8"),
     ("/providers.js", "providers.js", "text/javascript; charset=utf-8"),
+    ("/backups.js", "backups.js", "text/javascript; charset=utf-8"),
+    ("/backups-view.js", "backups-view.js", "text/javascript; charset=utf-8"),
     ("/restart.js", "restart.js", "text/javascript; charset=utf-8"),
     ("/avatar-pablo.webp", "avatar-pablo.webp", "image/webp"),
     ("/avatar-gentle.webp", "avatar-gentle.webp", "image/webp"),

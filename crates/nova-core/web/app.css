@@ -67,9 +67,12 @@ h2[tabindex="-1"]:focus{outline:none}
 .backup-alert,.backup-error:not(:empty){color:#802b10;font-weight:800;overflow-wrap:anywhere}
 .scene-card form label:has(input[type=password]){display:grid;gap:5px;font-weight:800;margin:12px 0}
 .scene-card form input[type=password]{width:100%;min-width:0;min-height:44px;border:3px solid var(--ink);padding:8px;font:inherit}
-.scene-card form label:has(input[type=checkbox]){display:flex;align-items:center;gap:8px;margin:12px 0;font-weight:800}
+.scene-card form label:has(input[type=checkbox]){display:flex;align-items:center;gap:8px;margin:12px 0;font-weight:800;min-height:44px;cursor:pointer}
 .scene-card form input[type=checkbox]{width:20px;height:20px;flex:none}
-@media(max-width:600px){.backup-row{grid-template-columns:repeat(2,minmax(0,1fr))}.backup-row p{grid-column:1 / -1}.backup-row .backup-download,.backup-row button,.backup-row button:first-of-type{grid-column:auto;grid-row:auto;min-width:0}.backup-row .backup-download{justify-self:start}}
+.backup-change summary::before{content:'▸';margin-right:8px}
+details.backup-change[open] summary::before{content:'▾'}
+.backup-change summary:focus-visible{outline:4px solid #ed6610;outline-offset:3px}
+@media(max-width:600px){.backup-row{grid-template-columns:repeat(2,minmax(0,1fr))}.backup-row p{grid-column:1 / -1}.backup-row .backup-download,.backup-row button,.backup-row button:first-of-type{grid-column:auto;grid-row:auto;min-width:0}}
 @media (max-width: 700px) {
   .scene {
     padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));

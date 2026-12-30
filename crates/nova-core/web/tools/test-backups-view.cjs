@@ -70,4 +70,33 @@ test('password submission keeps errors and clears success, busy ignores submit',
   h.render(state({ configured: false }, { busy: 'passphrase' })); assert.equal(form.all('button')[0].disabled, true);
   await form.listeners.submit({ preventDefault() {} });
 });
+test('backup presentation and accessible controls', () => {
+  const h = harness();
+  for (const value of [{ configured: false }, data()]) {
+    h.render(state(value));
+    const note = h.page.all('p').find(n => n.textContent.startsWith('No incluyen los archivos'));
+    assert.equal(note.parent, h.page.children[0]); assert.equal(note.className, 'muted');
+    const form = h.page.all('form')[0];
+    const next = form.all('input').find(n => n.autocomplete === 'new-password');
+    const hint = find(form, 'p', 'Mínimo 12 caracteres.');
+    assert.equal(next['aria-describedby'], hint.id);
+    const checkbox = form.all('input').find(n => n.type === 'checkbox');
+    assert.equal(checkbox.parent.children[0], checkbox);
+  }
+  const row = h.page.all('div').find(n => n.className === 'backup-row');
+  assert.match(row.all('p')[0].textContent, /^Hoy /);
+  assert.equal(find(row, 'button', 'Borrar').className, 'secondary');
+  h.render(state(data(), { confirming: 'a' }));
+  assert.notEqual(find(h.page.all('div').find(n => n.className === 'backup-row'), 'button', 'Borrar').className, 'secondary');
+  h.render(state(data([{ ...item('yesterday'), at: 1699913600 }])));
+  assert.match(h.page.all('div').find(n => n.className === 'backup-row').all('p')[0].textContent, /^Ayer /);
+});
+test('backup mobile and disclosure styles', () => {
+  const css = fs.readFileSync(path.join(root, 'app.css'), 'utf8');
+  assert.match(css, /summary::before\s*\{[^}]*▸/);
+  assert.match(css, /details\.backup-change\[open\] summary::before\s*\{[^}]*▾/);
+  assert.match(css, /summary:focus-visible\s*\{[^}]*outline/);
+  assert.match(css, /label:has\(input\[type=checkbox\]\)\s*\{[^}]*min-height:\s*44px/);
+  assert.doesNotMatch(css, /\.backup-row \.backup-download\{justify-self:start\}/);
+});
 test('source does not use innerHTML', () => { assert.doesNotMatch(fs.readFileSync(path.join(root, 'backups-view.js'), 'utf8'), /innerHTML/); });

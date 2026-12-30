@@ -989,6 +989,9 @@ async fn backup_request(address: std::net::SocketAddr, method: &str, path: &str,
     body: &str) -> (String, serde_json::Value) {
     let (head, bytes) = request_bytes_with_timeout(address, method, path, headers, body,
         Duration::from_secs(30)).await;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(!raw.contains("Distinctive backup passphrase 123"));
+    assert!(!raw.contains("Distinctive wrong passphrase 456"));
     (head, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
 }
 
@@ -1029,6 +1032,11 @@ async fn backups_https_lifecycle_and_protections() {
         &serde_json::json!({"current":WRONG,"new":PASS}).to_string()).await;
     assert!(head.starts_with("HTTP/1.1 403"), "{head} {result}");
     assert_eq!(result["error"], "wrong_passphrase");
+    for input in [serde_json::json!({"current":WRONG,"new":PASS,"extra":1}).to_string(),
+        format!(r#"{{"current":"{WRONG}","new":"{PASS}""#)] {
+        let (head, _) = backup_request(address, "POST", "/api/backups/passphrase", &headers, &input).await;
+        assert!(head.starts_with("HTTP/1.1 422"), "{head}");
+    }
     let (head, result) = backup_request(address, "POST", "/api/backups/run", &headers, "{}").await;
     assert!(head.starts_with("HTTP/1.1 202"), "{head} {result}");
     let view = tokio::time::timeout(Duration::from_secs(30), async {
