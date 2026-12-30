@@ -323,6 +323,8 @@ pub struct ServeHandle {
     pwa_task: Option<JoinHandle<()>>,
     webpush_task: Option<JoinHandle<()>>,
     #[cfg(unix)]
+    backup_task: JoinHandle<()>,
+    #[cfg(unix)]
     gateway: Option<Arc<super::pwa::gateway::Gateway>>,
     pub(crate) presented: Arc<Mutex<Vec<u8>>>,
     #[cfg(unix)]
@@ -545,7 +547,11 @@ impl ServeHandle {
         };
         let webpush = async { if let Some(task) = self.webpush_task { let _ = task.await; } };
         let core = async { let _ = self.task.await; };
-        tokio::join!(core, pwa, webpush);
+        #[cfg(unix)]
+        let backup = async { let _ = self.backup_task.await; };
+        #[cfg(not(unix))]
+        let backup = async {};
+        tokio::join!(core, pwa, webpush, backup);
     }
 }
 pub(crate) async fn dispatch(
@@ -1326,6 +1332,25 @@ async fn start_with_cert_options(
     let (desktop_tick, desktop_tick_rx) = watch::channel(Duration::from_secs(5));
     let scheduler_store = Arc::new(Mutex::new(Store::open(config.state_dir.join("core.db"))?));
     let schedule_wake = Arc::new(tokio::sync::Notify::new());
+    #[cfg(unix)]
+    let backup_task = {
+        let copies = Arc::new(crate::services::backup::manager::Manager::new(config.state_dir.clone()));
+        let notice_shared = shared.clone();
+        tokio::spawn(super::backup_job::run_loop(copies, now, move |outcome, at| {
+            let mut guard = match notice_shared.lock() {
+                Ok(guard) => guard,
+                Err(error) => { eprintln!("backup notice lock: {error}"); return; }
+            };
+            match super::backup_job::apply(&mut guard.0, &outcome, at) {
+                Ok((item, resolved)) => {
+                    if item.is_some() || !resolved.is_empty() {
+                        crate::services::attention::broadcast_change(&guard.0, &guard.8, item.as_ref(), resolved);
+                    }
+                }
+                Err(error) => eprintln!("backup notice: {error}"),
+            }
+        }, Duration::from_secs(60), Duration::from_secs(60), shutdown.clone()))
+    };
     super::file_ops::reset_control_retries(&config.state_dir);
     if let Ok(guard) = shared.lock() {
         let files = crate::services::file_store::FileStore::new(&guard.0, &config.state_dir);
@@ -1798,6 +1823,8 @@ async fn start_with_cert_options(
         task,
         pwa_task: None,
         webpush_task: None,
+        #[cfg(unix)]
+        backup_task,
         #[cfg(unix)]
         gateway: None,
         presented: handle_presented,
@@ -6664,8 +6691,13 @@ mod tests {
         let server = start_with_pwa(Config { state_dir: dir.clone(), listen: address },
             vec![address], None, AnnouncementConfig::default(), None, Ok(None)).await.unwrap();
         assert!(server.webpush_task.is_none());
+        #[cfg(unix)]
+        {
+            assert!(!dir.join("backups/keys.json").exists());
+            assert!(!server.backup_task.is_finished());
+        }
         assert!(!dir.join("pwa").exists());
-        server.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await.unwrap();
     }
 
     #[tokio::test]

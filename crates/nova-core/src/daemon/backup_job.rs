@@ -19,7 +19,6 @@ impl Copies for crate::services::backup::manager::Manager {
 fn reason(message: &str) -> &'static str {
     match message {
         "No hay espacio suficiente." => "No hay espacio suficiente para la copia de seguridad.",
-        "Permission denied" | "Permiso denegado" => "No hay permiso para hacer la copia de seguridad.",
         "No se pudieron usar las claves." => "El archivo de claves de la copia está dañado.",
         _ => "Ha fallado un paso de la copia; el registro del servidor tiene el detalle.",
     }
@@ -46,7 +45,8 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
         if day != today { day = today; failures = 0; }
         let status = copies.status();
         if let Some(ok) = status.last_ok {
-            if last_ok.is_none_or(|last| ok.at > last) {
+            if status.last_failure.as_ref().is_none_or(|failure| ok.at > failure.at)
+                && last_ok.is_none_or(|last| ok.at > last) {
                 last_ok = Some(ok.at);
                 notify(Outcome::Recovered, now);
             }
@@ -133,6 +133,25 @@ mod tests {
         }
     }
     fn scenario(mode: usize) -> Arc<Scenario> { Arc::new(Scenario { mode: AtomicUsize::new(mode), calls: AtomicUsize::new(0), status: Mutex::new(Status::default()) }) }
+    #[tokio::test]
+    async fn backup_job_old_success_does_not_clear_newer_failure() {
+        let fake = scenario(0);
+        {
+            let mut status = fake.status.lock().unwrap();
+            status.last_ok = Some(Done { at: 1, file: String::new(), bytes: 0, automatic: true, warnings: vec![] });
+            status.last_failure = Some(crate::services::backup::manager::Failed { at: 2, automatic: true, message: String::new() });
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let events = seen.clone();
+        let task = tokio::spawn(run_loop(fake.clone(), || 1700000000, move |o, _| events.lock().unwrap().push(o), Duration::ZERO, Duration::from_millis(10), rx));
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(seen.lock().unwrap().is_empty());
+        fake.status.lock().unwrap().last_ok = Some(Done { at: 3, file: String::new(), bytes: 0, automatic: false, warnings: vec![] });
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        tx.send(true).unwrap(); task.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![Outcome::Recovered]);
+    }
     #[tokio::test]
     async fn backup_job_modes_and_recovery() {
         let fake = scenario(0);
