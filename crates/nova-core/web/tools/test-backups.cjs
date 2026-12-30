@@ -24,7 +24,7 @@ async function setup(initial = data()) {
     response: value => { response = value; }, get: value => { get = value; },
     tick: async () => { const [key, timer] = timers.entries().next().value; timers.delete(key); assert.equal(timer.delay, 2000); await timer.fn(); } };
 }
-const valid = { current: 'old secret password', next: 'new secret password', repeat: 'new secret password', saved: true };
+const valid = { current: 'old secret password', next: 'new secret password', repeat: 'new secret password', saved: true, account: 'account secret password' };
 test('validates in order without leaking passwords', async () => {
   const h = await setup(data({ configured: true }));
   for (const [input, text] of [
@@ -40,13 +40,40 @@ test('validates in order without leaking passwords', async () => {
 test('activation and change reload and never render passwords', async () => {
   const h = await setup();
   assert.equal(await h.flow.setPassphrase(valid), true);
-  assert.deepEqual(h.calls[0], ['passphrase', undefined, valid.next, 'token']);
+  assert.deepEqual(h.calls[0], ['passphrase', undefined, valid.next, 'token', valid.account]);
   assert.equal(h.view().message, 'Copias activadas.');
   h.get({ status: 200, data: data({ configured: true }) }); await h.flow.open();
   await h.flow.setPassphrase(valid);
-  assert.deepEqual(h.calls[1], ['passphrase', valid.current, valid.next, 'token']);
+  assert.deepEqual(h.calls[1], ['passphrase', valid.current, valid.next, 'token', undefined]);
   assert.equal(h.view().message, 'Contraseña cambiada.');
   assert.ok(h.states.every(s => !s.includes(valid.current) && !s.includes(valid.next)));
+});
+test('account validation, error messages and ambiguous activation reload', async () => {
+  const h = await setup();
+  await h.flow.setPassphrase({ ...valid, account: '', next: '' });
+  assert.equal(h.view().error, 'Escribe tu contraseña de esta web.'); assert.equal(h.calls.length, 0);
+  h.response({ status: 403, data: { error: 'wrong_account' } }); await h.flow.setPassphrase(valid);
+  assert.equal(h.view().error, 'Tu contraseña de esta web no es correcta.');
+  h.response({ status: 429, data: { error: 'wait', seconds: 17 } }); await h.flow.setPassphrase(valid);
+  assert.equal(h.view().error, 'Demasiados intentos. Espera 17 segundos.');
+  for (const response of [new Error('offline'), { status: 403, data: { error: 'wrong_passphrase' } }]) {
+    h.get({ status: 200, data: data() }); await h.flow.open();
+    h.get({ status: 200, data: data({ configured: true }) }); h.response(response);
+    await h.flow.setPassphrase(valid); assert.equal(h.view().data.configured, true);
+  }
+  assert.ok(h.states.every(s => !s.includes(valid.account)));
+});
+test('open clears old success and read failures remain visible', async () => {
+  const h = await setup(); await h.flow.setPassphrase(valid);
+  h.get(new Error('offline')); await h.flow.open();
+  assert.equal(h.view().message, null); assert.equal(h.view().error, 'No puedo hablar con Nova.');
+});
+test('api includes account only when supplied', async () => {
+  const { createApi } = await load('api.js'); const bodies = [];
+  const api = createApi(async (url, options) => { bodies.push(JSON.parse(options.body)); return { status: 200, json: async () => ({}) }; });
+  await api.backupPassphrase(undefined, 'next', 'csrf', 'account');
+  await api.backupPassphrase('current', 'next', 'csrf');
+  assert.deepEqual(bodies, [{ new: 'next', account: 'account' }, { current: 'current', new: 'next' }]);
 });
 test('error codes and network failures', async () => {
   const h = await setup();

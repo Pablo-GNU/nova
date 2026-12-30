@@ -150,6 +150,7 @@ http.createServer((req, res) => {
     req.on('end', () => {
       let input; try { input = JSON.parse(body); } catch { return json(400, {}); }
       if (url.pathname === '/api/backups/passphrase') {
+        if (!backupConfigured && input.account !== 'demo-demo-demo') return json(403, { error: 'wrong_account' });
         if (backupConfigured && input.current === 'incorrecta-123') {
           return json(403, { error: 'wrong_passphrase' });
         }

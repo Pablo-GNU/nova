@@ -26,6 +26,7 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
       form.append(wrapper); inputs.push(input);
       return input;
     }
+    const account = configured ? null : field('Tu contraseña de esta web', 'password', 'current-password');
     const current = configured ? field('Contraseña actual', 'password', 'current-password') : null;
     const next = field('Contraseña nueva', 'password', 'new-password');
     const hint = element('p', 'Mínimo 12 caracteres.', 'muted');
@@ -41,7 +42,7 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
       if (view.busy) return;
       lastAction = 'passphrase';
       await flow.setPassphrase({ current: current ? current.value : '', next: next.value,
-        repeat: repeat.value, saved: saved.checked });
+        repeat: repeat.value, saved: saved.checked, account: account ? account.value : undefined });
       if (!view.error) { for (const input of inputs) { input.value = ''; input.checked = false; } }
     });
     formControls = { submit };
@@ -104,7 +105,7 @@ export function createBackupsView({ page, element, card, button, speech, flow, n
     const nextMode = !view.data ? (view.error ? 'error' : 'loading') : view.data.configured ? 'configured' : 'setup';
     if (mode !== nextMode) build(nextMode);
     const description = view.data?.configured ? describe(view.data, now()) : null;
-    speech({ title: 'Copias', detail: view.message || view.error || (view.data ? (description?.last || 'Todavía no están activadas.') : 'Mirando las copias…') });
+    speech({ title: 'Copias', detail: view.error || view.message || (view.data ? (description?.last || 'Todavía no están activadas.') : 'Mirando las copias…') });
     if (errorNode) errorNode.textContent = view.error && (mode === 'error' || lastAction === 'passphrase') ? view.error : '';
     if (formControls) formControls.submit.disabled = !!view.busy;
     if (mode !== 'configured') return;

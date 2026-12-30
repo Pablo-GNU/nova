@@ -38,7 +38,8 @@ test('loading, retry, and setup', () => {
   find(h.page, 'button', 'Reintentar').listeners.click(); assert.equal(h.calls[0][0], 'open');
   h.render(state({ configured: false })); assert.equal(h.page.all('form').length, 1);
   assert.equal(h.announcements.at(-1).detail, 'Todavía no están activadas.');
-  assert.equal(h.page.all('input').length, 3); assert.equal(h.page.all('label').length, 3);
+  assert.equal(h.page.all('input').length, 4); assert.equal(h.page.all('label').length, 4);
+  const account = h.page.all('input')[0]; assert.equal(account.type, 'password'); assert.equal(account.autocomplete, 'current-password'); assert.equal(account.parent.textContent, 'Tu contraseña de esta web');
 });
 test('poll preserves form, details and focus; running and warnings update', () => {
   const h = harness(); h.render(state(data())); const details = h.page.all('details')[0]; details.open = true;
@@ -62,13 +63,17 @@ test('downloads and delete confirmation, cancellation and single copy', () => {
 });
 test('password submission keeps errors and clears success, busy ignores submit', async () => {
   const h = harness(); h.render(state({ configured: false })); const form = h.page.all('form')[0]; const inputs = form.all('input');
-  inputs[0].value = 'password'; inputs[1].value = 'password'; inputs[2].checked = true;
+  inputs[0].value = 'account'; inputs[1].value = 'password'; inputs[2].value = 'password'; inputs[3].checked = true;
   h.flow.setPassphrase = async () => { h.render(state({ configured: false }, { error: 'bad' })); };
-  await form.listeners.submit({ preventDefault() {} }); assert.equal(inputs[0].value, 'password'); assert.ok(find(form, 'p', 'bad'));
-  h.flow.setPassphrase = async args => { assert.equal(args.next, 'password'); assert.equal(args.saved, true); h.render(state({ configured: false })); };
-  await form.listeners.submit({ preventDefault() {} }); assert.equal(inputs[0].value, ''); assert.equal(inputs[1].value, ''); assert.equal(inputs[2].checked, false);
+  await form.listeners.submit({ preventDefault() {} }); assert.equal(inputs[0].value, 'account'); assert.ok(find(form, 'p', 'bad'));
+  h.flow.setPassphrase = async args => { assert.equal(args.account, 'account'); assert.equal(args.next, 'password'); assert.equal(args.saved, true); h.render(state({ configured: false })); };
+  await form.listeners.submit({ preventDefault() {} }); assert.equal(inputs[0].value, ''); assert.equal(inputs[1].value, ''); assert.equal(inputs[2].value, ''); assert.equal(inputs[3].checked, false);
   h.render(state({ configured: false }, { busy: 'passphrase' })); assert.equal(form.all('button')[0].disabled, true);
   await form.listeners.submit({ preventDefault() {} });
+});
+test('read errors take precedence over old messages in speech', () => {
+  const h = harness(); h.render(state(data(), { message: 'old', error: 'read failed' }));
+  assert.equal(h.announcements.at(-1).detail, 'read failed');
 });
 test('backup presentation and accessible controls', () => {
   const h = harness();

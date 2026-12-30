@@ -20,8 +20,9 @@ export function createApi(fetchRequest = fetch) {
     activity: before => request(`/api/activity${before == null ? '' :
       `?before=${encodeURIComponent(before)}`}`),
     backups: () => request('/api/backups'),
-    backupPassphrase: (current, next, csrf) => post('/api/backups/passphrase',
-      current === undefined ? { new: next } : { current, new: next }, csrf),
+    backupPassphrase: (current, next, csrf, account) => post('/api/backups/passphrase',
+      { ...(current === undefined ? {} : { current }), new: next,
+        ...(account === undefined ? {} : { account }) }, csrf),
     backupRun: csrf => post('/api/backups/run', {}, csrf),
     backupDelete: (file, csrf) => post('/api/backups/delete', { file }, csrf),
     restartStatus: () => request('/api/restart'),

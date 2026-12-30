@@ -1,6 +1,7 @@
 const errors = {
   invalid: 'Revisa los datos.',
   wrong_passphrase: 'La contraseña actual no es correcta.',
+  wrong_account: 'Tu contraseña de esta web no es correcta.',
   not_configured: 'Primero activa las copias con una contraseña.',
   busy: 'Ya hay una copia en marcha.',
   not_found: 'Esa copia ya no existe.',
@@ -21,9 +22,10 @@ export function createBackups({ api, render, expire = () => {}, csrf = () => nul
   }
   function reject(result) {
     if (result.status === 401) { expired = true; cancelTimer(); expire(); return; }
-    error = errors[result.data?.error] || fallback;
+    error = result.data?.error === 'wait' ? `Demasiados intentos. Espera ${result.data.seconds} segundos.` :
+      errors[result.data?.error] || fallback;
   }
-  async function load(current, forcePoll = false) {
+  async function load(current, forcePoll = false, preserveError = false) {
     const id = ++readId;
     loading = true; show();
     try {
@@ -32,7 +34,7 @@ export function createBackups({ api, render, expire = () => {}, csrf = () => nul
       if (result.status === 401) { expired = true; cancelTimer(); expire(); return; }
       if (result.status !== 200) { reject(result); return; }
       data = result.data;
-      error = null;
+      if (!preserveError) error = null;
       if (data?.running || forcePoll) schedule(); else cancelTimer();
     } catch { if (current === generation && id === readId) error = network; }
     finally {
@@ -50,11 +52,20 @@ export function createBackups({ api, render, expire = () => {}, csrf = () => nul
     try {
       const result = await request();
       if (current !== generation) return;
-      if (result.status < 200 || result.status >= 300) { reject(result); return; }
+      if (result.status < 200 || result.status >= 300) {
+        reject(result);
+        if (kind === 'passphrase' && !data?.configured && result.data?.error === 'wrong_passphrase') await load(current, false, true);
+        return;
+      }
       message = success;
       if (kind === 'delete') confirming = null;
       await load(current, forcePoll && result.status === 202);
-    } catch { if (current === generation) error = network; }
+    } catch {
+      if (current === generation) {
+        error = network;
+        if (kind === 'passphrase') await load(current, false, true);
+      }
+    }
     finally {
       if (current === generation) {
         busy = null;
@@ -64,20 +75,21 @@ export function createBackups({ api, render, expire = () => {}, csrf = () => nul
     }
   }
   return {
-    open() { if (!busy) { expired = false; cancelTimer(); return load(generation); } },
+    open() { if (!busy) { expired = false; message = null; cancelTimer(); return load(generation); } },
     stop() { generation++; readId++; cancelTimer(); busy = null; loading = false; confirming = null; },
-    async setPassphrase({ current, next, repeat, saved }) {
+    async setPassphrase({ current, next, repeat, saved, account }) {
       if (busy) return true;
       error = null; message = null;
       const length = [...next].length;
-      if (length < 12) error = 'La contraseña necesita al menos 12 caracteres.';
+      if (!data?.configured && !account) error = 'Escribe tu contraseña de esta web.';
+      else if (length < 12) error = 'La contraseña necesita al menos 12 caracteres.';
       else if (length > 256) error = 'La contraseña es demasiado larga.';
       else if (repeat !== next) error = 'Las contraseñas no coinciden.';
       else if (saved !== true) error = 'Confirma que has guardado la contraseña fuera de Nova.';
       else if (data?.configured && !current) error = 'Escribe la contraseña actual.';
       if (error) { show(); return true; }
       const configured = !!data?.configured;
-      await action('passphrase', () => api.backupPassphrase(configured ? current : undefined, next, csrf()),
+      await action('passphrase', () => api.backupPassphrase(configured ? current : undefined, next, csrf(), configured ? undefined : account),
         configured ? 'Contraseña cambiada.' : 'Copias activadas.');
       return true;
     },
