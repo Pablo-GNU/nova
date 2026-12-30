@@ -42,6 +42,42 @@ impl std::error::Error for SandboxError {
 }
 impl From<std::io::Error> for SandboxError { fn from(error: std::io::Error) -> Self { Self::Io(error) } }
 
+const WRITABLE: &[&str] = &["work", "sessions", ".engram-brain", ".cache", ".config", ".local", ".gentle-shell/tmp", ".gentle-shell/tower", ".gentle-shell/config", ".gentle-shell/gentle-ai", ".gentle-shell/agent"];
+const DIRS: &[&str] = &["npm", "agents", "chains", "skills", "prompts", "extensions", "themes"];
+const FILES: &[&str] = &["settings.json", "trust.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"];
+
+pub(crate) fn prepare_daemon(env: &BrainEnv) -> Result<(), SandboxError> {
+    use crate::brain_fs::BrainRoot;
+    if !std::fs::symlink_metadata(&env.root)?.file_type().is_dir() { return Err(SandboxError::Unsafe("root is not a real directory")); }
+    let canonical = env.root.canonicalize()?;
+    if !env.root.is_absolute() || overlaps_system(&env.root) || overlaps_system(&canonical) { return Err(SandboxError::Unsafe("root overlaps system paths")); }
+    let root = BrainRoot::open(&env.root)?;
+    for &path in WRITABLE { root.private_dir(Path::new(path)).map_err(|_| SandboxError::Unsafe(path))?; }
+    let agent = root.private_dir(Path::new(".gentle-shell/agent")).map_err(|_| SandboxError::Unsafe(".gentle-shell/agent"))?;
+    for &path in DIRS { agent.private_dir(Path::new(path)).map_err(|_| SandboxError::Unsafe(path))?; }
+    for &path in FILES {
+        match agent.open_file(Path::new(path)) {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => agent.write_atomic(Path::new(path), if ["settings.json", "trust.json", "mcp.json"].contains(&path) { b"{}" } else { b"" }, 0o600).map_err(|_| SandboxError::Unsafe(path))?,
+            Err(_) => return Err(SandboxError::Unsafe(path)),
+        }
+    }
+    let brain = BrainRoot::open(env.root.parent().ok_or(SandboxError::Unsafe("brain"))?)?;
+    brain.private_dir(Path::new("skills")).map_err(|_| SandboxError::Unsafe("skills"))?;
+    let sealed = brain.private_dir(Path::new("sealed")).map_err(|_| SandboxError::Unsafe("sealed"))?;
+    let empty = sealed.private_dir(Path::new("empty")).map_err(|_| SandboxError::Unsafe("sealed/empty"))?;
+    if !empty.list(Path::new("")).map_err(|_| SandboxError::Unsafe("sealed/empty"))?.is_empty() { return Err(SandboxError::Unsafe("sealed/empty")); }
+    match sealed.open_file(Path::new("blank")) {
+        Ok(file) => {
+            if file.metadata()?.len() != 0 { return Err(SandboxError::Unsafe("sealed/blank")); }
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o400))?; }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => sealed.write_atomic(Path::new("blank"), b"", 0o400).map_err(|_| SandboxError::Unsafe("sealed/blank"))?,
+        Err(_) => return Err(SandboxError::Unsafe("sealed/blank")),
+    }
+    Ok(())
+}
+
 fn overlaps_system(path: &Path) -> bool {
     ["/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc", "/proc", "/dev"].iter().any(|system| path.starts_with(system) || Path::new(system).starts_with(path))
 }
@@ -67,11 +103,22 @@ pub fn command(env: &BrainEnv, mode: Mode, program: &Path, args: &[OsString], cw
             extra.push((path, canonical, writable));
         }
     }
+    if matches!(mode, Mode::Daemon) { prepare_daemon(env)?; }
     let mut cmd = Command::new(&env.bwrap);
     cmd.args(["--unshare-all", "--share-net", "--die-with-parent"]);
     if matches!(mode, Mode::Daemon) { cmd.arg("--new-session"); }
     cmd.args(crate::services::mcp_sandbox::system_mounts());
-    cmd.arg("--bind").arg(root).arg(&env.root);
+    if matches!(mode, Mode::Daemon) {
+        cmd.arg("--ro-bind").arg(&root).arg(&env.root);
+        for path in WRITABLE { cmd.arg("--bind").arg(root.join(path)).arg(env.root.join(path)); }
+        let agent = ".gentle-shell/agent";
+        for path in ["settings.json", "npm", "agents", "chains", "trust.json", "mcp.json"] {
+            cmd.arg("--ro-bind").arg(root.join(agent).join(path)).arg(env.root.join(agent).join(path));
+        }
+        let sealed = root.parent().ok_or(SandboxError::Unsafe("brain"))?.join("sealed");
+        for path in ["skills", "prompts", "extensions", "themes"] { cmd.arg("--ro-bind").arg(sealed.join("empty")).arg(env.root.join(agent).join(path)); }
+        for path in ["SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"] { cmd.arg("--ro-bind").arg(sealed.join("blank")).arg(env.root.join(agent).join(path)); }
+    } else { cmd.arg("--bind").arg(&root).arg(&env.root); }
     for (path, canonical, writable) in extra { cmd.arg(if writable { "--bind" } else { "--ro-bind" }).arg(canonical).arg(path); }
     cmd.arg("--chdir").arg(cwd).arg("--").arg(program).args(args);
     env.configure(&mut cmd);
@@ -83,6 +130,8 @@ pub fn daemon_mounts(env: &BrainEnv, nova: &Path) -> Mounts {
     let mut mounts = Mounts::default();
     if nova.is_file() { mounts.read_only.push(nova.to_path_buf()); }
     if let Some(brain) = env.root.parent() {
+        let skills = brain.join("skills");
+        if skills.is_dir() { mounts.read_only.push(skills); }
         let ipc = brain.join("ipc");
         if ipc.is_dir() { mounts.read_only.push(ipc); }
         let prompt = brain.join("system.md");
@@ -96,7 +145,7 @@ pub async fn check(env: &BrainEnv, mounts: &Mounts) -> Result<(), String> {
     fn one_line(text: &str) -> String {
         text.split('\n').next().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect()
     }
-    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "exit 0".into()], &env.root, mounts)
+    let command = command(env, Mode::Daemon, Path::new("/bin/sh"), &["-c".into(), "touch work/.nova-sandbox-probe && rm work/.nova-sandbox-probe && ! touch .gentle-shell/agent/skills/x".into()], &env.root, mounts)
         .map_err(|error| one_line(&error.to_string()))?;
     let mut command = tokio::process::Command::from(command);
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
@@ -158,6 +207,7 @@ mod tests {
         check(&env, &daemon_mounts(&env, &nova)).await.unwrap();
         let args = fs::read_to_string(env.root.join("probe-args")).unwrap();
         let args: Vec<_> = args.lines().collect();
+        assert!(args.contains(&"touch work/.nova-sandbox-probe && rm work/.nova-sandbox-probe && ! touch .gentle-shell/agent/skills/x"));
         for path in [&ipc, &prompt, &nova] {
             let canonical = path.canonicalize().unwrap();
             assert!(args.windows(3).any(|a| a == ["--ro-bind", canonical.to_str().unwrap(), path.to_str().unwrap()]));
@@ -198,19 +248,125 @@ mod tests {
         assert_eq!(resolver_stamp(dir.path()), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn daemon_seals_layout_and_refuses_planted_paths() {
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        let dir = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(dir.path()).with_bwrap("/bin/sh".into());
+        fs::create_dir_all(env.root.join(".gentle-shell/agent")).unwrap();
+        fs::write(env.root.join(".gentle-shell/agent/settings.json"), "existing").unwrap();
+        let cmd = command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        let root = env.root.canonicalize().unwrap();
+        let mut expected: Vec<OsString> = ["--unshare-all", "--share-net", "--die-with-parent", "--new-session"].into_iter().map(Into::into).collect();
+        expected.extend(crate::services::mcp_sandbox::system_mounts().into_iter().map(Into::into));
+        expected.extend(["--ro-bind".into(), root.clone().into_os_string(), env.root.clone().into_os_string()]);
+        for path in WRITABLE { expected.extend(["--bind".into(), root.join(path).into_os_string(), env.root.join(path).into_os_string()]); }
+        for path in ["settings.json", "npm", "agents", "chains", "trust.json", "mcp.json"] { expected.extend(["--ro-bind".into(), root.join(".gentle-shell/agent").join(path).into_os_string(), env.root.join(".gentle-shell/agent").join(path).into_os_string()]); }
+        for (paths, source) in [(&["skills", "prompts", "extensions", "themes"][..], "empty"), (&["SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"][..], "blank")] {
+            for path in paths { expected.extend(["--ro-bind".into(), root.parent().unwrap().join("sealed").join(source).into_os_string(), env.root.join(".gentle-shell/agent").join(path).into_os_string()]); }
+        }
+        expected.extend(["--chdir".into(), env.root.clone().into_os_string(), "--".into(), "/bin/sh".into()]);
+        assert_eq!(args, expected.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+        assert_eq!(fs::read_to_string(env.root.join(".gentle-shell/agent/settings.json")).unwrap(), "existing");
+        assert_eq!(fs::metadata(env.root.join("work")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(dir.path().join("brain/sealed/blank")).unwrap().permissions().mode() & 0o777, 0o400);
+        fs::write(dir.path().join("brain/sealed/empty/planted"), "x").unwrap();
+        assert!(matches!(command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()), Err(SandboxError::Unsafe(_))));
+        let other = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(other.path()).with_bwrap("/bin/sh".into());
+        fs::create_dir_all(&env.root).unwrap();
+        symlink(other.path(), env.root.join("work")).unwrap();
+        assert!(matches!(command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()), Err(SandboxError::Unsafe(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_mounts_optional_skills_without_creating_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path()).with_bwrap("/bin/sh".into());
+        std::fs::create_dir_all(&env.root).unwrap();
+        let skills = temp.path().join("brain/skills");
+        let mounts = daemon_mounts(&env, Path::new("/nonexistent"));
+        assert!(!mounts.read_only.contains(&skills));
+        assert!(command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &mounts).is_ok());
+        assert!(!skills.exists());
+        std::fs::create_dir(&skills).unwrap();
+        let mounts = daemon_mounts(&env, Path::new("/nonexistent"));
+        let cmd = command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &mounts).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.windows(3).any(|a| a == [std::ffi::OsStr::new("--ro-bind"), skills.canonicalize().unwrap().as_os_str(), skills.as_os_str()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_rejects_all_symlinks_and_wrong_types() {
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        let mut cases: Vec<(PathBuf, bool)> = WRITABLE.iter().map(|p| (PathBuf::from("brain/root").join(p), true)).collect();
+        cases.extend(DIRS.iter().map(|p| (PathBuf::from("brain/root/.gentle-shell/agent").join(p), true)));
+        cases.extend(FILES.iter().map(|p| (PathBuf::from("brain/root/.gentle-shell/agent").join(p), false)));
+        cases.extend([(PathBuf::from("brain/sealed"), true), (PathBuf::from("brain/sealed/empty"), true), (PathBuf::from("brain/sealed/blank"), false), (PathBuf::from("brain/skills"), true)]);
+        for (path, directory) in cases {
+            for link in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let env = BrainEnv::new(temp.path()).with_bwrap("/bin/sh".into());
+                fs::create_dir_all(&env.root).unwrap();
+                let planted = temp.path().join(&path);
+                fs::create_dir_all(planted.parent().unwrap()).unwrap();
+                let target = temp.path().join("target");
+                fs::write(&target, b"canary").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+                if link { symlink(&target, &planted).unwrap(); }
+                else if directory { fs::write(&planted, b"wrong").unwrap(); }
+                else { fs::create_dir(&planted).unwrap(); }
+                let result = command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default());
+                assert!(matches!(result, Err(SandboxError::Unsafe(_))), "{} link={link}: {:?}", path.display(), result.err());
+                assert_eq!(fs::read(&target).unwrap(), b"canary");
+                assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_creates_private_layout_and_rejects_nonempty_blank() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path()).with_bwrap("/bin/sh".into());
+        fs::create_dir_all(&env.root).unwrap();
+        command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()).unwrap();
+        for path in WRITABLE { assert_eq!(fs::metadata(env.root.join(path)).unwrap().permissions().mode() & 0o777, 0o700, "{path}"); }
+        let agent = env.root.join(".gentle-shell/agent");
+        for path in DIRS { assert_eq!(fs::metadata(agent.join(path)).unwrap().permissions().mode() & 0o777, 0o700, "{path}"); }
+        for path in FILES {
+            assert_eq!(fs::metadata(agent.join(path)).unwrap().permissions().mode() & 0o777, 0o600, "{path}");
+            assert_eq!(fs::read(agent.join(path)).unwrap(), if ["settings.json", "trust.json", "mcp.json"].contains(path) { &b"{}"[..] } else { &b""[..] }, "{path}");
+        }
+        for path in ["brain/sealed", "brain/sealed/empty", "brain/skills"] { assert_eq!(fs::metadata(temp.path().join(path)).unwrap().permissions().mode() & 0o777, 0o700, "{path}"); }
+        assert_eq!(fs::read_dir(temp.path().join("brain/sealed/empty")).unwrap().count(), 0);
+        let blank = temp.path().join("brain/sealed/blank");
+        assert_eq!(fs::metadata(&blank).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::read(&blank).unwrap(), b"");
+        fs::set_permissions(&blank, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&blank, b"not blank").unwrap();
+        assert!(matches!(command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()), Err(SandboxError::Unsafe("sealed/blank"))));
+        assert_eq!(fs::read(blank).unwrap(), b"not blank");
+    }
+
     #[test]
     fn command_order_and_environment() {
         let dir = tempfile::tempdir().unwrap();
         let env = BrainEnv::new(dir.path()).with_bwrap(PathBuf::from("/bin/sh"));
         std::fs::create_dir_all(&env.root).unwrap();
-        for (mode, session) in [(Mode::Daemon, true), (Mode::Operator, false)] {
-            let command = command(&env, mode, Path::new("/bin/sh"), &[OsString::from("arg")], &env.root, &Mounts::default()).unwrap();
-            let args: Vec<_> = command.get_args().collect();
-            let mut expected: Vec<OsString> = ["--unshare-all", "--share-net", "--die-with-parent"].into_iter().map(Into::into).collect();
-            if session { expected.push("--new-session".into()); }
-            expected.extend(crate::services::mcp_sandbox::system_mounts().into_iter().map(Into::into));
-            expected.extend([OsString::from("--bind"), env.root.canonicalize().unwrap().into_os_string(), env.root.clone().into_os_string(), "--chdir".into(), env.root.clone().into_os_string(), "--".into(), "/bin/sh".into(), "arg".into()]);
-            assert_eq!(args, expected.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+        let operator = command(&env, Mode::Operator, Path::new("/bin/sh"), &[OsString::from("arg")], &env.root, &Mounts::default()).unwrap();
+        let args: Vec<_> = operator.get_args().collect();
+        let mut expected: Vec<OsString> = ["--unshare-all", "--share-net", "--die-with-parent"].into_iter().map(Into::into).collect();
+        expected.extend(crate::services::mcp_sandbox::system_mounts().into_iter().map(Into::into));
+        expected.extend([OsString::from("--bind"), env.root.canonicalize().unwrap().into_os_string(), env.root.clone().into_os_string(), "--chdir".into(), env.root.clone().into_os_string(), "--".into(), "/bin/sh".into(), "arg".into()]);
+        assert_eq!(args, expected.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+        let daemon = command(&env, Mode::Daemon, Path::new("/bin/sh"), &[OsString::from("arg")], &env.root, &Mounts::default()).unwrap();
+        for command in [&operator, &daemon] {
             assert!(!command.get_envs().any(|(key, _)| key == "PARENT_CANARY"));
             assert!(command.get_envs().any(|(key, value)| key == "HOME" && value == Some(env.root.as_os_str())));
         }
@@ -230,7 +386,7 @@ mod tests {
         let cmd = command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()).unwrap();
         let args: Vec<_> = cmd.get_args().collect();
         let source = env.root.canonicalize().unwrap();
-        assert!(args.windows(3).any(|a| a == [std::ffi::OsStr::new("--bind"), source.as_os_str(), env.root.as_os_str()]));
+        assert!(args.windows(3).any(|a| a == [std::ffi::OsStr::new("--ro-bind"), source.as_os_str(), env.root.as_os_str()]));
     }
 
     #[test]

@@ -154,9 +154,12 @@ async fn run(
             status.send_replace(BrainStatus::Starting);
         }
         let nova = std::env::current_exe().ok().map(|path| path.with_file_name("nova")).unwrap_or_default();
-        let mounts = super::sandbox::daemon_mounts(&env, &nova);
         let checked = tokio::select! {
-            result = super::sandbox::check(&env, &mounts) => result,
+            result = async {
+                super::sandbox::prepare_daemon(&env).map_err(|error| error.to_string())?;
+                let mounts = super::sandbox::daemon_mounts(&env, &nova);
+                super::sandbox::check(&env, &mounts).await
+            } => result,
             _ = shutdown.wait_for(|v| *v) => break,
             _ = restart.notified() => continue,
         };
@@ -226,7 +229,17 @@ async fn run(
                     true
                 } else {
                     tokio::select! {
-                        status = child.wait() => { eprintln!("brain exited: {status:?}"); false }
+                        result = child.wait() => {
+                            match result {
+                                Ok(exit) => eprintln!("brain exited: {exit}"),
+                                Err(error) => {
+                                    eprintln!("brain wait failed; refusing respawn: {error}");
+                                    tx.send_replace(None); client.close_stdin(); status.send_replace(BrainStatus::Failing);
+                                    return;
+                                }
+                            }
+                            false
+                        }
                         _ = async { let _ = shutdown.wait_for(|v| *v).await; } => true,
                         _ = restart.notified() => {
                             eprintln!("restarting unsettled brain");
@@ -234,7 +247,11 @@ async fn run(
                             failed_starts = 0;
                             early_exits = 0;
                             backoff = initial;
-                            if let Err(error) = child.kill().await { eprintln!("brain restart kill failed: {error}"); }
+                            if let Err(error) = child.kill().await {
+                                eprintln!("brain restart kill failed; refusing respawn: {error}");
+                                tx.send_replace(None); client.close_stdin(); status.send_replace(BrainStatus::Failing);
+                                return;
+                            }
                             false
                         }
                     }
@@ -381,7 +398,9 @@ fn rpc_command(
     missing_prompt_logged: &mut bool,
     nova: &std::path::Path,
 ) -> std::io::Result<std::process::Command> {
-    let mut args: Vec<std::ffi::OsString> = vec!["--mode".into(), "rpc".into(), "--session-dir".into(), sessions.as_os_str().into(), "--continue".into()];
+    super::sandbox::prepare_daemon(env).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let skills = env.root.parent().expect("brain root has parent").join("skills");
+    let mut args: Vec<std::ffi::OsString> = vec!["--mode".into(), "rpc".into(), "--session-dir".into(), sessions.as_os_str().into(), "--continue".into(), "--no-skills".into(), "--skill".into(), skills.into_os_string(), "--no-prompt-templates".into(), "--no-context-files".into(), "--no-approve".into()];
     let mounts = super::sandbox::daemon_mounts(env, nova);
     let prompt = env
         .root
@@ -448,12 +467,13 @@ mod tests {
         let args: Vec<_> = record.lines().collect();
         assert!(args.contains(&"--new-session"));
         let root = env.root.canonicalize().unwrap();
-        assert!(args.windows(3).any(|x| x == ["--bind", root.to_str().unwrap(), env.root.to_str().unwrap()]));
-        for path in [&nova, &prompt, &ipc] {
+        assert!(args.windows(3).any(|x| x == ["--ro-bind", root.to_str().unwrap(), env.root.to_str().unwrap()]));
+        let skills = temp.path().join("brain/skills");
+        for path in [&nova, &prompt, &ipc, &skills] {
             let canonical = path.canonicalize().unwrap();
             assert!(args.windows(3).any(|x| x == ["--ro-bind", canonical.to_str().unwrap(), path.to_str().unwrap()]));
         }
-        assert_eq!(args.iter().filter(|&&arg| arg == "--ro-bind").count(), 4 + ["/bin", "/lib", "/lib64", "/sbin"].iter().filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())).count());
+        assert_eq!(args.iter().filter(|&&arg| arg == "--ro-bind").count(), 20 + ["/bin", "/lib", "/lib64", "/sbin"].iter().filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())).count());
     }
 
     #[cfg(unix)]
@@ -696,7 +716,9 @@ mod tests {
                 "rpc".into(),
                 "--session-dir".into(),
                 sessions.into_os_string(),
-                "--continue".into()
+                "--continue".into(),
+                "--no-skills".into(), "--skill".into(), temp.path().join("brain/skills").into_os_string(),
+                "--no-prompt-templates".into(), "--no-context-files".into(), "--no-approve".into()
             ]
         );
         assert!(logged);
@@ -713,6 +735,12 @@ mod tests {
                 std::ffi::OsStr::new("--session-dir"),
                 env.root.join("sessions").as_os_str(),
                 std::ffi::OsStr::new("--continue"),
+                std::ffi::OsStr::new("--no-skills"),
+                std::ffi::OsStr::new("--skill"),
+                temp.path().join("brain/skills").as_os_str(),
+                std::ffi::OsStr::new("--no-prompt-templates"),
+                std::ffi::OsStr::new("--no-context-files"),
+                std::ffi::OsStr::new("--no-approve"),
                 std::ffi::OsStr::new("--append-system-prompt"),
                 prompt.as_os_str(),
             ]
