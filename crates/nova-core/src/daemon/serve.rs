@@ -3335,9 +3335,9 @@ impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDeli
     fn deliver_manual(&self, task: &storage::ScheduledTask, id: &str, text: &str, requester: Option<&str>) -> Option<String> {
         self.deliver_targets(task, id, text, true, requester)
     }
-    fn attention_changed(&self, item: &storage::Attention, resolved: Vec<i64>) {
+    fn attention_changed(&self, item: Option<&storage::Attention>, resolved: Vec<i64>) {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(item), resolved);
+        crate::services::attention::broadcast_change(&guard.0, &guard.8, item, resolved);
     }
 }
 

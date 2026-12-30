@@ -145,19 +145,27 @@ mod brain_executor_tests {
 
     #[tokio::test]
     async fn scheduler_silent_success_resolves_failure_notice() {
-        struct Fake(Mutex<VecDeque<std::result::Result<String, String>>>);
+        struct Fake(Mutex<VecDeque<std::result::Result<String, String>>>, Mutex<Vec<(Option<i64>, Vec<i64>)>>);
         impl Executor for Fake {
             fn run(&self, _: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
                 let result = self.0.lock().unwrap().pop_front().unwrap();
                 Box::pin(async move { result })
             }
+            fn attention_changed(&self, item: Option<&crate::storage::Attention>, resolved: Vec<i64>) {
+                self.1.lock().unwrap().push((item.map(|item| item.id), resolved));
+            }
         }
         let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let mut task = task(); task.deliver_ntfy = true; task.next_run_at = Some(1_700_000_100);
         store.lock().unwrap().create_scheduled_task(&task).unwrap();
-        let scheduler = Scheduler { store: store.clone(), executor: Arc::new(Fake(Mutex::new(vec![Err("error".into()), Ok("SIN_NOVEDADES".into())].into()))) };
+        let executor = Arc::new(Fake(Mutex::new(vec![Err("error".into()), Ok("SIN_NOVEDADES".into()), Ok("SIN_NOVEDADES".into())].into()), Mutex::new(Vec::new())));
+        let scheduler = Scheduler { store: store.clone(), executor: executor.clone() };
         scheduler.tick(1_700_000_100, false).await.unwrap();
-        assert_eq!(store.lock().unwrap().list_attention(true).unwrap().len(), 1);
+        let notices = store.lock().unwrap().list_attention(true).unwrap();
+        assert_eq!(notices.len(), 1);
+        let failed_id = notices[0].id;
+        assert_eq!(*executor.1.lock().unwrap(), vec![(Some(failed_id), vec![])]);
+        executor.1.lock().unwrap().clear();
         task = store.lock().unwrap().get_scheduled_task("one").unwrap();
         task.deliver_ntfy = false;
         store.lock().unwrap().update_scheduled_task(&task).unwrap();
@@ -166,6 +174,10 @@ mod brain_executor_tests {
         let notices = store.lock().unwrap().list_attention(false).unwrap();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].resolved_at.is_some());
+        assert_eq!(*executor.1.lock().unwrap(), vec![(None, vec![failed_id])]);
+        executor.1.lock().unwrap().clear();
+        scheduler.tick(1_700_000_220, false).await.unwrap();
+        assert!(executor.1.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -253,7 +265,7 @@ pub trait Executor: Send + Sync + 'static {
     fn deliver(&self, task: &ScheduledTask, _id: &str, _text: &str) -> Option<String> {
         task.deliver_voice_device.as_ref().map(|_| "voice: dispositivo no conectado".into())
     }
-    fn attention_changed(&self, _item: &crate::storage::Attention, _resolved: Vec<i64>) {}
+    fn attention_changed(&self, _item: Option<&crate::storage::Attention>, _resolved: Vec<i64>) {}
     /// Notify consumers after a persisted schedule or run change.
     fn schedule_changed(&self) {}
 }
@@ -484,7 +496,7 @@ impl<E: Executor> Scheduler<E> {
                         return Err(error);
                     }
                     drop(store_guard);
-                    if let Some(item) = attention { executor.attention_changed(&item, resolved); }
+                    if attention.is_some() || !resolved.is_empty() { executor.attention_changed(attention.as_ref(), resolved); }
                     let note_result = if let Some(note) = delivery.as_deref().and_then(|text| match &manual { Some(requester) => executor.deliver_manual(&task, &id, text, requester.as_deref()), None => executor.deliver(&task, &id, text) }) {
                         store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &note))
                     } else { Ok(()) };
