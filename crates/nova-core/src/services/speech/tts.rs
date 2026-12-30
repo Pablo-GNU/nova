@@ -7,12 +7,7 @@ use crate::services::ServiceError;
 pub enum Tts { Wyoming(WyomingTts) }
 pub struct WyomingTts { pub config: TtsConfig }
 impl WyomingTts { pub fn new(config: TtsConfig) -> Self { Self { config } } }
-pub fn guess_language(text: &str) -> &'static str {
-    let lower = text.to_lowercase();
-    if lower.chars().any(|c| "áéíóúüñ¿¡".contains(c)) || lower.split(|c: char| !c.is_alphabetic()).any(|w| matches!(w, "el" | "la" | "los" | "las" | "que" | "de" | "hola" | "una" | "por" | "gracias")) { "es" } else { "en" }
-}
-pub(crate) fn speech_chunks(text: &str) -> Vec<String> {
-    let language = guess_language(text);
+pub(crate) fn speech_chunks(text: &str, language: &str) -> Vec<String> {
     let normalized = super::text::normalize(text, language);
     let mut remaining = normalized.as_str();
     let mut chunks = Vec::new();
@@ -37,10 +32,10 @@ impl Tts {
     pub async fn synthesize_stream(&self, text: &str, lang: Option<&str>, voice: Option<&str>, tx: tokio::sync::mpsc::Sender<Pcm>) -> Result<(), ServiceError> {
         if text.chars().count() > 2000 { return Err(error("invalid", "text exceeds 2000 characters")); }
         let Self::Wyoming(p) = self;
-        let language = lang.unwrap_or_else(|| guess_language(text));
+        let language = lang.unwrap_or(&p.config.default_language);
         let text = super::text::normalize(text, language);
         if text.is_empty() { return Ok(()); }
-        let name = voice.or_else(|| p.config.voices.get(language).map(String::as_str)).or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
+        let name = voice.or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
         // Two times the expected speech duration at 15 characters per second,
         // plus one minute. This bound is per synthesis chunk, not per reply.
         let seconds = 60 + (2 * text.chars().count() as u64).div_ceil(15);
@@ -92,10 +87,10 @@ impl Tts {
     pub async fn synthesize(&self, text: &str, lang: Option<&str>, voice: Option<&str>) -> Result<Pcm, ServiceError> {
         if text.chars().count() > 2000 { return Err(error("invalid", "text exceeds 2000 characters")); }
         let Self::Wyoming(p) = self;
-        let language = lang.unwrap_or_else(|| guess_language(text));
+        let language = lang.unwrap_or(&p.config.default_language);
         let text = super::text::normalize(text, language);
         if text.is_empty() { return Ok(Pcm { rate: p.config.out_rate, samples: Vec::new() }); }
-        let name = voice.or_else(|| p.config.voices.get(language).map(String::as_str)).or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
+        let name = voice.or_else(|| p.config.voices.get(&p.config.default_language).map(String::as_str)).ok_or_else(|| error("invalid", "no configured voice"))?;
         let stream = connect(&p.config.endpoint).await?;
         tokio::time::timeout(Duration::from_secs(20), async {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);

@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -77,6 +78,53 @@ class Kokoro:
         event(sock, 'synthesize', {'text': text, 'voice': {'name': voice}})
         return sock, sock.makefile('rb')
 
+    def rendered_pieces(self, text):
+        sock, f = self.request(text)
+        with sock, f:
+            self.assertEqual(read_event(f)[0], 'audio-start')
+            parts = []
+            while True:
+                kind, _, payload = read_event(f)
+                if kind == 'audio-stop':
+                    return parts
+                self.assertEqual(kind, 'audio-chunk')
+                parts.append(''.join(chr(int.from_bytes(payload[i:i + 2], 'little', signed=True))
+                                     for i in range(0, len(payload), 2)))
+
+    def test_short_sentence_joins_next_and_accumulated_limit(self):
+        sentence = ('Te cuento lo que he encontrado en el servidor, que lleva varios días encendido, '
+                    'tiene bastante memoria libre y no muestra errores graves en los registros.')
+        for opener in ('Perfecto. ', 'Sí. '):
+            with self.subTest(opener=opener):
+                text = opener + sentence
+                parts = self.rendered_pieces(text)
+                self.assertEqual(''.join(parts), text)
+                self.assertTrue(24 <= len(parts[0]) <= 90)
+                self.assertNotEqual(parts[0], opener)
+                self.assertTrue(parts[0].endswith(','))
+        opener = 'x' * 33 + '. '
+        parts = self.rendered_pieces(opener + 'y' * 400)
+        self.assertEqual(parts, [opener, 'y' * 90, 'y' * 180, 'y' * 130])
+        text = 'x' * 180 + '. Sí. ' + 'y' * 250
+        parts = self.rendered_pieces(text)
+        self.assertEqual(''.join(parts), text)
+        self.assertNotIn('Sí. ', parts)
+
+    def test_seeded_piece_invariants(self):
+        rng = random.Random(731)
+        for _ in range(50):
+            text = ''.join(rng.choice('abcd 123,:;—.!?\n') for _ in range(rng.randrange(1, 700)))
+            with self.subTest(text=text):
+                parts = self.rendered_pieces(text)
+                self.assertEqual(''.join(parts), text)
+                self.assertTrue(all(parts))
+                if len(text) <= 90:
+                    self.assertEqual(parts, [text])
+                emitted = 0
+                for part in parts:
+                    self.assertLessEqual(len(part), 90 if emitted < 60 else 180)
+                    emitted += len(part)
+
     def test_long_text_streams_without_truncating_long_token(self):
         text = 'Hola mundo. ' + 'x' * 700 + ' final.'
         sock, f = self.request(text)
@@ -92,16 +140,50 @@ class Kokoro:
             self.assertGreater(len(chunks), 1)
             self.assertEqual(b''.join(chunks), b''.join(ord(c).to_bytes(2, 'little', signed=True) for c in text))
 
+    def test_first_piece_limits_and_split_boundaries(self):
+        sample = ('Te cuento lo que he encontrado en el servidor, que lleva varios días encendido, '
+                  'tiene bastante memoria libre, no muestra errores graves en los registros, y además todo funciona.')
+        cases = [
+            (sample, 'Te cuento lo que he encontrado en el servidor, que lleva varios días encendido,'),
+            ('palabra ' * 30 + 'fin', 'palabra ' * 11),
+            ('x' * 90, 'x' * 90),
+            ('x' * 91, 'x' * 90),
+            ('corto,' + 'x' * 100, 'corto,' + 'x' * 84),
+            ('x' * 88 + '12,7' + 'y' * 100, 'x' * 88 + '12'),
+            ('x' * 87 + '10:30' + 'y' * 100, 'x' * 87 + '10'),
+            ('x' * 90 + 'a' * 178 + '12,7' + 'z' * 100, 'x' * 90),
+        ]
+        for text, first in cases:
+            with self.subTest(text=text):
+                sock, f = self.request(text)
+                with sock, f:
+                    self.assertEqual(read_event(f)[0], 'audio-start')
+                    parts = []
+                    while True:
+                        kind, _, payload = read_event(f)
+                        if kind == 'audio-stop':
+                            break
+                        self.assertEqual(kind, 'audio-chunk')
+                        parts.append(''.join(chr(int.from_bytes(payload[i:i + 2], 'little', signed=True))
+                                             for i in range(0, len(payload), 2)))
+                self.assertEqual(parts[0], first)
+                self.assertLessEqual(len(parts[0]), 90)
+                self.assertTrue(all(len(part) <= 180 for part in parts[1:]))
+                self.assertEqual(''.join(parts), text)
+                self.assertTrue(all(not (part.endswith((',', ':')) and part[-2:-1].isdigit()
+                                         and next_part[:1].isdigit())
+                                    for part, next_part in zip(parts, parts[1:])))
+
     def test_sentence_grouping_and_fallbacks(self):
         cases = [
-            ('palabra ' * 18 + 'final.', ['palabra ' * 18 + 'final.']),
-            ('Hola. ' + 'palabra ' * 14 + 'fin.', ['Hola. ' + 'palabra ' * 14 + 'fin.']),
-            ('a' * 100 + ', ' + 'b' * 100 + '.', ['a' * 100 + ',', ' ' + 'b' * 100 + '.']),
-            ('a' * 100 + ' ' + 'b' * 100 + '.', ['a' * 100 + ' ', 'b' * 100 + '.']),
-            ('ñ' * 400 + '.', ['ñ' * 180, 'ñ' * 180, 'ñ' * 40 + '.']),
-            ('Una frase completa. ' * 20, ['Una frase completa. ' * 9,
+            ('palabra ' * 18 + 'final.', ['palabra ' * 11, 'palabra ' * 7 + 'final.']),
+            ('Hola. ' + 'palabra ' * 14 + 'fin.', ['Hola. ' + 'palabra ' * 10, 'palabra ' * 4 + 'fin.']),
+            ('a' * 100 + ', ' + 'b' * 100 + '.', ['a' * 90, 'a' * 10 + ', ' + 'b' * 100 + '.']),
+            ('a' * 100 + ' ' + 'b' * 100 + '.', ['a' * 90, 'a' * 10 + ' ' + 'b' * 100 + '.']),
+            ('ñ' * 400 + '.', ['ñ' * 90, 'ñ' * 180, 'ñ' * 130 + '.']),
+            ('Una frase completa. ' * 20, ['Una frase completa. ' * 4,
                                           'Una frase completa. ' * 9,
-                                          'Una frase completa. ' * 2]),
+                                          'Una frase completa. ' * 7]),
         ]
         for text, expected in cases:
             with self.subTest(length=len(text)):

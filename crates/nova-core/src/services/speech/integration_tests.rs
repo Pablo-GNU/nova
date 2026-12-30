@@ -35,6 +35,29 @@ async fn stt_sequence_and_transcript() {
 }
 
 #[tokio::test]
+async fn streaming_explicit_language_keeps_default_voice_and_explicit_voice_wins() {
+    for (voice, expected) in [(None, "em_alex"), (Some("custom"), "custom")] {
+        let (listener, endpoint) = listener().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let event = read_event(&mut BufReader::new(r)).await.unwrap();
+            assert_eq!(event.kind, "synthesize");
+            assert_eq!(event.data["voice"]["name"], expected);
+            write_event(&mut w, "audio-start", json!({"rate":16000,"width":2,"channels":1}), &[]).await.unwrap();
+            write_event(&mut w, "audio-stop", json!({}), &[]).await.unwrap();
+        });
+        let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+        config.voices.insert("es".into(), "em_alex".into());
+        config.voices.insert("en".into(), "english".into());
+        let tts = Tts::Wyoming(WyomingTts::new(config));
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        tts.synthesize_stream("hello", Some("en"), voice, tx).await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn tts_sequence_and_resampling() {
     let (listener, endpoint) = listener().await;
     let server = tokio::spawn(async move {
@@ -129,7 +152,7 @@ async fn streaming_tts_accepts_more_than_sixty_seconds() {
 #[test]
 fn long_unbroken_unicode_token_is_split_without_loss() {
     let input = "ñ".repeat(4101);
-    let chunks = tts::speech_chunks(&input);
+    let chunks = tts::speech_chunks(&input, "es");
     assert_eq!(chunks.iter().map(|s| s.chars().count()).collect::<Vec<_>>(), vec![2000, 2000, 101]);
     assert_eq!(chunks.concat(), input);
 }
@@ -260,8 +283,11 @@ fn config_defaults_invalid_and_loopback() {
     assert_eq!(normalized.tts.endpoint, "tcp://127.0.0.1:10201");
     std::fs::write(dir.path().join("speech.json"), r#"{"stt":{"endpoint":"tcp://192.0.2.1:10300"}}"#).unwrap();
     assert_eq!(SpeechConfig::load(dir.path()).stt.endpoint, "tcp://127.0.0.1:10300");
-    assert_eq!(tts::guess_language("¡Hola, cómo estás!"), "es");
-    assert_eq!(tts::guess_language("hello there"), "en");
+    std::fs::write(dir.path().join("speech.json"), r#"{"tts":{"endpoint":"tcp://127.0.0.1:10210","voices":{"es":"em_alex","en":"en_US-lessac-medium"}}}"#).unwrap();
+    let live = SpeechConfig::load(dir.path());
+    assert_eq!(live.tts.endpoint, "tcp://127.0.0.1:10210");
+    assert_eq!(live.tts.voices[&live.tts.default_language], "em_alex");
+    assert_eq!(tts::speech_chunks("See https://example.com", &live.tts.default_language), vec!["See el enlace"]);
 }
 
 #[test]
@@ -286,7 +312,7 @@ fn invalid_config_logs_warning() {
 async fn voice_selection_precedence() {
     let (listener, endpoint) = listener().await;
     let server = tokio::spawn(async move {
-        for expected in ["custom", "en_US-lessac-medium", "es_ES-davefx-medium", "en_US-lessac-medium"] {
+        for expected in ["custom", "es_ES-davefx-medium", "es_ES-davefx-medium", "es_ES-davefx-medium"] {
             let (stream, _) = listener.accept().await.unwrap(); let (r, mut w) = stream.into_split();
             let e = read_event(&mut BufReader::new(r)).await.unwrap();
             assert_eq!(e.data["voice"]["name"], expected);
@@ -295,6 +321,7 @@ async fn voice_selection_precedence() {
         }
     });
     let mut config = config::TtsConfig::default(); config.endpoint = endpoint;
+    config.voices.insert("en".into(), "en_US-lessac-medium".into());
     let tts = Tts::Wyoming(WyomingTts::new(config));
     for (text, lang, voice) in [("hello", Some("en"), Some("custom")), ("hello", Some("en"), None), ("hello", Some("fr"), None), ("hello", None, None)] {
         let pcm = tts.synthesize(text, lang, voice).await.unwrap(); assert_eq!(pcm.rate, 16000); assert!(pcm.samples.is_empty());

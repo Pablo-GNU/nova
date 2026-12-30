@@ -98,6 +98,39 @@ async fn stt_resamples_mono_wav() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stt_operator_language_defaults_to_spanish_and_preserves_explicit_english() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], 100).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(dir.join("speech.json"), json!({"stt":{"endpoint":format!("tcp://{}", listener.local_addr().unwrap())}}).to_string()).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let fake = std::thread::spawn(move || {
+        let mut languages = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new(); reader.read_line(&mut line).unwrap();
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if event["type"] == "transcribe" { languages.push(event["data"]["language"].clone()); }
+                let mut payload = vec![0; event["payload_length"].as_u64().unwrap_or(0) as usize]; reader.read_exact(&mut payload).unwrap();
+                if event["type"] == "audio-stop" { break; }
+            }
+            writeln!(stream, "{}", json!({"type":"transcript","data":{"text":"hola"}})).unwrap();
+        }
+        languages
+    });
+    let path = tmp.path().join("in.wav"); std::fs::write(&path, wav(16000, &[1, 2])).unwrap();
+    for input in [json!({"id":9,"op":"speech","action":"stt","path":path}), json!({"id":9,"op":"speech","action":"stt","path":path,"language":"en"})] {
+        assert_eq!(request(&dir, input), vec![json!({"id":9,"event":"transcript","text":"hola"}), json!({"id":9,"ok":true,"event":"done"})]);
+    }
+    let languages = fake.join().unwrap(); server.shutdown().await;
+    assert_eq!(languages, [json!("es"), json!("en")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tts_stream_errors_end_without_done() {
     let tmp = tempfile::tempdir().unwrap(); let dir = tmp.path().join("state");
     init::init(&dir, &["127.0.0.1".into()], 100).unwrap();

@@ -8,6 +8,7 @@ const STT_TIMEOUT_MIN: Duration = Duration::from_secs(15);
 const STT_TIMEOUT_BASE: Duration = Duration::from_secs(10);
 const STT_TIMEOUT_AUDIO_FACTOR: u32 = 1;
 const STT_SAMPLE_RATE: u32 = 16000;
+const DEFAULT_STT_LANGUAGE: &str = "es";
 
 pub fn timeout_for_samples(samples: usize) -> Duration {
     let audio_duration = Duration::from_secs_f64(samples as f64 / STT_SAMPLE_RATE as f64);
@@ -25,7 +26,7 @@ impl Stt {
         let timeout = timeout_for_samples(pcm.samples.len());
         tokio::time::timeout(timeout, async {
             let (r, mut w) = stream.into_split(); let mut r = BufReader::new(r);
-            let data = match lang { Some(l) => json!({"language": l}), None => json!({}) };
+            let data = json!({"language": lang.unwrap_or(DEFAULT_STT_LANGUAGE)});
             write_event(&mut w, "transcribe", data, &[]).await.map_err(|e| error("internal", e))?;
             let format = json!({"rate":16000,"width":2,"channels":1});
             write_event(&mut w, "audio-start", format.clone(), &[]).await.map_err(|e| error("internal", e))?;

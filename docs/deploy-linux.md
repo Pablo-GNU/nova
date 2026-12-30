@@ -81,7 +81,9 @@ The CA rotation is described in the [CA rotation design](design/ca-rotation.md).
 
 ## Speech services (voice)
 
-On the homelab, the optional user services run resident CPU-based faster-whisper speech-to-text and Piper text-to-speech. They listen only on localhost, at TCP ports 10300 and 10200 respectively. Core works without them; voice is unavailable when they are stopped.
+Spanish is currently the only supported language for replies and speech recognition; Spanish sentences may include English technical terms such as push or deploy.
+
+On the homelab, the optional user services run resident CPU-based faster-whisper speech-to-text and Piper text-to-speech. They listen only on localhost, at TCP ports 10300 and 10200 respectively. Core works without them; voice is unavailable when they are stopped. Replies use one configured Spanish voice; Gentle Shell's `persona.json` changes wording only, not voice selection. An explicit TTS voice overrides the default; an explicit language affects text normalization only.
 
 The pins at the top of `deploy/linux/install-speech.sh` are verified against the homelab install and the immutable voice revision. To update them, set `UV_VERSION`, `WHISPER_PKG_VERSION` and `PIPER_PKG_VERSION` to exact package versions, and `PIPER_VOICES_REV` to an immutable Hugging Face piper-voices commit hash, not a branch or tag. Set `ES_ONNX_SHA256`, `ES_JSON_SHA256`, `EN_ONNX_SHA256` and `EN_JSON_SHA256` to the SHA-256 digests of the respective Spanish and English `.onnx` and `.onnx.json` files from that revision. Verify the source and hashes independently before updating them. Update the revision and all four hashes together when changing voices. The installer refuses to run if any pin is empty or contains `__FILL__` and verifies existing voice files. Missing or mismatched files are downloaded from the pinned revision to a temporary file and replaced only after the download passes verification. A failed download or hash check stops the installer and leaves any existing file untouched; correct the pins or source before retrying.
 

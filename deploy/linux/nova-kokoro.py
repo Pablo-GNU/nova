@@ -17,6 +17,7 @@ PIPER = ('127.0.0.1', int(os.environ.get('NOVA_PIPER_PORT', '10200')))
 PIPER_VOICES = {'en_US-lessac-medium', 'es_ES-davefx-medium'}
 FORMAT = {'rate': 24000, 'width': 2, 'channels': 1}
 MAX_TEXT = 2000
+FIRST_PIECE = 90
 PIECE = 180
 INFERENCE_TIMEOUT = float(os.environ.get('NOVA_KOKORO_INFERENCE_TIMEOUT', '60'))
 QUEUE_TIMEOUT = float(os.environ.get('NOVA_KOKORO_QUEUE_TIMEOUT', '180'))
@@ -64,25 +65,44 @@ def pieces(text):
     # Keep sentence terminators and their trailing whitespace together when possible.
     sentences = re.finditer(r'.*?(?:[.!?…]+(?=\s|$)\s*|\n+|$)', text, re.DOTALL)
     pending = ''
+    emitted = 0
     for match in sentences:
         sentence = match.group()
         if not sentence:
             continue
-        if len(pending) + len(sentence) <= PIECE:
+        limit = FIRST_PIECE if emitted < 60 else PIECE
+        if len(pending) + len(sentence) <= limit:
             pending += sentence
             continue
-        if pending:
+        if pending and len(pending) >= 24:
             yield pending
+            emitted += len(pending)
             pending = ''
-        while len(sentence) > PIECE:
-            prefix = sentence[:PIECE]
-            cut = max((i + 1 for i, c in enumerate(prefix) if c in ',;:—'), default=0)
+        joined = len(pending)
+        sentence = pending + sentence
+        pending = ''
+        while True:
+            limit = FIRST_PIECE if emitted < 60 else PIECE
+            if len(sentence) <= limit:
+                break
+            prefix = sentence[:limit]
+            cut = max((i + 1 for i, c in enumerate(prefix)
+                       if i >= 24 and c in ',;:—'
+                       and not (c in ',:' and sentence[i - 1].isdigit()
+                                and i + 1 < len(sentence) and sentence[i + 1].isdigit())), default=0)
             if not cut:
-                cut = max((i + 1 for i, c in enumerate(prefix) if c.isspace() and i > 0), default=0)
+                cut = max((i + 1 for i, c in enumerate(prefix)
+                           if c.isspace() and i >= max(1, joined)), default=0)
             if not cut:
-                cut = PIECE
+                cut = limit
+                # Avoid ending on a numeric separator, even for a hard cut.
+                if (sentence[cut - 1] in ',:' and sentence[cut - 2].isdigit()
+                        and sentence[cut].isdigit()):
+                    cut -= 1
             yield sentence[:cut]
+            emitted += cut
             sentence = sentence[cut:]
+            joined = 0
         pending = sentence
     if pending:
         yield pending

@@ -12,7 +12,7 @@ pub struct SttConfig { pub kind: String, pub endpoint: String }
 pub struct TtsConfig { pub kind: String, pub endpoint: String, pub default_language: String, pub voices: HashMap<String, String>, pub out_rate: u32 }
 impl Default for SpeechConfig { fn default() -> Self { Self { stt: SttConfig::default(), tts: TtsConfig::default() } } }
 impl Default for SttConfig { fn default() -> Self { Self { kind: "wyoming".into(), endpoint: "tcp://127.0.0.1:10300".into() } } }
-impl Default for TtsConfig { fn default() -> Self { Self { kind: "wyoming".into(), endpoint: "tcp://127.0.0.1:10200".into(), default_language: "es".into(), voices: [("es".into(), "es_ES-davefx-medium".into()), ("en".into(), "en_US-lessac-medium".into())].into(), out_rate: 16000 } } }
+impl Default for TtsConfig { fn default() -> Self { Self { kind: "wyoming".into(), endpoint: "tcp://127.0.0.1:10200".into(), default_language: "es".into(), voices: [("es".into(), "es_ES-davefx-medium".into())].into(), out_rate: 16000 } } }
 pub fn valid_endpoint(endpoint: &str) -> bool {
     let Some(address) = endpoint.strip_prefix("tcp://") else { return false };
     address.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)

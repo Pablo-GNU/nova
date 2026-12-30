@@ -32,8 +32,8 @@ mod tests {
     use super::*;
     #[test]
     fn language_and_defaults() {
-        assert_eq!(tts::guess_language("¿Cómo estás?"), "es");
-        assert_eq!(tts::guess_language("hello world"), "en");
+        assert_eq!(SpeechConfig::default().tts.default_language, "es");
+        assert_eq!(SpeechConfig::default().tts.voices.len(), 1);
         assert_eq!(SpeechConfig::default().tts.out_rate, 16000);
     }
     #[tokio::test]

@@ -4379,9 +4379,9 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
             };
             for sentence in sentences {
                 if index == 0 { eprintln!("speak {stream_id}: first sentence ready {:?}", started.elapsed()); }
-                let language = crate::services::speech::tts::guess_language(&sentence);
+                let language = speech.config.tts.default_language.as_str();
                 let normalized = crate::services::speech::text::normalize(&sentence, language);
-                let chunks = crate::services::speech::tts::speech_chunks(&normalized);
+                let chunks = crate::services::speech::tts::speech_chunks(&normalized, language);
                 let count = chunks.len();
                 for (offset, chunk) in chunks.into_iter().enumerate() {
                     synth_chunk.store(index, std::sync::atomic::Ordering::Relaxed);
@@ -4395,7 +4395,7 @@ async fn speak_audio(speech: Arc<crate::services::speech::SpeechService>, tx: mp
             if done { break; }
         }
         if notice {
-            if let Err(error) = speech.tts.synthesize_stream("(el resto, en el texto)", Some("es"), None, pcm_tx.clone()).await {
+            if let Err(error) = speech.tts.synthesize_stream("(el resto, en el texto)", None, None, pcm_tx.clone()).await {
                 eprintln!("speak {stream_id}: continuation notice failed: {}: {}", error.code, error.message);
             }
             return Err(true);
@@ -4638,7 +4638,7 @@ async fn control_connection(
             voice_task = Some(tokio::spawn(async move {
                 let result = if pcm.samples.is_empty() { Ok(String::new()) } else {
                     let timeout = crate::services::speech::stt::timeout_for_samples(pcm.samples.len());
-                    match tokio::time::timeout(timeout, speech.stt.transcribe(&pcm, if wake { Some("es") } else { None })).await {
+                    match tokio::time::timeout(timeout, speech.stt.transcribe(&pcm, None)).await {
                         Ok(result) => result.map(|t| t.text),
                         Err(_) => Err(crate::services::ServiceError { code: "timeout".into(), message: "STT timed out".into() }),
                     }

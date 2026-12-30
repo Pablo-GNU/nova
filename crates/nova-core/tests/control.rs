@@ -4061,7 +4061,7 @@ async fn speech_normalizes_split_deltas_and_notices_missing_text() {
     });
     voice_set(&mut client, true).await;
     send_turn(&mut client, "split-and-drop", None).await;
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), recorded.recv()).await.unwrap().as_deref(), Some("Please read bold at the link for further details."));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), recorded.recv()).await.unwrap().as_deref(), Some("Please read bold at el enlace for further details."));
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), recorded.recv()).await.unwrap().as_deref(), Some("el resto, en el texto"));
     brain.await.unwrap(); tts.abort(); server.shutdown().await;
 }
@@ -4101,6 +4101,56 @@ async fn esp_chunked_speech_prefetches_across_provider_latency() {
         Event::Message(e) => if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason, None); break; }, _ => {}
     } } }).await.unwrap();
     assert_eq!(bytes, 192_000); assert_eq!(last, 1);
+    brain.await.unwrap(); tts.abort(); server.shutdown().await;
+}
+
+#[tokio::test]
+async fn spoken_reply_uses_default_voice_for_every_sentence() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tts = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let Some(line) = BufReader::new(read).lines().next_line().await.unwrap() else { return };
+                let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(event["type"], "synthesize");
+                tx.send(event["data"].clone()).unwrap();
+                let _ = write.write_all(b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000,\"width\":2,\"channels\":1}}\n{\"type\":\"audio-stop\"}\n").await;
+            });
+        }
+    });
+    let (_tmp, _store, server, mut client) = chat_fixture_prepared_config(Duration::from_secs(3600), nova_proto::VOICE_MINOR, move |dir| {
+        std::fs::write(dir.join("speech.json"), serde_json::to_vec(&serde_json::json!({"tts":{"endpoint":format!("tcp://127.0.0.1:{port}"),"voices":{"es":"em_alex","en":"en_US-lessac-medium"}}})).unwrap()).unwrap();
+    }, true).await;
+    let (brain_io, fake) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(brain_io);
+    server.set_brain_for_test(nova_core::brain::client::BrainClient::new(read, write));
+    let brain = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(fake);
+        let mut lines = BufReader::new(read).lines();
+        let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        for event in [
+            serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}),
+            serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Haz un push a master cuando termines con el resto. "}}),
+            serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Listo, ya he creado el pull request y el deploy."}}),
+            serde_json::json!({"type":"agent_settled","aborted":false}),
+        ] { write.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
+        let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"Haz un push a master cuando termines con el resto. Listo, ya he creado el pull request y el deploy."}})).as_bytes()).await.unwrap();
+    });
+    voice_set(&mut client, true).await; send_turn(&mut client, "voice-test", None).await;
+    spoken_final(&mut client).await; let sid = spoken_start(&mut client).await;
+    tokio::time::timeout(Duration::from_secs(5), async { loop { if let Event::Message(e) = client.next().await.unwrap() { if let Message::ControlSpeakEnd(end) = e.message { assert_eq!(end.stream_id, sid); assert_eq!(end.reason, None); break; } } } }).await.unwrap();
+    let mut requests = Vec::new(); while let Ok(request) = rx.try_recv() { requests.push(request); }
+    assert!(requests.len() >= 2, "{requests:?}");
+    let text = requests.iter().map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>().join(" ");
+    assert!(text.contains("Haz un push a master cuando termines con el resto.")); assert!(text.contains("Listo, ya he creado el pull request y el deploy."));
+    assert!(requests.iter().all(|r| r["voice"]["name"] == "em_alex"), "{requests:?}");
     brain.await.unwrap(); tts.abort(); server.shutdown().await;
 }
 
@@ -4884,7 +4934,7 @@ async fn wake_test_transcript_and_brain() {
 async fn wake_test_language_and_empty_transcript() {
     for (wake, text, language) in [
         (true, "Oye Nova", Some("es")),
-        (false, "", None),
+        (false, "", Some("es")),
     ] {
         let (port, mut requests, fake) = fake_stt_record(text.into()).await;
         let (_tmp, _store, server, mut client) = chat_fixture_esp(port, 16).await;
