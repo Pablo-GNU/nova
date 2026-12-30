@@ -102,6 +102,8 @@ A bare name selects a copy in `--state-dir`, or a file in the current directory 
 nova-core backup verify /path/to/copy.novabackup
 ```
 
+Restore only copies of known origin, because anyone with a copy can make another that opens with the same passphrase.
+
 Stop core before restoring into a new, non-existing directory:
 
 ```sh
@@ -114,7 +116,7 @@ Move the previous state aside, put the restored directory in its place, run
 must be paired again.
 
 Automatic copies run daily from 04:00 Europe/Madrid, with up to three attempts; the last seven
-days are kept. A notice appears only if the daily copy fails.
+days are kept. A notice appears if the daily copy fails or after two days without a good copy.
 
 ## Speech services (voice)
 

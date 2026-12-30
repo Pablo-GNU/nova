@@ -14,6 +14,20 @@ fn ok(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 #[test]
+fn rejects_uninitialized_state() {
+    let temp = tempfile::tempdir().unwrap();
+    for command in ["passphrase", "now"] {
+        for state in [temp.path().join("missing"), temp.path().to_path_buf()] {
+            let output = run(&["backup", command, "--state-dir", state.to_str().unwrap()], "a long password\na long password\n");
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, b"");
+            assert_eq!(output.stderr, "Ese directorio no es una instalación de Nova.\n".as_bytes());
+            assert!(!temp.path().join("missing").exists());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+    }
+}
+#[test]
 fn backup_round_trip_cli() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
@@ -37,12 +51,28 @@ fn backup_round_trip_cli() {
     std::fs::write(&local, b"corrupt").unwrap();
     let password = format!("{pass}\n");
     let invoke = |args: &[&str]| run_at(args, &password, temp.path());
+    let backups = std::path::Path::new(state).join("backups");
+    let old_name = format!(".verify-{}", "a".repeat(32));
+    let recent_name = format!(".verify-{}", "b".repeat(32));
+    let link_name = format!(".verify-{}", "c".repeat(32));
+    let similar = format!(".verify-{}z", "d".repeat(32));
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    for name in [&old_name, &recent_name, &similar] { std::fs::create_dir(backups.join(name)).unwrap(); }
+    for name in [&old_name, &similar] { std::fs::File::open(backups.join(name)).unwrap().set_modified(old_time).unwrap(); }
+    std::os::unix::fs::symlink(backups.join(&similar), backups.join(&link_name)).unwrap();
     let verified = ok(&invoke(&["backup", "verify", file, "--state-dir", state]));
+    assert!(!backups.join(&old_name).exists());
+    for name in [&recent_name, &similar, &link_name] { assert!(std::fs::symlink_metadata(backups.join(name)).is_ok()); }
     assert!(verified.contains(managed.to_str().unwrap()));
     assert!(verified.contains("Aviso: ") && verified.contains("memoria"));
     assert_eq!(invoke(&["backup", "verify", &format!("./{file}"), "--state-dir", state]).status.code(), Some(1));
     let target = temp.path().join("selected");
+    let partial = temp.path().join(format!("selected.partial-{}", "a".repeat(32)));
+    let other = temp.path().join(format!("other.partial-{}", "b".repeat(32)));
+    std::fs::create_dir(&partial).unwrap(); std::fs::create_dir(&other).unwrap();
+    for p in [&partial, &other] { std::fs::File::open(p).unwrap().set_modified(old_time).unwrap(); }
     let restored = ok(&invoke(&["backup", "restore", file, "--state-dir", state, "--to", target.to_str().unwrap()]));
+    assert!(!partial.exists()); assert!(other.exists());
     assert!(restored.contains(managed.to_str().unwrap()) && restored.contains("memoria"));
     std::fs::copy(&managed, &local).unwrap();
     std::fs::write(&managed, b"corrupt").unwrap();
@@ -57,7 +87,7 @@ fn backup_round_trip_cli() {
     assert_eq!(bad.stderr, "Contraseña incorrecta.\n".as_bytes());
     assert!(!String::from_utf8_lossy(&bad.stdout).contains("wrong"));
     assert!(!String::from_utf8_lossy(&bad.stderr).contains("wrong"));
-    assert!(!std::fs::read_dir(std::path::Path::new(state).join("backups")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".verify-")));
+    assert!(backups.join(&recent_name).exists());
     let restored = temp.path().join("restored");
     let target = restored.to_str().unwrap();
     ok(&run(&["backup", "restore", file, "--state-dir", state, "--to", target], &format!("{pass}\n")));
@@ -66,7 +96,7 @@ fn backup_round_trip_cli() {
     assert_eq!(std::fs::read(restored.join("secrets.key")).unwrap(), std::fs::read(std::path::Path::new(state).join("secrets.key")).unwrap());
     let again = run(&["backup", "restore", file, "--state-dir", state, "--to", target], &format!("{pass}\n"));
     assert_eq!(again.status.code(), Some(1));
-    assert_eq!(again.stderr, "No se pudo restaurar la copia.\n".as_bytes());
+    assert_eq!(again.stderr, "El destino ya existe.\n".as_bytes());
     assert_eq!(std::fs::read(restored.join("secrets.key")).unwrap(), [7u8; 32]);
     let missing = run(&["backup", "verify", "missing", "--state-dir", state], &format!("{pass}\n"));
     assert_eq!(missing.status.code(), Some(1));
@@ -110,7 +140,9 @@ fn terminal_no_echo_and_restoration() {
         while !bytes.ends_with(expected.as_bytes()) { stdout.read_exact(&mut b).unwrap(); bytes.push(b[0]); }
     }
     for mismatch in [false,true] {
-        let temp=tempfile::tempdir().unwrap(); let (mut master,slave)=pty(); let initial=attrs(&slave);
+        let temp=tempfile::tempdir().unwrap();
+        ok(&run(&["init", "--state-dir", temp.path().join("state").to_str().unwrap(), "--name", "localhost"], ""));
+        let (mut master,slave)=pty(); let initial=attrs(&slave);
         let mut child=Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["backup","passphrase","--state-dir",temp.path().join("state").to_str().unwrap()])
             .stdin(Stdio::from(slave.try_clone().unwrap())).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut stdout=child.stdout.take().unwrap();
@@ -123,7 +155,9 @@ fn terminal_no_echo_and_restoration() {
         let mut echoed=Vec::new(); let _=master.read_to_end(&mut echoed);
         assert!(!String::from_utf8_lossy(&echoed).contains("password"));
     }
-    let temp=tempfile::tempdir().unwrap(); let (master,slave)=pty();
+    let temp=tempfile::tempdir().unwrap();
+    ok(&run(&["init", "--state-dir", temp.path().join("state").to_str().unwrap(), "--name", "localhost"], ""));
+    let (master,slave)=pty();
     let mut child=Command::new(env!("CARGO_BIN_EXE_nova-core")).args(["backup","passphrase","--state-dir",temp.path().join("state").to_str().unwrap()])
         .stdin(Stdio::from(slave)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     prompt(child.stdout.as_mut().unwrap(),"Contraseña nueva: "); drop(master);

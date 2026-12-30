@@ -1,14 +1,19 @@
-use std::{fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write}, os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}};
+use std::{fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write}, os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}}, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 use sha2::{Digest, Sha256};
 use super::seal;
 
 #[derive(Debug)]
 pub(crate) struct Restored { pub created_at: i64, pub core_version: String, pub schema: i64, pub files: usize, pub excluded: Vec<String>, pub warnings: Vec<String> }
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ExtractError { WrongPassphrase, Corrupt, Unsupported, NewerSchema, Io }
+pub(crate) enum ExtractError { WrongPassphrase, Corrupt, Unsupported, NewerSchema, Exists, NoSpace, Permission, Io }
+impl From<std::io::Error> for ExtractError {
+    fn from(e: std::io::Error) -> Self {
+        match e.raw_os_error() { Some(libc::ENOSPC) | Some(libc::EDQUOT) => Self::NoSpace, Some(libc::EACCES) | Some(libc::EPERM) => Self::Permission, Some(libc::EEXIST) => Self::Exists, _ => Self::Io }
+    }
+}
 impl std::fmt::Display for ExtractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self { Self::WrongPassphrase => "Contraseña incorrecta.", Self::Corrupt => "La copia está dañada.", Self::Unsupported => "Formato no compatible.", Self::NewerSchema => "La copia requiere una versión más reciente.", Self::Io => "No se pudo restaurar la copia." })
+        f.write_str(match self { Self::WrongPassphrase => "Contraseña incorrecta.", Self::Corrupt => "La copia está dañada.", Self::Unsupported => "Formato no compatible.", Self::NewerSchema => "La copia requiere una versión más reciente.", Self::Exists => "El destino ya existe.", Self::NoSpace => "No hay espacio.", Self::Permission => "No hay permiso.", Self::Io => "No se pudo restaurar la copia." })
     }
 }
 #[derive(serde::Deserialize)]
@@ -26,12 +31,25 @@ fn valid_paths(paths: &[&str]) -> bool {
     if paths.iter().any(|p| !seen.insert(*p)) { return false; }
     paths.iter().all(|p| p.match_indices('/').all(|(i, _)| !seen.contains(&p[..i])))
 }
+pub(crate) fn clean_stale(parent: &Path, prefix: &std::ffi::OsStr) {
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name(); let bytes = name.as_bytes(); let prefix = prefix.as_bytes();
+        let Some(suffix) = bytes.strip_prefix(prefix) else { continue };
+        if suffix.len() != 32 || !suffix.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) { continue; }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else { continue };
+        if !metadata.file_type().is_dir() { continue; }
+        if metadata.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|age| age > Duration::from_secs(3600)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
 struct WorkDir(PathBuf);
 impl Drop for WorkDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 fn directory(path: &Path) -> Result<(), ExtractError> {
-    fs::DirBuilder::new().mode(0o700).create(path).map_err(|_| ExtractError::Io)
+    fs::DirBuilder::new().mode(0o700).create(path).map_err(ExtractError::from)
 }
-fn sync_dir(path: &Path) -> Result<(), ExtractError> { File::open(path).and_then(|f| f.sync_all()).map_err(|_| ExtractError::Io) }
+fn sync_dir(path: &Path) -> Result<(), ExtractError> { File::open(path).and_then(|f| f.sync_all()).map_err(ExtractError::from) }
 fn check_db(path: &Path, schema: Option<i64>) -> Result<(), ExtractError> {
     let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_| ExtractError::Corrupt)?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|_| ExtractError::Corrupt)?;
@@ -49,18 +67,26 @@ pub(crate) fn extract(passphrase: &str, archive: &Path, target: &Path, max_schem
 pub(crate) fn extract_file(passphrase: &str, archive: File, target: &Path, max_schema: i64) -> Result<Restored, ExtractError> {
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = target.file_name().ok_or(ExtractError::Io)?;
-    match fs::symlink_metadata(target) { Ok(_) => return Err(ExtractError::Io), Err(e) if e.kind()==std::io::ErrorKind::NotFound => (), Err(_) => return Err(ExtractError::Io) }
+    let mut prefix = name.to_os_string(); prefix.push(".partial-");
+    clean_stale(parent, &prefix);
+    match fs::symlink_metadata(target) { Ok(_) => return Err(ExtractError::Exists), Err(e) if e.kind()==std::io::ErrorKind::NotFound => (), Err(e) => return Err(e.into()) }
     let work = loop {
         let mut random = [0u8;16]; getrandom::fill(&mut random).map_err(|_| ExtractError::Io)?;
         let mut name = name.to_os_string(); name.push(format!(".partial-{}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         let path = parent.join(name);
-        match fs::DirBuilder::new().mode(0o700).create(&path) { Ok(()) => break WorkDir(path), Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => continue, Err(_) => return Err(ExtractError::Io) }
+        match fs::DirBuilder::new().mode(0o700).create(&path) { Ok(()) => break WorkDir(path), Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(e.into()) }
     };
     let payload_path=work.0.join("payload.tar.gz");
-    let mut payload=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&payload_path).map_err(|_|ExtractError::Io)?;
-    payload.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_|ExtractError::Io)?;
-    seal::open(passphrase,archive, &mut payload).map_err(|e|match e { seal::SealError::WrongPassphrase=>ExtractError::WrongPassphrase, seal::SealError::Corrupt=>ExtractError::Corrupt, seal::SealError::Unsupported=>ExtractError::Unsupported, seal::SealError::Io=>ExtractError::Io })?;
-    payload.seek(SeekFrom::Start(0)).map_err(|_|ExtractError::Io)?;
+    let mut payload=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&payload_path).map_err(ExtractError::from)?;
+    payload.set_permissions(fs::Permissions::from_mode(0o600)).map_err(ExtractError::from)?;
+    struct Output<'a> { file: &'a mut File, error: Option<ExtractError> }
+    impl Write for Output<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> { self.file.write(data).inspect_err(|e| self.error = Some(ExtractError::from(std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0))))) }
+        fn flush(&mut self) -> std::io::Result<()> { self.file.flush().inspect_err(|e| self.error = Some(ExtractError::from(std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0))))) }
+    }
+    let mut output = Output { file: &mut payload, error: None };
+    seal::open(passphrase,archive, &mut output).map_err(|e|match e { seal::SealError::WrongPassphrase=>ExtractError::WrongPassphrase, seal::SealError::Corrupt=>ExtractError::Corrupt, seal::SealError::Unsupported=>ExtractError::Unsupported, seal::SealError::Io=>output.error.unwrap_or(ExtractError::Io) })?;
+    payload.seek(SeekFrom::Start(0)).map_err(ExtractError::from)?;
     let mut tar=tar::Archive::new(flate2::bufread::GzDecoder::new(BufReader::new(payload)));
     let mut entries=tar.entries().map_err(|_|ExtractError::Corrupt)?;
     let mut first=entries.next().ok_or(ExtractError::Corrupt)?.map_err(|_|ExtractError::Corrupt)?;
@@ -79,13 +105,13 @@ pub(crate) fn extract_file(passphrase: &str, archive: File, target: &Path, max_s
         last_size=entry.size();
         let path=state.join(&expected.path); let mut current=state.clone();
         if let Some(parent)=Path::new(&expected.path).parent() { for component in parent.components() { current.push(component); if !current.exists() { directory(&current)?; dirs.push(current.clone()); } } }
-        let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|_|ExtractError::Io)?;
-        out.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_|ExtractError::Io)?;
+        let mut out=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(ExtractError::from)?;
+        out.set_permissions(fs::Permissions::from_mode(0o600)).map_err(ExtractError::from)?;
         let mut hash=Sha256::new(); let mut total=0u64; let mut buf=[0u8;65536];
         let mut limited = (&mut entry).take(expected.bytes);
-        loop { let n=limited.read(&mut buf).map_err(|_|ExtractError::Corrupt)?; if n==0 {break} total=total.checked_add(n as u64).ok_or(ExtractError::Corrupt)?; hash.update(&buf[..n]); out.write_all(&buf[..n]).map_err(|_|ExtractError::Io)?; }
+        loop { let n=limited.read(&mut buf).map_err(|_|ExtractError::Corrupt)?; if n==0 {break} total=total.checked_add(n as u64).ok_or(ExtractError::Corrupt)?; hash.update(&buf[..n]); out.write_all(&buf[..n]).map_err(ExtractError::from)?; }
         if total!=expected.bytes || format!("{:x}",hash.finalize())!=expected.sha256 { return Err(ExtractError::Corrupt); }
-        out.sync_all().map_err(|_|ExtractError::Io)?;
+        out.sync_all().map_err(ExtractError::from)?;
     }
     drop(entries);
     let mut gzip=tar.into_inner();
@@ -99,9 +125,9 @@ pub(crate) fn extract_file(passphrase: &str, archive: File, target: &Path, max_s
     check_db(&state.join("core.db"),Some(manifest.schema))?;
     let engram=state.join("brain/root/.engram-brain/engram.db"); if engram.exists() { check_db(&engram,None)?; }
     for dir in dirs.iter().rev() { sync_dir(dir)?; }
-    fs::remove_file(payload_path).map_err(|_|ExtractError::Io)?; sync_dir(&work.0)?;
-    match fs::symlink_metadata(target) { Ok(_) => return Err(ExtractError::Io), Err(e) if e.kind()==std::io::ErrorKind::NotFound => (), Err(_) => return Err(ExtractError::Io) }
-    rustix::fs::renameat_with(rustix::fs::CWD, &state, rustix::fs::CWD, target, rustix::fs::RenameFlags::NOREPLACE).map_err(|_|ExtractError::Io)?;
+    fs::remove_file(payload_path).map_err(ExtractError::from)?; sync_dir(&work.0)?;
+    match fs::symlink_metadata(target) { Ok(_) => return Err(ExtractError::Exists), Err(e) if e.kind()==std::io::ErrorKind::NotFound => (), Err(e) => return Err(e.into()) }
+    rustix::fs::renameat_with(rustix::fs::CWD, &state, rustix::fs::CWD, target, rustix::fs::RenameFlags::NOREPLACE).map_err(|e| ExtractError::from(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
     // Publication has succeeded even if the final parent sync fails.
     let _ = sync_dir(parent);
     Ok(Restored { created_at:manifest.created_at, core_version:manifest.core_version, schema:manifest.schema, files:manifest.files.len(), excluded:manifest.excluded, warnings:manifest.warnings })
@@ -158,9 +184,9 @@ mod tests {
         for (name,data,error) in cases { fs::write(&archive,data).unwrap(); assert_eq!(extract(PASS,&archive,&parent.join("target"),42).unwrap_err(),error,"{name}"); assert_eq!(fs::read_dir(&parent).unwrap().count(),0,"{name}"); }
         let data=sealed(&[(T::Regular,"manifest.json",&good)]);
         for (name,pass,bytes,error) in [("password","wrong",data.clone(),ExtractError::WrongPassphrase),("flipped",PASS,{let mut b=data.clone(); *b.last_mut().unwrap()^=1; b},ExtractError::Corrupt),("truncated",PASS,data[..data.len()-1].to_vec(),ExtractError::Corrupt)] { fs::write(&archive,bytes).unwrap(); assert_eq!(extract(pass,&archive,&parent.join("target"),42).unwrap_err(),error,"{name}"); assert_eq!(fs::read_dir(&parent).unwrap().count(),0); }
-        fs::create_dir(parent.join("target")).unwrap(); fs::write(parent.join("target/keep"),b"safe").unwrap(); fs::write(&archive,data).unwrap(); assert_eq!(extract(PASS,&archive,&parent.join("target"),42).unwrap_err(),ExtractError::Io); assert_eq!(fs::read(parent.join("target/keep")).unwrap(),b"safe"); assert_eq!(fs::read_dir(&parent).unwrap().count(),1);
-        let empty=parent.join("empty"); fs::create_dir(&empty).unwrap(); assert_eq!(extract(PASS,&archive,&empty,42).unwrap_err(),ExtractError::Io); assert_eq!(fs::read_dir(&empty).unwrap().count(),0);
-        let link=parent.join("link"); std::os::unix::fs::symlink(&empty,&link).unwrap(); assert_eq!(extract(PASS,&archive,&link,42).unwrap_err(),ExtractError::Io); assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink()); assert_eq!(fs::read_link(&link).unwrap(),empty); assert_eq!(fs::read_dir(&parent).unwrap().count(),3);
+        fs::create_dir(parent.join("target")).unwrap(); fs::write(parent.join("target/keep"),b"safe").unwrap(); fs::write(&archive,data).unwrap(); assert_eq!(extract(PASS,&archive,&parent.join("target"),42).unwrap_err(),ExtractError::Exists); assert_eq!(fs::read(parent.join("target/keep")).unwrap(),b"safe"); assert_eq!(fs::read_dir(&parent).unwrap().count(),1);
+        let empty=parent.join("empty"); fs::create_dir(&empty).unwrap(); assert_eq!(extract(PASS,&archive,&empty,42).unwrap_err(),ExtractError::Exists); assert_eq!(fs::read_dir(&empty).unwrap().count(),0);
+        let link=parent.join("link"); std::os::unix::fs::symlink(&empty,&link).unwrap(); assert_eq!(extract(PASS,&archive,&link,42).unwrap_err(),ExtractError::Exists); assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink()); assert_eq!(fs::read_link(&link).unwrap(),empty); assert_eq!(fs::read_dir(&parent).unwrap().count(),3);
     }
     #[test]
     fn round_trip() {

@@ -19,6 +19,7 @@ pub enum BackupCommand {
 struct WorkDir(PathBuf);
 impl Drop for WorkDir { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
 fn work_dir(parent: &Path) -> Result<WorkDir,String> {
+    extract::clean_stale(parent, std::ffi::OsStr::new(".verify-"));
     loop {
         let mut random=[0u8;16]; getrandom::fill(&mut random).map_err(|_| "No se pudo verificar la copia.".to_string())?;
         let name=format!(".verify-{}",random.iter().map(|b|format!("{b:02x}")).collect::<String>());
@@ -93,6 +94,7 @@ fn read_secret(prompt: &str) -> Result<String, String> {
 pub fn run(command: BackupCommand) -> Result<(), String> {
     match command {
         BackupCommand::Passphrase { state_dir } => {
+            if !state_dir.join("core.db").is_file() { return Err("Ese directorio no es una instalación de Nova.".into()); }
             let manager=Manager::new(state_dir);
             println!("Si pierde la contraseña, las copias serán irrecuperables.");
             let current=if manager.configured() { Some(read_secret("Contraseña actual: ")?) } else { None };
@@ -103,6 +105,7 @@ pub fn run(command: BackupCommand) -> Result<(), String> {
             println!("Contraseña configurada.");
         }
         BackupCommand::Now { state_dir } => {
+            if !state_dir.join("core.db").is_file() { return Err("Ese directorio no es una instalación de Nova.".into()); }
             let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "No se pudo leer la fecha.".to_string())?.as_secs() as i64;
             let done=Manager::new(state_dir).run(Kind::Manual,now).map_err(|e|match e { RunError::NotConfigured=>"Configure primero la contraseña.".into(), RunError::Busy=>"Ya hay una copia en curso.".into(), RunError::Failed(s)=>s })?;
             println!("Archivo: {}\nTamaño: {} bytes",done.file,done.bytes);

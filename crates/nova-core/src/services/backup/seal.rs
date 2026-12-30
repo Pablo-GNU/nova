@@ -88,7 +88,8 @@ impl BackupKeys {
         let envelope: KeyFile = serde_json::from_slice(&bytes).map_err(|_| SealError::Corrupt)?;
         if digest::digest(&digest::SHA512, &envelope.data).as_ref() != envelope.checksum { return Err(SealError::Corrupt); }
         let keys: Self = serde_json::from_slice(&envelope.data).map_err(|_| SealError::Corrupt)?;
-        if keys.version != 1 || keys.public_key.len() != 1568 || keys.wrapped_key.len() != 3184 { return Err(SealError::Corrupt); }
+        if keys.version != 1 { return Err(SealError::Unsupported); }
+        if keys.public_key.len() != 1568 || keys.wrapped_key.len() != 3184 { return Err(SealError::Corrupt); }
         Ok(keys)
     }
     pub fn verify_passphrase(&self, passphrase: &str) -> bool { self.unwrap(passphrase).is_ok() }
@@ -251,15 +252,18 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(BackupKeys::load(&path).unwrap().verify_passphrase(PASS));
-        let mut contents = std::fs::read(&path).unwrap();
-        let last = contents.len() - 2; contents[last] ^= 1;
-        std::fs::write(&path, contents).unwrap();
+        let mut envelope: KeyFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        envelope.checksum[0] ^= 1;
+        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
         assert!(matches!(BackupKeys::load(&path), Err(SealError::Corrupt)));
         #[cfg(unix)] {
             use std::os::unix::fs::symlink;
+            keys.save(&path).unwrap();
             let link = dir.path().join("link"); symlink(&path, &link).unwrap();
             assert!(BackupKeys::load(&link).is_err());
         }
+        let mut future = keys.clone(); future.version = 2; future.save(&path).unwrap();
+        assert!(matches!(BackupKeys::load(&path), Err(SealError::Unsupported)));
         let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(dir.path().join("archive")).unwrap();
         let result = seal_verified(&keys, &b"payload"[..], &mut file).unwrap();
         assert_eq!(result.bytes, 7);
