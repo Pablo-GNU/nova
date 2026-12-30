@@ -91,13 +91,13 @@ pub(crate) fn list(dest: &Path) -> io::Result<Vec<BackupInfo>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{fs, io::Read, os::unix::fs::{symlink, PermissionsExt}};
-    const PASS: &str = "correct horse battery staple";
-    const NOW: i64 = 1700000000;
-    fn enough(_: &Path) -> io::Result<(u64,u64)> { Ok((10_000_000_000, 20_000_000_000)) }
-    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, BackupKeys) {
+    pub(in crate::services::backup) const PASS: &str = "correct horse battery staple";
+    pub(in crate::services::backup) const NOW: i64 = 1700000000;
+    pub(in crate::services::backup) fn enough(_: &Path) -> io::Result<(u64,u64)> { Ok((10_000_000_000, 20_000_000_000)) }
+    pub(in crate::services::backup) fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, BackupKeys) {
         let t = tempfile::tempdir().unwrap(); let state = t.path().join("state"); let dest = t.path().join("dest"); fs::create_dir(&state).unwrap();
         rusqlite::Connection::open(state.join("core.db")).unwrap().execute_batch("PRAGMA user_version=42; CREATE TABLE t(x)").unwrap();
         let keys = BackupKeys::create_test(PASS).unwrap(); (t,state,dest,keys)

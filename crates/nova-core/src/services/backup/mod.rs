@@ -2,6 +2,10 @@ pub mod seal;
 
 #[cfg(unix)]
 #[allow(dead_code)]
+mod extract;
+
+#[cfg(unix)]
+#[allow(dead_code)]
 mod archive;
 
 #[cfg(unix)]
