@@ -1,5 +1,5 @@
-.question-card{box-sizing:border-box;min-width:0;border:3px solid var(--ink,#160f20);box-shadow:4px 4px 0 var(--ink,#160f20);margin:0 4px 12px 0;padding:8px 12px 12px;background:var(--paper,#fff9e8);color:var(--ink,#160f20);overflow-wrap:anywhere}
-.question-card-plain{border:0;box-shadow:none;background:transparent;padding:8px 0 12px}
+.question-card.question-card{box-sizing:border-box;min-width:0;border:3px solid var(--ink,#160f20);box-shadow:4px 4px 0 var(--ink,#160f20);margin:0 4px 12px 0;padding:8px 12px 12px;background:var(--paper,#fff9e8);color:var(--ink,#160f20);overflow-wrap:anywhere}
+.question-card.question-card-plain{border:0;box-shadow:none;background:transparent;padding:8px 0 12px;margin:0}
 .question-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-weight:900}
 .question-card-number{display:inline-grid;place-items:center;min-height:32px;padding:0 8px;background:var(--ink,#160f20);color:var(--paper,#fff9e8)}
 .question-card-title{margin:0 0 8px;font:900 18px/1.1 'Arial Narrow',Arial,sans-serif}
@@ -18,4 +18,4 @@
 @media(max-width:600px){.question-card-option{min-height:44px}}
 @media(prefers-reduced-motion:reduce){.question-card,.question-card-option,.question-card-input,.question-card-submit{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 .question-card-custom{grid-column:1/-1}.question-card-other{grid-column:1/-1}
-.question-card-section{border:3px solid var(--ink,#160f20);box-shadow:4px 4px 0 var(--ink,#160f20);margin:0 4px 12px 0;padding:8px 12px 12px}.question-card-section .question-card-number{min-width:32px}.question-card-option[role=radio] .question-card-tick{border-radius:50%}.question-card-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:3px solid var(--ink,#160f20);padding-top:8px}.question-card-counter{font:900 13px system-ui}
+.question-card-section.question-card-section{border:3px solid var(--ink,#160f20);box-shadow:4px 4px 0 var(--ink,#160f20);margin:0 4px 12px 0;padding:8px 12px 12px}.question-card-section .question-card-number{min-width:32px}.question-card-option[role=radio] .question-card-tick{border-radius:50%}.question-card-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:3px solid var(--ink,#160f20);padding-top:8px}.question-card-counter{font:900 13px system-ui}
