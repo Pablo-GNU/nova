@@ -83,9 +83,11 @@ pub fn launch_unverified(message: &str) -> bool {
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.18).
+/// Highest minor version this crate speaks (wire 1.19).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 18;
+pub const PROTOCOL_MINOR: u64 = 19;
+/// Minimum negotiated minor for structured questions.
+pub const QUESTION_MINOR: u64 = 19;
 /// Minimum negotiated minor for default location messages.
 pub const LOCATION_MINOR: u64 = 18;
 /// Minimum minor for trust updates.
@@ -211,6 +213,27 @@ fn invalid_options(options: &[String]) -> bool {
         || options
             .iter()
             .any(|option| option.chars().count() > MAX_ASK_OPTION_CHARS)
+}
+
+fn invalid_values(values: &[String]) -> bool {
+    invalid_options(values) || values.iter().enumerate().any(|(i, value)| values[..i].contains(value))
+}
+
+fn invalid_question(question: &QuestionInfo, options: Option<&Vec<String>>) -> bool {
+    let Some(options) = options else { return true; };
+    question.descriptions.len() != options.len()
+        || question.checked.len() != options.len()
+        || question.descriptions.iter().flatten().any(|s| s.chars().count() > 500)
+        || question.header.as_ref().is_some_and(|s| s.chars().count() > 80)
+        || question.text.as_ref().is_some_and(|s| s.len() > MAX_ATTENTION_DETAIL_BYTES)
+}
+
+fn invalid_answer(answer: &SessionAnswer) -> bool {
+    answer.session.is_empty()
+        || answer.values.as_ref().is_some_and(|v| invalid_values(v))
+        || usize::from(answer.confirmed.is_some())
+            + usize::from(answer.value.is_some() || answer.values.is_some())
+            + usize::from(answer.cancelled.is_some()) != 1
 }
 
 /// Consecutive missed heartbeats after which a node is marked offline (design §6.2/§6.3).
@@ -377,12 +400,7 @@ impl Envelope {
             Message::ControlSessionRead(r) => r.node.is_empty() || r.request.session.is_empty(),
             Message::ControlSessionClose(r) => r.node.is_empty() || r.request.session.is_empty(),
             Message::ControlSessionAnswer(r) => {
-                r.node.is_empty()
-                    || r.request.session.is_empty()
-                    || usize::from(r.request.confirmed.is_some())
-                        + usize::from(r.request.value.is_some())
-                        + usize::from(r.request.cancelled.is_some())
-                        != 1
+                r.node.is_empty() || invalid_answer(&r.request)
             }
             Message::ControlSessionReadResult(r) => {
                 r.records.iter().any(|r| !r.record.is_object())
@@ -394,10 +412,14 @@ impl Envelope {
                     || r.options
                         .as_ref()
                         .is_some_and(|options| invalid_options(options))
+                    || r.question.as_ref().is_some_and(|q| invalid_question(q, r.options.as_ref()))
                     || r.detail
                         .as_ref()
                         .is_some_and(|s| s.len() > MAX_ATTENTION_DETAIL_BYTES)
             }
+            Message::ControlAttentionAnswer(r) => r.values.as_ref().is_some_and(|v| invalid_values(v)),
+            Message::ControlAttentionListResult(r) => r.items.iter().any(|item| item.options.as_ref().is_some_and(|o| invalid_options(o)) || item.question.as_ref().is_some_and(|q| invalid_question(q, item.options.as_ref()))),
+            Message::ControlAttentionChanged(r) => r.item.as_ref().is_some_and(|item| item.options.as_ref().is_some_and(|o| invalid_options(o)) || item.question.as_ref().is_some_and(|q| invalid_question(q, item.options.as_ref()))),
             Message::ControlChatPush(r) => r.asks.as_ref().is_some_and(|asks| {
                 r.kind != ControlChatPushKind::Final
                     || asks.len() > MAX_PUSH_ASKS
@@ -428,11 +450,7 @@ impl Envelope {
             Message::SessionRead(r) => r.session.is_empty(),
             Message::SessionClose(r) => r.session.is_empty(),
             Message::SessionAnswer(r) | Message::SessionAnswerVerified(r) => {
-                r.session.is_empty()
-                    || usize::from(r.confirmed.is_some())
-                        + usize::from(r.value.is_some())
-                        + usize::from(r.cancelled.is_some())
-                        != 1
+                invalid_answer(r)
             }
             Message::SessionReadResult(r) => {
                 r.records.iter().any(|r| !r.record.is_object())

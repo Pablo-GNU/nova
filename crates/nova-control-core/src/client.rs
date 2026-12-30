@@ -1027,6 +1027,7 @@ impl ControlClient {
                         question: question_id.into(),
                         confirmed,
                         value,
+                        values: None,
                         cancelled,
                     },
                 },
@@ -1491,7 +1492,7 @@ impl ControlClient {
     }
     pub async fn attention_answer(&self, id: i64, value: String) -> Result<(), ClientError> {
         attention_answer_result(self.request(Message::ControlAttentionAnswer(
-            nova_proto::ControlAttentionAnswer { attention_id: id, value },
+            nova_proto::ControlAttentionAnswer { attention_id: id, value, values: None },
         )).await?)
     }
     pub async fn attention_resolve(
@@ -3126,7 +3127,7 @@ mod tests {
         let (client, mut requests, _) = chat_test_client();
         let server = async {
             let request = requests.recv().await.unwrap();
-            assert_eq!(request.message, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id: 7, value: "yes".into() }));
+            assert_eq!(request.message, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id: 7, value: "yes".into() }));
             let Reply::Single(tx) = request.reply else { panic!("expected reply") };
             tx.send(Ok(Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }))).unwrap();
         };

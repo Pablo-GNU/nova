@@ -702,7 +702,7 @@ async fn brain_desktop_actor_and_label_cannot_impersonate_controller() {
     let audit = store.list_audit().unwrap();
     let entry = audit.iter().find(|entry| entry.action == "desktop.request").unwrap();
     assert_eq!(entry.actor, "mcp");
-    control.send(&Envelope::new("deny-spoof", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id: item.id, value: "deny".into() }))).await.unwrap();
+    control.send(&Envelope::new("deny-spoof", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id: item.id, value: "deny".into() }))).await.unwrap();
     let reply = loop {
         let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue };
         if e.r#ref.as_deref() == Some("deny-spoof") { break e; }
@@ -727,7 +727,7 @@ async fn desktop_pending_attention_is_resolved_on_denial_stop_and_timeout() {
         assert_eq!(item.node, "node"); assert_eq!(item.kind, "needs_you"); assert_eq!(item.question_id.as_deref(), Some("nova.desktop.request.v1"));
         let attention_id = item.id;
         if action == "deny" {
-            control.send(&Envelope::new("attention-answer", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value: "deny".into() }))).await.unwrap();
+            control.send(&Envelope::new("attention-answer", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id, value: "deny".into() }))).await.unwrap();
             let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some("attention-answer") { break e; } };
             assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(ref r) if r.ok));
         } else if action == "stop" { assert_eq!(desktop_call(&path, json!({"id":2,"op":"desktop","action":"stop"})).await["ok"], true); }
@@ -829,7 +829,7 @@ async fn pending_email_brain_action_approval() {
         (&mut approver, "control-b", "approve-email", "Permitir", true),
     ] {
         peer.send(&Envelope::new(reference, actor, None,
-            Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
                 attention_id:id, value:value.into(),
             }))).await.unwrap();
         loop {
@@ -850,7 +850,7 @@ async fn pending_email_brain_action_approval() {
     assert_eq!(desktop_call(&socket, request.clone()).await["pending_approval"], true);
     let rejected = store.list_pending_actions().unwrap()[0].attention_id;
     approver.send(&Envelope::new("reject-email", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:rejected, value:"Rechazar".into(),
         }))).await.unwrap();
     loop {
@@ -886,8 +886,8 @@ async fn pending_action_control_approval_executes_original_once() {
     let request = json!({"id":1,"op":"http.request","method":"POST","url":format!("{origin}/api/services/automation/turn_off"),"headers":{"Authorization":"Bearer ${secret:TOKEN}"},"body":body});
     assert_eq!(desktop_call(&dir.join("brain/ipc/operator.sock"), request).await["pending_approval"], true);
     let id = store.list_pending_actions().unwrap()[0].attention_id;
-    let first = Envelope::new("allow-one", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }));
-    let second = Envelope::new("allow-two", "control-b", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }));
+    let first = Envelope::new("allow-one", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id:id, value:"Permitir".into() }));
+    let second = Envelope::new("allow-two", "control-b", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id:id, value:"Permitir".into() }));
     let (first, second) = tokio::join!(control.send(&first), other.send(&second));
     first.unwrap();
     second.unwrap();
@@ -931,7 +931,7 @@ async fn pending_action_refusal_expiry_revoke_and_server_error() {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     async fn answer(control: &mut nova_link::Session, id: i64, reference: &str, value: &str) -> Envelope {
-        control.send(&Envelope::new(reference, "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:value.into() }))).await.unwrap();
+        control.send(&Envelope::new(reference, "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id:id, value:value.into() }))).await.unwrap();
         loop {
             let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue };
             if reply.r#ref.as_deref() == Some(reference) { return reply; }
@@ -1018,7 +1018,7 @@ async fn node_cannot_approve_secret_proposal() {
     let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id=proposal["attention_id"].as_i64().unwrap();
-    node.send(&Envelope::new("deny-node","node",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    node.send(&Envelope::new("deny-node","node",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{ values: None,attention_id:id,value:"Permitir".into()}))).await.unwrap();
     let Event::Message(reply)=tokio::time::timeout(Duration::from_secs(3),node.next()).await.unwrap().unwrap() else {panic!("expected refusal")};
     assert!(matches!(reply.message,Message::Error(_)),"{reply:?}"); assert!(store.get_attention(id).unwrap().resolved_at.is_none()); assert!(vault.get("TOKEN").unwrap().destinations.is_empty());
     server.shutdown().await;
@@ -1032,7 +1032,7 @@ async fn secret_proposal_control_creates_exact_remote_server() {
     vault.create("TOKEN","private-value",vec![nova_core::secret_store::Destination::parse("https://old.example").unwrap()],"control:test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"mcp","name":"home","url":"https://example.com/mcp","headers":{"Authorization":"Bearer ${secret:TOKEN}"},"purpose":"Acceso"})).await;
     let id=proposal["attention_id"].as_i64().unwrap();
-    control.send(&Envelope::new("approve-mcp","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    control.send(&Envelope::new("approve-mcp","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{ values: None,attention_id:id,value:"Permitir".into()}))).await.unwrap();
     let reply=loop {let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("approve-mcp") {break e;}};
     assert!(matches!(reply.message,Message::ControlAttentionAnswerResult(ref r) if r.ok),"{reply:?}");
     let mcp=nova_core::storage::McpStore::new(&store,&dir); let servers=mcp.list().unwrap(); assert_eq!(servers.len(),1); assert_eq!(servers[0].name,"home"); assert_eq!(servers[0].url.as_deref(),Some("https://example.com/mcp")); assert!(servers[0].enabled);
@@ -1054,11 +1054,11 @@ async fn secret_proposal_control_stale_pushes_and_edit() {
     assert_eq!(desktop_call(&dir.join("brain/ipc/operator.sock"),proposal("bad name")).await["ok"],false);
     let stale=desktop_call(&dir.join("brain/ipc/operator.sock"),proposal("old")).await["attention_id"].as_i64().unwrap();
     vault.update("TOKEN",None,Some(vec![nova_core::secret_store::Destination::parse("https://other.example").unwrap()]),"test",2).unwrap();
-    a.send(&Envelope::new("stale","control",None,Message::ControlAttentionAnswer(ControlAttentionAnswer{attention_id:stale,value:"Permitir".into()}))).await.unwrap();
+    a.send(&Envelope::new("stale","control",None,Message::ControlAttentionAnswer(ControlAttentionAnswer{ values: None,attention_id:stale,value:"Permitir".into()}))).await.unwrap();
     loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("stale") {assert!(matches!(e.message,Message::Error(ref x) if x.message=="La propuesta ya no es válida porque algo ha cambiado. Pide a Nova que la repita."));break;}}}
     assert_eq!(store.get_attention(stale).unwrap().resolution.as_deref(),Some("stale"));
     let id=desktop_call(&dir.join("brain/ipc/operator.sock"),proposal("good-name")).await["attention_id"].as_i64().unwrap();
-    a.send(&Envelope::new("allow","control",None,Message::ControlAttentionAnswer(ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    a.send(&Envelope::new("allow","control",None,Message::ControlAttentionAnswer(ControlAttentionAnswer{ values: None,attention_id:id,value:"Permitir".into()}))).await.unwrap();
     loop {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),a.next()).await.unwrap().unwrap() {if e.r#ref.as_deref()==Some("allow") {assert!(matches!(e.message,Message::ControlAttentionAnswerResult(ref r) if r.ok));break;}}}
     let (mut attention,mut secret,mut mcp)=(false,false,false);
     while !(attention && secret && mcp) {if let Event::Message(e)=tokio::time::timeout(Duration::from_secs(8),b.next()).await.unwrap().unwrap() {match e.message {Message::ControlAttentionChanged(c) if c.resolved_ids.contains(&id)=>attention=true,Message::ControlSecretChanged(c) if c.secrets.iter().any(|s|s.name=="TOKEN" && s.used_by.contains(&"good-name".to_string()))=>secret=true,Message::ControlMcpChanged(c) if c.servers.iter().any(|s|s.name=="good-name")=>mcp=true,_=>{}}}}
@@ -1075,7 +1075,7 @@ async fn old_control_is_told_to_update_for_secret_proposal() {
     let vault=nova_core::secret_store::SecretStore::new(&store,&dir); vault.create("TOKEN","private-value",vec![],"test",1).unwrap();
     let proposal=desktop_call(&dir.join("brain/ipc/operator.sock"),serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id=proposal["attention_id"].as_i64().unwrap();
-    control.send(&Envelope::new("old-answer","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{attention_id:id,value:"Permitir".into()}))).await.unwrap();
+    control.send(&Envelope::new("old-answer","control",None,Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer{ values: None,attention_id:id,value:"Permitir".into()}))).await.unwrap();
     let reply=loop {let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("old-answer") {break e;}};
     assert!(matches!(reply.message,Message::Error(ref e) if e.message=="Actualiza Control para responder a esta propuesta"),"{reply:?}");
     assert!(store.get_attention(id).unwrap().resolved_at.is_none()); assert!(vault.get("TOKEN").unwrap().destinations.is_empty()); server.shutdown().await;
@@ -1091,7 +1091,7 @@ async fn approvals_secret_answer_denied_device_stays_pending() {
     vault.create("TOKEN", "private-value", vec![], "control:test", 1).unwrap();
     let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id = proposal["attention_id"].as_i64().unwrap();
-    control.send(&Envelope::new("answer-denied", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }))).await.unwrap();
+    control.send(&Envelope::new("answer-denied", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id:id, value:"Permitir".into() }))).await.unwrap();
     let reply = loop { let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("answer-denied") {break e;} };
     assert!(matches!(reply.message,Message::Error(ref error) if error.message=="Apruébalo en el móvil o en el PC"), "{reply:?}");
     assert!(store.get_attention(id).unwrap().resolved_at.is_none());
@@ -1108,7 +1108,7 @@ async fn secret_proposal_control_approves_destination() {
     vault.create("TOKEN", "private-value", vec![], "control:test", 1).unwrap();
     let proposal = desktop_call(&dir.join("brain/ipc/operator.sock"), serde_json::json!({"id":1,"op":"secret.propose","kind":"destination","secret":"TOKEN","destination":"https://example.com","purpose":"Acceso"})).await;
     let id = proposal["attention_id"].as_i64().unwrap();
-    control.send(&Envelope::new("answer-proposal", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id:id, value:"Permitir".into() }))).await.unwrap();
+    control.send(&Envelope::new("answer-proposal", "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id:id, value:"Permitir".into() }))).await.unwrap();
     let reply = loop { let Event::Message(e)=tokio::time::timeout(Duration::from_secs(3),control.next()).await.unwrap().unwrap() else {continue}; if e.r#ref.as_deref()==Some("answer-proposal") {break e;} };
     assert!(matches!(reply.message,Message::ControlAttentionAnswerResult(ref r) if r.ok), "{reply:?}");
     assert_eq!(vault.get("TOKEN").unwrap().destinations, vec![nova_core::secret_store::Destination::parse("https://example.com").unwrap()]);
@@ -1133,7 +1133,7 @@ async fn desktop_attention_answers() {
         assert_eq!(item.options.as_deref(), Some(["Permitir".to_string(), "Rechazar".to_string()].as_slice()));
         let attention_id = item.id;
         for (reference, answer) in [("bad", "gibberish"), ("answer", value), ("again", value)] {
-            control.send(&Envelope::new(reference, "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { attention_id, value: answer.into() }))).await.unwrap();
+            control.send(&Envelope::new(reference, "control", None, Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None, attention_id, value: answer.into() }))).await.unwrap();
             let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some(reference) { break e; } };
             match reference {
                 "bad" => {
@@ -5026,7 +5026,7 @@ async fn wake_test_notification_speech_does_not_answer() {
     let (port, text, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut client) = chat_fixture_esp(port, 16).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", 16).await;
-    let event = nova_proto::AttentionEvent {
+    let event = nova_proto::AttentionEvent { question: None,
         session: "question".into(),
         kind: nova_proto::AttentionKind::NeedsYou,
         title: "session".into(),
@@ -5187,7 +5187,7 @@ async fn terminal_pending_attention_is_spoken_without_details() {
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
     voice_set(&mut terminal, true).await;
     node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(
-        nova_proto::AttentionEvent {
+        nova_proto::AttentionEvent { question: None,
             session: "question".into(), kind: nova_proto::AttentionKind::NeedsYou,
             title: "private title".into(), cwd: "/tmp".into(), since: 1,
             detail: Some("private detail".into()), question_id: Some("q".into()),
@@ -5209,7 +5209,7 @@ async fn terminal_pending_attention_is_spoken_without_details() {
 
 async fn terminal_question(node: &mut nova_link::Session, session: &str) {
     node.send(&Envelope::new(session, "node", None, Message::AttentionEvent(
-        nova_proto::AttentionEvent {
+        nova_proto::AttentionEvent { question: None,
             session: session.into(), kind: nova_proto::AttentionKind::NeedsYou,
             title: "private".into(), cwd: "/tmp".into(), since: 1,
             detail: Some("private".into()), question_id: Some(session.into()),
@@ -5313,7 +5313,7 @@ async fn terminal_resolved_during_synthesis_is_silent() {
     terminal_question(&mut node, "one").await;
     tokio::time::timeout(Duration::from_secs(8), requests.recv()).await.unwrap().unwrap();
     node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(
-        nova_proto::AttentionEvent {
+        nova_proto::AttentionEvent { question: None,
             session: "one".into(), kind: nova_proto::AttentionKind::Cleared,
             title: "".into(), cwd: "/tmp".into(), since: 2, detail: None,
             question_id: None, options: None, update_only: false,
@@ -5447,7 +5447,7 @@ async fn terminal_resolved_before_delay_is_not_spoken() {
     voice_set(&mut terminal, true).await;
     terminal_question(&mut node, "quick").await;
     node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(
-        nova_proto::AttentionEvent {
+        nova_proto::AttentionEvent { question: None,
             session: "quick".into(), kind: nova_proto::AttentionKind::Cleared,
             title: "".into(), cwd: "/tmp".into(), since: 2, detail: None,
             question_id: None, options: None, update_only: false,
@@ -5495,7 +5495,7 @@ async fn terminal_reused_row_announces_new_question() {
     assert_eq!(first.turn_id, 0);
     let id = store.list_attention(true).unwrap()[0].id;
     node.send(&Envelope::new("again", "node", None, Message::AttentionEvent(
-        nova_proto::AttentionEvent {
+        nova_proto::AttentionEvent { question: None,
             session: "one".into(), kind: nova_proto::AttentionKind::NeedsYou,
             title: "private".into(), cwd: "/tmp".into(), since: 2,
             detail: Some("private".into()), question_id: Some("second".into()),
@@ -5572,7 +5572,7 @@ async fn terminal_notice_reconnect_and_restart_preserve_started_only() {
     let mut node = add_attention_test_node(&tmp, &store, &server, "node-new",
         nova_proto::PROTOCOL_MINOR).await;
     node.send(&Envelope::new("second", "node-new", None, Message::AttentionEvent(
-        nova_proto::AttentionEvent {
+        nova_proto::AttentionEvent { question: None,
             session: "second".into(), kind: nova_proto::AttentionKind::NeedsYou,
             title: "private".into(), cwd: "/tmp".into(), since: 2,
             detail: None, question_id: Some("q2".into()), options: None, update_only: false,
@@ -6145,7 +6145,7 @@ async fn approvals_voice_refuses_terminal_answer_and_keeps_item_pending() {
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
     store.set_setting("approvals.device.control", "0").unwrap();
-    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"question".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into(), "no".into()]), update_only:false }))).await.unwrap();
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"question".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into(), "no".into()]), update_only:false }))).await.unwrap();
     let _ = client.next().await.unwrap();
     let id = store.list_attention(true).unwrap()[0].id;
     voice_set(&mut client, true).await;
@@ -6164,7 +6164,7 @@ async fn notification_voice_control_confirm_and_failure() {
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
     for (session, question, since) in [("first", "q1", 1), ("second", "q2", 2)] {
-        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {question}")), question_id:Some(question.into()), options:Some(vec!["yes".into(), "no".into()]), update_only:false }))).await.unwrap();
+        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {question}")), question_id:Some(question.into()), options:Some(vec!["yes".into(), "no".into()]), update_only:false }))).await.unwrap();
         let _ = client.next().await.unwrap();
     }
     voice_set(&mut client, true).await;
@@ -6199,7 +6199,7 @@ async fn notification_voice_vale_dismisses_and_broadcasts() {
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut observer = second_control(&tmp, &store, &server).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
-    node.send(&Envelope::new("finished", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"done".into(), kind:nova_proto::AttentionKind::Finished, title:"task".into(), cwd:"/tmp".into(), since:1, detail:Some("task terminó".into()), question_id:None, options:None, update_only:false }))).await.unwrap();
+    node.send(&Envelope::new("finished", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"done".into(), kind:nova_proto::AttentionKind::Finished, title:"task".into(), cwd:"/tmp".into(), since:1, detail:Some("task terminó".into()), question_id:None, options:None, update_only:false }))).await.unwrap();
     let _ = client.next().await.unwrap();
     let _ = observer.next().await.unwrap();
     let id = store.list_attention(true).unwrap()[0].id;
@@ -6221,7 +6221,7 @@ async fn notification_voice_skip_exit_preserves_pending() {
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
     for (session, since) in [("first", 1), ("second", 2)] {
-        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {session}")), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
+        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {session}")), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
         let _ = client.next().await.unwrap();
     }
     let items = store.list_attention(true).unwrap();
@@ -6252,7 +6252,7 @@ async fn notification_voice_withdrawn_fixture(fill: bool) {
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
     for (session, since) in [("first", 1), ("second", 2)] {
-        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {session}")), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
+        node.send(&Envelope::new(format!("ask-{session}"), "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:session.into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since, detail:Some(format!("question {session}")), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
         let _ = client.next().await.unwrap();
     }
     let items = store.list_attention(true).unwrap();
@@ -6260,7 +6260,7 @@ async fn notification_voice_withdrawn_fixture(fill: bool) {
     notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
     assert!(notification_spoken(&mut client).await.contains(&items[0].session));
     let pending = fill.then(|| server.fill_priority_on_withdrawal_for_test("control"));
-    node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:items[0].session.clone(), kind:nova_proto::AttentionKind::Cleared, title:"".into(), cwd:"/tmp".into(), since:3, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
+    node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:items[0].session.clone(), kind:nova_proto::AttentionKind::Cleared, title:"".into(), cwd:"/tmp".into(), since:3, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
     let mut interrupted = false;
     let next = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -6286,7 +6286,7 @@ async fn notification_voice_late_answer_after_restart_is_ignored() {
     let (port, text, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
-    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"first".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only:false }))).await.unwrap();
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"first".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only:false }))).await.unwrap();
     let _ = client.next().await.unwrap();
     voice_set(&mut client, true).await;
     notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
@@ -6319,7 +6319,7 @@ async fn notification_voice_lagged_list_error_keeps_connection() {
     let (port, text, fake) = notification_speech_fixture().await;
     let (tmp, store, server, mut client) = chat_fixture_esp(port, nova_proto::PROTOCOL_MINOR).await;
     let mut node = add_attention_test_node(&tmp, &store, &server, "node", nova_proto::PROTOCOL_MINOR).await;
-    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
+    node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:None, update_only:false }))).await.unwrap();
     let _ = client.next().await.unwrap();
     voice_set(&mut client, true).await;
     notification_say(&mut client, &text, "dime las notificaciones", "entry").await;
@@ -8000,7 +8000,7 @@ async fn pending_schedule_action_approval() {
     changed.instruction = "Cambió".into();
     store.update_scheduled_task(&changed).unwrap();
     approver.send(&Envelope::new("changed", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:edited_id, value:"Permitir".into(),
         }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -8018,7 +8018,7 @@ async fn pending_schedule_action_approval() {
     assert_eq!(desktop_call(&socket, request.clone()).await["pending_approval"], true);
     let rejected_id = store.list_pending_actions().unwrap()[0].attention_id;
     approver.send(&Envelope::new("reject", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:rejected_id, value:"Rechazar".into(),
         }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -8030,7 +8030,7 @@ async fn pending_schedule_action_approval() {
     assert_eq!(desktop_call(&socket, request).await["pending_approval"], true);
     let id = store.list_pending_actions().unwrap()[0].attention_id;
     approver.send(&Envelope::new("allow", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:id, value:"Permitir".into(),
         }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -8117,7 +8117,7 @@ async fn pending_file_action_send_and_fetch() {
     let count = || db.query_row("SELECT count(*) FROM file_transfers", [], |r| r.get::<_, i64>(0))
         .unwrap();
     let answer = |id, value: &str| Envelope::new("answer", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:id, value:value.into(),
         }));
     let mut invalid = send.clone();
@@ -8218,7 +8218,7 @@ async fn pending_session_node_timeout_and_internal_are_unknown() {
         assert_eq!(reply["pending_approval"], true);
         let id = store.list_pending_actions().unwrap()[0].attention_id;
         approver.send(&Envelope::new("allow", "control-b", None,
-            Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+            Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
                 attention_id:id, value:"Permitir".into(),
             }))).await.unwrap();
         let Event::Message(request) = tokio::time::timeout(Duration::from_secs(3), node.next())
@@ -8262,7 +8262,7 @@ async fn pending_session_disconnect_after_dispatch_is_unknown() {
     assert_eq!(reply["pending_approval"], true);
     let id = store.list_pending_actions().unwrap()[0].attention_id;
     let answer = |reference: &str| Envelope::new(reference, "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:id, value:"Permitir".into(),
         }));
     approver.send(&answer("allow")).await.unwrap();
@@ -8312,7 +8312,7 @@ async fn pending_session_action_approval_dispatches_once() {
     assert!(tokio::time::timeout(Duration::from_millis(100), node.next()).await.is_err());
     let id = store.list_pending_actions().unwrap()[0].attention_id;
     let answer = |reference: &str| Envelope::new(reference, "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:id, value:"Permitir".into(),
         }));
     approver.send(&answer("allow")).await.unwrap();
@@ -8337,7 +8337,7 @@ async fn pending_session_action_approval_dispatches_once() {
     assert_eq!(desktop_call(&socket, make("rechazar")).await["pending_approval"], true);
     let rejected = store.list_pending_actions().unwrap()[0].attention_id;
     approver.send(&Envelope::new("reject", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:rejected, value:"Rechazar".into(),
         }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -8355,7 +8355,7 @@ async fn pending_session_action_approval_dispatches_once() {
         }
     }).await.unwrap();
     approver.send(&Envelope::new("offline", "control-b", None,
-        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer {
+        Message::ControlAttentionAnswer(nova_proto::ControlAttentionAnswer { values: None,
             attention_id:offline, value:"Permitir".into(),
         }))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -9604,7 +9604,7 @@ async fn attention_list_excludes_notices_and_counts_finished() {
 async fn dismissed_failure_is_not_recreated_by_same_since() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
-        let event = |since| Envelope::new("failure", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent {
+        let event = |since| Envelope::new("failure", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None,
             session:"s".into(), kind:nova_proto::AttentionKind::Failed, title:"task".into(), cwd:"/tmp".into(), since,
             detail:Some("task falló".into()), question_id:None, options:None, update_only:false,
         }));
@@ -9631,7 +9631,7 @@ async fn finished_summary_enriches_in_place_without_reopening_dismissed() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
         let make = |detail: &str, update_only| {
-            let mut env = Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent {
+            let mut env = Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None,
                 session:"done".into(), kind:nova_proto::AttentionKind::Finished, title:"task".into(), cwd:"/tmp".into(), since:42,
                 detail:Some(detail.into()), question_id:None, options:None, update_only,
             }));
@@ -9641,7 +9641,7 @@ async fn finished_summary_enriches_in_place_without_reopening_dismissed() {
         node.send(&make("task terminó", false)).await.unwrap();
         let _ = control.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
-        node.send(&Envelope::new("removed", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent {
+        node.send(&Envelope::new("removed", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None,
             session:"done".into(), kind:nova_proto::AttentionKind::Cleared, title:"task".into(), cwd:"/tmp".into(), since:42,
             detail:None, question_id:None, options:None, update_only:false,
         }))).await.unwrap();
@@ -9671,9 +9671,9 @@ async fn attention_changes_push_to_online_controls() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, mut a, mut node) = session_fixture().await;
         let mut b = second_control(&tmp, &store, &server).await;
-        node.send(&Envelope::new("clear-empty", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "missing".into(), kind: nova_proto::AttentionKind::Cleared, title: "".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("clear-empty", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session: "missing".into(), kind: nova_proto::AttentionKind::Cleared, title: "".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(200), b.next()).await.is_err(), "clearing nothing must not push");
-        node.send(&Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 42, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
         let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.expect("node event push").unwrap() else { panic!("expected push") };
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
         assert_eq!(changed.counts.needs_you, 1);
@@ -9688,7 +9688,7 @@ async fn attention_changes_push_to_online_controls() {
         b.send(&Envelope::new("list-resolved", "control-b", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
         let Event::Message(reply) = next_reply(&mut b).await else { panic!("expected list") };
         assert!(matches!(reply.message, Message::ControlAttentionListResult(list) if list.items.is_empty() && list.counts.attention == 0));
-        node.send(&Envelope::new("event2", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s2".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 43, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("event2", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session: "s2".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 43, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
         let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.unwrap().unwrap() else { panic!("expected push") };
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
         assert_eq!(changed.counts.needs_you, 1);
@@ -9703,10 +9703,10 @@ async fn attention_changes_push_to_online_controls() {
         assert_eq!(changed.counts.needs_you, 0);
         assert_eq!(changed.counts.attention, 0);
         assert_eq!(serde_json::to_value(&changed).unwrap()["resolved_ids"], serde_json::json!([item.id]));
-        node.send(&Envelope::new("event3", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s3".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 44, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("event3", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session: "s3".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "question".into(), cwd: "/tmp".into(), since: 44, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
         let _ = b.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
-        node.send(&Envelope::new("left-waiting", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s3".into(), kind: nova_proto::AttentionKind::Cleared, title: "question".into(), cwd: "/tmp".into(), since: 45, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("left-waiting", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session: "s3".into(), kind: nova_proto::AttentionKind::Cleared, title: "question".into(), cwd: "/tmp".into(), since: 45, detail: None, question_id: None, options: None, update_only: false }))).await.unwrap();
         let Event::Message(push) = tokio::time::timeout(Duration::from_secs(2), b.next()).await.unwrap().unwrap() else { panic!("expected push") };
         let Message::ControlAttentionChanged(changed) = push.message else { panic!("expected changed") };
         assert_eq!(serde_json::to_value(&changed).unwrap()["resolved_ids"], serde_json::json!([item.id]));
@@ -9721,7 +9721,7 @@ async fn attention_changes_push_to_online_controls() {
 async fn approvals_direct_session_answer_refused_before_dispatch() {
     let (_tmp, store, server, mut control, mut node) = session_fixture().await;
     store.set_setting("approvals.device.control", "0").unwrap();
-    let request = nova_proto::ControlSessionAnswer { node:"node".into(), request:nova_proto::SessionAnswer { session:"s".into(), question:"q".into(), confirmed:Some(true), value:None, cancelled:None } };
+    let request = nova_proto::ControlSessionAnswer { node:"node".into(), request:nova_proto::SessionAnswer { values: None, session:"s".into(), question:"q".into(), confirmed:Some(true), value:None, cancelled:None } };
     control.send(&Envelope::new("answer-denied", "control", None, Message::ControlSessionAnswer(request))).await.unwrap();
     let reply = loop { let Event::Message(e) = tokio::time::timeout(Duration::from_secs(3), control.next()).await.unwrap().unwrap() else { continue }; if e.r#ref.as_deref() == Some("answer-denied") { break e; } };
     assert!(matches!(reply.message, Message::Error(ref error) if error.message == "Apruébalo en el móvil o en el PC"), "{reply:?}");
@@ -9734,7 +9734,7 @@ async fn attention_answer_by_id_routes_and_rejects_resolved() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
-        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "session".into(), cwd: "/tmp".into(), since: 1, detail: Some("¿Cuál?".into()), question_id: Some("q".into()), options: Some(vec![" rojo ".into(), "azúl 🐈".into()]), update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session: "s".into(), kind: nova_proto::AttentionKind::NeedsYou, title: "session".into(), cwd: "/tmp".into(), since: 1, detail: Some("¿Cuál?".into()), question_id: Some("q".into()), options: Some(vec![" rojo ".into(), "azúl 🐈".into()]), update_only: false }))).await.unwrap();
         let _ = control.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
         control.send(&Envelope::new("list-question", "control", None, Message::ControlAttentionList(ControlAttentionList { all: None }))).await.unwrap();
@@ -9773,7 +9773,7 @@ async fn unconfirmed_attention_answer_keeps_item_pending() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
-        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
         let _ = control.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
         let request = nova_proto::decode_frame(&json!({"v":1,"id":"answer","node":"control","type":"control.attention.answer","payload":{"attention_id":item.id,"value":"yes"}}).to_string()).unwrap();
@@ -9799,7 +9799,7 @@ async fn failed_attention_answer_keeps_item_pending() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
-        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
         let _ = control.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
         let request = nova_proto::decode_frame(&json!({"v":1,"id":"answer","node":"control","type":"control.attention.answer","payload":{"attention_id":item.id,"value":"yes"}}).to_string()).unwrap();
@@ -9845,7 +9845,7 @@ async fn concurrent_attention_answers_on_different_nodes_do_not_block() {
         let (tmp, store, server, mut control, mut node_a) = session_fixture().await;
         let mut node_b = add_attention_test_node(&tmp, &store, &server, "node-b", nova_proto::PROTOCOL_MINOR).await;
         for (node, id) in [(&mut node_a, "node"), (&mut node_b, "node-b")] {
-            node.send(&Envelope::new(format!("ask-{id}"), id, None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
+            node.send(&Envelope::new(format!("ask-{id}"), id, None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
             let _ = control.next().await.unwrap();
         }
         let items = store.list_attention(true).unwrap();
@@ -9876,7 +9876,7 @@ async fn concurrent_answers_to_one_item_apply_only_once() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
-        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
         let _ = control.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
         let answer = |id| nova_proto::decode_frame(&json!({"v":1,"id":id,"node":"control","type":"control.attention.answer","payload":{"attention_id":item.id,"value":"yes"}}).to_string()).unwrap();
@@ -9910,7 +9910,7 @@ async fn old_node_refuses_verified_answer_and_keeps_item_pending() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, mut control, _node) = session_fixture().await;
         let mut old = add_attention_test_node(&tmp, &store, &server, "old-node", 9).await;
-        old.send(&Envelope::new("ask", "old-node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
+        old.send(&Envelope::new("ask", "old-node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
         let _ = control.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
         let request = nova_proto::decode_frame(&json!({"v":1,"id":"answer","node":"control","type":"control.attention.answer","payload":{"attention_id":item.id,"value":"yes"}}).to_string()).unwrap();
@@ -9948,7 +9948,7 @@ async fn enrichment_heals_missing_sparse_event_without_resurrecting_cleared() {
         assert_eq!(list.items[0].detail.as_deref(), Some("¿Cuál?"));
         assert_eq!(list.items[0].question_id.as_deref(), Some("q"));
         assert_eq!(list.items[0].options, Some(vec!["sí".into(), "no".into()]));
-        node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::Cleared, title:"session".into(), cwd:"/tmp".into(), since:43, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
+        node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::Cleared, title:"session".into(), cwd:"/tmp".into(), since:43, detail:None, question_id:None, options:None, update_only:false }))).await.unwrap();
         let Event::Message(push) = control.next().await.unwrap() else { panic!("expected clear") };
         assert!(matches!(push.message, Message::ControlAttentionChanged(change) if change.resolved_ids == vec![id] && change.counts.attention == 0));
         node.send(&enrich).await.unwrap();
@@ -9962,7 +9962,7 @@ async fn enrichment_heals_missing_sparse_event_without_resurrecting_cleared() {
 async fn enriched_attention_keeps_identity_and_counts() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (_tmp, store, server, mut control, mut node) = session_fixture().await;
-        let event = |detail, question_id, options| Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail, question_id, options, update_only: false }));
+        let event = |detail, question_id, options| Envelope::new("event", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail, question_id, options, update_only: false }));
         node.send(&event(None, None, None)).await.unwrap();
         let Event::Message(first) = control.next().await.unwrap() else { panic!("expected change") };
         let Message::ControlAttentionChanged(first) = first.message else { panic!("expected change") };
@@ -10011,7 +10011,7 @@ async fn attention_clear_races_answer_without_double_broadcast() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (tmp, store, server, mut control, mut node) = session_fixture().await;
         let mut observer = second_control(&tmp, &store, &server).await;
-        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("ask", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::NeedsYou, title:"session".into(), cwd:"/tmp".into(), since:1, detail:Some("question".into()), question_id:Some("q".into()), options:Some(vec!["yes".into()]), update_only: false }))).await.unwrap();
         let _ = observer.next().await.unwrap();
         let item = store.list_attention(true).unwrap().pop().unwrap();
         let request = nova_proto::decode_frame(&json!({"v":1,"id":"answer","node":"control","type":"control.attention.answer","payload":{"attention_id":item.id,"value":"yes"}}).to_string()).unwrap();
@@ -10020,7 +10020,7 @@ async fn attention_clear_races_answer_without_double_broadcast() {
         node.send(&Envelope::new("read", "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![json!({"id":"q"})] }))).await.unwrap();
         let Event::Message(answer) = node.next().await.unwrap() else { panic!("expected answer") };
         assert_eq!(answer.message.type_name(), "session.answer.verified");
-        node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { session:"s".into(), kind:nova_proto::AttentionKind::Cleared, title:"session".into(), cwd:"/tmp".into(), since:2, detail:None, question_id:None, options:None, update_only: false }))).await.unwrap();
+        node.send(&Envelope::new("clear", "node", None, Message::AttentionEvent(nova_proto::AttentionEvent { question: None, session:"s".into(), kind:nova_proto::AttentionKind::Cleared, title:"session".into(), cwd:"/tmp".into(), since:2, detail:None, question_id:None, options:None, update_only: false }))).await.unwrap();
         let Event::Message(push) = observer.next().await.unwrap() else { panic!("expected change") };
         let Message::ControlAttentionChanged(change) = push.message else { panic!("expected change") };
         assert_eq!(change.resolved_ids, vec![item.id]);
@@ -10153,7 +10153,7 @@ async fn idle_attention_produces_proactive_stream_and_core_audit() {
         "attention",
         "node",
         None,
-        Message::AttentionEvent(nova_proto::AttentionEvent {
+        Message::AttentionEvent(nova_proto::AttentionEvent { question: None,
             session: "s".into(),
             kind: nova_proto::AttentionKind::NeedsYou,
             title: "question".into(),
@@ -10477,7 +10477,7 @@ async fn proactive_attention_waits_for_inflight_chat() {
         "attention",
         "node",
         None,
-        Message::AttentionEvent(nova_proto::AttentionEvent {
+        Message::AttentionEvent(nova_proto::AttentionEvent { question: None,
             session: "s".into(),
             kind: nova_proto::AttentionKind::NeedsYou,
             title: "question".into(),

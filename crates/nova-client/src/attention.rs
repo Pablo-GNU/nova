@@ -41,6 +41,7 @@ pub fn attention_changes(before: &[SessionInfo], after: &[SessionInfo]) -> Vec<A
                 detail: None,
                 question_id: None,
                 options: None,
+                question: None,
                 update_only: false,
             });
         }

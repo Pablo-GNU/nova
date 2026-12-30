@@ -2,7 +2,7 @@ use nova_core::attention_voice::{intent, Action, Language, Session};
 use nova_proto::ControlAttentionItem;
 
 fn item(id: i64, options: Option<&[&str]>) -> ControlAttentionItem {
-    ControlAttentionItem { id, node: format!("node{id}"), session: format!("session{id}"), kind: "needs_you".into(), title: "title".into(), cwd: String::new(), detail: Some(format!("Question {id}?")), question_id: Some("q".into()), options: options.map(|v| v.iter().map(|s| (*s).into()).collect()), since: 0, created_at: 0, updated_at: 0, resolved_at: None, resolution: None }
+    ControlAttentionItem { question: None, id, node: format!("node{id}"), session: format!("session{id}"), kind: "needs_you".into(), title: "title".into(), cwd: String::new(), detail: Some(format!("Question {id}?")), question_id: Some("q".into()), options: options.map(|v| v.iter().map(|s| (*s).into()).collect()), since: 0, created_at: 0, updated_at: 0, resolved_at: None, resolution: None }
 }
 
 #[test]

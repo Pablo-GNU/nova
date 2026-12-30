@@ -7,6 +7,56 @@ fn wire(payload: serde_json::Value) -> String {
 }
 
 #[test]
+fn multi_question_metadata_round_trips_and_checks_lengths() {
+    let mut payload = json!({"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"options":["A","B"],"question":{"multi":true,"header":"header","text":"question","descriptions":["first",null],"checked":[true,false],"free_text":true,"position":1,"total":2}});
+    let decoded = decode_frame(&wire(payload.clone())).unwrap();
+    assert_eq!(decoded.refusal(), None);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&encode_frame(&decoded).unwrap()).unwrap()["payload"]["question"], payload["question"]);
+    payload["question"]["checked"] = json!([true]);
+    assert_eq!(decode_frame(&wire(payload)).unwrap().refusal(), Some(ErrorCode::Invalid));
+}
+
+#[test]
+fn question_metadata_bounds() {
+    let base = json!({"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"options":["A"],"question":{"descriptions":["é".repeat(500)],"checked":[false],"header":"é".repeat(80),"text":"x".repeat(16384)}});
+    assert_eq!(decode_frame(&wire(base.clone())).unwrap().refusal(), None);
+    for (field, value) in [("descriptions", json!([])), ("descriptions", json!(["é".repeat(501)])), ("checked", json!([])), ("header", json!("é".repeat(81))), ("text", json!("x".repeat(16385)))] {
+        let mut payload = base.clone();
+        payload["question"][field] = value;
+        assert_eq!(decode_frame(&wire(payload)).unwrap().refusal(), Some(ErrorCode::Invalid), "{field}");
+    }
+    let mut payload = base;
+    payload.as_object_mut().unwrap().remove("options");
+    assert_eq!(decode_frame(&wire(payload)).unwrap().refusal(), Some(ErrorCode::Invalid));
+}
+
+#[test]
+fn answer_values_and_legacy_payloads() {
+    for (kind, base) in [
+        ("session.answer", json!({"session":"s","question":"q","value":"text"})),
+        ("session.answer.verified", json!({"session":"s","question":"q","value":"text"})),
+        ("control.session.answer", json!({"node":"n","session":"s","question":"q","value":"text"})),
+        ("control.attention.answer", json!({"attention_id":1,"value":"text"})),
+    ] {
+        let envelope = |payload| json!({"v":1,"id":"a","node":"n","type":kind,"ref":null,"payload":payload}).to_string();
+        let decoded = decode_frame(&envelope(base.clone())).unwrap();
+        assert_eq!(decoded.refusal(), None);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&encode_frame(&decoded).unwrap()).unwrap()["payload"], base);
+        let mut payload = base.clone();
+        payload["values"] = json!(["A", "B"]);
+        let decoded = decode_frame(&envelope(payload.clone())).unwrap();
+        assert_eq!(decoded.refusal(), None);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&encode_frame(&decoded).unwrap()).unwrap()["payload"], payload);
+        payload["values"] = json!(["A", "A"]);
+        assert_eq!(decode_frame(&envelope(payload.clone())).unwrap().refusal(), Some(ErrorCode::Invalid));
+        payload["values"] = json!(vec!["x"; 17]);
+        assert_eq!(decode_frame(&envelope(payload.clone())).unwrap().refusal(), Some(ErrorCode::Invalid));
+        payload["values"] = json!(["é".repeat(201)]);
+        assert_eq!(decode_frame(&envelope(payload)).unwrap().refusal(), Some(ErrorCode::Invalid));
+    }
+}
+
+#[test]
 fn structured_options_round_trip_and_bounds() {
     let mut payload = json!({"session":"s","kind":"needs_you","title":"t","cwd":"/tmp","since":42,"question_id":"q","options":["Sí", "No"]});
     let event = decode_frame(&wire(payload.clone())).unwrap();

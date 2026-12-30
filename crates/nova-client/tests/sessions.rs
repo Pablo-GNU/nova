@@ -46,7 +46,7 @@ async fn sessions_through_dispatch() {
         assert!(matches!(call!(Message::SessionSend(SessionSend { session:"s".into(), message:"next".into() })), Message::SessionSendResult(result) if result.accepted));
         let read = || Message::SessionRead(SessionRead { session:"s".into(), since_seq:Some(1), max:Some(1) });
         match call!(read()) { Message::SessionReadResult(r) => { assert_eq!(r.seq, 2); assert_eq!(r.records.len(), 1); assert_eq!(r.records[0].seq, 2); assert_eq!(r.questions.len(), 1); assert_eq!(r.state, "working"); }, other => panic!("{other:?}") }
-        assert!(matches!(call!(Message::SessionAnswer(SessionAnswer { session:"s".into(), question:"q".into(), confirmed:Some(true), value:None, cancelled:None })), Message::SessionAnswerResult(r) if r.ok));
+        assert!(matches!(call!(Message::SessionAnswer(SessionAnswer { values: None, session:"s".into(), question:"q".into(), confirmed:Some(true), value:None, cancelled:None })), Message::SessionAnswerResult(r) if r.ok));
         assert!(matches!(call!(read()), Message::SessionReadResult(r) if r.questions.is_empty()));
         assert!(matches!(call!(Message::SessionClose(SessionClose { session:"s".into() })), Message::SessionCloseResult(r) if r.ok));
         drop(handler); server.abort(); std::env::remove_var("GENTLE_SHELL_SERVER_DIR");
