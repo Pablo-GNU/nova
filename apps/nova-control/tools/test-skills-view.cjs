@@ -21,6 +21,12 @@ const all=n=>[n,...n.children.flatMap(all)], button=(n,label)=>all(n).find(x=>x.
  {
   const x=await make();let finishList;x.transport.list=()=>new Promise(r=>finishList=r);const old=x.v.open();await button(x.n['skill-items'],'Desactivar').handlers.click();finishList({skills:[item]});await old;assert.ok(button(x.n['skill-items'],'Activar'));
  }
+ for (const error of ['not_found', 'No existe esa skill']) {
+  const x=await make();let lists=0;x.transport.list=async()=>{lists++;return {skills:[]};};x.transport.delete=async()=>{throw Error(error);};await button(x.n['skill-items'],'Borrar').handlers.click();assert.equal(x.n['skill-status'].textContent,'Esa skill ya no existe');assert.equal(lists,1);assert.ok(!button(x.n['skill-items'],'Borrar'));
+ }
+ {
+  const x=await make();x.transport.get=async()=>{throw Error('Command skills_get not found');};await button(x.n['skill-items'],'Ver').handlers.click();assert.equal(x.n['skill-status'].textContent,'Actualiza Nova para usar las skills');
+ }
  {
   const fs=require('node:fs'),path=require('node:path');const css=fs.readFileSync(path.join(__dirname,'../dist/schedules.css'),'utf8');assert.match(css,/#settings-panel-skills\s*>\s*p:first-child\s*\{[^}]*margin-bottom\s*:\s*12px/);assert.match(css,/\.skill-disabled\s*\{(?=[^}]*background\s*:\s*var\(--paper\))(?=[^}]*border[^;]*:\s*[^;]*dashed[^;]*var\(--ink\))[^}]*\}/);const x=await make();await button(x.n['skill-items'],'Desactivar').handlers.click();assert.ok(all(x.n['skill-items']).some(n=>n.textContent==='Desactivada'&&n.className.includes('skill-disabled')));
  }

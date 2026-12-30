@@ -16,9 +16,10 @@
     const confirmDelete=options.confirm || (message => window.confirm(message));
     let skills=[], revision=0, busy=false, reloadWanted=false, expanded=null, instructions='';
     const el=(tag,text,cls)=>{const node=({button:()=>doc.createElement('button'),section:()=>doc.createElement('section'),strong:()=>doc.createElement('strong'),p:()=>doc.createElement('p'),span:()=>doc.createElement('span'),pre:()=>doc.createElement('pre')})[tag](); if (text!==undefined) node.textContent=text; if (cls) node.className=cls; return node;};
-    const unsupported=error=>/unknown command|not found|not supported|unsupported|no such method|actualiza/i.test(String(error?.message || error));
+    const unsupported=error=>/unknown command|command \S+ not found|not supported|unsupported|no such method|actualiza/i.test(String(error?.message || error));
+    const missing=error=>/not_found|No existe esa skill/i.test(String(error?.message || error));
     const fail=(error,message)=>{status.textContent=unsupported(error) ? 'Actualiza Nova para usar las skills' : message;};
-    function valid(result) { if (result?.ok===false) throw new Error(result.error?.message || 'Error'); if (!Array.isArray(result?.skills)) throw new Error('Respuesta inválida'); return result.skills; }
+    function valid(result) { if (result?.ok===false) throw new Error(`${result.error?.code || ''} ${result.error?.message || 'Error'}`); if (!Array.isArray(result?.skills)) throw new Error('Respuesta inválida'); return result.skills; }
     function render() {
       items.replaceChildren();
       if (!skills.length) items.append(el('p','Todavía no hay ninguna. Dile a Nova «apréndete esto» y te la propondrá.'));
@@ -31,7 +32,7 @@
           if (expanded===skill.name) {expanded=null; instructions=''; render(); return;}
           busy=true; const before=++revision; status.textContent=''; render();
           try {const result=valid(await transport.get(skill.name)); const found=result.find(item=>item.name===skill.name); if (!found || typeof found.instructions!=='string') throw new Error('Respuesta inválida'); if (before===revision) {expanded=skill.name; instructions=found.instructions;}}
-          catch(error) {if (before===revision) fail(error,'No se pudieron cargar las instrucciones.');}
+          catch(error) {if (before===revision) {if (missing(error)) {status.textContent='Esa skill ya no existe'; reloadWanted=true;} else fail(error,'No se pudieron cargar las instrucciones.');}}
           finally {await finishAction();}
         });
         view.setAttribute('aria-expanded',String(expanded===skill.name));
@@ -44,7 +45,7 @@
     async function mutate(action,message) {
       if (busy) return; busy=true; const before=++revision; status.textContent=''; render();
       try {const result=valid(await action()); if (before===revision) {skills=result; expanded=null; instructions='';}}
-      catch(error) {if (before===revision) fail(error,message);}
+      catch(error) {if (before===revision) {if (missing(error)) {status.textContent='Esa skill ya no existe'; reloadWanted=true;} else fail(error,message);}}
       finally {await finishAction();}
     }
     async function finishAction() {
