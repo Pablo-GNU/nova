@@ -64,7 +64,7 @@ pub async fn ask(
     events: tokio::sync::mpsc::UnboundedSender<BrainEvent>,
     cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<BrainAnswer, ServiceError> {
-    ask_with_images(shared, client, status, actor, message, Vec::new(), timeout_secs, events, cancel).await
+    ask_with_images(shared, client, status, actor, message, Vec::new(), false, timeout_secs, events, cancel).await
 }
 
 pub async fn ask_with_images(
@@ -74,6 +74,7 @@ pub async fn ask_with_images(
     actor: &Actor,
     message: &str,
     images: Vec<(String, String)>,
+    spoken: bool,
     timeout_secs: Option<u64>,
     events: tokio::sync::mpsc::UnboundedSender<BrainEvent>,
     cancel: tokio::sync::oneshot::Receiver<()>,
@@ -101,7 +102,7 @@ pub async fn ask_with_images(
                 shared.lock().ok().is_some_and(|guard| {
                     crate::services::approvals::may_approve(&guard.0, id)
                 }),
-            ).with_request(message),
+            ).with_request(message).spoken(spoken),
             _ => crate::services::turn_origin::TurnOrigin::new(actor.as_audit(), false),
         };
         let ask = client.ask_with_events(
@@ -263,6 +264,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turns_spoken_enqueue_reaches_effective_origin() {
+        use crate::services::turns::TurnHub;
+        let shared = shared();
+        let hub = TurnHub::new();
+        let (output, _rx) = tokio::sync::mpsc::channel(32);
+        hub.enqueue_spoken(1, "typed-looking".into(), nova_proto::ControlTextInput { text: "hello".into(), attachments: vec![], timeout_secs: None }, "phone".into(), output.clone(), 8).unwrap();
+        hub.enqueue(1, "voice-looking".into(), nova_proto::ControlTextInput { text: "hello".into(), attachments: vec![], timeout_secs: None }, "phone".into(), output, 8).unwrap();
+        let (observed, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(async move {
+            hub.worker(shutdown, move |turn, _| {
+                let shared = shared.clone();
+                let observed = observed.clone();
+                async move {
+                    let (stream, peer) = tokio::io::duplex(8192);
+                    let (reader, writer) = tokio::io::split(stream);
+                    let client = BrainClient::new(reader, writer);
+                    let mut lines = BufReader::new(peer).lines();
+                    let task = tokio::spawn({ let client = client.clone(); async move {
+                        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+                        let (_cancel, rx) = tokio::sync::oneshot::channel();
+                        ask_with_images(&shared, Some(client), BrainStatus::Ready, &Actor::Control(turn.actor_id), &turn.input.text, vec![], turn.spoken, None, events, rx).await
+                    }});
+                    let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    observed.send(client.effective_origin().spoken).unwrap();
+                    task.abort();
+                    let _ = task.await;
+                }
+            }).await;
+        });
+        assert_eq!(results.recv().await, Some(true));
+        assert_eq!(results.recv().await, Some(false));
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ask_origin_matches_actor_approval() {
         let shared = shared();
         {
@@ -307,7 +345,7 @@ mod tests {
                 let (_cancel, rx) = tokio::sync::oneshot::channel();
                 ask_with_images(
                     &shared, Some(client), BrainStatus::Ready, &Actor::Control("phone".into()),
-                    "hola\n\n[Adjuntos: archivo]", Vec::new(), None, events, rx,
+                    "hola\n\n[Adjuntos: archivo]", Vec::new(), false, None, events, rx,
                 ).await
             }
         });

@@ -17,6 +17,7 @@ pub(crate) struct Turn {
     pub request_id: String,
     pub input: ControlTextInput,
     pub actor_id: String,
+    pub spoken: bool,
     pub sender: TurnSender,
     cancel: watch::Sender<bool>,
 }
@@ -361,6 +362,14 @@ impl TurnHub {
 
     /// Queue without waiting for the originating connection's outbound capacity.
     pub fn enqueue(&self, conn: u64, request_id: String, input: ControlTextInput, actor_id: String, sender: mpsc::Sender<Envelope>, minor: u64) -> Result<(u64, u32), ServiceError> {
+        self.enqueue_with_origin(conn, request_id, input, actor_id, sender, minor, false)
+    }
+
+    pub fn enqueue_spoken(&self, conn: u64, request_id: String, input: ControlTextInput, actor_id: String, sender: mpsc::Sender<Envelope>, minor: u64) -> Result<(u64, u32), ServiceError> {
+        self.enqueue_with_origin(conn, request_id, input, actor_id, sender, minor, true)
+    }
+
+    fn enqueue_with_origin(&self, conn: u64, request_id: String, input: ControlTextInput, actor_id: String, sender: mpsc::Sender<Envelope>, minor: u64, spoken: bool) -> Result<(u64, u32), ServiceError> {
         let peers = (self.peers)();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.queue.iter().any(|job| job.identity() == (conn, request_id.as_str()))
@@ -378,7 +387,7 @@ impl TurnHub {
         let disconnect = peers.iter().find(|(_, _, peer, _)| peer.same_channel(&sender)).map(|(_, _, _, notify)| notify.clone()).unwrap_or_else(|| Arc::new(Notify::new()));
         let peers = peers.into_iter().filter(|(id, minor, _, _)| id != &actor_id && *minor >= TURN_EVENTS_MINOR).map(|(id, _, sender, disconnect)| TurnSender { outbox: inner.outbox(sender, id, disconnect), fan: None }).collect();
         let fan = Fan { turn_id, origin: actor_id.clone(), origin_events: minor >= TURN_EVENTS_MINOR, peers };
-        let turn = Turn { turn_id, conn, request_id, input, sender: TurnSender { outbox: inner.outbox(sender, actor_id.clone(), disconnect), fan: Some(Arc::new(fan)) }, actor_id, cancel };
+        let turn = Turn { turn_id, conn, request_id, input, sender: TurnSender { outbox: inner.outbox(sender, actor_id.clone(), disconnect), fan: Some(Arc::new(fan)) }, actor_id, spoken, cancel };
         turn.sender.publish_accept(turn.event(ControlTurnEventKind::Queued, Some(position)), &turn.request_id);
         let mut user = turn.event(ControlTurnEventKind::User, None);
         if let Message::ControlTurnEvent(event) = &mut user.message { event.text = Some(turn.input.text.clone()); }

@@ -1589,7 +1589,7 @@ async fn start_with_cert_options(
                             let conv_tx = shared.lock().unwrap_or_else(|e| e.into_inner()).9.clone();
                             let _ = conv_tx.send(crate::services::announcer::ConvEvent::AskStarted).await;
                             let mut guard = AskGuard(Some(conv_tx));
-                            control_chat(&shared, &state_dir, &turn.actor_id, &turn.request_id, &turn.input, client, status, &turn.sender, turn.turn_id, cancel).await;
+                            control_chat(&shared, &state_dir, &turn.actor_id, &turn.request_id, &turn.input, turn.spoken, client, status, &turn.sender, turn.turn_id, cancel).await;
                             guard.finish().await;
                         }
                     }, move |op| {
@@ -5016,7 +5016,7 @@ async fn control_connection(
                     if !text.is_empty() {
                         let request_id = format!("voice-{stream_id}");
                         let input = nova_proto::ControlTextInput { attachments: Vec::new(), text, timeout_secs: None };
-                        if let Err(error) = turns.enqueue(conn, request_id.clone(), input, id.clone(), sender.clone(), minor) {
+                        if let Err(error) = turns.enqueue_spoken(conn, request_id.clone(), input, id.clone(), sender.clone(), minor) {
                             eprintln!("control {id}: voice enqueue failed: {}: {}", error.code, error.message);
                             let code = serde_json::from_value(serde_json::Value::String(error.code)).unwrap_or(nova_proto::ErrorCode::Internal);
                             let reply = Envelope::new(format!("error-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code, message: error.message, r#ref: Some(request_id) }));
@@ -5666,6 +5666,7 @@ async fn control_chat(
     id: &str,
     request_id: &str,
     input: &nova_proto::ControlTextInput,
+    spoken: bool,
     client: Option<crate::brain::client::BrainClient>,
     status: crate::brain::supervisor::BrainStatus,
     sender: &crate::services::turns::TurnSender,
@@ -5724,7 +5725,7 @@ async fn control_chat(
         }
         message.push_str(&format!("\n\n[Adjuntos: {}]",descriptions.join(", ")));
     }
-    let ask = brain::ask_with_images(shared, client, status, &actor, &message, images, input.timeout_secs, events, cancel_rx);
+    let ask = brain::ask_with_images(shared, client, status, &actor, &message, images, spoken, input.timeout_secs, events, cancel_rx);
     tokio::pin!(ask);
     if *cancel.borrow() { let _ = cancel_tx.take().unwrap().send(()); }
     let result = loop {

@@ -4,6 +4,17 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
+pub(crate) fn default_voice(value: &mut Value, origin: Option<&crate::services::turn_origin::TurnOrigin>) {
+    let Some(origin) = origin.filter(|o| o.spoken && !matches!(o.actor_id.as_str(), "schedule" | "unknown" | "operator")) else { return };
+    if value.get("action") != Some(&json!("create")) { return; }
+    let Some(root) = value.as_object_mut() else { return };
+    let deliver = root.entry("deliver").or_insert_with(|| json!({}));
+    let Some(deliver) = deliver.as_object_mut() else { return };
+    if !deliver.contains_key("voice_targets") && !deliver.contains_key("voice_device") {
+        deliver.insert("voice_targets".into(), json!([{"device": origin.actor_id}]));
+    }
+}
+
 fn invalid(message: impl Into<String>) -> Error { Error::InvalidState(message.into()) }
 fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str, Error> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid(format!("El campo {key} es obligatorio")))
@@ -244,6 +255,38 @@ pub fn expire_confirmations(store: &Store, now: i64) -> Result<Vec<i64>, Error> 
 mod registered_tests {
     use super::*;
     use crate::daemon::scheduler::MANUAL_RUNS;
+
+    #[test]
+    fn schedule_default_voice_respects_explicit_delivery_and_origin() {
+        use crate::services::turn_origin::TurnOrigin;
+        let spoken = TurnOrigin::new("phone", true).spoken(true);
+        let written = TurnOrigin::new("phone", true);
+        let mut value = json!({"action":"create"});
+        default_voice(&mut value, Some(&spoken));
+        assert_eq!(value, json!({"action":"create","deliver":{"voice_targets":[{"device":"phone"}]}}));
+        let mut value = json!({"action":"create","deliver":{"ntfy":true}});
+        default_voice(&mut value, Some(&spoken));
+        assert_eq!(value, json!({"action":"create","deliver":{"ntfy":true,"voice_targets":[{"device":"phone"}]}}));
+        for original in [
+            json!({"action":"create","deliver":{"voice_targets":null}}),
+            json!({"action":"create","deliver":{"voice_targets":[]}}),
+            json!({"action":"create","deliver":{"voice_targets":[{"device":"other"}]}}),
+            json!({"action":"create","deliver":{"voice_device":null}}),
+            json!({"action":"create","deliver":{"voice_device":"other"}}),
+            json!({"action":"update"}),
+            json!({"action":"create","deliver":null}),
+        ] {
+            let mut value = original.clone();
+            default_voice(&mut value, Some(&spoken));
+            assert_eq!(value, original);
+        }
+        for origin in [None, Some(&written), Some(&TurnOrigin::new("schedule", true).spoken(true)),
+            Some(&TurnOrigin::new("unknown", true).spoken(true)), Some(&TurnOrigin::new("operator", true).spoken(true))] {
+            let mut value = json!({"action":"create"});
+            default_voice(&mut value, origin);
+            assert_eq!(value, json!({"action":"create"}));
+        }
+    }
 
     #[test]
     fn schedule_registered_before_request_and_cleanup() {

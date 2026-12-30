@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 pub struct TurnOrigin {
     pub actor_id: String,
     pub trusted: bool,
+    pub spoken: bool,
     pub turn: u64,
     pub running: bool,
     pub request: Option<String>,
@@ -11,7 +12,12 @@ pub struct TurnOrigin {
 
 impl TurnOrigin {
     pub fn new(actor_id: impl Into<String>, trusted: bool) -> Self {
-        Self { actor_id: actor_id.into(), trusted, turn: 0, running: false, request: None }
+        Self { actor_id: actor_id.into(), trusted, spoken: false, turn: 0, running: false, request: None }
+    }
+
+    pub fn spoken(mut self, spoken: bool) -> Self {
+        self.spoken = spoken;
+        self
     }
 
     pub fn with_request(mut self, text: &str) -> Self {
@@ -167,6 +173,18 @@ mod tests {
         let late = brain.effective(now);
         assert_eq!((late.actor_id.as_str(), late.turn, late.running, late.request),
             ("child", 42, false, None));
+    }
+
+    #[test]
+    fn spoken_only_survives_running_turn() {
+        let now = Instant::now();
+        let mut brain = BrainOrigin::default();
+        assert!(!brain.effective(now).spoken);
+        brain.begin(1, TurnOrigin::new("phone", false).spoken(true), now);
+        assert!(brain.effective(now).spoken);
+        brain.end(1, now);
+        assert!(!brain.effective(now).spoken);
+        assert!(!brain.effective(now + LATE_CALL_WINDOW).spoken);
     }
 
     #[test]

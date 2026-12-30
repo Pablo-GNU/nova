@@ -804,6 +804,7 @@ pub(super) mod server {
                         break;
                     }
                     if op == Some(Op::Schedule) {
+                        super::super::schedule_ops::default_voice(&mut value, brain_origin.as_ref());
                         let response = match shared.lock() {
                             Ok(guard) => {
                                 let requester = brain_origin.as_ref().map(|origin| origin.actor_id.as_str()).filter(|id| !matches!(*id, "schedule" | "unknown"));
