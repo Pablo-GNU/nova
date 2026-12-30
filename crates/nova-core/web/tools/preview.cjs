@@ -10,6 +10,14 @@ let until = 0;
 let signedIn = false;
 let job = null;
 let providerLogin = null;
+let backupConfigured = process.env.COPIAS === 'llena';
+let backupRunning = false;
+let backupItems = backupConfigured ? [1, 2, 3].map((n) => ({
+  file: `copia-${n}.nova`, at: Math.floor(Date.now() / 1000) - n * 86400,
+  bytes: n * 1024 * 1024, automatic: true, warnings: []
+})) : [];
+let backupFailure = backupConfigured ? { at: Math.floor(Date.now() / 1000),
+  message: 'No se pudo completar la copia.' } : null;
 const providers = [
   { id: 'a', name: 'Proveedor A', oauth: true, api_key: false, connected: false },
   { id: 'b', name: 'Proveedor B', oauth: false, api_key: true, connected: false },
@@ -41,7 +49,7 @@ const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ...['app.css', 'app.js', 'api.js', 'login.js', 'home.js', 'brain.js', 'router.js',
     'balloon.js', 'polling.js', 'menu.js', 'devices.js', 'activity.js', 'restart.js',
-    'providers.js',
+    'providers.js', 'backups.js', 'backups-view.js',
     'avatar-pablo.webp', 'avatar-gentle.webp'].map(name => [`/${name}`, [name,
     name.endsWith('.css') ? 'text/css; charset=utf-8' : name.endsWith('.js') ?
       'text/javascript; charset=utf-8' : 'image/webp']])
@@ -116,6 +124,58 @@ http.createServer((req, res) => {
           }
         }, 1500);
         return json(202, {});
+      }
+      return json(404, {});
+    });
+    return;
+  }
+  if (url.pathname === '/api/backups' && req.method === 'GET') {
+    if (!authorized) return json(401, {});
+    return json(200, { configured: backupConfigured, running: backupRunning,
+      items: backupItems, lastOk: backupItems[0] || null, lastFailure: backupFailure });
+  }
+  if (url.pathname === '/api/backups/download' && req.method === 'GET') {
+    if (!authorized) return json(401, {});
+    if (!backupItems.some(item => item.file === url.searchParams.get('file'))) {
+      return json(404, { error: 'not_found' });
+    }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    return res.end(Buffer.from('copia de muestra'));
+  }
+  if (url.pathname.startsWith('/api/backups/') && req.method === 'POST') {
+    if (!authorized) return json(401, {});
+    if (req.headers['x-nova-csrf'] !== token) return json(403, {});
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      let input; try { input = JSON.parse(body); } catch { return json(400, {}); }
+      if (url.pathname === '/api/backups/passphrase') {
+        if (backupConfigured && input.current === 'incorrecta-123') {
+          return json(403, { error: 'wrong_passphrase' });
+        }
+        if (typeof input.new !== 'string' || [...input.new].length < 12 ||
+            [...input.new].length > 256 || (backupConfigured && !input.current)) {
+          return json(422, { error: 'invalid' });
+        }
+        backupConfigured = true; return json(200, {});
+      }
+      if (!backupConfigured) return json(409, { error: 'not_configured' });
+      if (url.pathname === '/api/backups/run') {
+        if (backupRunning) return json(409, { error: 'busy' });
+        backupRunning = true;
+        setTimeout(() => {
+          backupRunning = false;
+          backupItems.unshift({ file: `copia-${randomUUID()}.nova`,
+            at: Math.floor(Date.now() / 1000), bytes: 2048, automatic: false, warnings: [] });
+          backupFailure = null;
+        }, 3000);
+        return json(202, {});
+      }
+      if (url.pathname === '/api/backups/delete') {
+        if (!backupItems.some(item => item.file === input.file)) return json(404, { error: 'not_found' });
+        if (backupItems.length === 1) return json(409, { error: 'last_copy' });
+        backupItems = backupItems.filter(item => item.file !== input.file);
+        return json(200, {});
       }
       return json(404, {});
     });

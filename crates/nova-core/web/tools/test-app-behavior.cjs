@@ -5,9 +5,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const root = path.join(__dirname, '..');
 const modules = ['api', 'login', 'home', 'brain', 'router', 'balloon', 'polling', 'menu',
-  'devices', 'activity', 'restart', 'providers'];
+  'devices', 'activity', 'restart', 'providers', 'backups', 'backups-view'];
 const source = modules.map(name => fs.readFileSync(path.join(root, `${name}.js`), 'utf8')
-  .replace(/^export /gm, '')).join('\n') + '\n' +
+  .replace(/^import .*;\n/gm, '').replace(/^export /gm, '')).join('\n') + '\n' +
   fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/^import .*;\n/gm, '');
 
 function harness(hash, search = '') {
@@ -88,6 +88,7 @@ function harness(hash, search = '') {
   const data = {
     '/api/session': { user: 'demo', csrf: 'token', instance: 'old' },
     '/api/restart': { running: [] }, '/api/devices': { devices: [] },
+    '/api/backups': { configured: true, running: true, items: [] },
     '/api/providers': { providers: [], login: { id: 'a', state: 'open',
       url: 'https://example.test/' } },
     '/api/brain': { versions: { nova: '1', brain: '1', extensions: '1' }, job: null }
@@ -120,6 +121,29 @@ function harness(hash, search = '') {
   return { calls, timers, document, nodes, data, statuses, handlers, events, location, windowEvents,
     flush, fire };
 }
+
+test('backups route loads once, stops on navigation and logout, and has a menu title', async () => {
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  assert.match(html, /<a href="#copias">Copias<\/a>[\s\S]*<a href="#reiniciar">/);
+  for (const destination of ['#dispositivos', '#inicio']) {
+    const h = harness('#copias');
+    await h.flush();
+    const count = () => h.calls.filter(call => call.url === '/api/backups').length;
+    assert.equal(count(), 1);
+    assert.equal(h.document.title, 'Nova · Copias');
+    h.events.visibilitychange(); await h.flush();
+    assert.equal(count(), 1);
+    assert.ok([...h.timers.values()].some(timer => timer.delay === 2000));
+    h.location.hash = destination; h.windowEvents.hashchange(); await h.flush();
+    assert.ok(![...h.timers.values()].some(timer => timer.delay === 2000));
+    assert.equal(count(), 1);
+  }
+  const h = harness('#copias'); await h.flush();
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 2000));
+  h.nodes.logout.listeners.click(); await h.flush();
+  assert.ok(![...h.timers.values()].some(timer => timer.delay === 2000));
+  assert.equal(h.nodes.page.children.length, 0);
+});
 
 test('iPhone pairing panel is conditional and clears the code on close', async () => {
   const off = harness('#dispositivos');
@@ -404,7 +428,8 @@ test('provider key is sent and cleared, and sign-out clears page and inputs', as
 test('each page returns to sign-in on 401', async () => {
   for (const [hash, url] of [['#inicio', '/api/home'], ['#cerebro', '/api/brain'],
     ['#cerebro', '/api/providers'], ['#dispositivos', '/api/devices'],
-    ['#actividad', '/api/activity'], ['#reiniciar', '/api/restart']]) {
+    ['#actividad', '/api/activity'], ['#reiniciar', '/api/restart'],
+    ['#copias', '/api/backups']]) {
     const h = harness(hash);
     h.statuses[url] = 401;
     await h.flush();

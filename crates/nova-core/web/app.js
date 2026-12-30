@@ -10,6 +10,8 @@ import { createDevices, deviceKind, fingerprintGroups, lastSeen } from './device
 import { createActivity, actionName, activityDay, resultName } from './activity.js';
 import { createRestart } from './restart.js';
 import { createProviders } from './providers.js';
+import { createBackups } from './backups.js';
+import { createBackupsView } from './backups-view.js';
 
 const PROVIDER_LOGIN = true;
 const byId = id => document.getElementById(id);
@@ -54,6 +56,7 @@ const controller = createLogin({
       poller.pause(); clearTimeout(deviceTimer); deviceRouteActive = false;
       deviceFlow.closePwa();
       restartFlow.stop(); restartActive = false; activityActive = false;
+      backupsFlow.stop(); backupsActive = false;
       clearTimeout(providerTimer); providerActive = false;
       providerFlow.reset();
       providerView = null;
@@ -416,6 +419,12 @@ const activityFlow = createActivity({ api, expire: () => controller.expire(),
     if (!view.items.length) page.append(card('Actividad', 'Todavía no hay nada que contar.'));
     if (view.more) page.append(deviceButton('Ver más', () => activityFlow.more()));
   } });
+let backupsActive = false;
+let backupsView;
+const backupsFlow = createBackups({ api, csrf: () => controller.getCsrf(),
+  expire: () => controller.expire(), render: view => {
+    if (backupsActive && signedIn && routeFor(location.hash) === 'copias') backupsView.render(view);
+  } });
 const restartFlow = createRestart({ api, csrf: () => controller.getCsrf(),
   expire: message => controller.expire(message),
   render: view => {
@@ -469,7 +478,8 @@ const poller = createPoller({
 function refresh() {
   const current = routeFor(location.hash);
   document.title = `Nova · ${{ inicio: 'Inicio', dispositivos: 'Dispositivos', cerebro: 'Cerebro',
-    actividad: 'Actividad', reiniciar: 'Reiniciar' }[current]}`;
+    actividad: 'Actividad', copias: 'Copias', reiniciar: 'Reiniciar' }[current]}`;
+  if (current !== 'copias' && backupsActive) { backupsFlow.stop(); backupsActive = false; }
   if (PROVIDER_LOGIN && current === 'cerebro' && !providerActive) {
     providerActive = true; providerView = null; providerLastState = undefined; brainJob = null;
     providerFlow.start();
@@ -495,6 +505,17 @@ function refresh() {
   clearTimeout(deviceTimer);
   if (current !== 'actividad') activityActive = false;
   if (current !== 'reiniciar' && restartActive) { restartFlow.stop(); restartActive = false; }
+  if (current === 'copias') {
+    poller.pause();
+    if (!backupsActive) {
+      backupsActive = true;
+      const page = byId('page'); page.replaceChildren(); page.classList.remove('offline');
+      backupsView = createBackupsView({ page, element, card, button: deviceButton, speech,
+        flow: backupsFlow });
+      return backupsFlow.open();
+    }
+    return;
+  }
   if (current === 'actividad') {
     poller.pause();
     if (!activityActive) { activityActive = true; return activityFlow.start(); }
