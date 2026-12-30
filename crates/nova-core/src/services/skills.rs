@@ -31,7 +31,7 @@ pub fn validate(skill: &Skill) -> Result<(), String> {
 }
 
 pub fn render(skill: &Skill) -> String {
-    format!("---\nname: {}\ndescription: {}\nmetadata:\n  author: nova\n---\n\n{}\n", skill.name, serde_json::to_string(&skill.description).expect("serialize string"), skill.instructions)
+    format!("---\nname: {}\ndescription: {}\nmetadata:\n  author: nova\n---\n\n{}\n", serde_json::to_string(&skill.name).expect("serialize string"), serde_json::to_string(&skill.description).expect("serialize string"), skill.instructions)
 }
 pub fn parse(text: &str) -> Result<Skill, String> {
     let bad = || "Formato de skill inválido".to_owned();
@@ -39,7 +39,7 @@ pub fn parse(text: &str) -> Result<Skill, String> {
     let body = text_without_end.strip_prefix("---\nname: ").ok_or_else(bad)?;
     let (name, body) = body.split_once("\ndescription: ").ok_or_else(bad)?;
     let (description, instructions) = body.split_once("\nmetadata:\n  author: nova\n---\n\n").ok_or_else(bad)?;
-    let skill = Skill { name: name.into(), description: serde_json::from_str(description).map_err(|_| bad())?, instructions: instructions.into() };
+    let skill = Skill { name: serde_json::from_str(name).map_err(|_| bad())?, description: serde_json::from_str(description).map_err(|_| bad())?, instructions: instructions.into() };
     validate(&skill)?;
     if render(&skill) != text { return Err(bad()); }
     Ok(skill)
@@ -123,6 +123,7 @@ mod tests {
     fn roundtrip_normalization_and_validation() {
         let s = skill("example");
         assert_eq!(parse(&render(&s)).unwrap(), s);
+        for name in ["123", "true", "null"] { let s = skill(name); assert!(render(&s).contains(&format!("name: \"{name}\"\n"))); assert_eq!(parse(&render(&s)).unwrap(), s); }
         assert!(parse(&(render(&s) + "extra")).is_err());
         let n = normalize(Skill { name: " abc ".into(), description: " x ".into(), instructions: " a\r\n\tb ".into() });
         assert_eq!(n.instructions, "a\n    b");
