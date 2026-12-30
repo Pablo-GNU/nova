@@ -981,7 +981,7 @@ mod tests {
     fn control_v1_types_are_restricted_to_control_roles() {
         for kind in Message::KNOWN_TYPES
             .iter()
-            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !kind.starts_with("control.mcp.") && !kind.starts_with("control.secret.") && !kind.starts_with("control.files.") && !matches!(**kind, "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
+            .filter(|kind| kind.starts_with("control.") && !kind.starts_with("control.schedule.") && !kind.starts_with("control.email.") && !kind.starts_with("control.mcp.") && !kind.starts_with("control.secret.") && !kind.starts_with("control.files.") && !matches!(**kind, "control.voice.devices.get" | "control.voice.devices.result" | "control.voice.group.put" | "control.voice.group.delete" | "control.desktop.request" | "control.desktop.changed" | "control.chat.push" | "control.turn.event" | "control.conversation.changed" | "control.settings.changed" | "control.brain.model.changed" | "control.listen.accept" | "control.listen.reject" | "control.listen.end" | "control.transcript" | "control.speak.start" | "control.speak.end"))
         {
             let class = classify(kind);
             assert!(class == Class::ControlOnly, "{kind}");
@@ -1102,6 +1102,25 @@ mod tests {
                 assert_eq!(dialer_inbound_allowed(role, &actual), dialer_inbound_allowed(role, &expected));
                 assert_eq!(outbound_allowed(role, &actual), outbound_allowed(role, &expected));
             }
+        }
+    }
+
+    #[test]
+    fn voice_groups_direction_acl() {
+        for (kind, request) in [
+            ("control.voice.devices.get", true),
+            ("control.voice.group.put", true),
+            ("control.voice.group.delete", true),
+            ("control.voice.devices.result", false),
+        ] {
+            let class = classify(kind);
+            assert!(class == if request { Class::ControlRequest } else { Class::ControlPush }, "{kind}");
+            assert!(!inbound_allowed(Role::Node, &class), "{kind}");
+            assert!(!dialer_inbound_allowed(Role::Node, &class), "{kind}");
+            assert!(!outbound_allowed(Role::Node, &class), "{kind}");
+            assert_eq!(inbound_allowed(Role::Control, &class), request, "{kind}");
+            assert_eq!(dialer_inbound_allowed(Role::Control, &class), !request, "{kind}");
+            assert_eq!(outbound_allowed(Role::Control, &class), !request, "{kind}");
         }
     }
 
