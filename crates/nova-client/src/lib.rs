@@ -12,9 +12,7 @@ pub mod inventory;
 pub mod oem;
 pub mod registration_path;
 mod question_rounds;
-#[allow(dead_code)]
 mod question_info;
-#[allow(dead_code)]
 mod question_replay;
 pub mod run;
 mod sessions;

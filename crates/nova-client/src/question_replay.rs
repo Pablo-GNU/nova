@@ -76,16 +76,13 @@ pub(crate) async fn answer_many(session: &mut impl Session, question_id: &str, w
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct Planned {
     pub title: String, pub labels: Vec<String>, pub multi: bool, pub free_text: bool,
     pub values: Vec<String>, pub text: String,
 }
-#[allow(dead_code)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Stopped { Invalid, After { answered: usize, failure: Failure } }
 
-#[allow(dead_code)]
 pub(crate) fn check(step: &Planned) -> bool {
     use std::collections::HashSet;
     let chosen: HashSet<_> = step.values.iter().collect();
@@ -98,7 +95,6 @@ pub(crate) fn check(step: &Planned) -> bool {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) async fn answer_questionnaire(session: &mut impl Session, first_id: &str, steps: &[Planned], timeout: Duration) -> Result<(), Stopped> {
     use std::collections::HashSet;
     use crate::question_rounds::parse_round;

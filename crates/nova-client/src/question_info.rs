@@ -1,5 +1,28 @@
 use serde_json::Value;
 
+fn tool_arguments(records: &[Value]) -> Option<Value> {
+    let call = records.iter().rev().filter_map(|record| {
+        let message = if record.get("type").and_then(Value::as_str) == Some("message_end") { record.get("message")? } else { record };
+        if message.get("role").and_then(Value::as_str) != Some("assistant") { return None; }
+        message.get("content")?.as_array()?.iter().rev().find(|item| item.get("type").and_then(Value::as_str) == Some("toolCall") && item.get("name").and_then(Value::as_str) == Some("ask_user_question"))
+    }).next()?;
+    let arguments = call.get("arguments")?;
+    if let Some(string) = arguments.as_str() { serde_json::from_str(string).ok() } else { Some(arguments.clone()) }
+}
+
+fn raw_title(candidate: &Value) -> Option<String> {
+    let text = candidate.get("question")?.as_str()?;
+    Some(match candidate.get("header").and_then(Value::as_str) { Some(header) => format!("{header}: {text}"), None => text.to_owned() })
+}
+
+pub(crate) fn following_titles(question: &Value, records: &[Value]) -> Option<Vec<String>> {
+    let (_, info) = describe(question, records)?;
+    if info.following.is_empty() { return None; }
+    let args = tool_arguments(records)?;
+    let questions = args.get("questions")?.as_array()?;
+    questions[1..].iter().map(raw_title).collect()
+}
+
 pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<String>, nova_proto::QuestionInfo)> {
     let title = question.get("title")?.as_str()?;
     let options: Vec<String> = question.get("options")?.as_array()?.iter()
@@ -20,23 +43,9 @@ pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<Strin
         multi, checked, free_text, header: None, text: None,
         descriptions: vec![None; labels.len()], position: None, total: None,
     };
-    let newest_call = records.iter().rev().filter_map(|record| {
-        let message = if record.get("type").and_then(Value::as_str) == Some("message_end") {
-            record.get("message")?
-        } else { record };
-        if message.get("role").and_then(Value::as_str) != Some("assistant") { return None; }
-        message.get("content")?.as_array()?.iter().rev().find(|item| {
-            item.get("type").and_then(Value::as_str) == Some("toolCall")
-                && item.get("name").and_then(Value::as_str) == Some("ask_user_question")
-        })
-    }).next();
-    if let Some(arguments) = newest_call.and_then(|call| call.get("arguments")) {
-        let parsed;
-        let arguments = if let Some(string) = arguments.as_str() {
-            parsed = serde_json::from_str::<Value>(string).ok();
-            parsed.as_ref()
-        } else { Some(arguments) };
-        if let Some(arguments) = arguments {
+    if let Some(arguments) = tool_arguments(records) {
+        {
+            let arguments = &arguments;
             if let Some(details) = crate::question_rounds::details_from_tool_call(arguments, title, &labels) {
                 info.header = details.header.map(|header| {
                     if header.chars().count() > 80 {
@@ -66,11 +75,7 @@ pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<Strin
                             info.total = u32::try_from(questions.len()).ok();
                             if index == 0 {
                                 let following = questions[1..].iter().map(|candidate| {
-                                    let text = candidate.get("question")?.as_str()?;
-                                    let title = match candidate.get("header").and_then(Value::as_str) {
-                                        Some(header) => format!("{header}: {text}"),
-                                        None => text.to_owned(),
-                                    };
+                                    let title = raw_title(candidate)?;
                                     let options = candidate.get("options")?.as_array()?.iter()
                                         .map(|option| option.get("label")?.as_str().map(str::to_owned))
                                         .collect::<Option<Vec<_>>>()?;
