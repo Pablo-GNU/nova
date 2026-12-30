@@ -106,9 +106,13 @@ impl WakeDiagnostics {
     }
 }
 
-const JOINED_HEY_NOVA: &[&str] = &[
-    "inova", "innova", "einova", "einnova", "heinova", "innovar", "innovad", "innovat",
-];
+const JOINED_HEY_NOVA: &[&str] = &["innovar", "innovad", "innovat"];
+
+fn joined_greeting(word: &str) -> bool {
+    word != "renova" && ["nova", "noba", "nnova"].iter().any(|suffix| {
+        word.strip_suffix(suffix).is_some_and(|prefix| (1..=3).contains(&prefix.chars().count()))
+    })
+}
 const HEY_PREFIXES: &[&str] = &["hey", "ey", "ei", "hei", "e", "y", "in", "oye", "oi"];
 const PREFIXED_NOVA_VARIANTS: &[&str] = &["nomad", "novad"];
 
@@ -192,7 +196,8 @@ fn analyze_inner(text: &str, check_similarity: bool)
         let pair = normalized.get(index + 1).filter(|next| {
             index < 3 && (word != "oye" || near(next, "nova", 1))
         }).map(|next| format!("{word}{next}"));
-        word == "enoba" || word == "ainomad" || JOINED_HEY_NOVA.contains(&word.as_str())
+        word == "enoba" || word == "ainomad" || joined_greeting(word)
+            || JOINED_HEY_NOVA.contains(&word.as_str())
             || PREFIXED_NOVA_VARIANTS.contains(&word.as_str())
             || [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
             near(word, target, *limit)
@@ -201,9 +206,10 @@ fn analyze_inner(text: &str, check_similarity: bool)
     }) { Similarity::Near } else { Similarity::Far };
     let found = (0..=3).find_map(|index| phrase_end(index).map(|end| (index, end)))
         .or_else(|| normalized.iter().take(2).enumerate().find_map(|(index, word)| {
-            ((index == 0 && (JOINED_HEY_NOVA.contains(&word.as_str()) || word == "ainomad"))
+            ((index == 0 && (joined_greeting(word)
+                || JOINED_HEY_NOVA.contains(&word.as_str()) || word == "ainomad"))
                 || (index == 1 && HEY_PREFIXES.contains(&normalized[0].as_str())
-                    && (JOINED_HEY_NOVA.contains(&word.as_str())
+                    && (joined_greeting(word) || JOINED_HEY_NOVA.contains(&word.as_str())
                         || PREFIXED_NOVA_VARIANTS.contains(&word.as_str()))))
                 .then_some((index, index + 1))
         }))
@@ -401,6 +407,31 @@ mod tests {
             assert_eq!(super::analyze(input).0, None, "{input}");
         }
         assert_eq!(strip("ÍNNOVA, prueba").as_deref(), Some("prueba"));
+    }
+
+    #[test]
+    fn joined_greeting_general_rule() {
+        use super::Similarity::Near;
+        for word in ["innova", "inova", "einova", "enova", "heynova", "eynova",
+            "jeinova", "geinova", "ainova", "genova", "einoba", "einnoba"] {
+            for (input, index, words) in [
+                (format!("{word}, ¿qué tiempo hace hoy?"), 0, 5),
+                (format!("hey {word}, ¿qué tiempo hace hoy?"), 1, 6),
+            ] {
+                assert_eq!(super::analyze(&input),
+                    (Some("qué tiempo hace hoy?".into()), words, Some(index), Near), "{input}");
+                assert_eq!(strip(&input).as_deref(), Some("qué tiempo hace hoy?"), "{input}");
+            }
+        }
+        for word in ["renova", "casanova", "bossanova", "villanova", "supernova", "terranova", "dolinoba"] {
+            for input in [format!("{word} prueba"), format!("hey {word} prueba")] {
+                assert_eq!(strip(&input), None, "{input}");
+                assert_eq!(super::analyze(&input).0, None, "{input}");
+            }
+        }
+        for input in ["la supernova brilla", "vimos casanova ayer", "se innova mucho aquí", "la heynova prueba"] {
+            assert_eq!(strip(input), None, "{input}");
+        }
     }
 
     #[test]
