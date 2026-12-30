@@ -27,7 +27,7 @@ impl ResolverWatch {
     }
 }
 
-pub enum Mode { Daemon, Operator }
+pub enum Mode { Daemon, Prepare, Operator }
 #[derive(Default)]
 pub struct Mounts { pub read_only: Vec<PathBuf>, pub read_write: Vec<PathBuf> }
 #[derive(Debug)]
@@ -112,10 +112,10 @@ pub fn command(env: &BrainEnv, mode: Mode, program: &Path, args: &[OsString], cw
             extra.push((path, canonical, writable));
         }
     }
-    if matches!(mode, Mode::Daemon) { prepare_daemon(env)?; }
+    if matches!(mode, Mode::Daemon | Mode::Prepare) { prepare_daemon(env)?; }
     let mut cmd = Command::new(&env.bwrap);
     cmd.args(["--unshare-all", "--share-net", "--die-with-parent"]);
-    if matches!(mode, Mode::Daemon) { cmd.arg("--new-session"); }
+    if matches!(mode, Mode::Daemon | Mode::Prepare) { cmd.arg("--new-session"); }
     cmd.args(crate::services::mcp_sandbox::system_mounts());
     if matches!(mode, Mode::Daemon) {
         cmd.arg("--ro-bind").arg(&root).arg(&env.root);
@@ -124,10 +124,13 @@ pub fn command(env: &BrainEnv, mode: Mode, program: &Path, args: &[OsString], cw
         for path in ["settings.json", "npm", "agents", "chains", "trust.json", "mcp.json"] {
             cmd.arg("--ro-bind").arg(root.join(agent).join(path)).arg(env.root.join(agent).join(path));
         }
+    } else { cmd.arg("--bind").arg(&root).arg(&env.root); }
+    if matches!(mode, Mode::Daemon | Mode::Prepare) {
+        let agent = ".gentle-shell/agent";
         let sealed = root.parent().ok_or(SandboxError::Unsafe("brain"))?.join("sealed");
         for path in ["skills", "prompts", "extensions", "themes"] { cmd.arg("--ro-bind").arg(sealed.join("empty")).arg(env.root.join(agent).join(path)); }
         for path in ["SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"] { cmd.arg("--ro-bind").arg(sealed.join("blank")).arg(env.root.join(agent).join(path)); }
-    } else { cmd.arg("--bind").arg(&root).arg(&env.root); }
+    }
     for (path, canonical, writable) in extra { cmd.arg(if writable { "--bind" } else { "--ro-bind" }).arg(canonical).arg(path); }
     cmd.arg("--chdir").arg(cwd).arg("--").arg(program).args(args);
     env.configure(&mut cmd);
@@ -320,6 +323,27 @@ mod tests {
         fs::create_dir_all(&env.root).unwrap();
         symlink(other.path(), env.root.join("work")).unwrap();
         assert!(matches!(command(&env, Mode::Daemon, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()), Err(SandboxError::Unsafe(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_has_exact_mounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path()).with_bwrap("/bin/sh".into());
+        std::fs::create_dir_all(&env.root).unwrap();
+        prepare_daemon(&env).unwrap();
+        let skills = temp.path().join("brain/skills");
+        let mounts = Mounts { read_only: vec![skills.clone()], read_write: vec![] };
+        let cmd = command(&env, Mode::Prepare, Path::new("/bin/sh"), &[], &env.root, &mounts).unwrap();
+        let root = env.root.canonicalize().unwrap();
+        let mut expected: Vec<OsString> = ["--unshare-all", "--share-net", "--die-with-parent", "--new-session"].into_iter().map(Into::into).collect();
+        expected.extend(crate::services::mcp_sandbox::system_mounts().into_iter().map(Into::into));
+        expected.extend(["--bind".into(), root.clone().into_os_string(), env.root.clone().into_os_string()]);
+        for (paths, source) in [(&["skills", "prompts", "extensions", "themes"][..], "empty"), (&["SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"][..], "blank")] {
+            for path in paths { expected.extend(["--ro-bind".into(), root.parent().unwrap().join("sealed").join(source).into_os_string(), env.root.join(".gentle-shell/agent").join(path).into_os_string()]); }
+        }
+        expected.extend(["--ro-bind".into(), skills.canonicalize().unwrap().into_os_string(), skills.into_os_string(), "--chdir".into(), env.root.clone().into_os_string(), "--".into(), "/bin/sh".into()]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected.iter().map(OsString::as_os_str).collect::<Vec<_>>());
     }
 
     #[cfg(unix)]

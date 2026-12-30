@@ -138,6 +138,100 @@ done
 }
 
 #[tokio::test]
+async fn prepares_once_per_version() {
+    use std::os::unix::fs::symlink;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        launcher(&env);
+        let current = env.root.join(".gentle-shell/current");
+        symlink("versions/1.0.0", &current).unwrap();
+        let root = env.root.clone();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let mut clients = supervisor.watch();
+        some(&mut clients).await;
+        assert_eq!(fs::read_to_string(dir.path().join("brain/provisioned")).unwrap(), "1.0.0");
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 2);
+        supervisor.restart();
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        some(&mut clients).await;
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 3);
+        fs::remove_file(&current).unwrap();
+        symlink("versions/2.0.0", &current).unwrap();
+        supervisor.restart();
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        some(&mut clients).await;
+        assert_eq!(fs::read_to_string(dir.path().join("brain/provisioned")).unwrap(), "2.0.0");
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 5);
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_preparation_is_not_repeated_and_sealed_start_continues() {
+    use std::os::unix::fs::symlink;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        launcher(&env);
+        symlink("versions/1.0.0", env.root.join(".gentle-shell/current")).unwrap();
+        let original = fs::read_to_string(env.launcher()).unwrap();
+        fs::write(env.launcher(), original.replacen("#!/bin/sh\n", "#!/bin/sh\ncase \" $* \" in *' --continue '*) ;; *) echo prepare >> \"$HOME/preparations\"; exit 1 ;; esac\n", 1)).unwrap();
+        let root = env.root.clone();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start_with_backoff(env, rx, Duration::from_millis(20), Duration::from_millis(40), Duration::from_secs(300));
+        let mut clients = supervisor.watch();
+        some(&mut clients).await;
+        assert!(!dir.path().join("brain/provisioned").exists());
+        assert_eq!(fs::read_to_string(root.join("preparations")).unwrap().lines().count(), 1);
+        supervisor.restart();
+        clients.wait_for(|v| v.is_none()).await.unwrap();
+        some(&mut clients).await;
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 2);
+        assert_eq!(fs::read_to_string(root.join("preparations")).unwrap().lines().count(), 1);
+        assert!(!dir.path().join("brain/provisioned").exists());
+        shutdown.send(true).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_or_odd_current_skips_preparation() {
+    use std::os::unix::fs::symlink;
+    for target in [None, Some("../bad"), Some("versions/../../bad")] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path()); launcher(&env);
+        if let Some(target) = target { symlink(target, env.root.join(".gentle-shell/current")).unwrap(); }
+        let root = env.root.clone();
+        let (shutdown, rx) = watch::channel(false);
+        let supervisor = BrainSupervisor::start(env, rx);
+        tokio::time::timeout(Duration::from_secs(5), some(&mut supervisor.watch())).await.unwrap();
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 1);
+        assert!(!dir.path().join("brain/provisioned").exists());
+        shutdown.send(true).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn provisioned_link_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_env(dir.path()); launcher(&env);
+    symlink("versions/1.0.0", env.root.join(".gentle-shell/current")).unwrap();
+    let outside = dir.path().join("outside"); fs::write(&outside, "1.0.0").unwrap();
+    let marker = dir.path().join("brain/provisioned"); symlink(&outside, &marker).unwrap();
+    let root = env.root.clone();
+    let (shutdown, rx) = watch::channel(false);
+    let supervisor = BrainSupervisor::start(env, rx);
+    tokio::time::timeout(Duration::from_secs(5), some(&mut supervisor.watch())).await.unwrap();
+    assert_eq!(fs::read_to_string(root.join("count")).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "1.0.0");
+    assert!(!fs::symlink_metadata(&marker).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "1.0.0");
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
 async fn startup_without_selection_sends_no_model_commands() {
     let dir = tempfile::tempdir().unwrap();
     let env = test_env(dir.path());

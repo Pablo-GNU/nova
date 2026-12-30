@@ -142,6 +142,7 @@ async fn run(
             }
         }
     }
+    let mut attempted = std::collections::HashSet::new();
     let mut backoff = initial;
     let mut missing_prompt_logged = false;
     let mut missing_launcher_logged = false;
@@ -201,6 +202,11 @@ async fn run(
         }
         last_sandbox_error = None;
         if *status.borrow() == BrainStatus::SandboxFailed { status.send_replace(BrainStatus::Starting); }
+        match prepare_version(&env, &mut attempted, &mut shutdown, &restart, &status, Duration::from_secs(300), initial, max).await {
+            Preparation::Continue => {},
+            Preparation::Restart => continue,
+            Preparation::Shutdown => break,
+        }
         let mut initialized = false;
         let mut requested_restart = false;
         let started = Instant::now();
@@ -210,21 +216,7 @@ async fn run(
                 let stdin = child.stdin.take().expect("piped stdin");
                 let stdout = child.stdout.take().expect("piped stdout");
                 let stderr = child.stderr.take().expect("piped stderr");
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    let mut window = Instant::now();
-                    let mut count = 0;
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if window.elapsed() >= Duration::from_secs(1) {
-                            window = Instant::now();
-                            count = 0;
-                        }
-                        if count < 10 {
-                            eprintln!("brain: {line}");
-                            count += 1;
-                        }
-                    }
-                });
+                log_stderr(stderr);
                 let client = BrainClient::new(stdout, stdin).with_job_flag(job_flag.clone())
                     .with_spawned_at(started).with_spawn_sequence(spawn_sequence)
                     .with_sessions(env.root.join("sessions"));
@@ -324,6 +316,78 @@ async fn run(
         }
         backoff = backoff.saturating_mul(2).min(max);
     }
+}
+
+fn log_stderr(stderr: tokio::process::ChildStderr) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut window = Instant::now();
+        let mut count = 0;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if window.elapsed() >= Duration::from_secs(1) { window = Instant::now(); count = 0; }
+            if count < 10 { eprintln!("brain: {line}"); count += 1; }
+        }
+    });
+}
+
+enum Preparation { Continue, Restart, Shutdown }
+
+async fn prepare_version(env: &BrainEnv, attempted: &mut std::collections::HashSet<String>, shutdown: &mut watch::Receiver<bool>, restart: &Notify, status: &watch::Sender<BrainStatus>, timeout: Duration, initial: Duration, max: Duration) -> Preparation {
+    use std::path::{Component, Path};
+    let version = (|| -> std::io::Result<String> {
+        let root = crate::brain_fs::BrainRoot::open(&env.root)?;
+        let target = root.read_link(Path::new(".gentle-shell/current"))?;
+        let mut parts = target.components();
+        let version = match (parts.next(), parts.next(), parts.next()) {
+            (Some(Component::Normal(dir)), Some(Component::Normal(version)), None) if dir == "versions" => version.to_str(),
+            _ => None,
+        }.filter(|v| !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'))
+            .ok_or_else(|| std::io::Error::other("invalid current version"))?;
+        Ok(version.to_owned())
+    })();
+    let version = match version { Ok(v) => v, Err(error) => { eprintln!("brain preparation skipped: {error}"); return Preparation::Continue; } };
+    let brain = match env.root.parent().and_then(|p| crate::brain_fs::BrainRoot::open(p).ok()) {
+        Some(brain) => brain, None => { eprintln!("brain preparation skipped: brain directory unavailable"); return Preparation::Continue; }
+    };
+    if brain.read(Path::new("provisioned"), 128).is_ok_and(|v| v == version.as_bytes()) || !attempted.insert(version.clone()) { return Preparation::Continue; }
+    let skills = env.root.parent().unwrap().join("skills");
+    let mounts = super::sandbox::Mounts { read_only: vec![skills.clone()], read_write: vec![] };
+    let args = vec!["--mode".into(), "rpc".into(), "--no-skills".into(), "--skill".into(), skills.into_os_string(), "--no-prompt-templates".into(), "--no-context-files".into(), "--no-approve".into()];
+    let result = super::sandbox::command(env, super::sandbox::Mode::Prepare, &env.launcher(), &args, &env.root.join("work"), &mounts);
+    let mut command = match result { Ok(c) => tokio::process::Command::from(c), Err(error) => { eprintln!("brain preparation failed: {error}"); return Preparation::Continue; } };
+    command.current_dir(env.root.join("work")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    status.send_replace(BrainStatus::Starting);
+    let mut child = match retry_busy(|| command.spawn()) { Ok(child) => child, Err(error) => { eprintln!("brain preparation failed: {error}"); return Preparation::Continue; } };
+    log_stderr(child.stderr.take().expect("piped stderr"));
+    let mut wait_failed = false;
+    let outcome = tokio::select! {
+        result = child.wait() => match result {
+            Ok(exit) if exit.success() => {
+                if let Err(error) = brain.write_atomic(Path::new("provisioned"), version.as_bytes(), 0o600) { eprintln!("brain preparation record failed: {error}"); }
+                return Preparation::Continue;
+            },
+            Ok(exit) => { eprintln!("brain preparation failed: {exit}"); return Preparation::Continue; },
+            Err(error) => {
+                eprintln!("brain preparation wait failed; refusing respawn: {error}");
+                wait_failed = true;
+                Preparation::Continue
+            },
+        },
+        _ = tokio::time::sleep(timeout) => { eprintln!("brain preparation timed out"); Preparation::Continue },
+        _ = shutdown.wait_for(|v| *v) => Preparation::Shutdown,
+        _ = restart.notified() => Preparation::Restart,
+    };
+    if matches!(outcome, Preparation::Restart) { attempted.remove(&version); }
+    if wait_failed {
+        status.send_replace(BrainStatus::Failing);
+        return if retry_child_exit(&mut child, |child| Box::pin(async move { child.kill().await }), shutdown, restart, initial, max).await { Preparation::Continue } else { Preparation::Shutdown };
+    }
+    if let Err(error) = child.kill().await {
+        eprintln!("brain preparation termination failed; refusing respawn: {error}");
+        status.send_replace(BrainStatus::Failing);
+        if !retry_child_exit(&mut child, |child| Box::pin(async move { child.kill().await }), shutdown, restart, initial, max).await { return Preparation::Shutdown; }
+    }
+    outcome
 }
 
 async fn initialize(client: &BrainClient, env: &BrainEnv, fallback: &watch::Sender<Option<(String, String)>>) -> Result<(), super::client::BrainError> {
@@ -484,6 +548,65 @@ mod tests {
         let env = fake_bwrap(BrainEnv::new(path));
         std::fs::create_dir_all(env.root.join("work")).unwrap();
         env
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preparation_restart_retries_interrupted_version() {
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        let temp = tempfile::tempdir().unwrap();
+        let env = fake_bwrap(BrainEnv::new(temp.path()));
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\ntouch \"$HOME/preparing\"\nexec sleep 30\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("versions/1.0.0", env.root.join(".gentle-shell/current")).unwrap();
+        super::super::sandbox::prepare_daemon(&env).unwrap();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let restart = Notify::new();
+        let mut attempted = std::collections::HashSet::new();
+        let (status, _) = watch::channel(BrainStatus::Failing);
+        let trigger = async { while !env.root.join("preparing").exists() { tokio::time::sleep(Duration::from_millis(5)).await; } assert_eq!(*status.borrow(), BrainStatus::Starting); restart.notify_one(); };
+        let (result, ()) = tokio::join!(prepare_version(&env, &mut attempted, &mut shutdown, &restart, &status, Duration::from_secs(5), Duration::from_millis(1), Duration::from_millis(2)), trigger);
+        assert!(matches!(result, Preparation::Restart));
+        assert!(!attempted.contains("1.0.0"), "interrupted preparation must be retried");
+        fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(matches!(prepare_version(&env, &mut attempted, &mut shutdown, &restart, &status, Duration::from_secs(5), Duration::from_millis(1), Duration::from_millis(2)).await, Preparation::Continue));
+        assert_eq!(fs::read_to_string(temp.path().join("brain/provisioned")).unwrap(), "1.0.0");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preparation_timeout_and_shutdown_reap_child() {
+        use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
+        for shutdown_now in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = fake_bwrap(BrainEnv::new(temp.path()));
+            fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+            fs::write(env.launcher(), "#!/bin/sh\necho $$ > \"$HOME/pid\"\nexec sleep 30\n").unwrap();
+            fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+            symlink("versions/1.0.0", env.root.join(".gentle-shell/current")).unwrap();
+            super::super::sandbox::prepare_daemon(&env).unwrap();
+            let (tx, mut shutdown) = watch::channel(false);
+            let (status, _) = watch::channel(BrainStatus::Failing);
+            let restart = Notify::new();
+            let mut attempted = std::collections::HashSet::new();
+            let trigger = async {
+                while !env.root.join("pid").exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                assert_eq!(*status.borrow(), BrainStatus::Starting);
+                if shutdown_now { tx.send_replace(true); }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(prepare_version(&env, &mut attempted, &mut shutdown, &restart, &status, Duration::from_millis(200), Duration::from_millis(1), Duration::from_millis(2)), trigger) }).await.unwrap();
+            assert!(if shutdown_now { matches!(result, Preparation::Shutdown) } else { matches!(result, Preparation::Continue) });
+            let pid = fs::read_to_string(env.root.join("pid")).unwrap();
+            assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+            assert!(!temp.path().join("brain/provisioned").exists());
+            assert!(attempted.contains("1.0.0"));
+            if !shutdown_now {
+                fs::write(env.launcher(), "#!/bin/sh\nexit 0\n").unwrap();
+                let mut sealed = spawn_with_nova(&env, &mut false, &temp.path().join("nova")).unwrap();
+                assert!(sealed.wait().await.unwrap().success());
+            }
+        }
     }
 
     #[cfg(unix)]
