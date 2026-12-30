@@ -27,7 +27,7 @@ mod unix {
     use crate::gss::{Answer, AnswerOutcome, GssClient, Snapshot};
     use nova_proto::{
         SessionAnswerResult, SessionCloseResult, SessionInfo, SessionListResult, SessionOpenResult,
-        SessionReadResult, SessionRecord, SessionSendResult,
+        SessionReadResult, SessionRecord, SessionSendResult, SessionAnswer,
     };
     use serde_json::{json, Value};
     use std::{
@@ -108,7 +108,7 @@ mod unix {
     type Buffers = Arc<Mutex<HashMap<String, Buffer>>>;
     #[derive(Default)]
     struct Bridge {
-        client: Option<GssClient>,
+        client: Option<Arc<GssClient>>,
         buffers: Buffers,
         event_closed: Arc<AtomicBool>,
     }
@@ -194,7 +194,7 @@ mod unix {
     impl Bridge {
         async fn connect(&mut self) -> Result<(), (ErrorCode, String)> {
             if self.event_closed.load(Ordering::Acquire)
-                || self.client.as_ref().is_some_and(GssClient::is_closed)
+                || self.client.as_ref().is_some_and(|c| c.is_closed())
             {
                 self.client = None;
                 for b in self.buffers.lock().unwrap().values_mut() {
@@ -217,7 +217,7 @@ mod unix {
                 self.buffers.clone(),
                 self.event_closed.clone(),
             ));
-            self.client = Some(client);
+            self.client = Some(Arc::new(client));
             let sessions: Vec<String> = self.buffers.lock().unwrap().keys().cloned().collect();
             for session in sessions {
                 match self.attach(&session).await {
@@ -549,7 +549,87 @@ mod unix {
             Ok(())
         }
     }
+    struct ReplaySession {
+        client: Arc<GssClient>,
+        buffers: Buffers,
+        session: String,
+    }
+    impl crate::question_replay::Session for ReplaySession {
+        async fn current(&mut self) -> Option<Value> {
+            self.buffers.lock().unwrap().get(&self.session)?.questions.last().cloned()
+        }
+        async fn changed(&mut self) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; }
+        async fn answer(&mut self, id: &str, value: &str) -> Result<bool, String> {
+            let resolved = self.client.answer(&self.session, id, Answer::Value(value.to_owned())).await
+                .map_err(|e| e.to_string())? == AnswerOutcome::Resolved;
+            if resolved {
+                if let Some(buffer) = self.buffers.lock().unwrap().get_mut(&self.session) {
+                    buffer.questions.retain(|q| q["id"] != id);
+                }
+            }
+            Ok(resolved)
+        }
+    }
+    fn round(question: &Value) -> Option<crate::question_rounds::Round> {
+        if question["method"] != "select" { return None; }
+        let options = question["options"].as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+        crate::question_rounds::parse_round(&options)
+    }
+    async fn answer_choices(r: SessionAnswer, verified: bool) -> Result<Message, (ErrorCode, String)> {
+        let (client, buffers) = {
+            let mut bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+            bridge.connect().await?;
+            validate(&r.session)?;
+            (bridge.client.as_ref().unwrap().clone(), bridge.buffers.clone())
+        };
+        if r.values.is_some() && (r.confirmed.is_some() || r.cancelled.is_some()) {
+            return Err((ErrorCode::Invalid, "exactly one answer is required".into()));
+        }
+        let question = buffers.lock().unwrap().get(&r.session)
+            .and_then(|b| b.questions.iter().find(|q| q["id"] == r.question)).cloned()
+            .ok_or_else(|| (ErrorCode::NotFound, "La pregunta ha cambiado; vuelve a leerla".into()))?;
+        let values_present = r.values.is_some();
+        let wanted = r.values.clone().unwrap_or_else(|| r.value.clone().into_iter().collect());
+        let mut adapter = ReplaySession { client, buffers, session: r.session.clone() };
+        let result = if round(&question).is_some() {
+            crate::question_replay::answer_many(&mut adapter, &r.question, &wanted,
+                if values_present { r.value.as_deref() } else { None }, std::time::Duration::from_secs(10)).await
+        } else {
+            let text = r.value.as_deref().filter(|v| !v.trim().is_empty());
+            let value = match (wanted.as_slice(), text) {
+                ([value], None) => Some(value.as_str()),
+                ([], Some(text)) => Some(text),
+                _ => None,
+            };
+            match value {
+                None => Err(crate::question_replay::Failure::Invalid),
+                Some(value) => {
+                    use crate::question_replay::Session;
+                    match adapter.answer(&r.question, value).await {
+                        Ok(true) => Ok(()), _ => Err(crate::question_replay::Failure::Unconfirmed),
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(()) => Ok(if verified { Message::SessionAnswerVerifiedResult(SessionAnswerResult { ok: true }) } else { Message::SessionAnswerResult(SessionAnswerResult { ok: true }) }),
+            Err(crate::question_replay::Failure::Invalid) => Err((ErrorCode::Invalid, "respuesta no válida".into())),
+            Err(_) => Err((ErrorCode::NotFound, "La pregunta ha cambiado; vuelve a leerla".into())),
+        }
+    }
     pub(crate) async fn dispatch(m: Message) -> Result<Message, (ErrorCode, String)> {
+        if let Message::SessionAnswer(r) | Message::SessionAnswerVerified(r) = &m {
+            let choices = if r.values.is_some() { true } else if let Some(value) = &r.value {
+                let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+                let buffers = bridge.buffers.lock().unwrap();
+                buffers.get(&r.session).and_then(|b| b.questions.iter().find(|q| q["id"] == r.question))
+                    .and_then(round).is_some_and(|round| round.options.iter().any(|(label, _)| label == value))
+            } else { false };
+            if choices {
+                let verified = matches!(&m, Message::SessionAnswerVerified(_));
+                return answer_choices(r.clone(), verified).await;
+            }
+        }
         let mut bridge = BRIDGE
             .get_or_init(|| AsyncMutex::new(Bridge::default()))
             .lock()
