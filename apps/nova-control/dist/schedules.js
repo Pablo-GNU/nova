@@ -9,6 +9,7 @@
   }
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
+  const ScheduleTime = typeof window !== 'undefined' ? window.ScheduleTime : require('./schedule-time.js');
   function client(invoke) {
     return {
       list: () => invoke('schedule_list'),
@@ -49,10 +50,11 @@
     const dialog=el('schedules-dialog'), title=el('schedules-title'), status=el('schedules-status');
     const items=el('schedules-items'), back=el('schedules-back');
     let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, editing=false, editId=null, controlId=null, targetRun=null;
+    const pendingRuns=new Set(), expandedRuns=new Set();
     const form=el('schedule-form'), field=id=>el('schedule-'+id);
     const confirmDelete=options.confirm || (message=>window.confirm(message));
     const element = (tag, text, className) => {
-      const node=({button:()=>doc.createElement('button'), span:()=>doc.createElement('span'), p:()=>doc.createElement('p'), section:()=>doc.createElement('section'), details:()=>doc.createElement('details'), summary:()=>doc.createElement('summary'), pre:()=>doc.createElement('pre'), option:()=>doc.createElement('option')})[tag]();
+      const node=({button:()=>doc.createElement('button'),span:()=>doc.createElement('span'),p:()=>doc.createElement('p'),section:()=>doc.createElement('section'),div:()=>doc.createElement('div'),header:()=>doc.createElement('header'),h4:()=>doc.createElement('h4'),small:()=>doc.createElement('small'),pre:()=>doc.createElement('pre'),option:()=>doc.createElement('option')})[tag]();
       if (text !== undefined) node.textContent=text;
       if (className) node.className=className;
       return node;
@@ -76,55 +78,80 @@
       try { status.textContent=''; return check(await fn()); }
       catch (error) { status.textContent=error?.message || String(error); return null; }
     }
+    function icon(path, className='task-icon') {
+      const svg=doc.createElementNS('http://www.w3.org/2000/svg','svg');
+      svg.setAttribute('viewBox','0 0 24 24'); svg.setAttribute('aria-hidden','true'); svg.setAttribute('class',className);
+      const shape=doc.createElementNS('http://www.w3.org/2000/svg','path'); shape.setAttribute('d',path); svg.append(shape); return svg;
+    }
+    const icons={clock:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM12 5v7l5 3',note:'M5 2h14v20H5zM8 7h8M8 11h8M8 15h6',chat:'M3 4h18v13H9l-5 4v-4H3z',phone:'M7 2h10v20H7zM10 19h4',device:'M3 4h18v13H3zM12 17v4M7 21h10',check:'M4 12l5 5L20 6',dash:'M5 12h14',error:'M12 4v11m0 4h.01',running:'M12 3a9 9 0 1 0 9 9M12 6v6l4 2',skipped:'M4 12h16M15 7l5 5-5 5',none:'M5 12h14'};
+    function stateLine(run) {
+      const state=ScheduleTime.runState(run), line=element('span',undefined,'task-state');
+      line.append(icon(icons[state.icon] || icons.none),element('span',state.text)); return line;
+    }
+    function taskCard(task) {
+      const card=element('section',undefined,'task-card'), header=element('header',undefined,'task-card-head');
+      const toggle=button(task.enabled ? 'Activada' : 'Desactivada',async()=>{
+        const desired=!task.enabled, before=revision; toggle.disabled=true;
+        const result=await action(()=>transport.enable(task.id,desired)); toggle.disabled=false;
+        if (result && before===revision) { tasks=tasks.map(value=>value.id===task.id ? {...value,enabled:desired} : value); render(); }
+      });
+      toggle.className='task-switch'; toggle.textContent='';
+      const track=element('span',undefined,'task-switch-track'); track.setAttribute('aria-hidden','true');
+      toggle.append(track,element('span',task.enabled ? 'Activada' : 'Desactivada'));
+      toggle.setAttribute('role','switch'); toggle.setAttribute('aria-checked',String(task.enabled)); toggle.setAttribute('aria-label',`Activar ${task.name}`);
+      header.append(element('h4',task.name),toggle); card.append(header);
+      const strip=element('div',undefined,'task-strip');
+      const panel=(label)=>{ const node=element('div',undefined,'task-panel'); node.append(element('span',label,'task-panel-label')); strip.append(node); return node; };
+      const when=panel('Cuándo'), whenBody=element('div',undefined,'task-panel-body'), whenText=element('span',ScheduleTime.describe(task.cron));
+      if (task.enabled) whenText.append(element('small',ScheduleTime.nextText(task.next_run_at?.unix,Date.now())));
+      whenBody.append(icon(icons.clock),whenText); when.append(whenBody);
+      const what=panel('Qué hace'), whatBody=element('div',undefined,'task-panel-body'), instruction=element('span',task.instruction || '','task-instruction');
+      instruction.setAttribute('title',task.instruction || ''); whatBody.append(icon(icons.note),instruction); what.append(whatBody);
+      const where=panel('Te avisa en'), destinations=element('div',undefined,'task-destinations');
+      const addDestination=(label,path)=>{ const chip=element('span',undefined,'task-destination'); chip.append(icon(path),element('span',label)); destinations.append(chip); };
+      if (task.deliver?.conversation) addDestination('Conversación',icons.chat);
+      if (task.deliver?.ntfy) addDestination('Aviso en el móvil',icons.phone);
+      const devices=task.deliver?.voice_device; for (const id of (Array.isArray(devices) ? devices : devices ? [devices] : [])) addDestination(id===controlId ? 'Este dispositivo' : id,icons.device);
+      if (!destinations.children.length) addDestination('Solo queda guardado',icons.note);
+      where.append(destinations); card.append(strip);
+      const foot=element('div',undefined,'task-foot'), speech=element('div',undefined,'task-speech');
+      const worried=task.last_run?.status==='error';
+      const face=icon(worried ? 'M12 1a11 11 0 1 0 0 22 11 11 0 0 0 0-22zM6 9l3 1m6 0 3-1M8 18q4-4 8 0' : 'M12 1a11 11 0 1 0 0 22 11 11 0 0 0 0-22zM6 10h3m6 0h3M8 15q4 4 8 0','task-face');
+      const bubble=element('p',undefined,`task-bubble${worried ? ' is-error' : ''}`); bubble.append(stateLine(task.last_run));
+      if (task.last_run && (task.last_run.finished_at || task.last_run.started_at)) bubble.append(element('small',ScheduleTime.agoText(task.last_run.finished_at || task.last_run.started_at,Date.now())));
+      speech.append(face,bubble); foot.append(speech);
+      const history=button('Ver historial',()=>{ if (selected===task.id) { selected=null; detailRevision++; render(); } else void openTask(task.id); });
+      history.className='task-history'; history.setAttribute('aria-expanded',String(selected===task.id)); foot.append(history);
+      const running=task.last_run?.status==='running' || pendingRuns.has(task.id);
+      const run=button(running ? 'Ejecutando…' : 'Ejecutar ahora',async()=>{ pendingRuns.add(task.id); render(); await action(()=>transport.runNow(task.id)); pendingRuns.delete(task.id); render(); });
+      run.disabled=running; run.className='comic-button task-run'; foot.append(run);
+      const edit=button('Editar todo',()=>openForm(task)); edit.className='comic-button task-edit'; foot.append(edit); card.append(foot);
+      if (selected===task.id) {
+        const historyList=element('div',undefined,'task-runs');
+        if (loadingRuns) historyList.append(element('p','Cargando ejecuciones…'));
+        else if (!runs.length && !status.textContent) historyList.append(element('p','Todavía no hay ejecuciones.'));
+        for (const entry of runs.slice(0,20)) {
+          const row=element('div',undefined,`task-run-row${entry.id===targetRun ? ' is-target' : ''}`); row.append(stateLine(entry));
+          if (entry.finished_at || entry.started_at) row.append(element('small',ScheduleTime.agoText(entry.finished_at || entry.started_at,Date.now())));
+          if (entry.output) {
+            const result=button('Ver resultado',()=>{ if (expandedRuns.has(entry.id)) expandedRuns.delete(entry.id); else expandedRuns.add(entry.id); render(); });
+            result.setAttribute('aria-expanded',String(expandedRuns.has(entry.id))); row.append(result);
+            if (expandedRuns.has(entry.id)) row.append(element('pre',entry.output));
+          }
+          historyList.append(row);
+        }
+        card.append(historyList);
+      }
+      return card;
+    }
     function render() {
       if (editing) return;
-      form.hidden=true; items.hidden=false;
-      items.replaceChildren();
-      const task=tasks.find(value=>value.id===selected);
-      if (selected && !task) { selected=null; detailRevision++; }
-      back.hidden=!selected;
-      title.textContent=task ? task.name : 'Tareas';
-      if (task) {
-        items.append(button('Editar',()=>openForm(task)));
-        if (loadingRuns) items.append(element('p','Cargando ejecuciones…'));
-        else if (!runs.length && !status.textContent) items.append(element('p','Todavía no hay ejecuciones.'));
-        for (const run of runs.filter(run=>!targetRun || run.id===targetRun)) {
-          const card=element('section',undefined,'schedule-card');
-          card.append(chip(run), element('p',`Inicio: ${time(run.started_at)}`));
-          if (run.error) card.append(element('p',`Error o notas: ${run.error}`));
-          if (run.output) {
-            const details=element('details'), summary=element('summary','Ver resultado'), output=element('pre',run.output);
-            if (targetRun === run.id) details.open=true;
-            details.append(summary,output); card.append(details);
-          }
-          items.append(card);
-        }
-        return;
-      }
-      items.append(button('Nueva tarea',()=>openForm(null)));
+      form.hidden=true; items.hidden=false; items.replaceChildren();
+      if (selected && !tasks.some(value=>value.id===selected)) { selected=null; detailRevision++; }
+      back.hidden=true; title.textContent='Tareas';
+      const create=button('+ Nueva tarea',()=>openForm(null)); create.className='comic-button task-new'; items.append(create);
       if (!tasks.length) items.append(element('p','Todavía no tienes tareas programadas.'));
-      for (const task of tasks) {
-        const card=element('section',undefined,'schedule-card');
-        card.append(button(task.name,()=>{ void openTask(task.id); }),element('p',task.describe_es || ''));
-        card.append(element('p',`Próxima ejecución: ${task.next_run_at?.madrid || 'Sin programar'}`));
-        if (task.last_run) card.append(element('p','Última ejecución:'),chip(task.last_run));
-        else card.append(element('p','Todavía no se ha ejecutado.'));
-        const toggle=button(task.enabled ? 'Activada' : 'Desactivada',async()=>{
-          const desired=!task.enabled, before=revision; toggle.disabled=true;
-          const result=await action(()=>transport.enable(task.id,desired));
-          toggle.disabled=false;
-          if (result && before===revision) {
-            tasks=tasks.map(value=>value.id===task.id ? {...value,enabled:desired} : value);
-            render();
-          }
-        });
-        toggle.setAttribute('role','switch'); toggle.setAttribute('aria-checked',String(task.enabled));
-        toggle.setAttribute('aria-label',`Activar ${task.name}`); card.append(toggle);
-        const run=button('Ejecutar ahora',async()=>{
-          run.disabled=true; await action(()=>transport.runNow(task.id)); run.disabled=false;
-        });
-        card.append(run); items.append(card);
-      }
+      for (const task of tasks) items.append(taskCard(task));
     }
     function updatePreset() {
       const kind=field('preset').value;
@@ -177,13 +204,14 @@
       if (before===revision) tasks=tasks.filter(task=>task.id!==id);
       editing=false; selected=null; render();
     });
-    async function openTask(id) {
-      targetRun=null; selected=id; runs=[]; loadingRuns=true; const request=++detailRevision; status.textContent=''; render();
+    async function openTask(id, run=null) {
+      targetRun=run; expandedRuns.clear(); if (run) expandedRuns.add(run); selected=id; runs=[]; loadingRuns=true; const request=++detailRevision; status.textContent=''; render();
       const result=await action(()=>transport.runs(id,20));
       if (request !== detailRevision || selected !== id) return;
       loadingRuns=false;
       if (result) runs=Array.isArray(result.runs) ? result.runs : [];
       render();
+      if (run) items.children[[...tasks].findIndex(task=>task.id===id)+1]?.scrollIntoView?.({block:'nearest'});
     }
     async function open() {
       if (typeof window !== 'undefined' && window.settingsView) await window.settingsView.openTab('schedules');
@@ -209,7 +237,8 @@
         if (request!==detailRevision || dialog.hidden) return;
         const found=(result.runs || []).find(run=>run.id===id);
         if (found) {
-          selected=task.id; targetRun=id; runs=[found]; loadingRuns=false; status.textContent=''; render(); return;
+          selected=task.id; targetRun=id; expandedRuns.clear(); expandedRuns.add(id); runs=[found]; loadingRuns=false; status.textContent=''; render();
+          items.children[tasks.findIndex(value=>value.id===task.id)+1]?.scrollIntoView?.({block:'nearest'}); return;
         }
       }
       if (request===detailRevision && !dialog.hidden) status.textContent=failed ? 'No se pudo buscar la ejecución en todas las tareas.' : 'No se encontró la ejecución entre las últimas 100 de cada tarea.';

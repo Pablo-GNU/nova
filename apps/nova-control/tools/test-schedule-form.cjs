@@ -10,19 +10,19 @@ const find=(e,text)=>[e,...e.children.flatMap(function walk(n){return [n,...n.ch
 (async()=>{
   const ids=['schedules-open','schedules-dialog','schedules-close','schedules-back','schedules-title','schedules-status','schedules-items','schedule-form','schedule-name','schedule-instruction','schedule-preset','schedule-time','schedule-day','schedule-cron','schedule-time-row','schedule-day-row','schedule-cron-row','schedule-ntfy','schedule-conversation','schedule-voice','schedule-device','schedule-save','schedule-delete'];
   const e=Object.fromEntries(ids.map(id=>[id,new Element()]));
-  const doc={getElementById:id=>e[id],createElement:tag=>new Element(tag)};
+  const doc={getElementById:id=>e[id],createElement:tag=>new Element(tag),createElementNS:(_ns,tag)=>new Element(tag)};
   const task={id:'a',name:'Noticias',instruction:'Busca noticias',cron:'15 8 * * 1-5',enabled:false,deliver:{ntfy:true,conversation:false,voice_device:'otro'}};
   let confirm=false, error=false; const calls=[];
   const transport={list:async()=>({ok:true,tasks:[task],control_id:'propio'}),runs:async()=>({ok:true,runs:[]}),upsert:async value=>{calls.push(['upsert',value]);return error?{ok:false,error:{message:'Cron rechazado'}}:{ok:true,task:{...task,...value,id:value.id || 'new'}};},delete:async id=>{calls.push(['delete',id]);return {ok:true};}};
   await mount(doc,transport,async()=>{}, {confirm:()=>confirm});
   e['schedules-open'].handlers.click(); await tick();
-  find(e['schedules-items'],'Nueva tarea').handlers.click();
+  find(e['schedules-items'],'+ Nueva tarea').handlers.click();
   e['schedule-form'].handlers.submit({preventDefault(){}}); await tick();
   assert.match(e['schedules-status'].textContent,/nombre y una instrucción/); assert.equal(calls.length,0);
   e['schedule-name'].value='Resumen';e['schedule-instruction'].value='Busca';e['schedule-preset'].value='weekly';e['schedule-time'].value='07:30';e['schedule-day'].value='2';e['schedule-ntfy'].checked=true;e['schedule-conversation'].checked=true;e['schedule-voice'].checked=true;e['schedule-device'].value='propio';
   e['schedule-form'].handlers.submit({preventDefault(){}});await tick();
   assert.deepEqual(calls[0],['upsert',{name:'Resumen',instruction:'Busca',cron:'30 7 * * 2',deliver:{ntfy:true,conversation:true,voice_device:'propio'}}]);
-  find(e['schedules-items'],'Noticias').handlers.click();await tick();find(e['schedules-items'],'Editar').handlers.click();
+  find(e['schedules-items'],'Editar todo').handlers.click();
   assert.equal(e['schedule-name'].value,'Noticias');assert.equal(e['schedule-instruction'].value,'Busca noticias');assert.equal(e['schedule-preset'].value,'weekdays');assert.equal(e['schedule-time'].value,'08:15');assert.equal(e['schedule-device'].value,'otro');
   e['schedule-delete'].handlers.click();await tick();assert.equal(calls.length,1);
   error=true;e['schedule-form'].handlers.submit({preventDefault(){}});await tick();assert.match(e['schedules-status'].textContent,/Cron rechazado/);

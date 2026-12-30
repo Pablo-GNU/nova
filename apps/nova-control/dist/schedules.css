@@ -1,4 +1,26 @@
 .schedules-dialog[hidden]{display:none}
+.settings-content > #settings-panel-schedules{max-width:none}
+.schedules-panel{position:relative}
+.schedules-panel:has(#schedules-items:not([hidden])) > header{min-height:44px;padding-right:160px}
+.schedules-panel #schedules-title{display:inline-block;border:3px solid var(--ink);padding:2px 10px;background:var(--user);box-shadow:4px 4px 0 var(--ink);text-transform:uppercase}
+.schedules-panel:has(#schedules-items:not([hidden])) #schedules-title{margin:0}
+.settings-panel #schedules-items .task-new{position:absolute;right:0;top:0;z-index:2;margin:0;background:var(--accent)}
+.schedules-panel #schedule-form{max-width:640px}
+.task-card{border:3px solid var(--ink);box-shadow:4px 4px 0 var(--ink);background:var(--paper);padding:8px 12px;margin:8px 0;color:var(--ink)}
+.schedules-panel .task-card-head{position:static;z-index:auto;display:flex;align-items:center;justify-content:space-between;gap:8px}.task-card-head h4{margin:0;font-size:1.1em}
+.settings-panel .task-card .task-switch{display:inline-flex;align-items:center;gap:8px;padding:2px 3px;border:0;background:transparent;box-shadow:none;color:var(--ink);font:900 14px system-ui;cursor:pointer;white-space:nowrap}
+.task-switch-track{box-sizing:border-box;position:relative;display:inline-block;flex:none;width:52px;height:40px;border:3px solid var(--ink);background:#aaa;box-shadow:3px 3px 0 var(--ink)}
+.task-switch-track:before{content:'';position:absolute;top:4px;left:4px;width:18px;height:26px;box-sizing:border-box;border:3px solid var(--ink);background:var(--paper)}
+.task-switch[aria-checked=true] .task-switch-track{background:var(--accent)}.task-switch[aria-checked=true] .task-switch-track:before{left:auto;right:4px}
+.task-strip{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) minmax(0,1.5fr);margin:4px 0}.task-panel{border:3px solid var(--ink);border-right:0;min-width:0;padding:6px;background:var(--paper)}.task-panel:last-child{border-right:3px solid var(--ink)}.task-panel-label{display:block;font-weight:900;text-transform:uppercase;font-size:12px}.task-panel-body,.task-destinations{display:flex;align-items:flex-start;gap:5px;font-size:13px}.task-panel-body{font-weight:800}.task-panel-body small{display:block;font-weight:600}.task-instruction{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}.task-destinations{flex-direction:row;align-content:flex-start;flex-wrap:wrap;gap:4px}.task-destination{display:inline-flex;align-items:center;gap:3px;max-width:100%;padding:3px 6px;border:2px solid var(--ink);border-radius:1em;line-height:1.2;overflow-wrap:anywhere}.task-icon{width:24px;height:24px;flex:none;stroke:var(--ink);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.task-destination .task-icon,.task-state .task-icon{width:16px;height:16px}
+.task-foot{display:flex;align-items:center;gap:6px;margin-top:4px}.task-speech{display:flex;align-items:center;gap:8px;flex:1;min-width:0}.task-face{width:36px;height:36px;flex:none;stroke:var(--ink);fill:var(--paper);stroke-width:1.5}.task-bubble{position:relative;flex:1;margin:0;padding:5px 8px;border:3px solid var(--ink);background:var(--user);font-size:13px}.task-bubble:before{content:'';position:absolute;left:-9px;top:10px;width:12px;height:12px;border-left:3px solid var(--ink);border-bottom:3px solid var(--ink);background:var(--user);transform:rotate(45deg)}.task-bubble.is-error,.task-bubble.is-error:before{background:var(--paper);border-color:var(--hot)}.task-bubble small{display:block}.task-state{display:flex;align-items:center;gap:4px}
+.settings-panel .task-card .task-history{min-height:44px;border:0;background:transparent;box-shadow:none;color:var(--ink);text-decoration:underline;font-weight:800;cursor:pointer}
+.settings-panel .task-card .task-run{background:var(--accent);font-size:12px;padding:6px}
+.settings-panel .task-card .task-edit{background:var(--paper);font-size:12px;padding:6px}
+.settings-panel .task-card .task-runs button{background:var(--paper)}
+.task-runs{margin-top:8px;padding:8px;border:3px solid var(--ink)}.task-run-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px}.task-run-row.is-target{outline:3px solid var(--accent)}.task-run-row pre{flex-basis:100%}
+@media(max-width:650px){.task-strip{grid-template-columns:1fr}.task-panel{border-right:3px solid var(--ink);border-bottom:0}.task-panel:last-child{border-bottom:3px solid var(--ink)}.task-foot{flex-wrap:wrap}.task-speech{flex-basis:100%}.task-foot button{flex:1;min-height:44px}.task-card button{min-height:44px}}
+.platform-mobile .task-strip{grid-template-columns:1fr}.platform-mobile .task-panel{border-right:3px solid var(--ink);border-bottom:0}.platform-mobile .task-panel:last-child{border-bottom:3px solid var(--ink)}.platform-mobile .task-foot{flex-wrap:wrap}.platform-mobile .task-speech{flex-basis:100%}.platform-mobile .task-card button{min-height:44px}
 .schedules-panel header{position:sticky;top:0;background:var(--paper);z-index:1}
 .schedules-panel .schedule-card{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .schedules-panel .schedule-card p{flex-basis:100%;margin:2px 0}
