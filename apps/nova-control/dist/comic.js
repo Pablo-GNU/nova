@@ -324,6 +324,7 @@ function init(rootEl) {
   relayout();
 }
 const actionable = new Map();
+const questionCards = new Map();
 let focusedAsk = null;
 function pendingAsks() {
   const unique = new Set();
@@ -376,13 +377,32 @@ function refreshAsks() {
   let count = 0;
   for (const [owner, entry] of actionable) {
     const old = owner.querySelector('.ask-list');
+    const active = document.activeElement;
+    const restoreFocus = old && active && old.contains(active) ? active : null;
     if (old) old.remove();
     const list = document.createElement('div'); list.className = 'ask-list';
     for (const ask of entry.asks) {
-      if (ask.resolved) continue;
+      if (ask.resolved) { questionCards.delete(`${ask.attention_id}:${ask.question_id}`); continue; }
       count++;
       if (focusedAsk && ask !== focusedAsk) continue;
       const group = document.createElement('div'); group.className = 'ask-group';
+      if (ask.question && !ask.answered && window.QuestionCard && typeof window.QuestionCard.create === 'function') {
+        const key = `${ask.attention_id}:${ask.question_id}`;
+        let saved = questionCards.get(key);
+        if (!saved || saved.ask !== ask) {
+          saved = {card: window.QuestionCard.create(document, {onSubmit: answer => entry.onAnswer(ask, answer)}), ask, busy: undefined, error: undefined};
+          questionCards.set(key, saved);
+          saved.card.update({key, title:ask.title, options:ask.options, question:ask.question});
+        }
+        if (saved.error !== ask.error || saved.busy !== !!ask.busy) {
+          saved.error = ask.error; saved.busy = !!ask.busy;
+          if (ask.error) saved.card.setError(ask.error);
+          else saved.card.setBusy(saved.busy);
+        }
+        group.append(saved.card.node);
+        list.append(group);
+        continue;
+      }
       const title = document.createElement('div'); title.textContent = ask.title || 'Pregunta'; group.append(title);
       const choices = document.createElement('div'); choices.className = 'choices';
       for (const option of (ask.answered ? [ask.choice] : ask.options)) {
@@ -397,6 +417,7 @@ function refreshAsks() {
     }
     owner.classList.toggle('has-asks', entry.asks.some(ask => !ask.resolved));
     if (list.childNodes.length) owner.append(list);
+    if (restoreFocus && list.contains(restoreFocus)) restoreFocus.focus();
   }
   chip.hidden = count === 0;
   chip.textContent = `⚑ ${count}`;

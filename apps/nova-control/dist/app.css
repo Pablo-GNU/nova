@@ -59,7 +59,8 @@ button{cursor:pointer!important}
 .history-scroll .history-item:first-child{margin-top:auto}
 .ask-chip{position:absolute;z-index:9;top:58px;right:12px;border:3px solid var(--ink);background:var(--hot);color:var(--ink);padding:5px;font:bold 13px monospace}
 .ask-list{position:relative;z-index:2;max-height:12em;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--accent) var(--ink)}
-.ask-group{margin-top:8px;padding:6px;border:2px solid var(--hot);background:var(--paper)}
+.ask-group{margin-top:8px;padding:6px;border:2px solid var(--hot);background:var(--paper);min-width:0;overflow-wrap:anywhere}
+.ask-group .question-card{max-width:100%;min-width:0;box-sizing:border-box}
 .has-asks>.balloon-bg .shape{stroke:var(--hot)}
 .ask-error{color:#a30020;font-size:12px;overflow-wrap:anywhere}
 /* Current balloons already occupy the safe space beside/above the face. History

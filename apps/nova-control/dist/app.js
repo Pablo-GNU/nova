@@ -100,24 +100,45 @@ function assignReceived(all) {
   return result.byMessage;
 }
 const seenAsks = new Set(), asksByAttention = new Map(), resolvedAttention = new Set();
+const enrichmentRetries = new WeakSet();
+async function enrichAsks(asks) {
+  if (!asks.length) return;
+  try {
+    const list = await invoke('attention_list');
+    let changed = false;
+    for (const ask of asks) {
+      if (asksByAttention.get(ask.attention_id) !== ask || ask.resolved || ask.question) continue;
+      const item = (list?.items || []).find(item => item.id === ask.attention_id && item.question_id === ask.question_id);
+      if (item?.question) { ask.question = item.question; ask.options = item.options; changed = true; }
+    }
+    if (changed) Comic.refreshAsks();
+  } catch (_) { /* Plain buttons remain available. */ }
+}
 function attentionChanged(value) {
   const item = value && value.item;
+  const pending = [...asksByAttention.values()].filter(ask => !ask.question && !ask.resolved && !enrichmentRetries.has(ask));
+  for (const ask of pending) enrichmentRetries.add(ask);
+  void enrichAsks(pending);
   if (!item || item.resolved_at == null) return;
   resolvedAttention.add(item.id);
   const ask = asksByAttention.get(item.id);
   if (ask) { ask.resolved = true; Comic.refreshAsks(); }
 }
 async function answerAsk(ask, choice) {
-  if (changingConversation || ask.busy || ask.resolved || !online || !ask.options.includes(choice)) return;
+  if (changingConversation || ask.busy || ask.resolved || !online || !(typeof choice === 'string' && (ask.answered || ask.options.includes(choice)) || choice && typeof choice === 'object')) return;
   ask.busy = true;
+  ask.error = '';
   controls();
   Comic.refreshAsks();
   try {
     if (!ask.answered) {
-      await invoke('answer_ask', {node: ask.node, session: ask.session, questionId: ask.question_id, attentionId: ask.attention_id, value: choice});
+      const answer = typeof choice === 'string' ? {value: choice} : Object.fromEntries(['value', 'values', 'following'].filter(key => Object.prototype.hasOwnProperty.call(choice, key)).map(key => [key, choice[key]]));
+      await invoke('answer_ask', {node: ask.node, session: ask.session, questionId: ask.question_id, attentionId: ask.attention_id, ...answer});
+      const readable = answer => [...(Array.isArray(answer.values) ? answer.values : []), ...(answer.value ? [answer.value] : [])].join(', ');
+      const text = [readable(answer), ...(answer.following || []).map(readable)].join('\n');
       ask.answered = true;
-      ask.choice = choice;
-      turns.set('a' + (++localSeq), {user: choice});
+      ask.choice = text;
+      turns.set('a' + (++localSeq), {user: text});
       renderAll();
     }
     await invoke('resolve_ask', {attentionId: ask.attention_id});
@@ -476,7 +497,7 @@ function chatEvent(value) {
   controls();
 }
 function registerAsks(asks) {
-  return Array.isArray(asks) ? asks.filter(ask => {
+  const registered = Array.isArray(asks) ? asks.filter(ask => {
     if (!ask || typeof ask.node !== 'string' || typeof ask.session !== 'string' || typeof ask.question_id !== 'string' || !Number.isSafeInteger(ask.attention_id) || !Array.isArray(ask.options) || !ask.options.length || !ask.options.every(option => typeof option === 'string')) return false;
     const key = JSON.stringify([ask.node, ask.session, ask.question_id]);
     if (seenAsks.has(key) || resolvedAttention.has(ask.attention_id)) return false;
@@ -484,6 +505,8 @@ function registerAsks(asks) {
     asksByAttention.set(ask.attention_id, ask);
     return true;
   }) : [];
+  void enrichAsks(registered);
+  return registered;
 }
 function pushEvent(value) { chatEvent({...value, origin: 'push'}); }
 function connection(value) {
