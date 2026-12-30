@@ -861,6 +861,25 @@ impl Store {
                 s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8 WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at,options])?;
                 Ok((s.get_attention(old.id)?, false))
             } else {
+                if item.kind == "needs_you" {
+                    let recent = s.conn.query_row(
+                        "SELECT * FROM attention WHERE node=?1 AND session=?2 AND kind='needs_you' AND resolved_at IS NOT NULL ORDER BY resolved_at DESC, id DESC LIMIT 1",
+                        params![item.node, item.session], attention_row).optional()?;
+                    if let Some(old) = recent.filter(|old| {
+                        (item.question_id.is_some() && old.question_id == item.question_id)
+                            || (item.question_id.is_none() && old.question_id.is_some() && old.resolution.as_deref() == Some("cleared")
+                                && item.created_at.saturating_sub(old.resolved_at.unwrap()) < 600)
+                    }) {
+                        let age = item.created_at.saturating_sub(old.resolved_at.unwrap());
+                        if old.resolution.as_deref() != Some("cleared") && age < 60 {
+                            return Ok((old, false));
+                        }
+                        if old.resolution.as_deref() != Some("cleared") || age < 600 {
+                            s.conn.execute("UPDATE attention SET title=?2, cwd=?3, detail=?4, question_id=?5, since=?6, updated_at=?7, options_json=?8, resolved_at=NULL, resolution=NULL WHERE id=?1", params![old.id,item.title,item.cwd,item.detail,item.question_id,item.since,item.updated_at,options])?;
+                            return Ok((s.get_attention(old.id)?, false));
+                        }
+                    }
+                }
                 s.conn.execute("INSERT INTO attention(node,session,kind,title,cwd,detail,question_id,since,created_at,updated_at,options_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![item.node,item.session,item.kind,item.title,item.cwd,item.detail,item.question_id,item.since,item.created_at,item.updated_at,options])?;
                 Ok((s.get_attention(s.conn.last_insert_rowid())?, true))
             }
@@ -1950,6 +1969,52 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditEntry> {
         prev_hash: r.get("prev_hash")?,
         hash: r.get("hash")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_idless_recurrence_enriches_cleared_row() {
+        let store = Store::open_in_memory().unwrap();
+        let mut item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "question".into(), cwd: "/".into(), detail: Some("text".into()), question_id: Some("q".into()), options: None, since: 20, created_at: 20, updated_at: 20, resolved_at: None, resolution: None };
+        let first = store.upsert_attention(&item).unwrap().0;
+        store.resolve_attention(first.id, "cleared", 30).unwrap();
+        item.question_id = None; item.since = 29; item.created_at = 30; item.updated_at = 30;
+        let pending = store.upsert_attention(&item).unwrap().0;
+        item.question_id = Some("q".into());
+        let enriched = store.upsert_attention(&item).unwrap().0;
+        assert_eq!(pending.id, first.id); assert_eq!(enriched.id, first.id);
+        assert_eq!(store.list_attention(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn attention_question_repeated_after_clear_is_reopened() {
+        let store = Store::open_in_memory().unwrap();
+        let mut item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "question".into(), cwd: "/".into(), detail: Some("text".into()), question_id: Some("q".into()), options: None, since: 20, created_at: 20, updated_at: 20, resolved_at: None, resolution: None };
+        let (first, created) = store.upsert_attention(&item).unwrap();
+        assert!(created);
+        item.since = 21; item.updated_at = 21; item.detail = Some("updated".into());
+        let (updated, created) = store.upsert_attention(&item).unwrap();
+        assert!(!created); assert_eq!(updated.id, first.id); assert_eq!(updated.detail, item.detail); assert_eq!(updated.since, 21);
+        store.resolve_attention(first.id, "cleared", 30).unwrap();
+        item.created_at = 30; item.updated_at = 30; item.since = 29;
+        let (reopened, created) = store.upsert_attention(&item).unwrap();
+        assert!(!created); assert_eq!(reopened.id, first.id);
+        assert_eq!(reopened.resolved_at, None);
+        assert_eq!(store.list_attention(true).unwrap().len(), 1);
+        store.resolve_attention(first.id, "cleared", 34).unwrap();
+        assert_eq!(store.list_attention(false).unwrap().len(), 1);
+        item.created_at = 35; item.updated_at = 35;
+        store.upsert_attention(&item).unwrap();
+        store.resolve_attention(first.id, "resolved", 36).unwrap();
+        item.created_at = 95; item.updated_at = 95;
+        assert!(store.upsert_attention(&item).unwrap().0.resolved_at.is_some());
+        item.created_at = 96; item.updated_at = 96;
+        let (reopened, created) = store.upsert_attention(&item).unwrap();
+        assert!(!created); assert_eq!(reopened.id, first.id); assert_eq!(reopened.resolved_at, None);
+    }
 }
 
 #[cfg(test)]

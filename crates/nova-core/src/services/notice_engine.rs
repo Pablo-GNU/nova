@@ -55,9 +55,16 @@ fn plan(quiet: bool, item: &Attention) -> Plan {
 
 pub(crate) fn event_key(item: &Attention) -> String { event_key_for(item, "ntfy") }
 
-pub(crate) fn event_key_for(item: &Attention, prefix: &str) -> String {
+pub(crate) fn legacy_event_key_for(item: &Attention, prefix: &str) -> String {
     let identity = item.question_id.as_ref().filter(|_| item.kind == "needs_you").map(|q| format!("q{}", q.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>())).unwrap_or_else(|| format!("s{}", item.since));
     format!("{prefix}.sent.{}.{}.{}", item.id, item.kind, identity)
+}
+
+pub(crate) fn event_key_for(item: &Attention, prefix: &str) -> String {
+    if let Some(q) = item.question_id.as_ref().filter(|_| item.kind == "needs_you") {
+        let hex = |s: &str| s.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        format!("{prefix}.sent.question.{}.{}.{}", hex(&item.node), hex(&item.session), hex(q))
+    } else { legacy_event_key_for(item, prefix) }
 }
 
 fn held_key(key: &str, prefix: &str) -> String {
@@ -72,7 +79,9 @@ fn load_held(shared: &Shared, prefix: &str) -> Option<HashMap<String, i64>> {
     for item in items {
         if !super::attention::visible(&item.kind) { continue; }
         let key = event_key_for(&item, prefix);
+        let legacy = legacy_event_key_for(&item, prefix);
         let marked = guard.0.get_setting(&held_key(&key, prefix))
+            .and_then(|value| if value.is_some() { Ok(value) } else { guard.0.get_setting(&held_key(&legacy, prefix)) })
             .map_err(|e| eprintln!("{prefix} read held marker: {e}")).ok()?;
         let sent = guard.0.get_setting(&key)
             .map_err(|e| eprintln!("{prefix} read marker: {e}")).ok()?;
@@ -140,7 +149,7 @@ pub(crate) async fn run<D: Destination>(shared: Shared, destination: Arc<D>, mut
                 let key = event_key_for(&item, prefix);
                 if started.contains(&key) || deferred.get(&key).is_some_and(|until| *until > tokio::time::Instant::now()) { continue; }
                 deferred.remove(&key);
-                let sent = match shared.lock() { Ok(g) => match g.0.get_setting(&key) { Ok(value) => value.is_some(), Err(e) => { eprintln!("{prefix} read marker: {e}"); continue; } }, Err(e) => { eprintln!("{prefix} lock: {e}"); continue; } };
+                let sent = match shared.lock() { Ok(g) => match g.0.get_setting(&key).and_then(|v| if v.is_some() { Ok(v) } else { g.0.get_setting(&legacy_event_key_for(&item, prefix)) }) { Ok(value) => value.is_some(), Err(e) => { eprintln!("{prefix} read marker: {e}"); continue; } }, Err(e) => { eprintln!("{prefix} lock: {e}"); continue; } };
                 // The old publisher recorded only the row id. Migrate its first observed
                 // event once, so subsequent events on the same row remain publishable.
                 let legacy_key = format!("{prefix}.sent.{}", item.id);
@@ -249,6 +258,34 @@ async fn publish<D: Destination>(shared: Shared, destination: Arc<D>, id: i64, k
         tokio::select! { _ = stop.changed() => return Outcome::Done, _ = tokio::time::sleep(Duration::from_secs(delays[attempt])) => {} }
     }
     Outcome::Done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+    struct Output(AtomicUsize);
+    impl Destination for Output {
+        fn prefix(&self) -> &str { "test" }
+        fn quiet(&self, _: &Store, _: chrono::DateTime<chrono_tz::Tz>) -> bool { false }
+        async fn send(&self, _: Notice) -> Sent { self.0.fetch_add(1, Ordering::SeqCst); Sent::Done }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn notice_idless_publishes_immediately() {
+        let store = Store::open_in_memory().unwrap();
+        let item = Attention { id: 0, node: "n".into(), session: "s".into(), kind: "needs_you".into(), title: "t".into(), cwd: "/".into(), detail: Some("detail".into()), question_id: None, options: None, since: 1, created_at: 1, updated_at: 1, resolved_at: None, resolution: None };
+        let item = store.upsert_attention(&item).unwrap().0;
+        let shared: Shared = Arc::new(Mutex::new((store, HashMap::new(), HashMap::new(), HashSet::new(), Duration::from_secs(1), HashMap::new(), Duration::from_secs(1), HashMap::new(), tokio::sync::broadcast::channel(16).0, tokio::sync::mpsc::channel(16).0)));
+        let output = Arc::new(Output(AtomicUsize::new(0)));
+        let (_stop, rx) = watch::channel(false);
+        let key = event_key_for(&item, "test");
+        let sender = output.clone();
+        let task = tokio::spawn(async move { publish(shared, sender, item.id, &key, rx).await });
+        tokio::task::yield_now().await;
+        assert_eq!(output.0.load(Ordering::SeqCst), 1);
+        task.await.unwrap();
+        assert_eq!(output.0.load(Ordering::SeqCst), 1);
+    }
 }
 
 async fn publish_summary<D: Destination>(
