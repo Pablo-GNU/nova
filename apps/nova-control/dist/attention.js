@@ -63,8 +63,13 @@
     const badge = doc.getElementById('attention-badge'), dialog = doc.getElementById('attention-dialog');
     const close = doc.getElementById('attention-close'), list = doc.getElementById('attention-items'), status = doc.getElementById('attention-status');
     let previousOpen = false, inputs = new Map(), targetId = null;
-    const cards = new Map();
+    const cards = new Map(), skillProgress = new Map();
+    let skillCleanups = [];
     function render(state) {
+      for (const cleanup of skillCleanups) cleanup();
+      skillCleanups = [];
+      const skillIds = new Set(state.items.filter(item => item.kind === 'needs_you' && typeof item.session === 'string' && item.session.startsWith('nova.skill.confirm:')).map(item => item.id));
+      for (const id of skillProgress.keys()) if (!skillIds.has(id)) skillProgress.delete(id);
       const activeKeys = new Set(state.items.filter(item => item.kind === 'needs_you' && Array.isArray(item.options) && item.options.length).map(item => `${item.id}:${item.question_id}`));
       for (const key of cards.keys()) if (!activeKeys.has(key)) cards.delete(key);
       const drafts = new Map(); let focused = null;
@@ -99,6 +104,13 @@
         const choices = Array.isArray(item.options) ? item.options : [];
         const useCard = !informational(item) && choices.length && item.question_id && !(typeof item.session === 'string' && item.session.startsWith('nova.')) && typeof window !== 'undefined' && window.QuestionCard && typeof window.QuestionCard.create === 'function';
         if (!useCard || !(item.question?.text || detail.textContent === (item.detail || item.title))) row.append(detail);
+        let skillHint = null;
+        if (skillIds.has(item.id)) {
+          skillHint = doc.createElement('p');
+          skillHint.className = 'skill-confirm-hint';
+          skillHint.hidden = true;
+          row.append(skillHint);
+        }
         if (informational(item)) {
           const button = doc.createElement('button'); button.type = 'button'; button.className = 'comic-button'; button.textContent = 'Visto'; button.disabled = state.busy.has(item.id);
           button.addEventListener('click', () => { void view.dismiss(item.id); }); row.append(button);
@@ -133,6 +145,35 @@
         }
         if (state.errors.has(item.id) && !useCard) { const notice=doc.createElement('p'); notice.textContent=state.errors.get(item.id); notice.setAttribute('role','alert'); row.append(notice); }
         list.append(row);
+        if (skillHint) {
+          const progress = skillProgress.get(item.id) || {scrollTop:0, reached:false};
+          skillProgress.set(item.id, progress);
+          let active = true, restored = false;
+          const update = () => {
+            if (!active || !state.open || !detail.clientHeight) return;
+            const overflow = detail.scrollHeight > detail.clientHeight;
+            if (overflow && detail.scrollHeight - detail.clientHeight - detail.scrollTop <= 8) progress.reached = true;
+            skillHint.hidden = !overflow;
+            skillHint.textContent = progress.reached ? 'Has leído el texto completo' : 'Sigue más abajo: desliza para leerlo entero';
+          };
+          const onScroll = () => { if (restored) progress.scrollTop = detail.scrollTop; update(); };
+          const schedule = () => {
+            if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(() => {
+              if (!active || !state.open || !detail.clientHeight) return;
+              if (!restored) { detail.scrollTop = progress.scrollTop; restored = true; }
+              update();
+            });
+          };
+          detail.addEventListener('scroll', onScroll);
+          if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('resize', schedule);
+          skillCleanups.push(() => {
+            active = false;
+            if (restored) progress.scrollTop = detail.scrollTop;
+            if (detail.removeEventListener) detail.removeEventListener('scroll', onScroll);
+            if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('resize', schedule);
+          });
+          schedule();
+        }
         if (state.open && targetId !== null && item.id === targetId) {
           const reduced = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
           row.scrollIntoView({block:'center', behavior:reduced ? 'auto' : 'smooth'});

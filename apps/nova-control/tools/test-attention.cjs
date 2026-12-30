@@ -60,6 +60,7 @@ assert.match(attentionCss, /\.skill-confirm-detail\s*\{(?=[^}]*max-height\s*:)(?
   class Element {
     constructor(tag = '') { this.tag=tag; this.children=[]; this.handlers={}; this.hidden=true; this.textContent=''; this.value=''; }
     addEventListener(type, cb) { this.handlers[type]=cb; }
+    removeEventListener(type, cb) { if (this.handlers[type] === cb) delete this.handlers[type]; }
     setAttribute() {}
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children=children; }
@@ -94,7 +95,7 @@ assert.match(attentionCss, /\.skill-confirm-detail\s*\{(?=[^}]*max-height\s*:)(?
   const skillRow = elements['attention-items'].children.find(row => row.children[1]?.textContent === longDetail);
   assert.ok(skillRow, 'complete skill detail is assigned as textContent');
   assert.equal(skillRow.children[1].className, 'skill-confirm-detail');
-  assert.deepEqual(skillRow.children.slice(2).map(child => child.textContent), ['Permitir', 'Rechazar']);
+  assert.deepEqual(skillRow.children.filter(child => child.tag === 'button').map(child => child.textContent), ['Permitir', 'Rechazar']);
   handlers['attention-changed']({payload:{resolved_ids:[99]}});
   handlers['attention-changed']({payload:{item:sentinelItem}});
   assert.deepEqual(elements['attention-items'].children[0].children.slice(2).map(el=>el.textContent), ['yes', '']);
@@ -140,5 +141,44 @@ assert.match(attentionCss, /\.skill-confirm-detail\s*\{(?=[^}]*max-height\s*:)(?
   row=elements['attention-items'].children[0];
   row.children.find(child=>child.textContent==='Ver ejecución').handlers.click();
   assert.equal(runOpened,'run-123'); assert.equal(scheduleView.state().open,false);
+  const frames = [], resize = new Set();
+  global.window = {requestAnimationFrame: cb => frames.push(cb), addEventListener:(type, cb) => { if (type === 'resize') resize.add(cb); }, removeEventListener:(type, cb) => { if (type === 'resize') resize.delete(cb); }};
+  const flush = () => { while (frames.length) frames.shift()(); };
+  const skill = {id: 42, kind:'needs_you', session:'nova.skill.confirm:123', detail:'Texto', options:['Permitir','Rechazar']};
+  Element.prototype.scrollHeight = 100; Element.prototype.clientHeight = 100; Element.prototype.scrollTop = 0;
+  const skillEvents = {};
+  const skillView = await require('../dist/attention.js').mount(doc, {list:async()=>({items:[skill]}), answer:async()=>{}}, async(type,cb)=>{skillEvents[type]=cb;});
+  await skillView.open(); flush();
+  let skillCard = elements['attention-items'].children[0], detail = skillCard.children[1], hint = skillCard.children[2];
+  assert.equal(hint.hidden, true, 'no hint when detail fits');
+  detail.scrollHeight = 300; detail.clientHeight = 100;
+  for (const cb of resize) cb(); flush();
+  assert.equal(hint.hidden, false);
+  assert.equal(hint.textContent, 'Sigue más abajo: desliza para leerlo entero');
+  assert.deepEqual(skillCard.children.slice(3).map(button => [button.textContent, button.disabled]), [['Permitir',false],['Rechazar',false]]);
+  detail.scrollTop = 100; detail.handlers.scroll();
+  skillEvents['attention-changed']({payload:{item:{...skill}}});
+  skillCard = elements['attention-items'].children[0]; detail = skillCard.children[1]; hint = skillCard.children[2];
+  detail.scrollHeight = 300; detail.clientHeight = 100; flush();
+  assert.equal(detail.scrollTop, 100);
+  assert.equal(hint.textContent, 'Sigue más abajo: desliza para leerlo entero');
+  detail.scrollTop = 192; detail.handlers.scroll();
+  assert.equal(hint.textContent, 'Has leído el texto completo');
+  detail.scrollTop = 40; detail.handlers.scroll();
+  assert.equal(hint.textContent, 'Has leído el texto completo');
+  const oldDetail = detail;
+  skillEvents['attention-changed']({payload:{item:{...skill}}});
+  skillCard = elements['attention-items'].children[0]; detail = skillCard.children[1]; hint = skillCard.children[2];
+  detail.scrollHeight = 300; detail.clientHeight = 100; flush();
+  assert.equal(detail.scrollTop, 40, 'scroll position survives render');
+  assert.equal(hint.textContent, 'Has leído el texto completo');
+  assert.equal(resize.size, 1, 'discarded resize listeners removed');
+  assert.equal(oldDetail.handlers.scroll, undefined, 'discarded scroll listener removed');
+  skillEvents['attention-changed']({payload:{resolved_ids:[42]}}); flush();
+  assert.equal(resize.size, 0);
+  delete global.window;
+  assert.match(attentionCss, /max-height\s*:\s*min\(55vh,\s*520px\)/);
+  assert.match(attentionCss, /\.skill-confirm-detail\s*\{(?=[^}]*border\s*:\s*2px solid var\(--ink\))(?=[^}]*padding\s*:\s*8px)(?=[^}]*scrollbar-width\s*:\s*thin)(?=[^}]*scrollbar-color\s*:\s*var\(--ink\)\s+var\(--paper\))[^}]*\}/);
+  assert.match(attentionCss, /\.skill-confirm-detail::-webkit-scrollbar-thumb/);
   console.log('attention modal state and view passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
