@@ -23,8 +23,11 @@ for (const name of ['general','brain','voice','schedules','quiet','mail','mcp','
  assert.match(html, new RegExp(`id="settings-panel-${name}" role="tabpanel" aria-labelledby="settings-tab-${name}"`));
 }
 const css = fs.readFileSync(path.join(dist,'app.css'),'utf8');
-assert.match(css, /\.settings-tabs\{[^}]*overflow-x:auto/);
-assert.match(css, /\.settings-tabs\{(?=[^}]*flex\s*:\s*none)(?=[^}]*overflow-x\s*:\s*auto)[^}]*\}/);
+assert.doesNotMatch(css, /\.settings-tabs\{[^}]*overflow-x\s*:\s*auto/);
+assert.match(html, /role="tablist" aria-orientation="vertical"/);
+assert.match(html, /id="settings-sections-toggle"[^>]*aria-expanded="false"/);
+for (const name of namesForIcons()) assert.match(html, new RegExp(`id="settings-tab-${name}"[^>]*><svg[^>]*aria-hidden="true"`));
+function namesForIcons() { return ['general','brain','voice','schedules','quiet','mail','mcp','secrets']; }
 assert.match(css, /\.comic-panel\{(?=[^}]*display\s*:\s*flex)(?=[^}]*flex-direction\s*:\s*column)[^}]*\}/);
 assert.match(css, /\.platform-mobile\s+\.mobile-sheet>div\{[^}]*overflow:auto/);
 class Element {
@@ -36,19 +39,34 @@ class Element {
   append(...nodes) { this.children.push(...nodes); }
   appendChild(node) { this.children.push(node); }
   focus() { document.activeElement=this; }
+  getAttribute(name) { return this[name]; }
+  contains(node) { return node === this || this.children.includes(node); }
+  querySelector() { return this.label; }
 }
 const names=['general','brain','voice','schedules','quiet','mail','mcp','secrets'];
 const ids=['open','dialog','close','widget','voice','autostart','status','core-alternative','core-alternative-save','input','output','refresh-devices','test-tone','tone-diagnostic','test-microphone','microphone-diagnostic','brain-model','brain-level','brain-apply','brain-status','persona-gentleman','persona-neutral','persona-error',...names.flatMap(n=>[`tab-${n}`,`panel-${n}`])];
 const nodes=Object.fromEntries(ids.map(id=>[`settings-${id}`,new Element()]));
 nodes['settings-dialog'].hidden=true;
+const toggle=nodes['settings-sections-toggle']=new Element('button'), sections=nodes['settings-sections']=new Element();
+toggle.label=new Element('span'); toggle['aria-expanded']='false';
+const classes=new Set(); sections.classList={add:n=>classes.add(n),remove:n=>classes.delete(n),toggle(n,on){on?classes.add(n):classes.delete(n);}};
 for (const id of ['items','status','form','name','value','destinations','save','cancel','value-hint']) nodes['secret-'+id]=new Element();
-const document={getElementById:id=>nodes[id],createElement:tag=>new Element(tag),addEventListener(){},activeElement:nodes['settings-open']};
+const documentHandlers={};
+const document={getElementById:id=>nodes[id],createElement:tag=>new Element(tag),addEventListener(name,fn){documentHandlers[name]=fn;},activeElement:nodes['settings-open']};
 let saved=null, opens=0, mcpOpens=0, quietOpens=0;
 const window={localStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},ComicDropdown:{create(node){node.trigger=node;node.close=()=>{};return node;}},schedulesView:Promise.resolve({open:()=>{opens++;}}),quietView:Promise.resolve({open:()=>{quietOpens++;}}),mcpView:Promise.resolve({open:()=>{mcpOpens++;}})};
 vm.runInNewContext(fs.readFileSync(path.join(dist,'settings.js'),'utf8'),{window,document,String});
 (async()=>{
  const settings=window.Settings.create({invoke:async name=> name==='settings_get'?{widget:false,autostart:{state:'disabled'}}:name==='persona_get'?'gentleman':name==='voice_devices'?{inputs:[],outputs:[],missing_notice:''}:null});
  assert.equal(nodes['settings-panel-general'].hidden,false);
+ toggle.handlers.click(); assert.equal(toggle['aria-expanded'],'true'); assert(classes.has('open'));
+ nodes['settings-tab-general'].handlers.keydown({key:'ArrowDown',preventDefault(){}});
+ assert.equal(document.activeElement,nodes['settings-tab-brain']);
+ nodes['settings-tab-brain'].handlers.keydown({key:'ArrowUp',preventDefault(){}});
+ assert.equal(document.activeElement,nodes['settings-tab-general']);
+ nodes['settings-tab-brain'].handlers.click(); assert.equal(toggle['aria-expanded'],'false'); assert.equal(document.activeElement,toggle); assert.equal(toggle.label.textContent,'Secciones · Cerebro');
+ nodes['settings-dialog'].hidden=false; toggle.handlers.click(); documentHandlers.keydown({key:'Escape',preventDefault(){}}); assert.equal(toggle['aria-expanded'],'false'); assert.equal(document.activeElement,toggle); assert.equal(nodes['settings-dialog'].hidden,false); nodes['settings-dialog'].hidden=true;
+ toggle.handlers.click(); documentHandlers.pointerdown({target:new Element()}); assert.equal(toggle['aria-expanded'],'false'); assert.equal(document.activeElement,toggle);
  nodes['settings-tab-general'].handlers.keydown({key:'ArrowRight',preventDefault(){}});
  assert.equal(document.activeElement,nodes['settings-tab-brain']); assert.equal(nodes['settings-panel-brain'].hidden,false);
  nodes['settings-tab-voice'].handlers.click();

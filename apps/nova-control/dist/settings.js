@@ -6,12 +6,29 @@ function create({invoke}) {
   const tabs = tabNames.map(name => el(`tab-${name}`));
   const panels = tabNames.map(name => el(`panel-${name}`));
   const hasTabs = tabs.every(Boolean) && panels.every(Boolean);
+  const sectionsToggle = el('sections-toggle'), sections = document.getElementById('settings-sections');
+  const labels = ['General', 'Cerebro', 'Voz', 'Tareas', 'No molestar', 'Correo', 'MCP', 'Secretos'];
+  function closeSections(focus = false) {
+    if (!sectionsToggle || !sections) return;
+    sections.classList.remove('open'); sectionsToggle.setAttribute('aria-expanded', 'false');
+    if (focus) sectionsToggle.focus();
+  }
+  if (sectionsToggle && sections) {
+    sectionsToggle.addEventListener('click', () => {
+      const open = sectionsToggle.getAttribute('aria-expanded') !== 'true';
+      sections.classList.toggle('open', open); sectionsToggle.setAttribute('aria-expanded', String(open));
+    });
+    document.addEventListener('pointerdown', event => {
+      if (sectionsToggle.getAttribute('aria-expanded') === 'true' && !sections.contains(event.target) && !sectionsToggle.contains(event.target)) closeSections(true);
+    });
+  }
   let selectedTab = 'general';
   try { const saved = window.localStorage.getItem('nova-settings-tab'); if (tabNames.includes(saved)) selectedTab = saved; } catch (_) {}
   function selectTab(name, focus = false, load = true) {
     if (!hasTabs || !tabNames.includes(name)) return;
     if (selectedTab === 'secrets' && name !== 'secrets') { const value = document.getElementById('secret-value'); if (value) value.value = ''; if (window.secretsView) void window.secretsView.then(view => view.close()); }
     selectedTab = name;
+    if (sectionsToggle) sectionsToggle.querySelector('span').textContent = `Secciones · ${labels[tabNames.indexOf(name)]}`;
     tabs.forEach((tab, index) => {
       const selected = tabNames[index] === name;
       tab.setAttribute('aria-selected', String(selected)); tab.tabIndex = selected ? 0 : -1;
@@ -28,11 +45,11 @@ function create({invoke}) {
   }
   if (hasTabs) {
     tabs.forEach((tab, index) => {
-      tab.addEventListener('click', () => selectTab(tabNames[index]));
+      tab.addEventListener('click', () => { selectTab(tabNames[index]); if (sectionsToggle?.getAttribute('aria-expanded') === 'true') closeSections(true); });
       tab.addEventListener('keydown', event => {
         let next = index;
-        if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
-        else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index + tabs.length - 1) % tabs.length;
         else if (event.key === 'Home') next = 0;
         else if (event.key === 'End') next = tabs.length - 1;
         else return;
@@ -247,7 +264,7 @@ function create({invoke}) {
     const secretValue = document.getElementById('secret-value'); if (secretValue) secretValue.value = '';
     if (window.secretsView) void window.secretsView.then(view => view.close());
     [input, output, brainModel, brainLevel].forEach(control => control.close());
-    dialog.hidden = true;
+    closeSections(); dialog.hidden = true;
     if (returnFocus && returnFocus.focus) returnFocus.focus();
   }
   async function change(control, name) {
@@ -334,9 +351,9 @@ function create({invoke}) {
   neutral.addEventListener('change', () => changePersona('neutral', neutral));
   document.addEventListener('keydown', event => {
     if (dialog.hidden) return;
-    if (event.key === 'Escape') { event.preventDefault(); close(); return; }
+    if (event.key === 'Escape') { event.preventDefault(); if (sectionsToggle?.getAttribute('aria-expanded') === 'true') closeSections(true); else close(); return; }
     if (event.key !== 'Tab') return;
-    const focusable = hasTabs ? Array.from(dialog.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')).filter(item => !item.closest('[hidden]') && item.tabIndex !== -1) : [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, toneButton, microphoneButton, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
+    const focusable = hasTabs ? Array.from(dialog.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]')).filter(item => !item.closest('[hidden]') && item.tabIndex !== -1 && item.getClientRects().length) : [closeButton, coreAlternative, coreAlternativeSave, widget, voice, input.trigger, output.trigger, refresh, toneButton, microphoneButton, autostart, ...radios, brainModel.trigger, brainLevel.trigger, brainApply].filter(item => item && !item.disabled && !item.hidden);
     const pos = focusable.indexOf(document.activeElement);
     if (event.shiftKey && pos <= 0) { event.preventDefault(); focusable[focusable.length - 1].focus(); }
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
