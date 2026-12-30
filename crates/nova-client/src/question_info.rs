@@ -64,6 +64,38 @@ pub(crate) fn describe(question: &Value, records: &[Value]) -> Option<(Vec<Strin
                         if (2..=16).contains(&questions.len()) {
                             info.position = u32::try_from(index + 1).ok();
                             info.total = u32::try_from(questions.len()).ok();
+                            if index == 0 {
+                                let following = questions[1..].iter().map(|candidate| {
+                                    let text = candidate.get("question")?.as_str()?;
+                                    let title = match candidate.get("header").and_then(Value::as_str) {
+                                        Some(header) => format!("{header}: {text}"),
+                                        None => text.to_owned(),
+                                    };
+                                    let options = candidate.get("options")?.as_array()?.iter()
+                                        .map(|option| option.get("label")?.as_str().map(str::to_owned))
+                                        .collect::<Option<Vec<_>>>()?;
+                                    if options.is_empty() || options.len() > nova_proto::MAX_ASK_OPTIONS
+                                        || options.iter().any(|label| label.chars().count() > nova_proto::MAX_ASK_OPTION_CHARS) { return None; }
+                                    let multi = candidate.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+                                    let mut raw = if multi { options.iter().map(|label| format!("[ ] {label}")).collect::<Vec<_>>() } else { options.clone() };
+                                    if multi { raw.push("Done".into()); }
+                                    raw.push("Type something.".into());
+                                    let record = serde_json::json!({"role":"assistant","content":[{"type":"toolCall","name":"ask_user_question","arguments":{"questions":[candidate]}}]});
+                                    let (_, question) = describe(&serde_json::json!({"title":title,"options":raw}), &[record])?;
+                                    Some(nova_proto::FollowingQuestion { options, question })
+                                }).collect::<Option<Vec<_>>>();
+                                if let Some(following) = following {
+                                    info.following = following;
+                                    if serde_json::to_vec(&info).map_or(true, |v| v.len() > 24 * 1024) {
+                                        for following in &mut info.following {
+                                            following.question.descriptions.fill(None);
+                                        }
+                                    }
+                                    if serde_json::to_vec(&info).map_or(true, |v| v.len() > 24 * 1024) {
+                                        info.following.clear();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -86,6 +118,26 @@ mod tests {
     }
     fn item(text: &str, header: &str, a: &str, b: &str) -> Value {
         json!({"question":text, "header":header, "options":[{"label":"A", "description":a}, {"label":"B", "description":b}]})
+    }
+
+    #[test]
+    fn questionnaire_follows_only_first() {
+        let records = [call(json!({"questions":[item("Q1", "H", "", ""), item("Q2", "H", " alpha ", ""), item("Q3", "H", "", "")]}))];
+        let (_, first) = describe(&request("H: Q1", json!(["A", "B"])), &records).unwrap();
+        assert_eq!(first.following.len(), 2);
+        assert_eq!(first.following[0].options, ["A", "B"]);
+        assert_eq!(first.following[0].question.descriptions[0].as_deref(), Some("alpha"));
+        let (_, second) = describe(&request("H: Q2", json!(["A", "B"])), &records).unwrap();
+        assert!(second.following.is_empty());
+    }
+    #[test]
+    fn questionnaire_drops_descriptions_when_too_large() {
+        let description = "é".repeat(500);
+        let questions = (0..16).map(|i| item(&format!("Q{i}"), "H", &description, &description)).collect::<Vec<_>>();
+        let (_, info) = describe(&request("H: Q0", json!(["A", "B"])), &[call(json!({"questions":questions}))]).unwrap();
+        assert_eq!(info.following.len(), 15);
+        assert!(info.following.iter().all(|q| q.question.descriptions.iter().all(Option::is_none)));
+        assert!(serde_json::to_vec(&info).unwrap().len() <= 24 * 1024);
     }
 
     #[test]
