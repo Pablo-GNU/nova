@@ -25,7 +25,7 @@ for (const file of files.filter(f => f.endsWith('.html'))) {
     else if (a['aria-label'] === 'Ruta de destino') assert.equal(a.placeholder, 'Vacío = carpeta Nova/Recibidos');
     else if (a['aria-label'] === 'Nota para el agente') assert.equal(a.placeholder, 'Nota para el agente (opcional)');
     else assert.ok(!('placeholder' in a), `${file}: no visible placeholder`);
-    assert.ok(['Ubicación por defecto', 'Mensaje para Nova', 'Respuesta', 'Dirección alternativa del core', 'Nombre de la tarea', 'Instrucción de la tarea', 'Cron de la tarea', 'Nombre de la cuenta', 'Dirección de correo', 'Servidor IMAP', 'Servidor SMTP', 'Usuario de correo', 'Contraseña de aplicación', 'Nombre del servidor MCP', 'Descripción del servidor MCP', 'Programa MCP', 'Argumentos MCP', 'URL MCP', 'Entrada MCP', 'Valor secreto MCP', 'Nombre del secreto', 'Valor del secreto', 'Destinos del secreto', 'Ruta de destino', 'Nota para el agente', 'Nombre del horario', 'Desde, formato 24 horas', 'Hasta, formato 24 horas'].includes(a['aria-label']), `${file}: accessible text input label`);
+    assert.ok(['Ubicación por defecto', 'Mensaje para Nova', 'Respuesta', 'Dirección alternativa del core', 'Nombre de la tarea', 'Instrucción de la tarea', 'Cron de la tarea', 'Nombre de la cuenta', 'Dirección de correo', 'Servidor IMAP', 'Servidor SMTP', 'Usuario de correo', 'Contraseña de aplicación', 'Nombre del servidor MCP', 'Descripción del servidor MCP', 'Programa MCP', 'Argumentos MCP', 'URL MCP', 'Entrada MCP', 'Valor secreto MCP', 'Nombre del secreto', 'Valor del secreto', 'Destinos del secreto', 'Ruta de destino', 'Nota para el agente', 'Nombre del horario', 'Desde, formato 24 horas', 'Hasta, formato 24 horas', 'Nombre del grupo'].includes(a['aria-label']), `${file}: accessible text input label`);
   }
 }
 assert.ok(textInputs >= 2, 'both message inputs are scanned');
@@ -36,12 +36,12 @@ for (const file of files.filter(f => f.endsWith('.js'))) {
     const args = match[1];
     const tag = /(?:^|,)\s*(['"])([\w-]+)\1\s*$/.exec(args);
     assert.ok(tag, `${file}: dynamic element name requires review: ${args}`);
-    assert.ok(!/^(input|textarea|form)$/i.test(tag[2]) || (file === 'task-editor.js' && /^(input|textarea)$/i.test(tag[2])) || (file === 'question-card.js' && /^input$/i.test(tag[2])), `${file}: declare text controls and forms in HTML`);
+    assert.ok(!/^(input|textarea|form)$/i.test(tag[2]) || (file === 'task-editor.js' && /^(input|textarea)$/i.test(tag[2])) || ((file === 'question-card.js' || file === 'voice-groups.js') && /^input$/i.test(tag[2])), `${file}: declare text controls and forms in HTML`);
   }
   assert.doesNotMatch(js, /<(?:input|textarea|form)\b/i, `${file}: embedded form controls require review`);
-  if (file === 'task-editor.js' || file === 'question-card.js') {
+  if (file === 'task-editor.js' || file === 'question-card.js' || file === 'voice-groups.js') {
     assert.match(js, /autocomplete:'off',autocorrect:'off',autocapitalize:'off',spellcheck:'false'/);
-    assert.match(js, file === 'task-editor.js' ? /setAttribute\('aria-label',label\)/ : /setAttribute\('aria-label','Tu respuesta'\)/);
+    assert.match(js, file === 'task-editor.js' ? /setAttribute\('aria-label',label\)/ : file === 'question-card.js' ? /setAttribute\('aria-label','Tu respuesta'\)/ : /setAttribute\('aria-label','Nombre del grupo'\)/);
   }
 }
 const css = fs.readFileSync(path.join(dist, 'app.css'), 'utf8');
