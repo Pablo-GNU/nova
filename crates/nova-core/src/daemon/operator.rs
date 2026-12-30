@@ -379,6 +379,16 @@ pub(super) mod server {
         names.into_iter().map(|name| Ok(vault.open(name)?.1.expose().as_bytes().to_vec())).collect()
     }
 
+    enum LocalSecretFailure { LockUnavailable, SecretUnreadable }
+
+    fn local_secret_failure_log(server: &str, error: LocalSecretFailure) -> String {
+        let category = match error {
+            LocalSecretFailure::LockUnavailable => "lock unavailable",
+            LocalSecretFailure::SecretUnreadable => "secret missing or unreadable",
+        };
+        format!("mcp relay: server {server}: {category}")
+    }
+
     #[cfg(test)]
     #[test]
     fn local_launch_records_referenced_secret_use() {
@@ -403,6 +413,13 @@ pub(super) mod server {
         assert!(local_secret_values(&db,dir.path(),&server).unwrap().is_empty());
         server.env[0].refs.push("MISSING".into());
         assert!(local_secret_values(&db,dir.path(),&server).is_err());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_secret_failure_logs_only_server_and_category() {
+        assert_eq!(local_secret_failure_log("server-1", LocalSecretFailure::LockUnavailable), "mcp relay: server server-1: lock unavailable");
+        assert_eq!(local_secret_failure_log("server-1", LocalSecretFailure::SecretUnreadable), "mcp relay: server server-1: secret missing or unreadable");
     }
 
     #[derive(Clone, Copy)]
@@ -698,15 +715,15 @@ pub(super) mod server {
                         let args = super::super::mcp_ops::local_args(&state_dir, server);
                         match (executable, args) {
                             (Ok(executable), Ok(args)) => {
-                                let secrets = shared.lock().map_err(|_| "Almacenamiento no disponible".to_owned()).and_then(|guard| {
-                                    let secrets=local_secret_values(&guard.0,&state_dir,&server_view)?;
+                                let secrets = shared.lock().map_err(|_| LocalSecretFailure::LockUnavailable).and_then(|guard| {
+                                    let secrets=local_secret_values(&guard.0,&state_dir,&server_view).map_err(|_| LocalSecretFailure::SecretUnreadable)?;
                                     record_local_secret_usage(&guard.0,&state_dir,&server_view);
                                     Ok(secrets)
                                 });
                                 let secrets = match secrets {
                                     Ok(secrets) => secrets,
-                                    Err(_) => {
-                                        eprintln!("mcp relay: no se pudieron leer los secretos");
+                                    Err(error) => {
+                                        eprintln!("{}", local_secret_failure_log(&server_view.id, error));
                                         let _ = write_json(&mut writer, &serde_json::json!({"id":id,"ok":false,"error":{"code":"internal","message":"No se pudo iniciar el servidor MCP"}})).await;
                                         break;
                                     }

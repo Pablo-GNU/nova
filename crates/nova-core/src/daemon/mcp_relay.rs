@@ -131,15 +131,48 @@ async fn relay_with_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     status.map(|status| RelayExit { status, client_ended, stalled, unfinished })
 }
 
-fn with_json_escaped_secrets(mut secrets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let escaped: Vec<_> = secrets.iter().filter_map(|secret| {
-        let value = std::str::from_utf8(secret).ok()?;
-        let json = serde_json::to_string(value).ok()?;
-        let bytes = json.as_bytes()[1..json.len() - 1].to_vec();
-        (bytes != *secret).then_some(bytes)
-    }).collect();
-    secrets.extend(escaped);
-    secrets
+fn with_json_escaped_secrets(secrets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    use std::fmt::Write;
+    fn add(forms: &mut Vec<Vec<u8>>, value: Vec<u8>) {
+        if !forms.contains(&value) { forms.push(value); }
+    }
+    fn add_forms(forms: &mut Vec<Vec<u8>>, value: &str) {
+        add(forms, value.as_bytes().to_vec());
+        let json = serde_json::to_string(value).expect("serializing a string cannot fail");
+        let normal = &json[1..json.len() - 1];
+        let mut lower = String::new();
+        let mut upper = String::new();
+        for ch in normal.chars() {
+            if ch >= '\u{7f}' {
+                let mut encoded = [0; 2];
+                for unit in ch.encode_utf16(&mut encoded).iter() {
+                    write!(&mut lower, "\\u{unit:04x}").unwrap();
+                    write!(&mut upper, "\\u{unit:04X}").unwrap();
+                }
+            } else {
+                lower.push(ch);
+                upper.push(ch);
+            }
+        }
+        for form in [normal, lower.as_str(), upper.as_str()] {
+            add(forms, form.as_bytes().to_vec());
+            if form.contains('/') { add(forms, form.replace('/', "\\/").into_bytes()); }
+        }
+    }
+    let mut forms = Vec::new();
+    for secret in secrets {
+        if let Ok(value) = std::str::from_utf8(&secret) {
+            add_forms(&mut forms, value);
+            if value.contains('\n') {
+                for line in value.lines().map(str::trim).filter(|line| line.chars().count() >= 8) {
+                    add_forms(&mut forms, line);
+                }
+            }
+        } else {
+            add(&mut forms, secret);
+        }
+    }
+    forms
 }
 
 async fn forward_output<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -257,6 +290,43 @@ mod tests {
         });
         let mut bytes = Vec::new(); client.read_to_end(&mut bytes).await.unwrap();
         send.await.unwrap(); task.await.unwrap(); bytes
+    }
+
+    #[tokio::test]
+    async fn relay_output_masks_unicode_and_slash_forms() {
+        let secret = "niño café 😀/path".as_bytes().to_vec();
+        for form in [
+            "niño café 😀/path",
+            r"niño café 😀\/path",
+            r"ni\u00f1o caf\u00e9 \ud83d\ude00/path",
+            r"ni\u00F1o caf\u00E9 \uD83D\uDE00/path",
+            r"ni\u00f1o caf\u00e9 \ud83d\ude00\/path",
+            r"ni\u00F1o caf\u00E9 \uD83D\uDE00\/path",
+        ] {
+            let input = format!("[{form}]\n");
+            let expected = format!("[{}]\n", "*".repeat(form.len()));
+            assert_eq!(relay_output_bytes(vec![input.into_bytes()], vec![secret.clone()]).await, expected.as_bytes(), "{form}");
+        }
+        let plain = b"plainsecret".to_vec();
+        assert_eq!(with_json_escaped_secrets(vec![plain.clone(), plain.clone()]), vec![plain]);
+    }
+
+    #[tokio::test]
+    async fn relay_output_masks_multiline_secret_forms() {
+        let secret = "  first/ñline  \nsecondline\nthirdline\nshort";
+        let raw = "  first/ñline  \nsecondline\nthirdline\nshort\n";
+        let expected = "  ************  \n**********\n*********\nshort\n";
+        assert_eq!(relay_output_bytes(vec![raw.as_bytes().to_vec()], vec![secret.as_bytes().to_vec()]).await, expected.as_bytes());
+        for form in [
+            r"  first/ñline  \nsecondline\nthirdline\nshort",
+            r"  first\/ñline  \nsecondline\nthirdline\nshort",
+            r"  first/\u00f1line  \nsecondline\nthirdline\nshort",
+            r"  first\/\u00F1line  \nsecondline\nthirdline\nshort",
+        ] {
+            let input = format!("[{form}]\n");
+            let expected = format!("[{}]\n", "*".repeat(form.len()));
+            assert_eq!(relay_output_bytes(vec![input.into_bytes()], vec![secret.as_bytes().to_vec()]).await, expected.as_bytes(), "{form}");
+        }
     }
 
     #[tokio::test]
