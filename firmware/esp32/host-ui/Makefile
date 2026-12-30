@@ -56,16 +56,21 @@ build/test_address_policy: test_address_policy.c ../components/ui/address_policy
 	mkdir -p build
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: build/test_address_policy build/qr_shots build/test_qr_view build/test_links_view build/test_wifi_networks build/test_screen_power build/test_comic_ellipse build/test_comic_pixels build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+build/test_volume_mute: test_volume_mute.c ../components/ui/volume_mute.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: build/test_volume_mute build/test_address_policy build/qr_shots build/test_qr_view build/test_links_view build/test_wifi_networks build/test_screen_power build/test_comic_ellipse build/test_comic_pixels build/test_settings_view build/test_comic_view build/test_comic_draw build/test_boot_button build/test_voice_status build/test_voice_play build/test_audio_io_policy build/test_voice_view build/test_audio_buf build/test_screen_policy build/test_bound_record build/test_pair_policy build/test_lan build/test_pair_view build/test_record build/test_policy build/test_portable build/test_draw build/test_text build/test_wifi build/test_wifi_regress build/test_view
+	./build/test_volume_mute
 	./build/test_address_policy
 	./build/test_links_view
 	./build/test_qr_view
 	./build/qr_shots
 	./build/test_screen_power
 	./build/test_comic_ellipse
+	./build/test_comic_view
 	./build/test_comic_pixels
 	./build/test_settings_view
-	./build/test_comic_view
 	python3 -I test_no_mock_text.py
 	./build/test_comic_draw
 	./build/test_boot_button

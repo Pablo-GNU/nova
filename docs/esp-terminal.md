@@ -47,6 +47,8 @@ Cleanup is manual: on core run `nova node revoke ID` with the old Nova node ID w
 
 Touch **Hablar**, or briefly press BOOT on the voice screen. Touch cancel while listening or thinking, or stop while speaking. Say **«oye Nova»** for hands-free activation. The on-board detector listens locally; no microphone audio is sent to core before activation. Once a wake listen is accepted, about 1.5 seconds of pre-roll and then live audio are sent to core. With protocol minor 16 or newer, core checks the Spanish transcription for a call to Nova, strips the wake phrase and discards an unconfirmed wake without starting a brain turn. Older negotiated versions do not have this second check.
 
+The footer has three controls: the volume control cycles the speaker level, **Silenciar** silences it and **Sonido** restores the previous level, and **Micro** toggles the microphone. At 0% speech continues silently; this does not mute the microphone.
+
 After a reply the board briefly listens for a follow-up without another wake phrase; silence ends it. The microphone button mutes recording, including wake detection and the local sound test, and stays muted across restarts. A long BOOT press runs a local audio test when unmuted.
 
 After one minute idle the screen dims to a clock. During [quiet mode](quiet-mode.md) it turns off, but direct interaction can wake it. A pending approval or question produces a generic phone notice, not its contents; quiet suppresses it until quiet ends if still pending. Certificate renewal is automatic: the previous certificate remains available until core accepts the new one.

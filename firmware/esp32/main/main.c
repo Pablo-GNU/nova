@@ -24,6 +24,7 @@
 #include "touch.h"
 #include "wifi.h"
 #include "ui/boot_button.h"
+#include "ui/volume_mute.h"
 #include "ui/bound_record.h"
 #include "ui/comic_status.h"
 #include "ui/comic_draw.h"
@@ -61,7 +62,7 @@ typedef struct {
     screen_choice pressed_screen;
     pair_touch pair_touch_state;
     voice_touch voice_touch_state;
-    unsigned volume;
+    volume_state volume;
     uint64_t volume_changed_ms;
     int volume_dirty;
     int muted;
@@ -365,18 +366,18 @@ static void handle_voice_button(app_state *app, voice_button button, uint64_t no
         if (app->test_state != AUDIO_TEST_IDLE) app->test_hidden = 1;
         open_setup(app, now);
     } else if (button == VOICE_BUTTON_MINUS) {
-        unsigned previous = app->volume;
-        app->volume = app->volume >= 10 ? app->volume - 10 : 0;
-        audio_set_volume(app->volume);
-        if (previous != app->volume) {
+        unsigned previous = app->volume.volume;
+        volume_mute_set(&app->volume, app->volume.volume >= 10 ? app->volume.volume - 10 : 0);
+        audio_set_volume(app->volume.volume);
+        if (previous != app->volume.volume) {
             app->volume_changed_ms = now;
             app->volume_dirty = 1;
         }
     } else if (button == VOICE_BUTTON_PLUS) {
-        unsigned previous = app->volume;
-        app->volume = app->volume <= 90 ? app->volume + 10 : 100;
-        audio_set_volume(app->volume);
-        if (previous != app->volume) {
+        unsigned previous = app->volume.volume;
+        volume_mute_set(&app->volume, app->volume.volume <= 90 ? app->volume.volume + 10 : 100);
+        audio_set_volume(app->volume.volume);
+        if (previous != app->volume.volume) {
             app->volume_changed_ms = now;
             app->volume_dirty = 1;
         }
@@ -425,7 +426,7 @@ static comic_view current_comic_view(const app_state *app, uint64_t now)
     view.time = app->clock_valid ? app->clock_text : NULL;
     view.date = status.screen == COMIC_IDLE && status.body ? status.body :
         (app->clock_valid ? app->date_text : NULL);
-    view.volume = app->volume;
+    view.volume = app->volume.volume;
     view.level = (app->voice_info.level * 3 + 99) / 100;
     view.first_line = app->first_line;
     view.pressed = app->comic_pressed == COMIC_HIT_ACTION;
@@ -451,9 +452,14 @@ static void handle_comic_button(app_state *app, comic_hit hit, uint64_t now)
         handle_voice_button(app, VOICE_BUTTON_MUTE, now);
     } else if (hit == COMIC_HIT_ACTION) {
         handle_voice_button(app, VOICE_BUTTON_ACTION, now);
+    } else if (hit == COMIC_HIT_SILENCE) {
+        volume_mute_toggle(&app->volume);
+        audio_set_volume(app->volume.volume);
+        app->volume_changed_ms = now;
+        app->volume_dirty = 1;
     } else if (hit == COMIC_HIT_VOLUME) {
-        app->volume = app->volume >= 100 ? 10 : ((app->volume / 10) + 1) * 10;
-        audio_set_volume(app->volume);
+        volume_mute_set(&app->volume, app->volume.volume >= 100 ? 10 : ((app->volume.volume / 10) + 1) * 10);
+        audio_set_volume(app->volume.volume);
         app->volume_changed_ms = now;
         app->volume_dirty = 1;
     }
@@ -600,7 +606,7 @@ static void draw_screen(ui_canvas *canvas, app_state *app, uint64_t now, unsigne
         links_view_draw(canvas, &app->links, app->gentleman);
     } else if (app->settings_visible) {
         settings_view view = {0};
-        view.volume = app->volume;
+        view.volume = app->volume.volume;
         view.muted = app->muted;
         view.network_name = app->network_name;
         view.gentleman = app->gentleman;
@@ -620,7 +626,7 @@ static void draw_screen(ui_canvas *canvas, app_state *app, uint64_t now, unsigne
         voice_view view = {0};
         view.screen = current_voice_screen(app);
         view.level = audio_level();
-        view.volume = app->volume;
+        view.volume = app->volume.volume;
         view.muted = app->muted;
         view.follow_up = app->voice_info.follow_up;
         if (test_visible(app)) {
@@ -694,9 +700,10 @@ static void initialize_app(app_state *app, uint64_t now)
     app->page_at = now;
     (void)board_clock_text(app->clock_text, sizeof app->clock_text,
                            app->date_text, sizeof app->date_text);
-    app->volume = 70;
-    (void)store_load_volume(&app->volume);
-    audio_set_volume(app->volume);
+    unsigned stored_volume = 70, stored_restore = 0;
+    (void)store_load_volume(&stored_volume, &stored_restore);
+    volume_mute_load(&app->volume, stored_volume, stored_restore);
+    audio_set_volume(app->volume.volume);
     app->bound = bound_at_boot();
     if (service_started) {
         nova_service_bound(app->bound);
@@ -1064,12 +1071,12 @@ static void ui_task(void *arg)
             int was_settings = app.settings_visible;
             int was_links = app.links_visible;
             settings_hit old_pressed = app.settings_pressed;
-            unsigned old_volume = app.volume;
+            unsigned old_volume = app.volume.volume;
             int old_muted = app.muted;
             int old_failed = app.voice_info.style_failed;
             handle_touch(&app, phase, x, y, now);
             if (was_links || app.links_visible || !was_settings || !app.settings_visible || old_pressed != app.settings_pressed ||
-                old_volume != app.volume || old_muted != app.muted ||
+                old_volume != app.volume.volume || old_muted != app.muted ||
                 old_failed != app.voice_info.style_failed) {
                 dirty = 1;
             }
@@ -1101,7 +1108,7 @@ static void ui_task(void *arg)
         }
         update_test_pause(&app, now);
         if (app.volume_dirty && now - app.volume_changed_ms >= 1000) {
-            if (store_save_volume(app.volume)) app.volume_dirty = 0;
+            if (store_save_volume(app.volume.volume, app.volume.restore)) app.volume_dirty = 0;
             else app.volume_changed_ms = now;
         }
         audio_test_state test = app.test_state;
@@ -1191,7 +1198,7 @@ static void ui_task(void *arg)
             tailscale_get(&app.tailscale);
             wipe(app.tailscale.login_url, sizeof app.tailscale.login_url);
             links_drawn = 0;
-            int changed = !settings_drawn || last_settings.volume != app.volume ||
+            int changed = !settings_drawn || last_settings.volume != app.volume.volume ||
                 last_settings.muted != app.muted || last_settings.gentleman != app.gentleman ||
                 last_settings.style_failed != app.voice_info.style_failed ||
                 last_settings.quiet != app.voice_info.quiet ||
@@ -1214,7 +1221,7 @@ static void ui_task(void *arg)
                 last_tailscale = app.tailscale;
                 links_drawn = 1;
             } else if (app.settings_visible) {
-                last_settings.volume = app.volume;
+                last_settings.volume = app.volume.volume;
                 last_settings.muted = app.muted;
                 last_settings.gentleman = app.gentleman;
                 last_settings.style_failed = app.voice_info.style_failed;

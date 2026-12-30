@@ -71,6 +71,10 @@ static void pages_and_hits(void)
         v.screen = (comic_screen)screen;
         assert(comic_view_hit(&v, 20, 400) == COMIC_HIT_ACTION);
         assert(comic_view_hit(&v, 10, 455) == COMIC_HIT_VOLUME);
+        assert(comic_view_hit(&v, 106, 432) == COMIC_HIT_VOLUME);
+        assert(comic_view_hit(&v, 107, 432) == COMIC_HIT_SILENCE);
+        assert(comic_view_hit(&v, 213, 479) == COMIC_HIT_SILENCE);
+        assert(comic_view_hit(&v, 214, 479) == COMIC_HIT_MUTE);
         assert(comic_view_hit(&v, 300, 455) == COMIC_HIT_MUTE);
         assert(comic_view_hit(&v, 300, 20) == COMIC_HIT_SETTINGS);
         assert(comic_view_hit(&v, -1, 0) == COMIC_HIT_NONE);
@@ -404,8 +408,42 @@ static void away_label_test(void)
     }
 }
 
+static void footer_test(void)
+{
+    static uint16_t normal[320 * 480], silent[320 * 480];
+    ui_canvas a, b;
+    ui_canvas_init(&a, normal); ui_canvas_init(&b, silent);
+    comic_view v = {.screen = COMIC_IDLE, .volume = 70};
+    comic_view_draw(&a, &v, 0);
+    v.volume = 0;
+    comic_view_draw(&b, &v, 0);
+    assert(comic_text_width(&comic_font_body, "100 %") <= 78);
+    assert(comic_text_width(&comic_font_body, "Silenciar") <= 78);
+    assert(comic_text_width(&comic_font_body, "Sonido") <= 78);
+    assert(comic_text_width(&comic_font_body, "Micro") <= 78);
+    const char *glyphs = "0123456789 %SilenciarSonidoMicro";
+    for (const unsigned char *p = (const unsigned char *)glyphs; *p; p++) {
+        int found = 0;
+        for (unsigned i = 0; i < comic_font_body.count; i++)
+            found |= comic_font_body.glyphs[i].codepoint == *p;
+        assert(found);
+    }
+    int icon_changed = 0;
+    for (int y = 443; y < 464; y++)
+        for (int x = 108; x < 131; x++)
+            icon_changed |= normal[y * 320 + x] != silent[y * 320 + x];
+    assert(icon_changed);
+    int changed = 0;
+    for (int y = 432; y < 480; y++)
+        for (int x = 107; x < 214; x++)
+            changed |= normal[y * 320 + x] != silent[y * 320 + x];
+    assert(changed);
+    assert(memcmp(normal, silent, 432 * 320 * sizeof(uint16_t)) == 0);
+}
+
 int main(void)
 {
+    footer_test();
     away_label_test();
     idle_center_test();
     night_spacing_test();

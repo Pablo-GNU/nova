@@ -40,7 +40,7 @@ comic_hit comic_view_hit(const comic_view *v, int x, int y)
         return COMIC_HIT_SETTINGS;
     }
     if (y >= 432) {
-        return x < 160 ? COMIC_HIT_VOLUME : COMIC_HIT_MUTE;
+        return x < 107 ? COMIC_HIT_VOLUME : (x < 214 ? COMIC_HIT_SILENCE : COMIC_HIT_MUTE);
     }
     if (y >= 380) {
         return COMIC_HIT_ACTION;
@@ -142,17 +142,21 @@ static void footer(ui_canvas *c, const comic_view *v, const comic_theme *t,
 {
     char volume[24];
     unsigned n = v->volume > 100 ? 100 : v->volume;
-    snprintf(volume, sizeof(volume), "Vol %u %%", n);
+    snprintf(volume, sizeof(volume), "%u %%", n);
     ui_rect(c, 0, 376, 320, 104, t->ink);
     ui_rect(c, 0, 376, 320, 4, RGB(8, 5, 11));
     comic_button_style style = v->screen == COMIC_APPROVAL ? COMIC_BUTTON_PAPER : COMIC_BUTTON;
     comic_button(c, t, 12, 382, 296, 50, s->button, style, v->pressed);
-    comic_icon_draw(c, 15, 443, &comic_icon_speaker, t->paper);
-    comic_text(c, 40, 443, 125, &comic_font_body, volume, t->paper);
+    comic_icon_draw(c, 2, 443, &comic_icon_speaker, t->paper);
+    comic_text(c, 26, 443, 80, &comic_font_body, volume, t->paper);
+    comic_icon_draw(c, 108, 443, &comic_icon_speaker, t->paper);
+    if (!n) {
+        for (int i = 0; i < 20; i++) ui_rect(c, 109 + i, 462 - i, 2, 2, t->paper);
+    }
+    comic_text(c, 132, 443, 82, &comic_font_body, n ? "Silenciar" : "Sonido", t->paper);
     int is_muted = v->muted || v->screen == COMIC_MUTED;
-    const char *mute = is_muted ? "Activar" : "Silenciar";
-    comic_icon_draw(c, 210, 443, is_muted ? &comic_icon_mic_off : &comic_icon_mic, t->paper);
-    comic_text(c, 234, 443, 85, &comic_font_body, mute, t->paper);
+    comic_icon_draw(c, 216, 443, is_muted ? &comic_icon_mic_off : &comic_icon_mic, t->paper);
+    comic_text(c, 240, 443, 80, &comic_font_body, "Micro", t->paper);
 }
 
 /* Clock digits have asymmetric bearings (notably a final 1). Align visible ink,

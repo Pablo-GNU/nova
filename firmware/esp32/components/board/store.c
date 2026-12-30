@@ -235,25 +235,28 @@ int store_forget_network(const wifi_networks *current, const uint8_t *ssid, size
     return removed && result == STORE_SAVED;
 }
 
-int store_load_volume(unsigned *volume)
+int store_load_volume(unsigned *volume, unsigned *restore)
 {
-    if (!available || !volume) return 0;
+    if (!available || !volume || !restore) return 0;
     nvs_handle_t handle;
     if (nvs_open("audio", NVS_READONLY, &handle) != ESP_OK) return 0;
-    uint8_t value = 0;
+    uint8_t value = 0, saved_restore = 0;
     esp_err_t error = nvs_get_u8(handle, "volume", &value);
+    esp_err_t restore_error = nvs_get_u8(handle, "vol_restore", &saved_restore);
     nvs_close(handle);
-    if (error != ESP_OK || value > 100) return 0;
+    if (error != ESP_OK || (restore_error != ESP_OK && restore_error != ESP_ERR_NVS_NOT_FOUND)) return 0;
     *volume = value;
+    *restore = saved_restore;
     return 1;
 }
 
-int store_save_volume(unsigned volume)
+int store_save_volume(unsigned volume, unsigned restore)
 {
-    if (!available || volume > 100) return 0;
+    if (!available || volume > 100 || restore > 100) return 0;
     nvs_handle_t handle;
     if (nvs_open("audio", NVS_READWRITE, &handle) != ESP_OK) return 0;
     esp_err_t error = nvs_set_u8(handle, "volume", (uint8_t)volume);
+    if (error == ESP_OK) error = nvs_set_u8(handle, "vol_restore", (uint8_t)restore);
     if (error == ESP_OK) error = nvs_commit(handle);
     nvs_close(handle);
     if (error != ESP_OK) ESP_LOGW("store", "Could not save volume");

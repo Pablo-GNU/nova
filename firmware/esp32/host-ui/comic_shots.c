@@ -7,6 +7,7 @@
 static uint16_t pixels[320 * 480];
 static const char *idle_date;
 static int idle_away;
+static unsigned output_volume = 70;
 
 static int frame(int gentleman, comic_screen screen, uint64_t now_ms, const char *body,
                  int first_line)
@@ -16,7 +17,7 @@ static int frame(int gentleman, comic_screen screen, uint64_t now_ms, const char
     comic_view view = {0};
     view.screen = screen;
     view.gentleman = gentleman;
-    view.volume = 70;
+    view.volume = output_volume;
     view.level = 3;
     view.body = body;
     view.first_line = first_line;
@@ -107,5 +108,10 @@ int main(void)
     for (int gentle = 0; gentle < 2; gentle++) {
         if (frame(gentle, COMIC_IDLE, 0, NULL, 0)) return 1;
     }
+    idle_away = 0;
+    idle_date = "Hoy";
+    if (frame(0, COMIC_IDLE, 0, NULL, 0)) return 1;
+    output_volume = 0;
+    if (frame(0, COMIC_IDLE, 0, NULL, 0)) return 1;
     return 0;
 }
