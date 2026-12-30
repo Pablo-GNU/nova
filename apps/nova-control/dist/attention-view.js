@@ -4,7 +4,7 @@
   const widget = document.body.dataset.surface === 'widget';
   const view = window.Attention.mount(document, {
     list: () => invoke('attention_list'),
-    answer: (attentionId, value) => invoke('attention_answer', {attentionId, value}),
+    answer: (attentionId, answer) => invoke('attention_answer', {attentionId, ...(typeof answer === 'string' ? {value:answer} : answer)}),
     dismiss: attentionId => invoke('attention_dismiss', {attentionId})
   }, listen, {onSchedule: widget ? null : id => window.DeepLinkRouter.route([`nova://schedules/${id}`], {view, schedules:window.schedulesView})
     .catch(error => console.warn('No se pudo abrir la ejecución', error)), onOpen(open) {
