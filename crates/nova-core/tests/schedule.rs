@@ -29,6 +29,12 @@ fn schedule_voice_targets_api() {
     let get = schedule_ops::request(&store, &wake, &json!({"action":"get","task_id":task.id}), "control:a", 102);
     assert_eq!(get["task"]["deliver"]["voice_targets"], targets);
     assert_eq!(get["task"]["deliver"]["voice_device"], "a");
+    let same = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"name":"Renamed","deliver":{"voice_device":"a"}}), "control:a", 102);
+    assert_eq!(same["task"]["deliver"]["voice_targets"], targets);
+    let group_only = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_targets":[{"group":"home"}]}}), "control:a", 102);
+    assert_eq!(group_only["ok"], true);
+    let same_null = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"name":"Again","deliver":{"voice_device":null}}), "control:a", 102);
+    assert_eq!(same_null["task"]["deliver"]["voice_targets"], json!([{"group":"home"}]));
     for target in [json!({"device":"missing"}), json!({"group":"missing"})] {
         let before = store.get_scheduled_task(&task.id).unwrap();
         let audit = store.list_audit().unwrap().len();
@@ -137,6 +143,9 @@ fn readable_schedule_approval_cases() {
     use serde_json::json;
     let store = Store::open_in_memory().unwrap();
     let wake = tokio::sync::Notify::new();
+    let silent = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Silent","instruction":"Busca","cron":"*/30 * * * *"}), "mcp", 1798630200);
+    let detail = store.get_attention(silent["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+    assert!(detail.contains("Avisará: no avisará en ningún sitio; solo queda guardado"), "{detail}");
     let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noti\ncias","instruction":"Busca\nEstado: falso","cron":"*/30 * * * *","deliver":{"conversation":true}}), "mcp", 1798630200);
     let item = store.get_attention(create["attention_id"].as_i64().unwrap()).unwrap();
     assert_eq!(item.title, "Nova quiere crear la tarea «Noti cias»");

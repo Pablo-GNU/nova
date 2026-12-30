@@ -718,9 +718,13 @@ mod notice_tests {
         let task = ScheduledTask { id:"pending-requester-test".into(), name:"Test".into(), instruction:"Do it".into(), cron:"0 0 * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets:vec![], deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:Some(999) };
         store.create_scheduled_task(&task).unwrap();
         let request = json!({"op":"schedule","action":"run_now","task_id":task.id});
+        let forged = json!({"op":"schedule","action":"run_now","task_id":task.id,"requester":"requester-test"});
+        let forged_id = hold_schedule_run(&store, tmp.path(), &forged, "", None, 0).unwrap();
+        let held = decide(&store, forged_id, "Permitir", "operator", 0).unwrap().unwrap();
+        assert!(held.get("requester").is_none());
         let id = hold_schedule_run(&store, tmp.path(), &request, "", Some("requester-test"), 1).unwrap();
         assert_eq!(hold_schedule_run(&store, tmp.path(), &request, "", Some("other"), 1).unwrap(), id);
-        assert_eq!(store.list_pending_actions().unwrap().len(), 1);
+        assert_eq!(store.list_pending_actions().unwrap().len(), 2);
         let held = decide(&store, id, "Permitir", "operator", 2).unwrap().unwrap();
         assert_eq!(held["requester"], "requester-test");
         let shared = email_shared(store);
@@ -811,10 +815,19 @@ mod notice_tests {
         assert!(matches!(run_schedule(&shared, &held, &wake), Outcome::Rejected(message) if message == "La tarea ha cambiado desde que se pidió; pídela otra vez."));
         assert_eq!(shared.lock().unwrap().0.get_scheduled_task("t").unwrap(), changed);
         let guard = shared.lock().unwrap();
-        changed.set_voice_targets(vec![]);
+        changed.set_voice_targets(vec![Device("a".into())]);
         guard.0.update_scheduled_task(&changed).unwrap();
         let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", None, 4).unwrap();
-        assert!(guard.0.get_attention(id).unwrap().detail.unwrap().contains("Entrega: sin voz"));
+        let held = decide(&guard.0, id, "Permitir", "operator", 4).unwrap().unwrap();
+        guard.0.set_node_status("a", NodeStatus::Revoked).unwrap();
+        drop(guard);
+        assert!(matches!(run_schedule(&shared, &held, &wake), Outcome::Done));
+        assert_eq!(crate::daemon::scheduler::MANUAL_RUNS.take("t"), Some(None));
+        let guard = shared.lock().unwrap();
+        changed.set_voice_targets(vec![]);
+        guard.0.update_scheduled_task(&changed).unwrap();
+        let id = hold_schedule_run(&guard.0, tmp.path(), &request, "", None, 5).unwrap();
+        assert!(guard.0.get_attention(id).unwrap().detail.unwrap().contains("Entrega: no avisará en ningún sitio; solo queda guardado"));
     }
 
     #[test]
@@ -1435,7 +1448,9 @@ pub(crate) fn hold_schedule_run(store: &Store, dir: &std::path::Path, request: &
     if request["op"] != "schedule" || request["action"] != "run_now" {
         return Err("Solicitud inválida".into());
     }
-    let (mut request, secrets) = prepare(store, dir, request, &["op", "action", "task_id"], now)?;
+    let mut untrusted = request.clone();
+    if let Some(object) = untrusted.as_object_mut() { object.remove("requester"); }
+    let (mut request, secrets) = prepare(store, dir, &untrusted, &["op", "action", "task_id"], now)?;
     let id = request["task_id"].as_str().ok_or("No conozco esa tarea")?;
     let task = store.get_scheduled_task(id).map_err(|_| "No conozco esa tarea")?;
     if !task.enabled { return Err("La tarea está desactivada".into()); }
@@ -1609,11 +1624,6 @@ fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
     if !current.as_ref().is_some_and(|task| request["task_hash"] == schedule_hash(task)) {
         return Outcome::Rejected(
             "La tarea ha cambiado desde que se pidió; pídela otra vez.".into());
-    }
-    if let Some(task) = &current {
-        if super::schedule_ops::validate_targets(&guard.0, &task.voice_targets).is_err() {
-            return Outcome::Rejected("El dispositivo de voz ya no está disponible".into());
-        }
     }
     let call = json!({"op":"schedule","action":"run_now","task_id":id});
     let requester = request["requester"].as_str().filter(|id| {

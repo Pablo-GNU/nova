@@ -67,9 +67,12 @@ fn apply(store: &Store, t: &mut ScheduledTask, v: &Value) -> Result<(), Error> {
             validate_targets(store, &targets)?;
             t.set_voice_targets(targets);
         } else if let Some(value) = d.get("voice_device") {
-            let targets = if value.is_null() { vec![] } else { vec![nova_proto::VoiceTarget::Device(value.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid("voice_device debe ser un identificador válido"))?.to_owned())] };
-            validate_targets(store, &targets)?;
-            t.set_voice_targets(targets);
+            let device = if value.is_null() { None } else { Some(value.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid("voice_device debe ser un identificador válido"))?.to_owned()) };
+            if device != t.deliver_voice_device {
+                let targets = device.into_iter().map(nova_proto::VoiceTarget::Device).collect::<Vec<_>>();
+                validate_targets(store, &targets)?;
+                t.set_voice_targets(targets);
+            }
         }
     }
     Schedule::new(&t.cron).map_err(invalid)?;
@@ -126,6 +129,7 @@ pub(super) fn delivery(store: &Store, task: &ScheduledTask) -> Result<String, Er
         parts.push(format!("por voz en {text}"));
     }
     if task.deliver_ntfy { parts.push("por notificación".to_owned()); }
+    if parts.is_empty() { return Ok("no avisará en ningún sitio; solo queda guardado".into()); }
     if task.voice_targets.is_empty() { parts.push("sin voz".into()); }
     Ok(parts.join(", "))
 }

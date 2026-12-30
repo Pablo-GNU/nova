@@ -37,6 +37,16 @@ fn delivery_wire_and_limits() {
 }
 
 #[test]
+fn upsert_accepts_null_voice_targets() {
+    let payload = json!({"task":{"name":"n","deliver":{"ntfy":false,"voice_device":null,"conversation":false,"voice_targets":null}}});
+    let env = envelope("control.schedule.upsert", payload.clone());
+    assert_eq!(env.refusal(), None);
+    assert_eq!(decode_frame(&encode_frame(&env).unwrap()).unwrap(), env);
+    let delivery: nova_proto::ScheduleDelivery = serde_json::from_value(payload["task"]["deliver"].clone()).unwrap();
+    assert!(delivery.voice_targets.is_empty());
+}
+
+#[test]
 fn group_limits_are_refused() {
     for (name, devices) in [(" ".to_string(), vec!["d".to_string()]), ("x".repeat(41), vec![]), ("G".into(), vec!["".into()]), ("G".into(), vec!["d".into(),"d".into()]), ("G".into(), (0..33).map(|i| i.to_string()).collect())] {
         assert_eq!(envelope("control.voice.group.put", json!({"name":name,"devices":devices})).refusal(), Some(ErrorCode::Invalid));

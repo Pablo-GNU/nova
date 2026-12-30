@@ -1101,12 +1101,16 @@ pub struct ControlVoiceGroupPut {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlVoiceGroupDelete { pub id: String }
+fn null_default_voice_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<VoiceTarget>, D::Error> {
+    Ok(Option::<Vec<VoiceTarget>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleDelivery {
     pub ntfy: bool,
     pub voice_device: Option<String>,
     pub conversation: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "null_default_voice_targets", skip_serializing_if = "Vec::is_empty")]
     pub voice_targets: Vec<VoiceTarget>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

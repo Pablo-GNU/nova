@@ -377,7 +377,7 @@ impl Envelope {
             Message::ControlVoiceGroupPut(r) => r.id.as_ref().is_some_and(String::is_empty) || !valid_voice_group(&r.name, &r.devices),
             Message::ControlVoiceGroupDelete(r) => r.id.is_empty(),
             Message::ControlVoiceDevicesResult(r) => r.groups.len() > 32 || r.groups.iter().any(|g| g.id.is_empty() || !valid_voice_group(&g.name, &g.devices)),
-            Message::ControlScheduleUpsert(r) => r.task.get("deliver").and_then(|d| d.get("voice_targets")).is_some_and(|targets| serde_json::from_value::<Vec<VoiceTarget>>(targets.clone()).map_or(true, |v| !valid_voice_targets(&v))),
+            Message::ControlScheduleUpsert(r) => r.task.get("deliver").and_then(|d| d.get("voice_targets")).is_some_and(|targets| !targets.is_null() && serde_json::from_value::<Vec<VoiceTarget>>(targets.clone()).map_or(true, |v| !valid_voice_targets(&v))),
             Message::ControlScheduleResult(r) => r.task.as_ref().is_some_and(|t| !valid_voice_delivery(&t.deliver)) || r.tasks.as_ref().is_some_and(|ts| ts.iter().any(|t| !valid_voice_delivery(&t.deliver))),
             Message::ControlScheduleChanged(r) => r.tasks.iter().any(|t| !valid_voice_delivery(&t.deliver)),
             Message::ControlSecretUpsert(r) => r.name.len() > MAX_SECRET_NAME_BYTES
