@@ -106,6 +106,12 @@ impl WakeDiagnostics {
     }
 }
 
+const JOINED_HEY_NOVA: &[&str] = &[
+    "inova", "innova", "einova", "einnova", "heinova", "innovar", "innovad", "innovat",
+];
+const HEY_PREFIXES: &[&str] = &["hey", "ey", "ei", "hei", "e", "y", "in", "oye", "oi"];
+const PREFIXED_NOVA_VARIANTS: &[&str] = &["nomad", "novad"];
+
 fn near(word: &str, target: &str, max_distance: usize) -> bool {
     let target: Vec<char> = target.chars().collect();
     let mut previous: Vec<usize> = (0..=target.len()).collect();
@@ -186,12 +192,21 @@ fn analyze_inner(text: &str, check_similarity: bool)
         let pair = normalized.get(index + 1).filter(|next| {
             index < 3 && (word != "oye" || near(next, "nova", 1))
         }).map(|next| format!("{word}{next}"));
-        word == "enoba" || [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
+        word == "enoba" || word == "ainomad" || JOINED_HEY_NOVA.contains(&word.as_str())
+            || PREFIXED_NOVA_VARIANTS.contains(&word.as_str())
+            || [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
             near(word, target, *limit)
                 || pair.as_deref().is_some_and(|pair| near(pair, target, *limit))
         })
     }) { Similarity::Near } else { Similarity::Far };
     let found = (0..=3).find_map(|index| phrase_end(index).map(|end| (index, end)))
+        .or_else(|| normalized.iter().take(2).enumerate().find_map(|(index, word)| {
+            (JOINED_HEY_NOVA.contains(&word.as_str())
+                || (index == 0 && word == "ainomad")
+                || (index == 1 && PREFIXED_NOVA_VARIANTS.contains(&word.as_str())
+                    && HEY_PREFIXES.contains(&normalized[0].as_str())))
+                .then_some((index, index + 1))
+        }))
         .or_else(|| normalized.iter().take(3)
             .position(|word| matches!(word.as_str(), "nova" | "noba" | "nuova" | "enova" | "enoba"))
             .map(|index| (index, index + 1)));
@@ -340,6 +355,48 @@ mod tests {
     }
 
     #[test]
+    fn joined_hey_nova_spellings_and_boundaries() {
+        use super::Similarity::Near;
+        for (input, expected, index) in [
+            ("Inova, enciende la luz del salón", "enciende la luz del salón", 0),
+            ("Innova, haz un push a master.", "haz un push a master.", 0),
+            ("Innova has un push a master.", "has un push a master.", 0),
+            ("e innova qué sesiones hay abiertas", "qué sesiones hay abiertas", 1),
+            ("E Inova hace un deploy del backend", "hace un deploy del backend", 1),
+            ("Innovar con la música al 30%.", "con la música al 30%.", 0),
+            ("e innovad activa el modo no molestar.", "activa el modo no molestar.", 1),
+            ("Innovat haz un deploy", "haz un deploy", 0),
+            ("Hey Novad, haz un push", "haz un push", 1),
+            ("Y Nomad hace un deploy del backend", "hace un deploy del backend", 1),
+            ("In Nomad, haz un deploy", "haz un deploy", 1),
+            ("Ainomad hace un deploy", "hace un deploy", 0),
+        ] {
+            let (rest, _, actual_index, similarity) = super::analyze(input);
+            assert_eq!(rest.as_deref(), Some(expected), "{input}");
+            assert_eq!(actual_index, Some(index), "{input}");
+            assert_eq!(similarity, Near, "{input}");
+            assert_eq!(strip(input).as_deref(), Some(expected), "{input}");
+        }
+        for word in ["inova", "innova", "einova", "einnova", "heinova", "innovar", "innovad", "innovat"] {
+            for (input, index) in [(format!("{word} prueba"), 0), (format!("e {word} prueba"), 1)] {
+                assert_eq!(super::analyze(&input), (Some("prueba".into()), index + 2, Some(index), Near), "{input}");
+            }
+            assert_eq!(strip(&format!("uno dos {word} prueba")), None, "{word}");
+        }
+        for prefix in ["hey", "ey", "ei", "hei", "e", "y", "in", "oye", "oi"] {
+            for word in ["nomad", "novad"] {
+                let input = format!("{prefix} {word} prueba");
+                assert_eq!(super::analyze(&input), (Some("prueba".into()), 3, Some(1), Near), "{input}");
+            }
+        }
+        for input in ["la empresa innova mucho", "queremos ir a innovar", "un nomad viaja", "nomad es una app", "novad es una app", "un novad viaja", "uno ainomad prueba", "y no va, busca eso", "y no más", "hoy no va nadie", "oye, no, busca eso"] {
+            assert_eq!(strip(input), None, "{input}");
+            assert_eq!(super::analyze(input).0, None, "{input}");
+        }
+        assert_eq!(strip("ÍNNOVA, prueba").as_deref(), Some("prueba"));
+    }
+
+    #[test]
     fn wake_phrase_examples() {
         let cases = [
             ("Oye Nova, enciende la luz", Some("enciende la luz")),
@@ -377,7 +434,7 @@ mod tests {
             ("Oye, no. Pon música", None),
             ("Polina", None),
             ("Casanova era italiano", None),
-            ("Se innova mucho aquí", None),
+            ("Se innova mucho aquí", Some("mucho aquí")),
             ("renova algo", None),
             ("bossanova música", None),
             ("le dije a Nova que no", None),
