@@ -10012,6 +10012,85 @@ async fn attention_question_delivery_and_multi_validation() {
 }
 
 #[tokio::test]
+async fn attention_questionnaire_round_trip() {
+    use serde_json::json;
+    async fn next_node_message(node: &mut nova_link::Session) -> Event {
+        tokio::time::timeout(Duration::from_secs(5), async { loop {
+            let event = node.next().await.unwrap();
+            if !matches!(&event, Event::Message(e) if matches!(e.message, Message::Heartbeat(_))) { return event; }
+        }}).await.expect("node message")
+    }
+    let (tmp, store, server, mut modern, mut node) = session_fixture().await;
+    let mut old = second_control_with_minor(&tmp, &store, &server, 18).await;
+    store.set_setting("approvals.device.control", "1").unwrap();
+    store.set_setting("approvals.device.control-b", "1").unwrap();
+    for (control, origin, id) in [(&mut modern, "control", "ready-modern"), (&mut old, "control-b", "ready-old")] {
+        control.send(&Envelope::new(id, origin, None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+        loop { if let Event::Message(reply) = next_reply(control).await { if reply.r#ref.as_deref() == Some(id) { break; } } }
+    }
+    let event = nova_proto::decode_frame(&json!({"v":1,"id":"questionnaire","node":"node","type":"attention.event","payload":{"session":"questionnaire-session","kind":"needs_you","title":"question","cwd":"/tmp","since":1,"question_id":"q","options":["a","b"],"question":{"multi":false,"free_text":false,"position":1,"total":3,"descriptions":[null,null],"checked":[false,false],"following":[{"options":["c","d","e"],"question":{"multi":true,"free_text":true,"descriptions":[null,null,null],"checked":[false,false,false]}},{"options":["f","g"],"question":{"multi":false,"free_text":true,"descriptions":[null,null],"checked":[false,false]}}]}}}).to_string()).unwrap();
+    node.send(&event).await.unwrap();
+    for (control, origin, id, modern_view) in [(&mut modern, "control", "list-modern", true), (&mut old, "control-b", "list-old", false)] {
+        tokio::time::timeout(Duration::from_secs(5), async { loop {
+            if let Event::Message(push) = control.next().await.unwrap() {
+                if let Message::ControlAttentionChanged(change) = push.message { assert!(change.item.is_none()); break; }
+            }
+        }}).await.expect("attention change");
+        control.send(&Envelope::new(id, origin, None, Message::ControlAttentionList(ControlAttentionList { all:None }))).await.unwrap();
+        let Event::Message(reply) = next_reply(control).await else { panic!("expected list") };
+        let Message::ControlAttentionListResult(list) = reply.message else { panic!("expected list") };
+        assert_eq!(list.items.len(), 1);
+        if modern_view {
+            let q = list.items[0].question.as_ref().unwrap();
+            assert_eq!(q.following.len(), 2);
+            assert_eq!(q.following[0].options, vec!["c", "d", "e"]);
+            assert_eq!(q.following[1].options, vec!["f", "g"]);
+        } else { assert!(list.items[0].question.is_none()); }
+    }
+    let id = store.list_attention(true).unwrap()[0].id;
+    let following = json!([{"values":["c","e"]},{"values":[],"value":"texto"}]);
+    for (request_id, value, values, answers) in [
+        ("short", "", json!(["b"]), json!([{"values":["c"]}])),
+        ("unknown", "", json!(["b"]), json!([{"values":["c"]},{"values":["unknown"]}])),
+        ("free-first", "otra", json!([]), following.clone()),
+    ] {
+        let request = nova_proto::decode_frame(&json!({"v":1,"id":request_id,"node":"control","type":"control.attention.answer","payload":{"attention_id":id,"value":value,"values":values,"following":answers}}).to_string()).unwrap();
+        modern.send(&request).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut modern).await else { panic!("expected rejection") };
+        assert_eq!(reply.r#ref.as_deref(), Some(request_id));
+        assert!(matches!(reply.message, Message::Error(ref e) if e.code == nova_proto::ErrorCode::Invalid), "{reply:?}");
+        assert!(tokio::time::timeout(Duration::from_millis(150), next_node_message(&mut node)).await.is_err(), "rejected answer contacted node");
+        assert!(store.get_attention(id).unwrap().resolved_at.is_none());
+    }
+    for (request_id, read_id, response_id, succeeds) in [("answer-first", "read-first", "error-first", false), ("answer-second", "read-second", "success-second", true)] {
+        let request = nova_proto::decode_frame(&json!({"v":1,"id":request_id,"node":"control","type":"control.attention.answer","payload":{"attention_id":id,"value":"","values":["b"],"following":following}}).to_string()).unwrap();
+        modern.send(&request).await.unwrap();
+        let Event::Message(read) = next_node_message(&mut node).await else { panic!("expected read") };
+        assert!(matches!(read.message, Message::SessionRead(_)));
+        node.send(&Envelope::new(read_id, "node", Some(read.id), Message::SessionReadResult(nova_proto::SessionReadResult { state:"waiting".into(), seq:0, records:vec![], questions:vec![json!({"id":"q"})] }))).await.unwrap();
+        let Event::Message(answer) = next_node_message(&mut node).await else { panic!("expected answer") };
+        let Message::SessionAnswerVerified(ref a) = answer.message else { panic!("expected verified answer: {:?}", answer.message) };
+        assert!(a.value.as_deref() == Some("b") || a.values.as_ref() == Some(&vec!["b".into()]), "{a:?}");
+        assert_eq!(serde_json::to_value(&a.following).unwrap(), following);
+        let message = if succeeds { Message::SessionAnswerVerifiedResult(nova_proto::SessionAnswerResult { ok:true }) } else { Message::Error(nova_proto::ErrorPayload { code:nova_proto::ErrorCode::Invalid, message:"Se han contestado 1 de 3 preguntas; la siguiente ha cambiado y sigue pendiente.".into(), r#ref:Some(answer.id.clone()) }) };
+        node.send(&Envelope::new(response_id, "node", Some(answer.id), message)).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut modern).await else { panic!("expected answer result") };
+        assert_eq!(reply.r#ref.as_deref(), Some(request_id));
+        if succeeds { assert!(matches!(reply.message, Message::ControlAttentionAnswerResult(ref r) if r.ok), "{reply:?}"); }
+        else { assert!(matches!(reply.message, Message::Error(ref e) if e.message == "Se han contestado 1 de 3 preguntas; la siguiente ha cambiado y sigue pendiente."), "{reply:?}"); }
+        assert_eq!(store.get_attention(id).unwrap().resolved_at.is_some(), succeeds);
+    }
+    let audit = store.list_audit().unwrap();
+    assert!(audit.iter().any(|row| row.action == "attention.resolve"));
+    for row in &audit {
+        for secret in ["\"a\"", "\"b\"", "\"c\"", "\"d\"", "\"e\"", "\"f\"", "\"g\"", "texto"] {
+            assert!(!row.params_json.contains(secret), "audit leaked {secret}: {}", row.params_json);
+        }
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn attention_question_description_update_broadcasts_once() {
     use serde_json::json;
     let (_tmp, _store, server, mut control, mut node) = session_fixture().await;
