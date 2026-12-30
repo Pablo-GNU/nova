@@ -246,7 +246,8 @@ pub(crate) async fn watch_socket_inner(
                 },
                 replay = replay_done.recv() => if let Ok(id) = replay {
                     if let Some(session) = latest.get(&id) {
-                        if session.state.as_str() == Some("waiting") && !crate::sessions::is_replaying(&id) {
+                        if session.state.as_str() == Some("waiting") && !crate::sessions::is_replaying(&id)
+                            && crate::sessions::question_state(&id) != Some(false) {
                             generation += 1;
                             generations.insert(id.clone(), generation);
                             pending.remove(&id);

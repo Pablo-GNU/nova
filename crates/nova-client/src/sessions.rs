@@ -155,6 +155,13 @@ mod unix {
             .subscribe()
     }
 
+    pub(crate) fn question_state(session: &str) -> Option<bool> {
+        let bridge = BRIDGE.get()?.try_lock().ok()?;
+        let buffers = bridge.buffers.try_lock().ok()?;
+        let buffer = buffers.get(session).filter(|buffer| buffer.attached)?;
+        Some(!buffer.questions.is_empty())
+    }
+
     pub(crate) fn question(
         session: &str,
     ) -> (Option<String>, Option<String>, Option<Vec<String>>, bool, Option<(Vec<String>, nova_proto::QuestionInfo)>) {
@@ -614,6 +621,7 @@ mod unix {
         eprintln!("session {session}: replay failure {failure:?}");
         let code = match failure { Failure::Invalid => ErrorCode::Invalid, Failure::Changed => ErrorCode::NotFound, Failure::Timeout => ErrorCode::Timeout, Failure::Unconfirmed => ErrorCode::Internal };
         let message = match (failure, progress) {
+            (Failure::Invalid, Some((answered, total))) if answered > 0 => format!("Se han contestado {answered} de {total} preguntas; la siguiente respuesta no es válida."),
             (Failure::Invalid, _) => "respuesta no válida".into(),
             (Failure::Changed, Some((answered, total))) if answered > 0 => format!("Se han contestado {answered} de {total} preguntas; la siguiente ha cambiado y sigue pendiente."),
             (Failure::Changed, _) => "La pregunta ha cambiado; vuelve a leerla".into(),
@@ -750,6 +758,7 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+        static REPLAY_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
         #[test]
         fn replay_failures_keep_uncertain_codes_and_progress() {
             use crate::question_replay::Failure;
@@ -764,6 +773,7 @@ mod unix {
                 assert_eq!(replay_error("session", failure, Some((1, 3))), (code, "Se han contestado 1 de 3 preguntas; no se sabe qué ha pasado con la siguiente. Mira la sesión antes de repetir.".into()));
             }
             assert_eq!(replay_error("session", Failure::Changed, Some((1, 3))), (ErrorCode::NotFound, "Se han contestado 1 de 3 preguntas; la siguiente ha cambiado y sigue pendiente.".into()));
+            assert_eq!(replay_error("session", Failure::Invalid, Some((1, 3))), (ErrorCode::Invalid, "Se han contestado 1 de 3 preguntas; la siguiente respuesta no es válida.".into()));
         }
         #[test]
         fn refresh_and_reattachment_markers_preserve_sequence() {
@@ -850,6 +860,7 @@ mod unix {
 
         #[tokio::test]
         async fn replay_suppresses_and_reissues_pending_question() {
+            let _test_guard = REPLAY_TEST_LOCK.lock().await;
             use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
             for has_question in [true, false] {
                 let id = if has_question { "replay-next" } else { "replay-none" };
@@ -885,9 +896,11 @@ mod unix {
                     buffers.get_mut(id).unwrap().questions = if has_question { vec![json!({"method":"select","id":"new","title":"Next","options":["B"]})] } else { vec![] };
                 }
                 drop(guard);
-                let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
-                assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
-                assert_eq!(event.question_id.as_deref(), has_question.then_some("new"));
+                if has_question {
+                    let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
+                    assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
+                    assert_eq!(event.question_id.as_deref(), Some("new"));
+                }
                 assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
                 task.abort();
                 let bridge = BRIDGE.get().unwrap().lock().await;
@@ -896,7 +909,61 @@ mod unix {
         }
 
         #[tokio::test]
+        async fn replay_done_unknown_question_state_and_pending_finished() {
+            let _test_guard = REPLAY_TEST_LOCK.lock().await;
+            use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{sleep, timeout, Duration}};
+            for mode in ["detached", "busy", "finished"] {
+                let id = format!("replay-done-{mode}");
+                let guard = Replaying::new(&id);
+                {
+                    let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+                    bridge.buffers.lock().unwrap().insert(id.clone(), Buffer { attached: mode != "detached", ..Buffer::default() });
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("server.sock");
+                let listener = UnixListener::bind(&path).unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+                let watcher = tokio::spawn(crate::attention::watch_socket(Arc::new(crate::Handler::new("node", tx)), Some(path)));
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                lines.next_line().await.unwrap().unwrap();
+                let list = |state| format!("{}\n", json!({"type":"sessions","sessions":[{"id":id,"title":"t","cwd":"/tmp","state":state,"since":1}]}));
+                write.write_all(list(if mode == "finished" { "working" } else { "waiting" }).as_bytes()).await.unwrap();
+                if mode == "finished" {
+                    assert!(matches!(timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message, Message::AttentionEvent(e) if e.kind == nova_proto::AttentionKind::Cleared));
+                    write.write_all(list("idle").as_bytes()).await.unwrap();
+                    sleep(Duration::from_millis(100)).await;
+                } else {
+                    assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
+                }
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+                let holder = if mode == "busy" {
+                    Some(tokio::spawn(async move {
+                        let _lock = BRIDGE.get().unwrap().lock().await;
+                        let _ = locked_tx.send(());
+                        let _ = release_rx.await;
+                    }))
+                } else { None };
+                if mode == "busy" { locked_rx.await.unwrap(); }
+                drop(guard);
+                let Message::AttentionEvent(event) = timeout(Duration::from_secs(4), rx.recv()).await.expect("watcher blocked or lost event").unwrap().message else { panic!("expected attention") };
+                assert_eq!(event.kind, if mode == "finished" { nova_proto::AttentionKind::Finished } else { nova_proto::AttentionKind::NeedsYou });
+                let _ = release_tx.send(());
+                if let Some(holder) = holder { holder.await.unwrap(); }
+                assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
+                watcher.abort();
+                let bridge = BRIDGE.get().unwrap().lock().await;
+                bridge.buffers.lock().unwrap().remove(&id);
+            }
+        }
+
+        #[tokio::test]
         async fn delayed_replay_release_and_timeout() {
+            let _test_guard = REPLAY_TEST_LOCK.lock().await;
             use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{sleep, timeout, Duration}};
             use std::sync::atomic::AtomicU16;
             for next in [true, false] {
@@ -942,9 +1009,7 @@ mod unix {
                     timeout(Duration::from_secs(2), release).await.unwrap().unwrap();
                     assert!(started.elapsed() >= Duration::from_millis(400));
                     assert!(!is_replaying(id));
-                    let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
-                    assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
-                    assert_eq!(event.question_id, None);
+                    assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err(), "sent without a pending question");
                 }
                 assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err(), "extra attention");
                 watcher.abort();
@@ -1097,6 +1162,6 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields, refresh_snapshot, is_replaying, replay_done};
+pub(crate) use unix::{dispatch, notices, question, question_state, question_complete, question_fields, refresh_snapshot, is_replaying, replay_done};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::is_idle;
