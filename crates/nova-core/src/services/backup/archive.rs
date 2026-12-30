@@ -11,27 +11,32 @@ impl std::fmt::Display for BackupError {
 struct WorkDir(PathBuf);
 impl Drop for WorkDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 fn partial(name: &str) -> bool { name.strip_prefix(".partial-").is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())) }
-fn estimate(state: &Path) -> Result<u64, BackupError> {
-    let mut total=0u64; let mut count=0usize;
-    for name in ["core.db", "brain/root/.engram-brain/engram.db", "brain/root/sessions", "brain/root/work"] {
-        // Inspect each component so an intermediate symlink is never traversed.
-        let mut path=state.to_path_buf(); let mut reachable=true;
-        let components: Vec<_> = Path::new(name).components().collect();
-        for (i,c) in components.iter().enumerate() {
-            path.push(c.as_os_str());
-            match fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_symlink() || (i+1 < components.len() && !m.is_dir()) => { reachable=false; break; }
-                Ok(_) => (), Err(e) if e.kind()==io::ErrorKind::NotFound => { reachable=false; break; }, Err(_) => return Err(BackupError::Files),
+fn estimate(state: &Path) -> Result<u64, BackupError> { estimate_with_limit(state, 200_000) }
+fn estimate_with_limit(state: &Path, limit: usize) -> Result<u64, BackupError> {
+    let mut total = 0u64; let mut overflow = false;
+    let databases = ["core.db", "core.db-wal", "brain/root/.engram-brain/engram.db", "brain/root/.engram-brain/engram.db-wal"];
+    for (name, degradable) in collect::PATHS.iter().map(|p| (*p,false)).chain(databases.iter().map(|p| (*p, p.contains("engram.db")))).chain(collect::AGENT_PATHS.iter().map(|p| (*p,true))) {
+        let walk = (|| -> io::Result<()> {
+            let mut path = state.to_path_buf();
+            let components: Vec<_> = Path::new(name).components().collect();
+            for (i,c) in components.iter().enumerate() {
+                path.push(c.as_os_str());
+                let m = match fs::symlink_metadata(&path) { Ok(m) => m, Err(e) if e.kind()==io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e) };
+                if m.file_type().is_symlink() || (i+1 < components.len() && !m.is_dir()) { return Ok(()); }
             }
-        }
-        if !reachable { continue; }
-        let mut stack=vec![path];
-        while let Some(path)=stack.pop() {
-            count+=1; if count>200_000 { return Err(BackupError::Files); }
-            let m=fs::symlink_metadata(&path).map_err(|_|BackupError::Files)?;
-            if m.is_file() { total=total.checked_add(m.len()).ok_or(BackupError::NoSpace)?; }
-            else if m.is_dir() { for entry in fs::read_dir(path).map_err(|_|BackupError::Files)? { stack.push(entry.map_err(|_|BackupError::Files)?.path()); if stack.len()+count>200_000 { return Err(BackupError::Files); } } }
-        }
+            let mut stack=vec![path]; let mut count=0usize;
+            while let Some(path)=stack.pop() {
+                let m=match fs::symlink_metadata(&path) { Ok(m)=>m, Err(e) if e.kind()==io::ErrorKind::NotFound=>continue, Err(e)=>return Err(e) };
+                count+=1; if count>limit { return Err(io::Error::other("entry limit exceeded")); }
+                if m.is_file() { total=match total.checked_add(m.len()) { Some(v)=>v, None=>{ overflow=true; return Err(io::Error::other("size overflow")); } }; }
+                else if m.is_dir() {
+                    let entries=match fs::read_dir(&path) { Ok(v)=>v, Err(e) if e.kind()==io::ErrorKind::NotFound=>continue, Err(e)=>return Err(e) };
+                    for entry in entries { match entry { Ok(e)=>{ stack.push(e.path()); if stack.len()+count>limit { return Err(io::Error::other("entry limit exceeded")); } }, Err(e) if e.kind()==io::ErrorKind::NotFound=>(), Err(e)=>return Err(e) } }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e)=walk { eprintln!("backup: estimate {name}: {e}"); if overflow { return Err(BackupError::NoSpace); } if !degradable { return Err(BackupError::Files); } }
     }
     Ok(total)
 }
@@ -68,7 +73,7 @@ pub(crate) fn create(state: &Path, keys: &BackupKeys, dest: &Path, kind: Kind, n
     for n in 1..=9 {
         let suffix=if n==1 { String::new() } else { format!("-{n}") }; let file=format!("nova-{date}-{label}{suffix}.novabackup");
         match fs::hard_link(&path,dest.join(&file)) {
-            Ok(()) => { fs::remove_file(&path).map_err(|_|BackupError::Io)?; File::open(dest).and_then(|f|f.sync_all()).map_err(|_|BackupError::Io)?; return Ok((BackupInfo { file,bytes,created_at:now,kind },collected.warnings)); }
+            Ok(()) => { if let Err(e)=fs::remove_file(&path) { eprintln!("backup: remove temporary archive: {e}"); } File::open(dest).and_then(|f|f.sync_all()).map_err(|_|BackupError::Io)?; return Ok((BackupInfo { file,bytes,created_at:now,kind },collected.warnings)); }
             Err(e) if e.kind()==io::ErrorKind::AlreadyExists => (), Err(_) => return Err(BackupError::Io),
         }
     }
@@ -101,6 +106,35 @@ pub(super) mod tests {
         let t = tempfile::tempdir().unwrap(); let state = t.path().join("state"); let dest = t.path().join("dest"); fs::create_dir(&state).unwrap();
         rusqlite::Connection::open(state.join("core.db")).unwrap().execute_batch("PRAGMA user_version=42; CREATE TABLE t(x)").unwrap();
         let keys = BackupKeys::create_test(PASS).unwrap(); (t,state,dest,keys)
+    }
+    #[test] fn estimate_includes_wals_and_trusted_paths() {
+        let (_t,state,_dest,_keys)=fixture();
+        let before=estimate(&state).unwrap();
+        fs::write(state.join("core.db-wal"), b"wal").unwrap();
+        let memory=state.join("brain/root/.engram-brain"); fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("engram.db-wal"), b"memory-wal").unwrap();
+        fs::write(state.join("settings.json"), b"settings").unwrap();
+        assert_eq!(estimate(&state).unwrap(),before+3+10+8);
+    }
+    #[test] fn estimate_limits_are_per_tree() {
+        let (_t,state,_dest,_keys)=fixture();
+        let work=state.join("brain/root/work"); fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a"), b"a").unwrap(); fs::write(work.join("b"), b"b").unwrap();
+        assert!(estimate_with_limit(&state, 2).is_ok());
+        let trusted=state.join("ca"); fs::create_dir(&trusted).unwrap();
+        fs::write(trusted.join("a"), b"a").unwrap(); fs::write(trusted.join("b"), b"b").unwrap();
+        assert_eq!(estimate_with_limit(&state, 2), Err(BackupError::Files));
+    }
+    #[test] fn unreadable_work_creates_incomplete_backup() {
+        let (_t,state,dest,keys)=fixture(); let dir=state.join("brain/root/work/locked"); fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir,fs::Permissions::from_mode(0)).unwrap();
+        if fs::read_dir(&dir).is_ok() { fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).unwrap(); return; }
+        let result=create(&state,&keys,&dest,Kind::Manual,NOW,&enough);
+        fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).unwrap();
+        let (info,warnings)=result.unwrap(); assert!(warnings.contains(&Warning::Incomplete("brain/root/work")));
+        let mut gz=Vec::new(); super::super::seal::open(PASS,fs::File::open(dest.join(info.file)).unwrap(),&mut gz).unwrap();
+        let mut tar=tar::Archive::new(flate2::read::GzDecoder::new(&gz[..]));
+        assert!(tar.entries().unwrap().any(|e| e.unwrap().path().unwrap().as_ref()==Path::new("core.db")));
     }
     #[test] fn success_and_manifest() {
         let (_t,state,dest,keys)=fixture(); let (info,warnings)=create(&state,&keys,&dest,Kind::Automatic,NOW,&enough).unwrap();

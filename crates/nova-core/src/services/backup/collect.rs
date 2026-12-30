@@ -12,14 +12,14 @@ impl Warning {
 pub(crate) enum CollectError { Database, Tree, Io }
 impl std::fmt::Display for CollectError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self) } }
 
-const PATHS: &[&str] = &[
+pub(super) const PATHS: &[&str] = &[
     "secrets.key", "ca", "server", "web", "pwa", "settings.json", "speech.json",
     "brain/root/.gentle-shell/config", "brain/root/.engram-brain/.instance-id",
     "brain/root/.gentle-shell/agent/auth.json", "brain/root/.gentle-shell/agent/mcp-auth.json",
     "brain/root/.gentle-shell/agent/settings.json", "brain/root/.gentle-shell/agent/subagents.json",
     "brain/root/.gentle-shell/agent/trust.json", "brain/root/.gentle-shell/agent/models.json",
 ];
-const AGENT_PATHS: &[&str] = &[
+pub(super) const AGENT_PATHS: &[&str] = &[
     "brain/root/sessions", "brain/root/work", "brain/root/.agents/skills",
     "brain/root/.gentle-shell/agent/skills", "brain/root/.gentle-shell/agent/agents",
 ];
@@ -42,10 +42,11 @@ fn collect_with_limits(state: &Path, staging: &Path, scratch: &Path, limits: &Li
     database::copy_trusted(&state.join("core.db"), &core).map_err(|_| CollectError::Database)?;
     result.files.push(entry(&core, "core.db")?);
     let skip = |p: &str| p == "server/renew.lock" || p == "pwa/files";
-    for path in PATHS { tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped).map_err(|_| CollectError::Tree)?; }
+    for path in PATHS { tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped).map_err(|e| { eprintln!("backup: collect {path}: {e:?}"); CollectError::Tree })?; }
     for &path in AGENT_PATHS {
         let count = result.files.len(); let skipped = result.skipped;
-        if tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped).is_err() {
+        if let Err(e) = tree::copy(state, path, staging, &skip, limits, &mut result.files, &mut result.skipped) {
+            eprintln!("backup: collect {path}: {e:?}");
             let target = staging.join(path);
             match fs::symlink_metadata(&target) {
                 Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|_| CollectError::Io)?,

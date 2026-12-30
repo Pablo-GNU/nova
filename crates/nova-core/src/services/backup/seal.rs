@@ -158,6 +158,7 @@ fn seal_inner(keys: &BackupKeys, mut reader: impl Read, mut writer: impl Write) 
         writer.write_all(&record)?; writer.write_all(&encrypted)?;
         total = total.checked_add(n as u64).ok_or(SealError::Unsupported)?;
         if final_chunk {
+            writer.flush()?;
             let mut sha256 = [0; 32]; sha256.copy_from_slice(hash.finish().as_ref());
             return Ok((Sealed { bytes: total, sha256 }, key, header));
         }
@@ -200,7 +201,9 @@ pub fn open(passphrase: &str, mut reader: impl Read, mut writer: impl Write) -> 
     let private = parsed.keys.unwrap(passphrase)?;
     let secret = private.decapsulate(kem::Ciphertext::from(parsed.ciphertext.as_slice())).map_err(|_| SealError::Corrupt)?;
     let key = data_key(secret.as_ref(), &header)?;
-    decrypt_chunks(&mut reader, &mut writer, &key)
+    let bytes = decrypt_chunks(&mut reader, &mut writer, &key)?;
+    writer.flush()?;
+    Ok(bytes)
 }
 fn decrypt_chunks(mut reader: impl Read, mut writer: impl Write, key: &[u8; 32]) -> Result<u64, SealError> {
     let cipher = ChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| SealError::Corrupt)?;
@@ -224,6 +227,18 @@ fn decrypt_chunks(mut reader: impl Read, mut writer: impl Write, key: &[u8; 32])
 mod tests {
     use super::*;
     const PASS: &str = "correct horse battery staple";
+    #[test]
+    fn backup_flush_errors_are_reported() {
+        struct BadFlush(Vec<u8>);
+        impl Write for BadFlush {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.0.extend_from_slice(data); Ok(data.len()) }
+            fn flush(&mut self) -> io::Result<()> { Err(io::Error::other("flush failed")) }
+        }
+        let keys = BackupKeys::create_test(PASS).unwrap();
+        assert!(matches!(seal(&keys, &b"data"[..], BadFlush(Vec::new())), Err(SealError::Io)));
+        let mut archive = Vec::new(); seal(&keys, &b"data"[..], &mut archive).unwrap();
+        assert!(matches!(open(PASS, &archive[..], BadFlush(Vec::new())), Err(SealError::Io)));
+    }
     #[test]
     fn backup_key_file_and_verified_readback() {
         use std::{fs::OpenOptions, io::{Seek, SeekFrom, Write}};
