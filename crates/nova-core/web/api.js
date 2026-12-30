@@ -19,6 +19,11 @@ export function createApi(fetchRequest = fetch) {
     providerLogout: (provider, csrf) => post('/api/providers/logout', { provider }, csrf),
     activity: before => request(`/api/activity${before == null ? '' :
       `?before=${encodeURIComponent(before)}`}`),
+    backups: () => request('/api/backups'),
+    backupPassphrase: (current, next, csrf) => post('/api/backups/passphrase',
+      current === undefined ? { new: next } : { current, new: next }, csrf),
+    backupRun: csrf => post('/api/backups/run', {}, csrf),
+    backupDelete: (file, csrf) => post('/api/backups/delete', { file }, csrf),
     restartStatus: () => request('/api/restart'),
     restart: csrf => post('/api/restart', { confirm: true }, csrf),
     devices: () => request('/api/devices'),
