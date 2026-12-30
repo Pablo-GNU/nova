@@ -50,14 +50,14 @@ fn plan_with_core(
     }).cloned().collect();
     pending.sort();
     if pending.is_empty() { return (pending, None); }
-    let ready_at = |key: &Key| first_seen.get(key).map(|seen| {
-        let seconds = if key.contains(".needs_you.s") && !core_keys.contains(key) { 10 } else { 3 };
-        *seen + Duration::from_secs(seconds)
-    });
+    let age = |key: &Key| if key.contains(".needs_you.s") && !core_keys.contains(key) { 10 } else { 3 };
+    let ready_at = |key: &Key| first_seen.get(key).map(|seen| *seen + Duration::from_secs(age(key)));
     let due_for = |keys: &[Key]| {
-        let earliest = keys.iter().filter_map(&ready_at).min();
-        let latest = keys.iter().filter_map(&ready_at).max();
-        earliest.zip(latest).map(|(earliest, latest)| latest.min(earliest + Duration::from_secs(3)))
+        let first = keys.iter().filter_map(|key| ready_at(key).map(|at| (at, age(key)))).min_by_key(|(at, _)| *at);
+        first.and_then(|(earliest, minimum_age)| {
+            let latest = keys.iter().filter(|key| age(key) == minimum_age).filter_map(&ready_at).max()?;
+            Some(latest.min(earliest + Duration::from_secs(3)))
+        })
     };
     let Some(due) = due_for(&pending) else { return (Vec::new(), None) };
     if now < due { return (Vec::new(), Some(due)); }
@@ -144,11 +144,11 @@ fn reconcile_announced(announced: &mut HashSet<Key>, items: &[Attention], open: 
 }
 
 fn persist_marker(
-    store: &crate::storage::Store, id: &str, terminal: &mut Terminal, open: &HashSet<Key>,
+    store: &crate::storage::Store, id: &str, terminal: &mut Terminal, open: &HashSet<Key>, items: &[Attention],
 ) -> crate::storage::Result<()> {
     if terminal.persisted { return Ok(()); }
     if let Some(keys) = read_marker(store, id)? { terminal.announced.extend(keys); }
-    reconcile_announced(&mut terminal.announced, &store.list_attention(false)?, open, chrono::Utc::now().timestamp());
+    reconcile_announced(&mut terminal.announced, items, open, chrono::Utc::now().timestamp());
     let mut keys: Vec<_> = terminal.announced.iter().cloned().collect();
     keys.sort();
     let value = serde_json::to_string(&keys).expect("serializing marker keys");
@@ -159,14 +159,14 @@ fn persist_marker(
 
 pub(crate) fn persist_started(shared: &Shared, id: &str, keys: &[Key]) {
     let Ok(guard) = shared.lock() else { return };
-    let Ok(items) = guard.0.list_attention(true) else { return };
-    let open = items.iter().filter(|item| item.kind == "needs_you")
+    let Ok(items) = guard.0.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)) else { return };
+    let open = items.iter().filter(|item| item.resolved_at.is_none() && item.kind == "needs_you")
         .map(super::notice_engine::event_key).collect();
-    let mut terminal = initial_terminal(&guard.0, id, &items, 0);
+    let mut terminal = initial_terminal(&guard.0, id, &items.iter().filter(|item| item.resolved_at.is_none()).cloned().collect::<Vec<_>>(), 0);
     terminal.announced.extend(keys.iter().cloned());
     terminal.announced.extend(keys.iter().filter_map(|key| idless_marker(key)));
     terminal.persisted = false;
-    if let Err(error) = persist_marker(&guard.0, id, &mut terminal, &open) {
+    if let Err(error) = persist_marker(&guard.0, id, &mut terminal, &open, &items) {
         eprintln!("terminal notice {id}: persist: {error}");
     }
 }
@@ -195,7 +195,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
     loop {
         let mut next_due: Option<Instant> = None;
         if let Ok(guard) = shared.lock() {
-            match guard.0.list_attention(false) {
+            match guard.0.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)) {
                 Ok(all_items) => {
                     let retained = retained_keys(&all_items, chrono::Utc::now().timestamp());
                     let items: Vec<_> = all_items.iter().filter(|item| item.resolved_at.is_none() && item.kind == "needs_you"
@@ -226,7 +226,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                         terminal.in_flight.retain(|key| open.contains(key));
                         if !connected.contains(id) {
                             terminal.in_flight.clear();
-                            if let Err(error) = persist_marker(&guard.0, id, terminal, &open) {
+                            if let Err(error) = persist_marker(&guard.0, id, terminal, &open, &all_items) {
                                 eprintln!("terminal notice {id}: persist: {error}");
                             }
                         }
@@ -259,7 +259,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                         let before = terminal.announced.clone();
                         reconcile_announced(&mut terminal.announced, &all_items, &open, chrono::Utc::now().timestamp());
                         if before != terminal.announced { terminal.persisted = false; }
-                        if let Err(error) = persist_marker(&guard.0, &id, terminal, &open) {
+                        if let Err(error) = persist_marker(&guard.0, &id, terminal, &open, &all_items) {
                             eprintln!("terminal notice {id}: persist: {error}");
                         }
                         let entry = &guard.7[&id];
@@ -300,6 +300,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notice_storage_returns_only_open_and_recently_resolved() {
+        let store = crate::storage::Store::open_in_memory().unwrap();
+        let mut a = item(0, 1, "a"); a.session = "a".into();
+        let old = store.upsert_attention(&a).unwrap().0;
+        store.resolve_attention(old.id, "cleared", 100).unwrap();
+        a.session = "b".into(); let boundary = store.upsert_attention(&a).unwrap().0;
+        store.resolve_attention(boundary.id, "cleared", 200).unwrap();
+        a.session = "c".into(); let recent = store.upsert_attention(&a).unwrap().0;
+        store.resolve_attention(recent.id, "cleared", 201).unwrap();
+        a.session = "d".into(); let open = store.upsert_attention(&a).unwrap().0;
+        let ids: Vec<_> = store.list_attention_since(200).unwrap().iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![open.id, recent.id]);
+    }
+
+    #[test]
     fn notice_retains_closed_question_across_restart() {
         let store = crate::storage::Store::open_in_memory().unwrap();
         let now = chrono::Utc::now().timestamp();
@@ -307,10 +322,10 @@ mod tests {
         let key = super::super::notice_engine::event_key(&question);
         let mut terminal = initial_terminal(&store, "device", &[question.clone()], 1);
         terminal.announced.insert(key.clone());
-        persist_marker(&store, "device", &mut terminal, &HashSet::from([key.clone()])).unwrap();
+        persist_marker(&store, "device", &mut terminal, &HashSet::from([key.clone()]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         store.resolve_attention(question.id, "cleared", now).unwrap();
         terminal.persisted = false;
-        persist_marker(&store, "device", &mut terminal, &HashSet::new()).unwrap();
+        persist_marker(&store, "device", &mut terminal, &HashSet::new(), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         let restarted = initial_terminal(&store, "device", &[], 2);
         assert!(restarted.announced.contains(&key));
     }
@@ -347,15 +362,15 @@ mod tests {
         let seen = HashMap::from([(key.clone(), clock)]);
         let first_notice = plan(&[key.clone()], &terminal.announced, &terminal.in_flight, &seen, false, true, clock + Duration::from_secs(3)).0;
         assert_eq!(first_notice.len(), 1); terminal.announced.extend(first_notice);
-        persist_marker(&store, "board", &mut terminal, &HashSet::from([key.clone()])).unwrap();
+        persist_marker(&store, "board", &mut terminal, &HashSet::from([key.clone()]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         store.auto_clear(&first.node, &first.session, now + 1).unwrap();
-        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::new()).unwrap();
+        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::new(), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         input.question_id = None; input.created_at = now + 1; input.updated_at = now + 1; input.since = now + 1;
         let sparse = store.upsert_attention(&input).unwrap().0;
-        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([super::super::notice_engine::event_key(&sparse)])).unwrap();
+        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([super::super::notice_engine::event_key(&sparse)]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         input.question_id = Some("q".into());
         let enriched = store.upsert_attention(&input).unwrap().0;
-        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([super::super::notice_engine::event_key(&enriched)])).unwrap();
+        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([super::super::notice_engine::event_key(&enriched)]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         assert!(plan(&[key.clone()], &terminal.announced, &terminal.in_flight, &seen, false, true, clock + Duration::from_secs(20)).0.is_empty());
         store.resolve_attention(enriched.id, "cleared", now + 5).unwrap();
         assert_eq!(store.list_attention(false).unwrap().len(), 1);
@@ -372,19 +387,35 @@ mod tests {
         let seen = HashMap::from([(sparse_key.clone(), clock)]);
         let notice = plan(&[sparse_key.clone()], &terminal.announced, &terminal.in_flight, &seen, false, true, clock + Duration::from_secs(10)).0;
         assert_eq!(notice.len(), 1); terminal.announced.extend(notice);
-        persist_marker(&store, "board", &mut terminal, &HashSet::from([sparse_key])).unwrap();
+        persist_marker(&store, "board", &mut terminal, &HashSet::from([sparse_key]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         input.question_id = Some("q".into());
         let enriched = store.upsert_attention(&input).unwrap().0;
         let key = super::super::notice_engine::event_key(&enriched);
-        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([key.clone()])).unwrap();
+        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([key.clone()]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         let seen = HashMap::from([(key.clone(), clock)]);
         assert!(plan(&[key], &terminal.announced, &terminal.in_flight, &seen, false, true, clock + Duration::from_secs(10)).0.is_empty());
         input.question_id = Some("another".into());
         let next = store.upsert_attention(&input).unwrap().0;
         let key = super::super::notice_engine::event_key(&next);
-        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([key.clone()])).unwrap();
+        terminal.persisted = false; persist_marker(&store, "board", &mut terminal, &HashSet::from([key.clone()]), &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         let seen = HashMap::from([(key.clone(), clock)]);
         assert_eq!(plan(&[key.clone()], &terminal.announced, &terminal.in_flight, &seen, false, true, clock + Duration::from_secs(10)).0, vec![key]);
+    }
+
+    #[test]
+    fn notice_identified_is_not_delayed_by_idless() {
+        let now = Instant::now();
+        let identified = super::super::notice_engine::event_key(&item(1, 1, "q"));
+        let mut sparse = item(2, 1, "q"); sparse.question_id = None;
+        let idless = super::super::notice_engine::event_key(&sparse);
+        let keys = vec![identified.clone(), idless.clone()];
+        let seen = keys.iter().map(|key| (key.clone(), now)).collect();
+        let none = HashSet::new();
+        let (ready, due) = plan(&keys, &none, &none, &seen, false, true, now + Duration::from_secs(3));
+        assert_eq!(ready, vec![identified.clone()]);
+        assert_eq!(due, Some(now + Duration::from_secs(10)));
+        let (ready, _) = plan(&keys, &HashSet::from([identified]), &none, &seen, false, true, now + Duration::from_secs(10));
+        assert_eq!(ready, vec![idless]);
     }
 
     #[test]
@@ -415,7 +446,7 @@ mod tests {
     ) -> crate::storage::Result<HashSet<Key>> {
         let mut terminal = initial_terminal(store, id, items, 0);
         let open = items.iter().map(super::super::notice_engine::event_key).collect();
-        persist_marker(store, id, &mut terminal, &open)?;
+        persist_marker(store, id, &mut terminal, &open, &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600))?)?;
         Ok(terminal.announced)
     }
 
@@ -488,17 +519,17 @@ mod tests {
         let open: HashSet<_> = keys.iter().cloned().collect();
         let seen = keys.iter().map(|key| (key.clone(), Instant::now() - Duration::from_secs(4)))
             .collect();
-        assert!(persist_marker(&store, "readonly", &mut terminal, &open).is_err());
+        assert!(persist_marker(&store, "readonly", &mut terminal, &open, &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).is_err());
         items[1].updated_at = now - 601;
         let (ready, _) = plan(&keys, &terminal.announced, &terminal.in_flight, &seen,
             false, true, Instant::now());
         assert_eq!(ready, vec![keys[1].clone()]);
         terminal.announced.extend(ready);
-        assert!(persist_marker(&store, "readonly", &mut terminal, &open).is_err());
+        assert!(persist_marker(&store, "readonly", &mut terminal, &open, &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).is_err());
         assert!(plan(&keys, &terminal.announced, &terminal.in_flight, &seen,
             false, true, Instant::now()).0.is_empty());
         store.conn.pragma_update(None, "query_only", false).unwrap();
-        persist_marker(&store, "readonly", &mut terminal, &open).unwrap();
+        persist_marker(&store, "readonly", &mut terminal, &open, &store.list_attention_since(chrono::Utc::now().timestamp().saturating_sub(600)).unwrap()).unwrap();
         assert_eq!(read_marker(&store, "readonly").unwrap(), Some(open));
     }
 

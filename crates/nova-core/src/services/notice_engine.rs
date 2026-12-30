@@ -69,8 +69,11 @@ pub(crate) fn event_key_for(item: &Attention, prefix: &str) -> String {
 
 fn sent_marker(store: &Store, item: &Attention, prefix: &str) -> crate::storage::Result<bool> {
     let key = event_key_for(item, prefix);
-    let value = store.get_setting(&key)?.or(store.get_setting(&legacy_event_key_for(item, prefix))?);
-    Ok(value.is_some_and(|v| v.strip_prefix("sent:").map_or(true, |id| id == item.id.to_string())))
+    let legacy = legacy_event_key_for(item, prefix);
+    if key != legacy && store.get_setting(&key)?.as_deref() == Some(format!("sent:{}", item.id).as_str()) {
+        return Ok(true);
+    }
+    Ok(store.get_setting(&legacy)?.is_some())
 }
 
 fn held_key(key: &str, prefix: &str) -> String {
@@ -317,7 +320,7 @@ mod tests {
         }
         tokio::time::advance(Duration::from_secs(60)).await;
         for _ in 0..10 { tokio::task::yield_now().await; }
-        assert_eq!(output.0.load(Ordering::SeqCst), 2);
+        assert_eq!(output.0.load(Ordering::SeqCst), 3);
         stop.send(true).unwrap();
         task.await.unwrap();
     }

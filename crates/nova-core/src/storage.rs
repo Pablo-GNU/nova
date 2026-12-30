@@ -918,6 +918,11 @@ impl Store {
         collect(&self.conn, sql, [], attention_row)
     }
 
+    /// List open attention and rows resolved strictly after the cutoff, newest first.
+    pub fn list_attention_since(&self, resolved_after: i64) -> Result<Vec<Attention>> {
+        collect(&self.conn, "SELECT * FROM attention WHERE resolved_at IS NULL OR resolved_at > ?1 ORDER BY created_at DESC, id DESC", [resolved_after], attention_row)
+    }
+
     pub fn resolve_attention(&self, id: i64, resolution: &str, at: i64) -> Result<Attention> {
         self.guard_write()?;
         let n = self.conn.execute("UPDATE attention SET resolved_at=?2, updated_at=?2, resolution=?3 WHERE id=?1 AND resolved_at IS NULL", params![id,at,resolution])?;
