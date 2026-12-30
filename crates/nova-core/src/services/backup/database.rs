@@ -47,8 +47,11 @@ fn vacuum(db: &Connection, dest: &Path) -> Result<(), DbError> {
 }
 /// Trusted location: consistent copy of a live database.
 pub(crate) fn copy_trusted(source: &Path, dest: &Path) -> Result<(), DbError> {
-    fs::metadata(source).map_err(input_error)?;
-    let db = open_db(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let parent = source.parent().ok_or(DbError::Missing)?;
+    let parent = fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent }).map_err(input_error)?;
+    let source = parent.join(source.file_name().ok_or(DbError::Missing)?);
+    fs::metadata(&source).map_err(input_error)?;
+    let db = open_db(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     vacuum(&db, dest)
 }
 #[derive(PartialEq, Eq)]
@@ -80,7 +83,12 @@ fn copy_hostile_inner(root: &Path, rel_dir: &str, name: &str, scratch: &Path, de
         let root = BrainRoot::open(root).map_err(input_error)?;
         let db_path = Path::new(rel_dir).join(name);
         let wal_path = Path::new(rel_dir).join(format!("{name}-wal"));
+        let journal_path = Path::new(rel_dir).join(format!("{name}-journal"));
         for attempt in 0..retry.attempts {
+            if optional(&root, &journal_path)?.as_ref().map(stamp).transpose()?.is_some_and(|s| s.2 > 0) {
+                if attempt + 1 < retry.attempts { std::thread::sleep(retry.delay); }
+                continue;
+            }
             let mut db = root.open_file(&db_path).map_err(input_error)?;
             let mut wal = optional(&root, &wal_path)?;
             let db_before = stamp(&db)?;
@@ -92,7 +100,8 @@ fn copy_hostile_inner(root: &Path, rel_dir: &str, name: &str, scratch: &Path, de
             let wal_after = wal.as_ref().map(stamp).transpose()?;
             let fresh_db = optional(&root, &db_path)?.as_ref().map(stamp).transpose()?;
             let fresh_wal = optional(&root, &wal_path)?.as_ref().map(stamp).transpose()?;
-            if db_before == db_after && Some(db_before) == fresh_db && wal_before == wal_after && wal_before == fresh_wal {
+            let journal_busy = optional(&root, &journal_path)?.as_ref().map(stamp).transpose()?.is_some_and(|s| s.2 > 0);
+            if !journal_busy && db_before == db_after && Some(db_before) == fresh_db && wal_before == wal_after && wal_before == fresh_wal {
                 let connection = open_db(&scratch.join("raw.db"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                 connection.execute_batch("PRAGMA trusted_schema=OFF").map_err(sql_error)?;
                 return vacuum(&connection, dest);
@@ -111,6 +120,22 @@ mod tests {
  use super::*;
  use std::{fs, os::unix::fs::{symlink, PermissionsExt}};
  use rusqlite::Connection;
+ #[test] fn trusted_symlinked_parent_but_not_final_component() {
+  let t=tempfile::tempdir().unwrap(); let real=t.path().join("real"); fs::create_dir(&real).unwrap();
+  Connection::open(real.join("db")).unwrap().execute_batch("CREATE TABLE t(x)").unwrap();
+  symlink(&real,t.path().join("alias")).unwrap();
+  assert_eq!(copy_trusted(&t.path().join("alias/db"),&t.path().join("out")),Ok(()));
+  symlink(real.join("db"),real.join("link")).unwrap();
+  assert!(copy_trusted(&t.path().join("alias/link"),&t.path().join("out2")).is_err());
+ }
+ #[test] fn hostile_nonempty_journal_is_busy() {
+  let t=tempfile::tempdir().unwrap(); let root=t.path().join("root"); let scratch=t.path().join("scratch");
+  fs::create_dir(&root).unwrap(); fs::create_dir(&scratch).unwrap();
+  Connection::open(root.join("engram.db")).unwrap().execute_batch("CREATE TABLE t(x)").unwrap();
+  fs::write(root.join("engram.db-journal"),b"journal").unwrap(); let dest=t.path().join("out");
+  assert_eq!(copy_hostile(&root,"","engram.db",&scratch,&dest,Retry { attempts: 2, delay: Duration::ZERO }),Err(DbError::Busy));
+  assert!(!dest.exists()); assert_eq!(fs::read_dir(&scratch).unwrap().count(),0);
+ }
  #[test] fn trusted_copy_and_errors() {
   let t=tempfile::tempdir().unwrap(); let source=t.path().join("db"); let dest=t.path().join("out");
   let db=Connection::open(&source).unwrap(); db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(42)").unwrap();
