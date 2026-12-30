@@ -11,6 +11,16 @@ use nova_proto::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+fn answer_deadline(values: Option<&Value>, following: Option<&Value>) -> std::time::Duration {
+    let count = |value: Option<&Value>| value.and_then(Value::as_array).map_or(0u64, |v| v.len() as u64);
+    let following = following.and_then(Value::as_array);
+    let questions = 1u64.saturating_add(following.map_or(0, |v| v.len() as u64));
+    let chosen = following.into_iter().flatten().fold(count(values), |total, answer| {
+        total.saturating_add(count(answer.get("values")))
+    });
+    std::time::Duration::from_secs(60u64.max(chosen.saturating_add(questions.saturating_mul(2)).saturating_mul(10)))
+}
+
 fn error(code: &str, message: impl Into<String>) -> ServiceError {
     ServiceError {
         code: code.into(),
@@ -129,9 +139,7 @@ pub(crate) async fn request_marked(
             Dispatch::Rejected { code, message } => Err(proto_error(code, message)),
             _ => {
                 let mut subscriber = result.subscriber;
-                let seconds = args.get("values").and_then(Value::as_array)
-                    .map_or(60, |values| 60u64.max((values.len() as u64).saturating_add(2).saturating_mul(10)));
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+                let deadline = tokio::time::Instant::now() + answer_deadline(args.get("values"), args.get("following"));
                 loop {
                     let received = if let Some(rx) = &mut subscriber {
                         tokio::time::timeout_at(deadline, rx.recv()).await
@@ -253,6 +261,14 @@ mod tests {
             tokio::sync::broadcast::channel(64).0,
             tokio::sync::mpsc::channel(256).0,
         )))
+    }
+
+    #[test]
+    fn attention_answer_deadline_counts_all_questions() {
+        let values = serde_json::json!(["a", "b", "c"]);
+        let following = serde_json::json!([{ "values": ["d", "e"] }, { "values": ["f", "g"] }]);
+        assert_eq!(answer_deadline(None, None), Duration::from_secs(60));
+        assert_eq!(answer_deadline(Some(&values), Some(&following)), Duration::from_secs(130));
     }
 
     #[tokio::test]
