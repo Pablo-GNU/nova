@@ -35,6 +35,8 @@ jobs:
         run: node --test crates/nova-core/web/tools/test-*.cjs
       - name: PWA tests
         run: node --test apps/nova-pwa/test/*.mjs
+      - name: Build PWA
+        run: node apps/nova-pwa/build.mjs
       - name: Linux deployment tests
         run: |
           python3 deploy/linux/test-kokoro.py
@@ -61,6 +63,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config libdbus-1-dev openssl bubblewrap python3 systemd
+      - name: Allow unprivileged user namespaces (bubblewrap)
+        run: |
+          # Ubuntu 24.04 AppArmor otherwise prevents bubblewrap from setting up its uid map.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / true
       - name: Use stable Rust
         run: rustup default stable
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -72,6 +79,8 @@ jobs:
           key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             rust-${{ runner.os }}-${{ runner.arch }}-
+      - name: Real sandbox tests
+        run: cargo test --locked -p nova-core --test brain --test brain_sandbox --test mcp_proxy_core --test mcp_relay_sandbox --test mcp_sandbox
       - run: cargo test --locked --workspace --no-fail-fast
 
   windows:
