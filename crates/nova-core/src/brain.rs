@@ -142,10 +142,31 @@ fn driver_command(env: &BrainEnv, node: &Path, driver: &Path, scripts: &Path) ->
 }
 
 fn setup_probe(env: &BrainEnv) -> SetupResult<()> {
+    use std::{fs, io};
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    struct ProbeDir(PathBuf);
+    impl Drop for ProbeDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    let dir = loop {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
+        let name = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let path = std::env::temp_dir().join(format!("nova-setup-probe-{name}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)] builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => break ProbeDir(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let mut probe = env.clone();
-    probe.root = PathBuf::from("/tmp");
+    probe.root = dir.0.join("root");
+    fs::create_dir(&probe.root)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(sandbox::check(&probe, &Mounts::default())).map_err(|error| format!("bubblewrap must be installed on the host: {error}").into())
+    runtime.block_on(sandbox::check(&probe, &Mounts::default())).map_err(Into::into)
 }
 
 #[allow(dead_code)]
@@ -512,7 +533,7 @@ mod tests {
 
     #[cfg(unix)]
     fn test_env(dir: &Path) -> BrainEnv {
-        let bwrap = fake(dir, "fake-bwrap", "while [ $# -gt 0 ]; do case \"$1\" in --chdir) cd \"$2\" || exit 1; shift 2 ;; --) shift; exec \"$@\" ;; *) shift ;; esac; done\nexit 1");
+        let bwrap = fake(dir, "fake-bwrap", "for arg do case \"$arg\" in *.nova-probe.*) exit 0 ;; esac; done\nwhile [ $# -gt 0 ]; do case \"$1\" in --chdir) cd \"$2\" || exit 1; shift 2 ;; --) shift; exec \"$@\" ;; *) shift ;; esac; done\nexit 1");
         BrainEnv::new(dir).with_bwrap(bwrap)
     }
 
@@ -573,6 +594,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn setup_probe_uses_private_layout_without_touching_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let bwrap = fake(dir.path(), "bwrap", "[ \"$HOME\" != /tmp ] || exit 9\n[ -d \"$HOME/../skills\" ] || exit 10\nexit 0");
+        let state = dir.path().join("state");
+        let env = BrainEnv::new(&state).with_bwrap(bwrap);
+        setup_probe(&env).unwrap();
+        assert!(!state.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn missing_bwrap_prevents_setup_writes_and_downloads() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -586,7 +618,7 @@ mod tests {
         let failing = fake(dir.path(), "failed-bwrap", "echo namespace-failed >&2; exit 1");
         let env = env.with_bwrap(failing);
         let error = setup_with(&env, &programs, INSTALLER_INTEGRITY, &dir.path().join("nova")).unwrap_err().to_string();
-        assert!(error.contains("bubblewrap must be installed on the host"), "{error}");
+        assert_eq!(error, "bubblewrap failed: namespace-failed");
         assert!(!marker.exists());
         assert!(!state.exists());
     }

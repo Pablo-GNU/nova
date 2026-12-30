@@ -668,6 +668,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn reconciliation_failure_with_probe_placeholder_launches_without_tools() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let env = fake_bwrap(BrainEnv::new(temp.path()));
+        fs::create_dir_all(env.launcher().parent().unwrap()).unwrap();
+        fs::write(env.launcher(), "#!/bin/sh\ntouch \"$HOME/launched\"\n").unwrap();
+        fs::set_permissions(env.launcher(), fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::sandbox::prepare_daemon(&env).unwrap();
+        let path = env.root.join(".gentle-shell/agent/mcp.json");
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        fs::write(&path, " \n{}\t").unwrap();
+        let mut child = spawn_with_nova(&env, &mut false, &temp.path().join("missing-nova")).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert!(env.root.join("launched").exists());
+        assert_eq!(fs::read(&path).unwrap(), b" \n{}\t");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn reconciliation_failure_with_existing_mcp_refuses_even_if_clean() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let temp = tempfile::tempdir().unwrap(); let env = fake_bwrap(BrainEnv::new(temp.path()));

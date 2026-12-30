@@ -42,6 +42,8 @@ impl std::error::Error for SandboxError {
 }
 impl From<std::io::Error> for SandboxError { fn from(error: std::io::Error) -> Self { Self::Io(error) } }
 
+pub(crate) const MCP_PLACEHOLDER: &[u8] = b"{}";
+
 const WRITABLE: &[&str] = &["work", "sessions", ".engram-brain", ".cache", ".config", ".local", ".gentle-shell/tmp", ".gentle-shell/tower", ".gentle-shell/config", ".gentle-shell/gentle-ai", ".gentle-shell/agent"];
 const DIRS: &[&str] = &["npm", "agents", "chains", "skills", "prompts", "extensions", "themes"];
 const FILES: &[&str] = &["settings.json", "trust.json", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "AGENTS.md", "CLAUDE.md"];
@@ -65,7 +67,7 @@ pub(crate) fn prepare_daemon(env: &BrainEnv) -> Result<(), SandboxError> {
     for &path in FILES {
         match agent.open_file(Path::new(path)) {
             Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => agent.write_atomic(Path::new(path), if ["settings.json", "trust.json", "mcp.json"].contains(&path) { b"{}" } else { b"" }, 0o600).map_err(|e| prepare_error(path, e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => agent.write_atomic(Path::new(path), if path == "mcp.json" { MCP_PLACEHOLDER } else if ["settings.json", "trust.json"].contains(&path) { b"{}" } else { b"" }, 0o600).map_err(|e| prepare_error(path, e))?,
             Err(e) => return Err(prepare_error(path, e)),
         }
     }

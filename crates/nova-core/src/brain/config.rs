@@ -22,7 +22,10 @@ fn valid_config(data: &[u8]) -> Option<serde_json::Value> {
 
 pub(crate) fn config_is_absent(env: &BrainEnv) -> bool {
     let Ok(root) = BrainRoot::open(&env.root) else { return false; };
-    matches!(root.open_file(Path::new(MCP_PATH)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    match root.read(Path::new(MCP_PATH), 64) {
+        Ok(data) => data.trim_ascii() == super::sandbox::MCP_PLACEHOLDER,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 pub(crate) fn safe_reconciliation_cause(error: &(dyn std::error::Error + 'static)) -> String {
@@ -323,6 +326,28 @@ fn atomic_write(root: &BrainRoot, path: &Path, value: &impl serde::Serialize) ->
 #[cfg(test)]
 pub(crate) mod mcp_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_config_accepts_only_bounded_placeholder_without_following_links() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let env = BrainEnv::new(temp.path());
+        let path = env.root.join(MCP_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(config_is_absent(&env));
+        for (contents, expected) in [("{}", true), (" \n{}\t", true), ("{ }", false), ("{}x", false), ("{\"mcpServers\":{}}", false), ("", false)] {
+            fs::write(&path, contents).unwrap();
+            assert_eq!(config_is_absent(&env), expected, "{contents:?}");
+        }
+        fs::write(&path, format!("{}{{}}", " ".repeat(64))).unwrap();
+        assert!(!config_is_absent(&env));
+        fs::remove_file(&path).unwrap();
+        let target = temp.path().join("target");
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(!config_is_absent(&env));
+    }
 
     #[cfg(unix)]
     pub(crate) fn install_engram_fixture(env: &BrainEnv, active: Option<&str>, versions: &[&str]) {

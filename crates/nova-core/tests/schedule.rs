@@ -107,7 +107,7 @@ fn v23_voice_device_migrates_to_target() {
     store.create_scheduled_task(&task).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; PRAGMA user_version=23;").unwrap();
+    db.execute_batch("ALTER TABLE scheduled_tasks DROP COLUMN voice_targets_json; DROP TABLE voice_groups; DROP TABLE pending_skill_proposals; DROP TABLE repeated_requests; PRAGMA user_version=23;").unwrap();
     drop(db);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.get_scheduled_task("one").unwrap().voice_targets, vec![nova_proto::VoiceTarget::Device("kitchen".into())]);
