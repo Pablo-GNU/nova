@@ -198,6 +198,17 @@ fn route_style(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlSt
     false
 }
 
+fn location_unsupported(message: &Message, minor: u64) -> bool {
+    minor < nova_proto::LOCATION_MINOR && matches!(message, Message::ControlLocationGet(_) | Message::ControlLocationSet(_))
+}
+
+fn route_location(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlLocationChanged>) -> bool {
+    if let Message::ControlLocationChanged(change) = &envelope.message {
+        if envelope.r#ref.is_none() && envelope.refusal().is_none() { let _ = tx.send(change.clone()); }
+        true
+    } else { false }
+}
+
 fn route_settings(envelope: &Envelope, tx: &broadcast::Sender<nova_proto::ControlSettingsChanged>) -> bool {
     if let Message::ControlSettingsChanged(change) = &envelope.message {
         if envelope.r#ref.is_none() && envelope.refusal().is_none() { let _ = tx.send(change.clone()); }
@@ -451,6 +462,7 @@ pub struct ControlClient {
     turns: broadcast::Sender<nova_proto::ControlTurnEvent>,
     conversation: broadcast::Sender<nova_proto::ControlConversationChanged>,
     settings: broadcast::Sender<nova_proto::ControlSettingsChanged>,
+    location: broadcast::Sender<nova_proto::ControlLocationChanged>,
     style: broadcast::Sender<nova_proto::ControlStyleChanged>,
     quiet: broadcast::Sender<nova_proto::ControlQuietChanged>,
     brain_model: broadcast::Sender<nova_proto::ControlBrainModel>,
@@ -560,6 +572,7 @@ impl ControlClient {
         let (turns, _) = broadcast::channel(64);
         let (conversation, _) = broadcast::channel(64);
         let (settings, _) = broadcast::channel(64);
+        let (location, _) = broadcast::channel(64);
         let (style, _) = broadcast::channel(64);
         let (quiet, _) = broadcast::channel(64);
         let (brain_model, _) = broadcast::channel(64);
@@ -582,7 +595,7 @@ impl ControlClient {
             cancel_rx,
             state_tx,
             receiver,
-            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, secrets_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), style.clone(), quiet.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
+            (attention.clone(), desktop_tx, schedule_tx, email_tx, mcp_tx, secrets_tx, outgoing.clone(), chat_push.clone(), turns.clone(), conversation.clone(), settings.clone(), location.clone(), style.clone(), quiet.clone(), brain_model.clone(), presence_rx, voice.clone(), voice_rx, voice_epoch_tx),
         ));
         Ok(Self {
             device_id,
@@ -605,6 +618,7 @@ impl ControlClient {
             style,
             quiet,
             brain_model,
+            location,
             presence,
             voice,
             voice_cmds,
@@ -826,6 +840,27 @@ impl ControlClient {
             if expected.is_none_or(|value| value == result.avatar) { return Ok(result.avatar); }
         }
         Err(ClientError::Protocol("unexpected style reply".into()))
+    }
+
+    /// Read the installation's default location (empty when unset).
+    pub async fn location(&self) -> Result<String, ClientError> {
+        self.location_request(Message::ControlLocationGet(nova_proto::ControlLocationGet {}), None).await
+    }
+
+    /// Set or clear the installation's default location.
+    pub async fn set_location(&self, location: &str) -> Result<String, ClientError> {
+        self.location_request(Message::ControlLocationSet(nova_proto::ControlLocationSet { location: location.into() }), Some(location)).await
+    }
+
+    async fn location_request(&self, message: Message, expected: Option<&str>) -> Result<String, ClientError> {
+        if let Some(code) = Envelope::new("", "", None, message.clone()).refusal() { return Err(refusal_error(code)); }
+        let reply = self.request(message).await?;
+        if Envelope::new("", "", None, reply.clone()).refusal().is_none() {
+            if let Message::ControlLocationResult(result) = reply {
+                if expected.is_none_or(|value| value == result.location) { return Ok(result.location); }
+            }
+        }
+        Err(ClientError::Protocol("unexpected location reply".into()))
     }
 
     /// Read the core-wide brain persona.
@@ -1252,6 +1287,10 @@ impl ControlClient {
 
     pub fn subscribe_style(&self) -> broadcast::Receiver<nova_proto::ControlStyleChanged> {
         self.style.subscribe()
+    }
+
+    pub fn subscribe_location(&self) -> broadcast::Receiver<nova_proto::ControlLocationChanged> {
+        self.location.subscribe()
     }
 
     pub fn subscribe_settings(&self) -> broadcast::Receiver<nova_proto::ControlSettingsChanged> {
@@ -1779,6 +1818,7 @@ async fn run(
         broadcast::Sender<nova_proto::ControlTurnEvent>,
         broadcast::Sender<nova_proto::ControlConversationChanged>,
         broadcast::Sender<nova_proto::ControlSettingsChanged>,
+        broadcast::Sender<nova_proto::ControlLocationChanged>,
         broadcast::Sender<nova_proto::ControlStyleChanged>,
         broadcast::Sender<nova_proto::ControlQuietChanged>,
         broadcast::Sender<nova_proto::ControlBrainModel>,
@@ -1788,7 +1828,7 @@ async fn run(
         watch::Sender<Option<u64>>,
     ),
 ) {
-    let (attention, desktop, schedule, email, mcp, secrets, outgoing, chat_push, turns, conversation, settings, style, quiet, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
+    let (attention, desktop, schedule, email, mcp, secrets, outgoing, chat_push, turns, conversation, settings, location, style, quiet, brain_model, mut presence_rx, voice, mut voice_rx, voice_epoch) = channels;
     let mut dial_cas = initial_cas.into_iter().collect::<std::collections::BTreeSet<_>>();
     let mut epoch = 0u64;
     let mut attempt = 0u32;
@@ -2010,6 +2050,9 @@ async fn run(
                         req = rx.recv() => match req {
                             None => { renewer.disconnected(renewal_now()); return; },
                             Some(req) if req.reply.is_closed() => {},
+                            Some(req) if location_unsupported(&req.message, accepted_minor) => {
+                                req.reply.fail(ClientError::Core { code: "unsupported".into(), message: "location requires protocol minor 18".into() });
+                            },
                             Some(req) if quiet_unsupported(&req.message, accepted_minor) => {
                                 req.reply.fail(ClientError::Core {
                                     code: "unsupported".into(),
@@ -2236,6 +2279,7 @@ async fn run(
                                 if route_desktop(&env, &desktop, now_ms) { continue; }
                                 if route_voice(&env, &voice, &mut speak_stream, &mut voice_refs) { continue; }
                                 if route_settings(&env, &settings) { continue; }
+                                if route_location(&env, &location) { continue; }
                                 if route_style(&env, &style) { continue; }
                                 if route_quiet(&env, &quiet) { continue; }
                                 if route_brain_model(&env, &brain_model) { continue; }
@@ -2536,7 +2580,7 @@ mod tests {
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
         let (turns, mut events) = broadcast::channel(4);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1, chat_push, turns: turns.clone(), conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, location: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1 };
         let mut stream = client.ask_with_turns("hello", None).await;
         let request = rx.recv().await.unwrap();
         let id = request.id.unwrap();
@@ -2568,7 +2612,7 @@ mod tests {
             chat_push: broadcast::channel(1).0,
             turns: broadcast::channel(1).0,
             conversation: broadcast::channel(1).0,
-            settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0,
+            settings: broadcast::channel(1).0, location: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0,
             presence: mpsc::channel(1).0,
             voice: broadcast::channel(1).0,
             voice_cmds: mpsc::channel(1).0,
@@ -2823,6 +2867,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn location_requests_and_push_routing() {
+        let (client, mut requests, _) = chat_test_client();
+        let mut changes = client.subscribe_location();
+        let push = Envelope::new("push", "core", None, Message::ControlLocationChanged(nova_proto::ControlLocationChanged { location: "Villa Ejemplo".into() }));
+        assert!(route_location(&push, &client.location));
+        assert_eq!(changes.recv().await.unwrap().location, "Villa Ejemplo");
+        let server = async {
+            for expected in [Message::ControlLocationGet(nova_proto::ControlLocationGet {}), Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Villa Ejemplo".into() })] {
+                let request = requests.recv().await.unwrap();
+                assert_eq!(request.message, expected);
+                let Reply::Single(tx) = request.reply else { panic!("expected single reply") };
+                tx.send(Ok(Message::ControlLocationResult(nova_proto::ControlLocationResult { location: "Villa Ejemplo".into() }))).unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(client.location().await.unwrap(), "Villa Ejemplo");
+            assert_eq!(client.set_location("Villa Ejemplo").await.unwrap(), "Villa Ejemplo");
+        };
+        tokio::join!(server, calls);
+    }
+
+    #[test]
+    fn location_minor_gate() {
+        for message in [Message::ControlLocationGet(nova_proto::ControlLocationGet {}), Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "".into() })] {
+            assert!(location_unsupported(&message, nova_proto::LOCATION_MINOR - 1));
+            assert!(!location_unsupported(&message, nova_proto::LOCATION_MINOR));
+        }
+    }
+
+    #[tokio::test]
     async fn settings_requests_and_push_routing() {
         let (client, mut requests, _) = chat_test_client();
         let mut changes = client.subscribe_settings();
@@ -2853,7 +2927,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, location: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();
         let new: nova_proto::Value = r#"{"id":"new"}"#.parse().unwrap();
         let old: nova_proto::Value = r#"{"id":"old","messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}]}"#.parse().unwrap();
@@ -2886,7 +2960,7 @@ mod tests {
         let (attention, _) = broadcast::channel(1);
         let (chat_push, _) = broadcast::channel(1);
         let (presence, _) = mpsc::channel(1);
-        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
+        let client = ControlClient { device_id: "control".into(), uploads: tokio::sync::Mutex::new(HashMap::new()), requests, cancellations, state, attention, desktop: watch::channel(nova_proto::ControlDesktopChanged { pending: vec![], active: vec![], queue: vec![] }).1, schedule: watch::channel(vec![]).1, email: watch::channel(vec![]).1, chat_push, turns: broadcast::channel(1).0, conversation: broadcast::channel(1).0, settings: broadcast::channel(1).0, location: broadcast::channel(1).0, style: broadcast::channel(1).0, quiet: broadcast::channel(1).0, brain_model: broadcast::channel(1).0, presence, voice: broadcast::channel(1).0, voice_cmds: mpsc::channel(1).0, voice_epoch: watch::channel(Some(1)).1, mcp: watch::channel(vec![]).1, secrets: watch::channel(SecretSnapshot::default()).1, outgoing: OutgoingState::new(), received_files: watch::channel(vec![]).1 };
         let id: nova_proto::Value = r#"{"id":"i"}"#.parse().unwrap();
         let switch: nova_proto::Value = r#"{"id":"i","messages":[]}"#.parse().unwrap();
         let page: nova_proto::Value = r#"{"items":[],"next_cursor":null}"#.parse().unwrap();

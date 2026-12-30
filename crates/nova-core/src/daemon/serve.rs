@@ -4279,6 +4279,8 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.speak.done"
             | "control.settings.get"
             | "control.settings.set"
+            | "control.location.get"
+            | "control.location.set"
             | "control.style.get"
             | "control.style.set"
             | "control.quiet.get"
@@ -5084,6 +5086,12 @@ async fn control_connection(
                                 continue;
                             }
                         }
+                    }
+                    if minor < nova_proto::LOCATION_MINOR && matches!(&envelope.message, Message::ControlLocationGet(_) | Message::ControlLocationSet(_)) {
+                        let request_id = envelope.id;
+                        let reply = Envelope::new("location-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
+                        if priority_sender.try_send(reply).is_err() { break "location reply delivery failed"; }
+                        continue;
                     }
                     if let Message::ControlPresence(presence) = &envelope.message {
                         if envelope.refusal().is_none() {
@@ -5931,6 +5939,46 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                     Message::ControlStyleSet(request) => {
                         style_set(shared, request.avatar, &Actor::Control(id.into()).as_audit())
                             .map(|avatar| Message::ControlStyleResult(nova_proto::ControlStyleResult { avatar }))
+                    }
+                    Message::ControlLocationGet(_) => {
+                        let turns = turns.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::services::settings::get_location(&settings.state)
+                                .map(|location| Message::ControlLocationResult(nova_proto::ControlLocationResult { location: location.unwrap_or_default() }))
+                                .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                    }
+                    Message::ControlLocationSet(request) => {
+                        let turns = turns.clone();
+                        let shared = shared.clone();
+                        let id = id.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let current = crate::services::settings::get_location(&settings.state)
+                                .map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() })?.unwrap_or_default();
+                            let location = request.location.trim();
+                            if current == location {
+                                return Ok(Message::ControlLocationResult(nova_proto::ControlLocationResult { location: current }));
+                            }
+                            let location = crate::services::settings::set_location(&settings.state, &request.location)
+                                .map_err(|error| ServiceError { code: if error.kind() == std::io::ErrorKind::InvalidInput { "invalid" } else { "internal" }.into(), message: error.to_string() })?.unwrap_or_default();
+                            let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.location.set".into(), target_node: None, params_json: "{}".into(), outcome: "ok".into() };
+                            let audit_result = match shared.lock() {
+                                Ok(guard) => guard.0.append_audit(&audit).map_err(|error| error.to_string()),
+                                Err(_) => Err("audit lock poisoned".into()),
+                            };
+                            if let Err(error) = audit_result { eprintln!("settings location audit failed: actor={}: {error}", audit.actor); }
+                            turns.request_settings_restart();
+                            let event = Envelope::new("location-changed", "core", None, Message::ControlLocationChanged(nova_proto::ControlLocationChanged { location: location.clone() }));
+                            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            for control in guard.7.values().filter(|control| control.minor >= nova_proto::LOCATION_MINOR) {
+                                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: location change dropped: outbound queue full", control.id); }
+                            }
+                            Ok(Message::ControlLocationResult(nova_proto::ControlLocationResult { location }))
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
                     }
                     Message::ControlSettingsGet(_) => {
                         let turns = turns.clone();

@@ -325,6 +325,9 @@ impl nova_control_bridge::subscribe::AuxiliarySource for TauriAuxiliarySource {
                 .map_err(|error| error.to_string())
         })
     }
+    fn location(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
+        Box::pin(async move { self.client.location().await.map(|value| json!(value)).map_err(|error| error.to_string()) })
+    }
     fn style(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
         Box::pin(async move {
             self.client.style_get().await.map(|value| json!(value))
@@ -368,6 +371,9 @@ impl nova_control_bridge::supervisor::ConnectionSync for TauriConnectionSync {
     }
     fn persona(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
         Box::pin(async move { resync_persona(&self.0.app, &self.0.client).await; })
+    }
+    fn location(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { nova_control_bridge::subscribe::resync_location(&owned_session(&self.0.app), &self.0).await; })
     }
     fn style(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
         Box::pin(async move { resync_style(&self.0.app, &self.0.client).await; })
@@ -508,6 +514,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let turns = client.subscribe_turns();
     let conversations = client.subscribe_conversation();
     let settings = client.subscribe_settings();
+    let locations = client.subscribe_location();
     let styles = client.subscribe_style();
     let quiets = client.subscribe_quiet();
     let brain_models = client.subscribe_brain_model();
@@ -517,6 +524,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let source = Arc::new(TauriAuxiliarySource { app: app.clone(), client: client.clone() });
     let conversation_client = client.clone();
     let auxiliary_source = source.clone();
+    let location_source = source.clone();
     let starters: Vec<nova_control_bridge::subscribe::SubscriptionStarter> = vec![
         Box::new(move |session| nova_control_bridge::subscribe::start_snapshot_subscribers(
             session, nova_control_bridge::subscribe::SnapshotChannels { email, mcp, schedule, secrets },
@@ -525,6 +533,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             session, conversation_client,
             nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
         )),
+        Box::new(move |session| nova_control_bridge::subscribe::start_location_subscriber(session, location_source, locations)),
         Box::new(move |session| nova_control_bridge::subscribe::start_auxiliary_subscribers(
             session, auxiliary_source,
             nova_control_bridge::subscribe::AuxiliaryChannels {
@@ -616,6 +625,14 @@ pub async fn persona_get(app: tauri::AppHandle) -> Result<String, String> {
 pub async fn persona_set(app: tauri::AppHandle, persona: String) -> Result<String, String> {
     validate_persona(&persona)?;
     client(&app)?.settings_set(&persona).await.map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn location_get(app: tauri::AppHandle) -> Result<String, String> {
+    client(&app)?.location().await.map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn location_set(app: tauri::AppHandle, location: String) -> Result<String, String> {
+    client(&app)?.set_location(&location).await.map_err(|error| error.to_string())
 }
 #[tauri::command]
 pub async fn quiet_get(app: tauri::AppHandle) -> Result<Value, String> {

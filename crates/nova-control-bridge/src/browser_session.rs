@@ -211,6 +211,13 @@ impl crate::subscribe::AuxiliarySource for Source {
         crate::browser_files::files_received(&session)
     }
 
+    fn location(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async move {
+            self.client.location().await.map(|value| serde_json::json!(value))
+                .map_err(|error| error.to_string())
+        })
+    }
+
     fn persona(&self) -> crate::conversations::ConversationFuture<'_> {
         Box::pin(async move {
             self.client.settings_get().await.map(|value| serde_json::json!(value))
@@ -262,6 +269,14 @@ impl crate::supervisor::ConnectionSync for ConnectionAdapter {
         Box::pin(async move {
             if let Some(session) = self.0.session.upgrade() {
                 crate::conversations::resync_conversation(&session, &*self.0.client).await;
+            }
+        })
+    }
+
+    fn location(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                crate::subscribe::resync_location(&session, &*self.0).await;
             }
         })
     }
@@ -358,6 +373,7 @@ pub async fn run(
     let turns = client.subscribe_turns();
     let conversations = client.subscribe_conversation();
     let settings = client.subscribe_settings();
+    let locations = client.subscribe_location();
     let styles = client.subscribe_style();
     let quiets = client.subscribe_quiet();
     let brain_models = client.subscribe_brain_model();
@@ -365,6 +381,7 @@ pub async fn run(
     let source = Arc::new(Source { session: Arc::downgrade(&session), client: client.clone() });
     let conversation_client = client.clone();
     let auxiliary_source = source.clone();
+    let location_source = source.clone();
     let notice_source = source.clone();
     let starters: Vec<SubscriptionStarter> = vec![
         Box::new(move |session| subscribe::start_snapshot_subscribers(session,
@@ -372,6 +389,7 @@ pub async fn run(
         Box::new(move |session| subscribe::start_conversation_subscribers(session,
             conversation_client,
             subscribe::ConversationChannels { push: pushes, turns, conversations })),
+        Box::new(move |session| subscribe::start_location_subscriber(session, location_source, locations)),
         Box::new(move |session| subscribe::start_auxiliary_subscribers(session, auxiliary_source,
             subscribe::AuxiliaryChannels { received, outgoing, settings, styles, brain_models },
             outgoing_value)),

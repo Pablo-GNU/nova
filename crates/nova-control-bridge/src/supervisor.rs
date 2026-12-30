@@ -11,6 +11,7 @@ pub trait ConnectionSync: Send + Sync + 'static {
     fn voice(&self) -> SyncFuture<'_>;
     fn conversation(&self) -> SyncFuture<'_>;
     fn persona(&self) -> SyncFuture<'_>;
+    fn location(&self) -> SyncFuture<'_> { Box::pin(async {}) }
     fn style(&self) -> SyncFuture<'_>;
     fn quiet(&self) -> SyncFuture<'_>;
     fn brain(&self);
@@ -67,6 +68,7 @@ pub async fn run_connected(
             sync.voice().await;
             sync.conversation().await;
             sync.persona().await;
+            sync.location().await;
             sync.style().await;
             sync.quiet().await;
             sync.brain();
@@ -116,6 +118,7 @@ mod tests {
             self.mark("persona");
             if self.block.load(Ordering::SeqCst) { std::future::pending::<()>().await; }
         }) }
+        fn location(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("location"); }) }
         fn style(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("style"); }) }
         fn quiet(&self) -> SyncFuture<'_> { Box::pin(async move { self.mark("quiet"); }) }
         fn brain(&self) { self.mark("brain"); }
@@ -174,26 +177,27 @@ mod tests {
         let task = tokio::spawn(run_connected(session, rx, sync, subscriptions));
         wait(&host, 1).await;
         tx.send(ConnState::Connected).unwrap();
-        wait(&host, 12).await;
+        wait(&host, 13).await;
         assert_eq!(*host.0.lock().unwrap(), vec![
             ("conn-state".into(), json!({"state":"Conectando"})),
             ("conn-state".into(), json!({"state":"Conectado"})),
             ("attention-refresh".into(), json!({})),
             ("voice".into(), Value::Null), ("conversation".into(), Value::Null),
-            ("persona".into(), Value::Null), ("style".into(), Value::Null),
+            ("persona".into(), Value::Null), ("location".into(), Value::Null), ("style".into(), Value::Null),
             ("quiet".into(), Value::Null), ("brain".into(), Value::Null),
             ("attention".into(), Value::Null), ("count".into(), json!(4)),
             ("attention-refresh".into(), json!({})),
         ]);
         tx.send(ConnState::Offline { reason:"lost".into() }).unwrap();
-        wait(&host, 14).await;
-        assert_eq!(&host.0.lock().unwrap()[12..], &[
+        wait(&host, 15).await;
+        assert_eq!(&host.0.lock().unwrap()[13..], &[
             ("offline".into(), Value::Null),
             ("conn-state".into(), json!({"state":"Sin conexión","reason":"lost"})),
         ]);
         tx.send(ConnState::Connected).unwrap();
-        wait(&host, 25).await;
-        assert_eq!(host.0.lock().unwrap()[14], ("conn-state".into(), json!({"state":"Conectado"})));
+        wait(&host, 27).await;
+        assert_eq!(host.0.lock().unwrap()[15], ("conn-state".into(), json!({"state":"Conectado"})));
+        assert_eq!(host.0.lock().unwrap().iter().filter(|(event, _)| event == "location").count(), 2);
         drop(tx); task.await.unwrap();
     }
     #[tokio::test]
@@ -219,7 +223,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_releases_session_in_each_connection_state() {
         for (state, expected) in [(ConnState::Connecting, 1),
-            (ConnState::Offline { reason:"lost".into() }, 2), (ConnState::Connected, 11)] {
+            (ConnState::Offline { reason:"lost".into() }, 2), (ConnState::Connected, 12)] {
             let (session, host, sync) = setup();
             let weak = Arc::downgrade(&session);
             let (_tx, rx) = watch::channel(state);

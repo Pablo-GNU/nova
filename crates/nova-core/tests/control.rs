@@ -3379,6 +3379,68 @@ async fn style_control_persists_broadcasts_and_validates() {
 }
 
 #[tokio::test]
+async fn location_settings_roundtrip_and_minor_gate() {
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut second = second_control(&tmp, &store, &server).await;
+    let mut old = named_control_with_minor(&tmp, &store, &server, "control-old", 17).await;
+    let restart = server.brain_restart_observer_for_test();
+    client.send(&Envelope::new("get", "control", None, Message::ControlLocationGet(nova_proto::ControlLocationGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlLocationResult(r) if r.location.is_empty()));
+    for message in [Message::ControlLocationGet(nova_proto::ControlLocationGet {}), Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Villa Ejemplo".into() })] {
+        old.send(&Envelope::new("old", "control-old", None, message)).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut old).await else { panic!() };
+        assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Unsupported));
+    }
+    client.send(&Envelope::new("set", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Villa Ejemplo".into() }))).await.unwrap();
+    let (mut result, mut changed) = (false, false);
+    while !result || !changed {
+        let Event::Message(reply) = next_reply(&mut client).await else { continue };
+        match reply.message {
+            Message::ControlLocationResult(r) => { assert_eq!(r.location, "Villa Ejemplo"); result = true; }
+            Message::ControlLocationChanged(r) => { assert_eq!(r.location, "Villa Ejemplo"); changed = true; }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let Event::Message(reply) = next_reply(&mut second).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlLocationChanged(r) if r.location == "Villa Ejemplo"));
+    assert!(tokio::time::timeout(Duration::from_millis(200), old.next()).await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), restart.notified()).await.unwrap();
+    let audit = store.list_audit().unwrap();
+    let entries: Vec<_> = audit.iter().filter(|e| e.action == "settings.location.set").collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor, "control:control");
+    assert_eq!(entries[0].outcome, "ok");
+    assert!(!entries[0].params_json.contains("Villa Ejemplo"));
+    for (id, value) in [("same", "Villa Ejemplo"), ("invalid", "bad\nvalue")] {
+        client.send(&Envelope::new(id, "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: value.into() }))).await.unwrap();
+        let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+        if id == "same" { assert!(matches!(reply.message, Message::ControlLocationResult(r) if r.location == "Villa Ejemplo")); }
+        else { assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid)); }
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(200), second.next()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
+    assert_eq!(store.list_audit().unwrap().iter().filter(|e| e.action == "settings.location.set").count(), 1);
+    client.send(&Envelope::new("get-again", "control", None, Message::ControlLocationGet(nova_proto::ControlLocationGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlLocationResult(r) if r.location == "Villa Ejemplo"));
+    client.send(&Envelope::new("clear", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "".into() }))).await.unwrap();
+    let (mut result, mut changed) = (false, false);
+    while !result || !changed {
+        let Event::Message(reply) = next_reply(&mut client).await else { continue };
+        match reply.message {
+            Message::ControlLocationResult(r) => { assert!(r.location.is_empty()); result = true; }
+            Message::ControlLocationChanged(r) => { assert!(r.location.is_empty()); changed = true; }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    client.send(&Envelope::new("get-clear", "control", None, Message::ControlLocationGet(nova_proto::ControlLocationGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlLocationResult(r) if r.location.is_empty()));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn settings_get_set_push_and_audit() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut old = second_control_with_minor(&tmp, &store, &server, 7).await;

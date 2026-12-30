@@ -275,7 +275,32 @@ where C: Clone + Serialize + Send + 'static {
 pub trait AuxiliarySource: Send + Sync + 'static {
     fn received_snapshot(&self) -> Result<serde_json::Value, String>;
     fn persona(&self) -> crate::conversations::ConversationFuture<'_>;
+    fn location(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async { Err("location unavailable".into()) })
+    }
     fn style(&self) -> crate::conversations::ConversationFuture<'_>;
+}
+
+pub async fn resync_location(session: &OwnedSession, source: &dyn AuxiliarySource) {
+    if let Ok(location) = source.location().await {
+        session.view().emit("location-changed", json!({"location":location}));
+    }
+}
+
+pub fn start_location_subscriber<L: Clone + Serialize + Send + 'static>(
+    session: Arc<OwnedSession>, source: Arc<dyn AuxiliarySource>, mut changes: tokio::sync::broadcast::Receiver<L>,
+) -> SubscriptionHandle {
+    use tokio::sync::broadcast::error::RecvError;
+    let runtime = session.runtime.clone();
+    SubscriptionHandle(vec![runtime.spawn(async move {
+        loop {
+            match changes.recv().await {
+                Ok(change) => session.view().emit("location-changed", json!({"location":json!(change)["location"]})),
+                Err(RecvError::Lagged(_)) => resync_location(&session, &*source).await,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle()])
 }
 
 pub async fn resync_persona(session: &OwnedSession, source: &dyn AuxiliarySource) {

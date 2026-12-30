@@ -160,6 +160,29 @@ function create({invoke}) {
     finally { brainBusy = false; brainControls(); }
   }
   function brainModelChanged() { if (!brainBusy) void loadBrain(); }
+  const location = el('location'), locationSave = el('location-save'), locationError = el('location-error');
+  let locationValue = '', locationReady = false, locationRevision = 0, locationEditRevision = 0, locationDirty = false;
+  function locationChanged(value) {
+    if (typeof value !== 'string' || !location) return;
+    locationRevision++; locationValue = value; locationReady = true;
+    if (!locationDirty) location.value = value;
+    update();
+  }
+  async function saveLocation() {
+    if (busy || !locationReady) return;
+    const value = location.value, revision = locationRevision, editRevision = locationEditRevision;
+    busy = true; update(); locationError.textContent = '';
+    try {
+      const saved = await invoke('location_set', {location: value});
+      if (revision === locationRevision) locationValue = saved;
+      if (editRevision === locationEditRevision) {
+        locationDirty = false;
+        location.value = locationValue;
+      } else locationDirty = location.value !== locationValue;
+      locationError.textContent = saved ? 'Ubicación guardada.' : 'Ubicación borrada.';
+    } catch (_) { locationError.textContent = 'No se pudo guardar la ubicación. Inténtalo de nuevo.'; }
+    finally { busy = false; update(); }
+  }
   const gentleman = el('persona-gentleman'), neutral = el('persona-neutral'), personaError = el('persona-error');
   const radios = [gentleman, neutral];
   let personaValue = null, personaReady = false, personaRevision = 0;
@@ -174,7 +197,7 @@ function create({invoke}) {
   autostart.insertAdjacentElement('afterend', autostartError);
   let busy = false, returnFocus = null, widgetValue = false, autostartValue = false;
   let widgetReady = false, autostartReady = false, voiceReady = false, voiceValue = false, voiceRevision = 0, voiceNotice = '';
-  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; input.disabled = output.disabled = busy || !devicesReady; refresh.disabled = busy; if (coreAlternative) coreAlternative.disabled = busy; if (coreAlternativeSave) coreAlternativeSave.disabled = busy; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); }
+  function update() { widget.disabled = busy || !widgetReady; voice.disabled = busy || !voiceReady; autostart.disabled = busy || !autostartReady; input.disabled = output.disabled = busy || !devicesReady; refresh.disabled = busy; if (coreAlternative) coreAlternative.disabled = busy; if (coreAlternativeSave) coreAlternativeSave.disabled = busy; radios.forEach(radio => { radio.disabled = busy || !personaReady; }); if (location) location.disabled = busy || !locationReady; if (locationSave) locationSave.disabled = busy || !locationReady; }
   function errorMessage(error) { status.textContent = String(error); status.dataset.state = 'error'; }
   function clearError() { status.textContent = ''; status.dataset.state = ''; }
   async function open(loadTab = true) {
@@ -186,6 +209,13 @@ function create({invoke}) {
     if (voiceNotice) errorMessage(voiceNotice);
     autostartError.textContent = ''; personaError.textContent = ''; personaReady = false; update();
     const revision = personaRevision, voiceLoadRevision = voiceRevision;
+    if (location) {
+      locationReady = false; locationDirty = false; locationError.textContent = ''; update();
+      const locationLoadRevision = locationRevision;
+      Promise.resolve(invoke('location_get')).then(value => {
+        if (locationLoadRevision === locationRevision) { if (typeof value !== 'string') throw new Error('invalid location'); locationChanged(value); }
+      }).catch(() => { if (locationLoadRevision === locationRevision) { locationError.textContent = 'No se pudo cargar la ubicación.'; update(); } });
+    }
     platformSettings = invoke('settings_get');
     loadDevices();
     loadBrain();
@@ -283,6 +313,11 @@ function create({invoke}) {
     } catch (error) { toneDiagnostic.textContent = `Error: ${String(error)}`; }
     finally { busy = false; toneButton.disabled = false; update(); }
   });
+  if (location) {
+    location.addEventListener('input', () => { locationEditRevision++; locationDirty = location.value !== locationValue; locationError.textContent = ''; });
+    location.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); return saveLocation(); } });
+    locationSave.addEventListener('click', saveLocation);
+  }
   if (coreAlternativeSave) coreAlternativeSave.addEventListener('click', saveCoreAlternative);
   openButton.addEventListener('click', open);
   closeButton.addEventListener('click', close);
@@ -307,7 +342,7 @@ function create({invoke}) {
     else if (!event.shiftKey && (pos < 0 || pos === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
   });
   async function openTab(name) { selectTab(name, false, false); await open(false); }
-  return {open, openTab, personaChanged, brainModelChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
+  return {open, openTab, personaChanged, locationChanged, brainModelChanged, widgetChanged(enabled) { widget.checked = widgetValue = enabled; }, voiceRejected(message) { voiceRevision++; voice.checked = voiceValue = false; voiceNotice = message; errorMessage(message); }};
 }
 window.Settings = {create};
 })();

@@ -27,6 +27,10 @@ use serde::{Deserialize, Serialize};
 /// JSON value used by extensible protocol payloads.
 pub use serde_json::Value;
 
+fn invalid_location(location: &str) -> bool {
+    location.chars().count() > 100 || location.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn valid_quiet_target(target: &QuietTarget) -> bool {
     match target {
         QuietTarget::All => true,
@@ -79,9 +83,11 @@ pub fn launch_unverified(message: &str) -> bool {
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.16).
+/// Highest minor version this crate speaks (wire 1.18).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 17;
+pub const PROTOCOL_MINOR: u64 = 18;
+/// Minimum negotiated minor for default location messages.
+pub const LOCATION_MINOR: u64 = 18;
 /// Minimum minor for trust updates.
 pub const TRUST_MINOR: u64 = 17;
 /// Maximum encoded successor CA length.
@@ -348,6 +354,9 @@ impl Envelope {
             }
             Message::ControlQuietChanged(r) => !valid_quiet_snapshot(&r.snapshot),
             Message::ControlStyleSet(r) => r.avatar == StyleAvatar::Unknown,
+            Message::ControlLocationSet(r) => invalid_location(&r.location),
+            Message::ControlLocationResult(r) => invalid_location(&r.location),
+            Message::ControlLocationChanged(r) => invalid_location(&r.location),
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsChanged(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

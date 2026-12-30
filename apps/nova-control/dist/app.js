@@ -251,6 +251,7 @@ if (settings) {
   listen('widget-changed', event => settings.widgetChanged(event.payload));
   listen('settings-voice-rejected', event => settings.voiceRejected(event.payload.message));
   listen('persona-changed', event => settings.personaChanged(event.payload.persona));
+  listen('location-changed', event => settings.locationChanged(event.payload.location));
   listen('brain-model-changed', () => settings.brainModelChanged());
 }
 function showError(message) {

@@ -11,7 +11,7 @@ pub const COMMANDS: &[&str] = &[
     "secret_list", "secret_upsert", "secret_delete", "email_accounts", "email_upsert",
     "email_delete", "email_test", "files_targets", "files_sessions", "schedule_upsert",
     "schedule_delete", "schedule_enable", "schedule_run_now", "schedule_runs",
-    "conversation_list", "persona_set", "style_get", "style_set", "brain_options_get",
+    "conversation_list", "persona_set", "location_get", "location_set", "style_get", "style_set", "brain_options_get",
     "brain_model_set", "quiet_get", "quiet_set", "quiet_schedule_save", "quiet_schedule_remove",
 ];
 
@@ -71,6 +71,8 @@ pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Va
         "schedule_runs" => json(client.schedule_runs(
             &arg::<String>(args, "id")?, optional(args, "limit")?).await),
         "conversation_list" => json(client.conversation_list(optional(args, "cursor")?).await),
+        "location_get" => json(client.location().await),
+        "location_set" => json(client.set_location(&arg::<String>(args, "location")?).await),
         "persona_set" => {
             let persona: String = arg(args, "persona")?;
             if !matches!(persona.as_str(), "gentleman" | "neutral") {
@@ -144,6 +146,14 @@ async fn dispatch_inner(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn location_commands_are_registered_and_require_string_location() {
+        assert!(COMMANDS.contains(&"location_get"));
+        assert!(COMMANDS.contains(&"location_set"));
+        assert_eq!(arg::<String>(&json!({"location":"Villa Ejemplo"}), "location").unwrap(), "Villa Ejemplo");
+        assert_eq!(arg::<String>(&json!({}), "location").unwrap_err(), "falta o no es válido: location");
+    }
 
     #[test]
     fn arguments_are_checked_without_echoing_values() {

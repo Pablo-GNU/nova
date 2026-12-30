@@ -356,6 +356,8 @@ pub fn run() {
             bridge::settings_set_voice,
             bridge::persona_get,
             bridge::persona_set,
+            bridge::location_get,
+            bridge::location_set,
             bridge::style_get,
             bridge::style_set,
             bridge::quiet_get,

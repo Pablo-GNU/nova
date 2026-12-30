@@ -37,13 +37,74 @@ class Element {
   insertAdjacentElement(_position, element) { nodes[element.id] = element; }
   focus() { document.activeElement = this; }
 }
-const ids = ['settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-test-tone','settings-tone-diagnostic','settings-test-microphone','settings-microphone-diagnostic','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
+const ids = ['settings-location','settings-location-save','settings-location-error','settings-core-alternative','settings-core-alternative-save','settings-widget-row','settings-autostart-row','settings-open','settings-dialog','settings-close','settings-widget','settings-autostart','settings-voice','settings-status','settings-persona-gentleman','settings-persona-neutral','settings-persona-error','settings-input','settings-output','settings-refresh-devices','settings-test-tone','settings-tone-diagnostic','settings-test-microphone','settings-microphone-diagnostic','settings-brain-model','settings-brain-level','settings-brain-apply','settings-brain-status'];
 const nodes = Object.fromEntries(ids.map(id => [id, new Element()]));
 nodes['settings-dialog'].hidden = true;
 const document = {activeElement: nodes['settings-open'], handlers: {}, getElementById: id => nodes[id], createElement: () => new Element(), addEventListener(name, fn) { this.handlers[name] = fn; }};
 const window = {ComicDropdown:{create(node) { node.trigger = node; node.close = () => {}; return node; }}};
 vm.runInNewContext(fs.readFileSync(path.join(dist, 'settings.js'), 'utf8'), {window, document, String});
 (async () => {
+  let storedLocation = '', locationFailure = false, locationLoadFailure = false;
+  const locationCalls = [];
+  const locationModal = window.Settings.create({invoke: async (name, args) => {
+    locationCalls.push([name, args]);
+    if (name === 'settings_get') return {widget:false, autostart:{state:'disabled'}};
+    if (name === 'persona_get') return 'gentleman';
+    if (name === 'location_get') { if (locationLoadFailure) throw 'unsupported'; return storedLocation; }
+    if (name === 'location_set') { if (locationFailure) throw 'offline'; return storedLocation = args.location; }
+    if (name === 'voice_devices') return {inputs:[], outputs:[], missing_notice:''};
+    throw 'unsupported';
+  }});
+  await locationModal.open(); await Promise.resolve();
+  const field = nodes['settings-location'], save = nodes['settings-location-save'], locationError = nodes['settings-location-error'];
+  assert.equal(field.value, ''); assert.equal(field.disabled, false);
+  field.value = 'Villa Ejemplo'; field.handlers.input(); await save.handlers.click();
+  assert.equal(storedLocation, 'Villa Ejemplo');
+  locationModal.locationChanged('Otro ejemplo'); assert.equal(field.value, 'Otro ejemplo');
+  field.value = 'Pendiente'; field.handlers.input(); locationModal.locationChanged('Otro valor'); assert.equal(field.value, 'Pendiente');
+  locationFailure = true; await save.handlers.click(); assert.equal(field.value, 'Pendiente'); assert.equal(locationError.textContent, 'No se pudo guardar la ubicación. Inténtalo de nuevo.');
+  locationFailure = false; field.value = ''; field.handlers.input(); await field.handlers.keydown({key:'Enter', preventDefault(){}}); assert.equal(storedLocation, '');
+  nodes['settings-close'].handlers.click(); locationLoadFailure = true; await locationModal.open(); await Promise.resolve();
+  assert.equal(field.disabled, true); assert.equal(locationError.textContent, 'No se pudo cargar la ubicación.');
+  nodes['settings-close'].handlers.click();
+  const locationProblems = [];
+  function checkLocation(label, fn) { try { fn(); } catch (error) { locationProblems.push(`${label}: ${error.message}`); } }
+  locationLoadFailure = false; storedLocation = 'Villa Ejemplo';
+  await locationModal.open(); await Promise.resolve();
+  checkLocation('nonempty load', () => assert.equal(field.value, 'Villa Ejemplo'));
+  field.value = ' Ejemplo '; field.handlers.input(); await save.handlers.click();
+  checkLocation('save feedback', () => assert.equal(locationError.textContent, 'Ubicación guardada.'));
+  field.value = ''; field.handlers.input();
+  checkLocation('input clears feedback', () => assert.equal(locationError.textContent, ''));
+  await save.handlers.click();
+  checkLocation('clear feedback', () => assert.equal(locationError.textContent, 'Ubicación borrada.'));
+  nodes['settings-close'].handlers.click(); await locationModal.open(); await Promise.resolve();
+  checkLocation('open clears feedback', () => assert.equal(locationError.textContent, ''));
+  nodes['settings-close'].handlers.click();
+  let resolveLocation;
+  const raceModal = window.Settings.create({invoke: async (name, args) => {
+    if (name === 'settings_get') return {widget:false, autostart:{state:'disabled'}};
+    if (name === 'persona_get') return 'gentleman';
+    if (name === 'location_get') return '';
+    if (name === 'location_set') return new Promise(resolve => { resolveLocation = resolve; });
+    if (name === 'voice_devices') return {inputs:[], outputs:[], missing_notice:''};
+    throw 'unsupported';
+  }});
+  await raceModal.open(); await Promise.resolve();
+  field.value = ' Villa Ejemplo '; field.handlers.input();
+  let locationSaving = save.handlers.click();
+  raceModal.locationChanged('Villa Ejemplo'); resolveLocation('Villa Ejemplo'); await locationSaving;
+  checkLocation('trimmed push before reply', () => assert.equal(field.value, 'Villa Ejemplo'));
+  raceModal.locationChanged('Otro ejemplo');
+  checkLocation('saved field is clean', () => assert.equal(field.value, 'Otro ejemplo'));
+  field.value = ' Villa Ejemplo '; field.handlers.input(); locationSaving = save.handlers.click();
+  raceModal.locationChanged('Otro valor'); resolveLocation('Villa Ejemplo'); await locationSaving;
+  checkLocation('different last event wins', () => assert.equal(field.value, 'Otro valor'));
+  field.value = ' Villa Ejemplo '; field.handlers.input(); locationSaving = save.handlers.click();
+  field.value = 'Pendiente'; field.handlers.input(); raceModal.locationChanged('Villa Ejemplo'); resolveLocation('Villa Ejemplo'); await locationSaving;
+  checkLocation('new edit survives reply', () => assert.equal(field.value, 'Pendiente'));
+  nodes['settings-close'].handlers.click();
+  if (locationProblems.length) throw new Error(locationProblems.join('\n'));
   const calls = [];
   let fail = false, savedWidget = true, savedAddress = '', toneError = false;
   const modal = window.Settings.create({invoke: async (name, args) => {

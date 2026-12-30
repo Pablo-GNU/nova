@@ -176,6 +176,10 @@ messages! {
     ControlStyleSet(ControlStyleSet) = "control.style.set" ["avatar"],
     ControlStyleResult(ControlStyleResult) = "control.style.result" ["avatar"],
     ControlStyleChanged(ControlStyleChanged) = "control.style.changed" ["avatar"],
+    ControlLocationGet(ControlLocationGet) = "control.location.get" [],
+    ControlLocationSet(ControlLocationSet) = "control.location.set" ["location"],
+    ControlLocationResult(ControlLocationResult) = "control.location.result" ["location"],
+    ControlLocationChanged(ControlLocationChanged) = "control.location.changed" ["location"],
     ControlSettingsGet(ControlSettingsGet) = "control.settings.get" [],
     ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
@@ -1200,6 +1204,17 @@ pub struct ControlStyleSet { pub avatar: StyleAvatar }
 pub struct ControlStyleResult { pub avatar: StyleAvatar }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlStyleChanged { pub avatar: StyleAvatar }
+
+/// Request the installation's default location.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLocationGet {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLocationSet { pub location: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLocationResult { pub location: String }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLocationChanged { pub location: String }
 
 /// Request the core-wide brain settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

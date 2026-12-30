@@ -21,7 +21,7 @@ fn snapshot() -> Value {
 
 #[test]
 fn quiet_messages_round_trip() {
-    assert_eq!(PROTOCOL_MINOR, 17);
+    assert_eq!(PROTOCOL_MINOR, 18);
     assert_eq!(QUIET_MINOR, 15);
     assert!(14 < QUIET_MINOR);
     for (kind, payload) in [

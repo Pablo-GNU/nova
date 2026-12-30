@@ -7,6 +7,27 @@ fn envelope(kind: &str, payload: Value) -> Envelope {
 }
 
 #[test]
+fn location_wire_and_validation() {
+    for (kind, payload) in [
+        ("control.location.get", json!({})),
+        ("control.location.set", json!({"location":"Villa Ejemplo"})),
+        ("control.location.result", json!({"location":""})),
+        ("control.location.changed", json!({"location":"Villa Ejemplo"})),
+    ] {
+        let e = envelope(kind, payload.clone());
+        assert!(!matches!(e.message, Message::Unknown(_)), "{kind}");
+        assert_eq!(e.refusal(), None);
+        assert_eq!(decode_frame(&encode_frame(&e).unwrap()).unwrap(), e);
+    }
+    for kind in ["control.location.set", "control.location.result", "control.location.changed"] {
+        for value in ["x".repeat(101), "Villa\nEjemplo".into(), "Villa\u{2028}Ejemplo".into()] {
+            assert_eq!(envelope(kind, json!({"location":value})).refusal(), Some(ErrorCode::Invalid), "{kind}");
+        }
+        assert_eq!(envelope(kind, json!({"location":"é".repeat(100)})).refusal(), None);
+    }
+}
+
+#[test]
 fn files_targets_wire_round_trips() {
     for (kind, payload) in [
         ("control.files.targets", json!({})),
@@ -250,7 +271,7 @@ fn conversation_history_and_changed_wire_and_bounds() {
         assert!(decode_frame(&json!({"v":1,"id":"a","node":"n","type":"control.conversation.history.result","payload":payload}).to_string()).is_err());
     }
     assert!(!valid_brain_result(&json!({"id":"i","messages":[],"last_turn_id":0})));
-    assert_eq!(PROTOCOL_MINOR, 17);
+    assert_eq!(PROTOCOL_MINOR, 18);
 }
 
 #[test]
@@ -376,7 +397,7 @@ fn cancel_roundtrip_and_validation() {
         assert_eq!(decode_frame(&encoded).unwrap(), cancel);
     }
     assert_eq!(envelope("control.text.cancel", json!({})).refusal(), Some(ErrorCode::Invalid));
-    assert_eq!(PROTOCOL_MINOR, 17);
+    assert_eq!(PROTOCOL_MINOR, 18);
 }
 
 #[test]

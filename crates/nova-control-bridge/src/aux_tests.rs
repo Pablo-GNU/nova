@@ -22,6 +22,7 @@ struct FakeSource(Mutex<Value>);
 impl AuxiliarySource for FakeSource {
     fn received_snapshot(&self) -> Result<Value, String> { Ok(self.0.lock().unwrap().clone()) }
     fn persona(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("gentleman")) }) }
+    fn location(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("Villa Ejemplo")) }) }
     fn style(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("pablo")) }) }
 }
 async fn wait_for(host: &FakeHost, event: &str, payload: &Value) {
@@ -32,6 +33,19 @@ async fn wait_for(host: &FakeHost, event: &str, payload: &Value) {
     }).await.unwrap();
 }
 fn outgoing(value: &Vec<Value>) -> Value { json!(value) }
+
+#[tokio::test]
+async fn location_events_and_resync() {
+    let host = Arc::new(FakeHost::default());
+    let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()), host: host.clone(), runtime: tokio::runtime::Handle::current() });
+    let source = Arc::new(FakeSource(Mutex::new(json!([]))));
+    let (tx, rx) = broadcast::channel::<Value>(4);
+    let _handle = crate::subscribe::start_location_subscriber(session.clone(), source.clone(), rx);
+    tx.send(json!({"location":""})).unwrap();
+    wait_for(&host, "location-changed", &json!({"location":""})).await;
+    crate::subscribe::resync_location(&session, &*source).await;
+    wait_for(&host, "location-changed", &json!({"location":"Villa Ejemplo"})).await;
+}
 
 #[tokio::test]
 async fn auxiliary_subscribers_publish_payloads_and_drop() {

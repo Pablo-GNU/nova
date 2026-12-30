@@ -10,6 +10,8 @@ struct Settings {
     brain_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     brain_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_location: Option<String>,
 }
 
 fn valid(persona: &str) -> bool {
@@ -42,9 +44,37 @@ pub(crate) fn get_brain(state: &Path) -> io::Result<Option<(String, String)>> {
     Ok(read_existing(state)?.and_then(|settings| settings.brain_model.zip(settings.brain_thinking)))
 }
 
+fn normalize_location(value: &str) -> io::Result<Option<String>> {
+    if value.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid location"));
+    }
+    let value = value.trim();
+    if value.chars().count() > 100 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid location"));
+    }
+    Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
+pub(crate) fn get_location(state: &Path) -> io::Result<Option<String>> {
+    Ok(read_existing(state)?.and_then(|settings| settings.default_location)
+        .and_then(|value| normalize_location(&value).ok().flatten()))
+}
+
+pub(crate) fn set_location(state: &Path, value: &str) -> io::Result<Option<String>> {
+    let location = normalize_location(value)?;
+    let mut settings = read_existing(state)?.unwrap_or_else(|| Settings {
+        persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None,
+    });
+    settings.default_location = location.clone();
+    let mut data = serde_json::to_vec(&settings)?;
+    data.push(b'\n');
+    atomic_write(&state.join("settings.json"), &data)?;
+    Ok(location)
+}
+
 pub(crate) fn set_brain(state: &Path, model: &str, level: &str) -> io::Result<()> {
     let mut settings = read_existing(state)?.unwrap_or_else(|| Settings {
-        persona: "gentleman".into(), brain_model: None, brain_thinking: None,
+        persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None,
     });
     settings.brain_model = Some(model.into());
     settings.brain_thinking = Some(level.into());
@@ -111,7 +141,7 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
         Err(error) => return Err(error),
     };
     let mut settings = existing.unwrap_or_else(|| Settings {
-        persona: "gentleman".into(), brain_model: None, brain_thinking: None,
+        persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None,
     });
     settings.persona = persona.into();
     let mut settings = serde_json::to_vec(&settings)?;
@@ -217,6 +247,40 @@ mod tests {
                 assert_eq!(get(state).unwrap(), persona);
                 assert_eq!(fs::read_to_string(state.join("settings.json")).unwrap(), format!("{{\"persona\":\"{persona}\"}}\n"));
             }
+        }
+    }
+
+    #[test]
+    fn location_round_trip_validation_and_preservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let env = BrainEnv::new(state);
+        fs::write(state.join("settings.json"), "{\"persona\":\"neutral\"}\n").unwrap();
+        assert_eq!(get_location(state).unwrap(), None);
+        set_brain(state, "provider/model", "high").unwrap();
+        assert_eq!(set_location(state, "  Villa Ejemplo  ").unwrap().as_deref(), Some("Villa Ejemplo"));
+        assert_eq!(get_location(state).unwrap().as_deref(), Some("Villa Ejemplo"));
+        assert_eq!(get(state).unwrap(), "neutral");
+        assert_eq!(get_brain(state).unwrap(), Some(("provider/model".into(), "high".into())));
+        set(state, &env, "gentleman").unwrap();
+        set_brain(state, "provider/other", "low").unwrap();
+        assert_eq!(get_location(state).unwrap().as_deref(), Some("Villa Ejemplo"));
+        clear_brain(state).unwrap();
+        assert_eq!(get_location(state).unwrap().as_deref(), Some("Villa Ejemplo"));
+        let hundred = "é".repeat(100);
+        assert_eq!(set_location(state, &hundred).unwrap(), Some(hundred.clone()));
+        for invalid in ["x".repeat(101), "Villa\nEjemplo".into(), "\n".into(), "Villa\u{7f}Ejemplo".into(), "Villa\u{2028}Ejemplo".into(), "Villa\u{2029}Ejemplo".into()] {
+            let before = fs::read(state.join("settings.json")).unwrap();
+            assert_eq!(set_location(state, &invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read(state.join("settings.json")).unwrap(), before);
+        }
+        assert_eq!(set_location(state, "   ").unwrap(), None);
+        assert_eq!(get_location(state).unwrap(), None);
+        assert_eq!(set_location(state, "Villa Ejemplo").unwrap().as_deref(), Some("Villa Ejemplo"));
+        assert_eq!(set_location(state, "").unwrap(), None);
+        for invalid in ["x".repeat(101), "Villa\nEjemplo".into(), "   ".into(), "Villa\u{2028}Ejemplo".into(), "Villa\u{2029}Ejemplo".into()] {
+            fs::write(state.join("settings.json"), serde_json::json!({"persona":"neutral", "default_location":invalid}).to_string()).unwrap();
+            assert_eq!(get_location(state).unwrap(), None);
         }
     }
 
