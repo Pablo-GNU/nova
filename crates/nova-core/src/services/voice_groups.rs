@@ -94,7 +94,10 @@ pub fn delete(store: &Store, id: &str, actor: &str, now: i64) -> Result<(), Grou
 }
 
 pub fn forget_device(store: &Store, device: &str, now: i64) -> storage::Result<()> {
-    store.transaction(|store| {
+    store.transaction(|store| forget_device_in(store, device, now))
+}
+
+pub(crate) fn forget_device_in(store: &Store, device: &str, now: i64) -> storage::Result<()> {
         for group in list(store)? {
             let mut devices = group.devices.clone();
             devices.retain(|id| id != device);
@@ -105,7 +108,6 @@ pub fn forget_device(store: &Store, device: &str, now: i64) -> storage::Result<(
             }
         }
         clean_tasks(store, &VoiceTarget::Device(device.into()), now)
-    })
 }
 
 #[cfg(test)]

@@ -3072,7 +3072,7 @@ fn action_attention_answer(shared: &Shared, dir: &std::path::Path,
     }))
 }
 
-fn broadcast_schedule(guard: &SharedState, wake: &Notify) {
+pub(super) fn broadcast_schedule(guard: &SharedState, wake: &Notify) {
     match super::schedule_ops::control_snapshot(&guard.0, wake, now()) {
         Ok(tasks) => {
             let event = Envelope::new("schedule-changed", "core", None, Message::ControlScheduleChanged(nova_proto::ControlScheduleChanged { tasks }));
@@ -5151,7 +5151,7 @@ async fn control_connection(
                             }
                         }
                     }
-                    if matches!(&envelope.message, Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) {
+                    if minor < nova_proto::VOICE_TARGETS_MINOR && matches!(&envelope.message, Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) {
                         let request_id = envelope.id;
                         let reply = Envelope::new("voice-targets-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
                         if priority_sender.try_send(reply).is_err() { break "voice targets reply delivery failed"; }
@@ -6010,6 +6010,7 @@ async fn control_request(shared: &Shared, id: &str, request: Envelope, client: O
                         style_set(shared, request.avatar, &Actor::Control(id.into()).as_audit())
                             .map(|avatar| Message::ControlStyleResult(nova_proto::ControlStyleResult { avatar }))
                     }
+                    message @ (Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) => super::voice_ops::handle(shared, id, message),
                     Message::ControlLocationGet(_) => {
                         let turns = turns.clone();
                         tokio::task::spawn_blocking(move || {

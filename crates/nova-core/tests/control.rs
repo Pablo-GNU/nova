@@ -3381,6 +3381,16 @@ async fn style_control_persists_broadcasts_and_validates() {
 }
 
 #[tokio::test]
+async fn voice_devices_get_lists_online_control() {
+    let (_tmp, _store, server, mut client) = chat_fixture().await;
+    client.send(&Envelope::new("voice-list", "control", None, Message::ControlVoiceDevicesGet(nova_proto::ControlVoiceDevicesGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!("expected reply") };
+    assert_eq!(reply.r#ref.as_deref(), Some("voice-list"));
+    assert!(matches!(reply.message, Message::ControlVoiceDevicesResult(r) if r.devices.iter().any(|d| d.id == "control" && d.online)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn location_settings_roundtrip_and_minor_gate() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut second = second_control(&tmp, &store, &server).await;
