@@ -12,9 +12,9 @@ pub enum BackupCommand {
     /// Mostrar las copias disponibles
     List { #[arg(long, value_name="DIR")] state_dir: PathBuf },
     /// Verificar una copia
-    Verify { file: PathBuf, #[arg(long, value_name="DIR")] state_dir: Option<PathBuf> },
+    Verify { #[arg(help="Nombre de la copia en --state-dir, o ruta; use ./NOMBRE para un archivo local")] file: PathBuf, #[arg(long, value_name="DIR")] state_dir: Option<PathBuf> },
     /// Restaurar en un directorio nuevo
-    Restore { file: PathBuf, #[arg(long, value_name="DIR")] state_dir: Option<PathBuf>, #[arg(long, value_name="DIR")] to: PathBuf },
+    Restore { #[arg(help="Nombre de la copia en --state-dir, o ruta; use ./NOMBRE para un archivo local")] file: PathBuf, #[arg(long, value_name="DIR")] state_dir: Option<PathBuf>, #[arg(long, value_name="DIR")] to: PathBuf },
 }
 struct WorkDir(PathBuf);
 impl Drop for WorkDir { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
@@ -29,21 +29,23 @@ fn work_dir(parent: &Path) -> Result<WorkDir,String> {
         }
     }
 }
-fn archive_file(file: &Path, state_dir: Option<&Path>) -> Result<(fs::File, bool), String> {
-    let as_path=file.as_os_str().as_bytes().contains(&b'/') || fs::symlink_metadata(file).is_ok();
+fn archive_file(file: &Path, state_dir: Option<&Path>) -> Result<(fs::File, bool, PathBuf), String> {
+    let as_path=file.as_os_str().as_bytes().contains(&b'/') || state_dir.is_none();
+    let missing=|| format!("La copia no está en esta instalación; para un archivo del directorio actual use ./{}.",file.display());
     let path=if as_path { file.to_path_buf() } else {
-        let state=state_dir.ok_or("Copia no encontrada.")?;
-        let name=file.to_str().ok_or("Copia no encontrada.")?;
-        Manager::new(state).path_of(name).ok_or("Copia no encontrada.")?
+        let name=file.to_str().ok_or_else(missing)?;
+        Manager::new(state_dir.unwrap()).path_of(name).ok_or_else(missing)?
     };
+    let path=if path.is_absolute() { path } else { std::env::current_dir().map_err(|_| "Copia no encontrada.")?.join(path) };
     let input=fs::OpenOptions::new().read(true).custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path).map_err(|_| "Copia no encontrada.".to_string())?;
+        .open(&path).map_err(|_| if as_path { "Copia no encontrada.".to_string() } else { missing() })?;
     if !input.metadata().map_err(|_| "Copia no encontrada.")?.is_file() { return Err("Copia no encontrada.".into()); }
-    Ok((input,as_path))
+    Ok((input,as_path,path))
 }
 fn report(info: &extract::Restored) {
     let date=chrono::DateTime::from_timestamp(info.created_at,0).map(|d| d.to_rfc3339()).unwrap_or_else(|| "desconocida".into());
     println!("Fecha: {date}\nVersión de core: {}\nArchivos: {}",info.core_version,info.files);
+    for warning in &info.warnings { println!("Aviso: {}",match warning.as_str() { "memory_busy"=>"la memoria estaba ocupada y no se incluyó", "memory_unreadable"=>"no se pudo leer la memoria y no se incluyó", other=>other }); }
 }
 
 struct TerminalGuard(Option<Termios>);
@@ -113,17 +115,19 @@ pub fn run(command: BackupCommand) -> Result<(), String> {
             }
         }
         BackupCommand::Verify { file, state_dir } => {
-            let (archive,as_path)=archive_file(&file,state_dir.as_deref())?;
+            let (archive,as_path,path)=archive_file(&file,state_dir.as_deref())?;
             let pass=read_secret("Contraseña: ")?;
             let parent=if as_path { std::env::temp_dir() } else { state_dir.as_ref().unwrap().join("backups") };
             let work=work_dir(&parent)?;
             let info=extract::extract_file(&pass,archive,&work.0.join("state"),i64::from(crate::storage::SCHEMA_VERSION)).map_err(|e|e.to_string())?;
+            println!("Archivo: {}",path.display());
             report(&info);
         }
         BackupCommand::Restore { file, state_dir, to } => {
-            let (archive,_)=archive_file(&file,state_dir.as_deref())?;
+            let (archive,_,path)=archive_file(&file,state_dir.as_deref())?;
             let pass=read_secret("Contraseña: ")?;
             let info=extract::extract_file(&pass,archive,&to,i64::from(crate::storage::SCHEMA_VERSION)).map_err(|e|e.to_string())?;
+            println!("Archivo: {}",path.display());
             report(&info);
             println!("Restaurado en {}.",to.display());
             println!("Excluido: {}.",info.excluded.join(", "));

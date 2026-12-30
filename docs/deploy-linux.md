@@ -96,7 +96,7 @@ nova-core backup list --state-dir "$STATE"
 nova-core backup verify NAME --state-dir "$STATE"
 ```
 
-A downloaded archive can be verified without the old state:
+A bare name selects a copy in `--state-dir`, or a file in the current directory when no state directory is given; any argument containing `/` is a path (use `./NAME` for a local file). A downloaded archive can be verified without the old state:
 
 ```sh
 nova-core backup verify /path/to/copy.novabackup

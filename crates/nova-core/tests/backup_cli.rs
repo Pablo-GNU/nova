@@ -1,8 +1,11 @@
 use std::{io::Write, process::{Command, Output, Stdio}};
 
 fn run(args: &[&str], input: &str) -> Output {
+    run_at(args, input, std::path::Path::new("."))
+}
+fn run_at(args: &[&str], input: &str, cwd: &std::path::Path) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nova-core"))
-        .args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        .current_dir(cwd).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let _=child.stdin.take().unwrap().write_all(input.as_bytes());
     child.wait_with_output().unwrap()
 }
@@ -22,10 +25,31 @@ fn backup_round_trip_cli() {
     let output = run(&["backup", "passphrase", "--state-dir", state], &format!("{pass}\n{pass}\n"));
     assert!(!ok(&output).contains(pass));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(pass));
+    let memory = std::path::Path::new(state).join("brain/root/.engram-brain/engram.db");
+    std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(std::path::Path::new(state).join("core.db"), &memory).unwrap();
     let output = ok(&run(&["backup", "now", "--state-dir", state], ""));
     let listing = ok(&run(&["backup", "list", "--state-dir", state], ""));
     let file = listing.split_whitespace().find(|word| word.ends_with(".novabackup")).unwrap();
     assert!(output.contains(file));
+    let managed = std::path::Path::new(state).join("backups").join(file);
+    let local = temp.path().join(file);
+    std::fs::write(&local, b"corrupt").unwrap();
+    let password = format!("{pass}\n");
+    let invoke = |args: &[&str]| run_at(args, &password, temp.path());
+    let verified = ok(&invoke(&["backup", "verify", file, "--state-dir", state]));
+    assert!(verified.contains(managed.to_str().unwrap()));
+    assert!(verified.contains("Aviso: ") && verified.contains("memoria"));
+    assert_eq!(invoke(&["backup", "verify", &format!("./{file}"), "--state-dir", state]).status.code(), Some(1));
+    let target = temp.path().join("selected");
+    let restored = ok(&invoke(&["backup", "restore", file, "--state-dir", state, "--to", target.to_str().unwrap()]));
+    assert!(restored.contains(managed.to_str().unwrap()) && restored.contains("memoria"));
+    std::fs::copy(&managed, &local).unwrap();
+    std::fs::write(&managed, b"corrupt").unwrap();
+    assert_eq!(invoke(&["backup", "verify", file, "--state-dir", state]).status.code(), Some(1));
+    assert_eq!(invoke(&["backup", "restore", file, "--state-dir", state, "--to", temp.path().join("rejected").to_str().unwrap()]).status.code(), Some(1));
+    assert!(ok(&invoke(&["backup", "verify", file])).contains(local.to_str().unwrap()));
+    std::fs::copy(&local, &managed).unwrap();
     let verify = run(&["backup", "verify", file, "--state-dir", state], &format!("{pass}\n"));
     assert!(!ok(&verify).contains(pass));
     let bad = run(&["backup", "verify", file, "--state-dir", state], "wrong\n");
@@ -46,7 +70,7 @@ fn backup_round_trip_cli() {
     assert_eq!(std::fs::read(restored.join("secrets.key")).unwrap(), [7u8; 32]);
     let missing = run(&["backup", "verify", "missing", "--state-dir", state], &format!("{pass}\n"));
     assert_eq!(missing.status.code(), Some(1));
-    assert_eq!(missing.stderr, "Copia no encontrada.\n".as_bytes());
+    assert_eq!(missing.stderr, "La copia no está en esta instalación; para un archivo del directorio actual use ./missing.\n".as_bytes());
     assert!(!String::from_utf8_lossy(&missing.stdout).contains(pass));
     assert!(!String::from_utf8_lossy(&missing.stderr).contains(pass));
     let copy=temp.path().join("download.novabackup");
