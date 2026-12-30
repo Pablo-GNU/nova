@@ -3467,6 +3467,77 @@ async fn voice_groups_roundtrip_broadcast_and_errors() {
     server.shutdown().await;
 }
 
+async fn voice_reply(client: &mut nova_link::Session, id: &str) -> Envelope {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Message(reply) = next_reply(client).await {
+                if reply.r#ref.as_deref() == Some(id) { return reply; }
+            }
+        }
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn voice_group_writes_refuse_non_approver() {
+    use nova_proto::{ControlVoiceDevicesGet, ControlVoiceGroupDelete, ControlVoiceGroupPut, ErrorCode};
+    let (tmp, store, server, mut owner) = chat_fixture().await;
+    let mut other = second_control_with_minor(&tmp, &store, &server, 20).await;
+    store.set_setting("approvals.device.control", "1").unwrap();
+    store.set_setting("approvals.device.control-b", "0").unwrap();
+    owner.send(&Envelope::new("seed", "control", None, Message::ControlVoiceGroupPut(ControlVoiceGroupPut { id: None, name: "Existing".into(), devices: vec![] }))).await.unwrap();
+    let Message::ControlVoiceDevicesResult(seed) = voice_reply(&mut owner, "seed").await.message else { panic!("expected seed"); };
+    let group = seed.groups[0].id.clone();
+    for (id, message) in [
+        ("put", Message::ControlVoiceGroupPut(ControlVoiceGroupPut { id: None, name: "Denied".into(), devices: vec![] })),
+        ("delete", Message::ControlVoiceGroupDelete(ControlVoiceGroupDelete { id: group })),
+    ] {
+        other.send(&Envelope::new(id, "control-b", None, message)).await.unwrap();
+        let reply = voice_reply(&mut other, id).await;
+        assert!(matches!(reply.message, Message::Error(ref error) if error.code == ErrorCode::Unknown && error.message == "Apruébalo en el móvil o en el PC"), "{reply:?}");
+        owner.send(&Envelope::new("check", "control", None, Message::ControlVoiceDevicesGet(ControlVoiceDevicesGet {}))).await.unwrap();
+        assert!(matches!(voice_reply(&mut owner, "check").await.message, Message::ControlVoiceDevicesResult(result) if result.groups == seed.groups));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn voice_group_deletion_and_control_revocation_prune_schedule_targets() {
+    use nova_proto::{ControlScheduleUpsert, ControlVoiceDevicesGet, ControlVoiceGroupDelete, ControlVoiceGroupPut, VoiceTarget};
+    use serde_json::json;
+    let (tmp, store, server, mut owner) = chat_fixture().await;
+    let mut other = second_control_with_minor(&tmp, &store, &server, 20).await;
+    store.set_setting("approvals.device.control", "1").unwrap();
+    owner.send(&Envelope::new("group", "control", None, Message::ControlVoiceGroupPut(ControlVoiceGroupPut { id: None, name: "Group".into(), devices: vec!["control-b".into(), "control".into()] }))).await.unwrap();
+    let Message::ControlVoiceDevicesResult(groups) = voice_reply(&mut owner, "group").await.message else { panic!() };
+    let group = groups.groups[0].id.clone();
+    owner.send(&Envelope::new("task", "control", None, Message::ControlScheduleUpsert(ControlScheduleUpsert { task: json!({"name":"Report","instruction":"Report","cron":"0 7 * * *","enabled":false,"deliver":{"ntfy":true,"conversation":true,"voice_targets":[{"device":"control-b"},{"group":group}]}}) }))).await.unwrap();
+    let Message::ControlScheduleResult(result) = voice_reply(&mut owner, "task").await.message else { panic!() };
+    let task = result.task.expect("task created");
+    assert_eq!(task.deliver.voice_targets, vec![VoiceTarget::Device("control-b".into()), VoiceTarget::Group(group.clone())]);
+    owner.send(&Envelope::new("delete", "control", None, Message::ControlVoiceGroupDelete(ControlVoiceGroupDelete { id: group }))).await.unwrap();
+    assert!(matches!(voice_reply(&mut owner, "delete").await.message, Message::ControlVoiceDevicesResult(_)));
+    let changed = tokio::time::timeout(Duration::from_secs(5), async { loop {
+        if let Event::Message(e) = next_reply(&mut other).await {
+            if let Message::ControlScheduleChanged(change) = e.message {
+                if let Some(task) = change.tasks.into_iter().find(|t| t.id == task.id && t.deliver.voice_targets == vec![VoiceTarget::Device("control-b".into())]) { break task; }
+            }
+        }
+    }}).await.unwrap();
+    assert!(changed.deliver.ntfy && changed.deliver.conversation);
+    owner.send(&Envelope::new("group2", "control", None, Message::ControlVoiceGroupPut(ControlVoiceGroupPut { id: None, name: "Remaining".into(), devices: vec!["control-b".into(), "control".into()] }))).await.unwrap();
+    let Message::ControlVoiceDevicesResult(groups) = voice_reply(&mut owner, "group2").await.message else { panic!() };
+    let remaining = groups.groups[0].id.clone();
+    let response = desktop_call(&tmp.path().join("state/operator.sock"), json!({"id":1,"op":"node.revoke","node_id":"control-b"})).await;
+    assert_eq!(response["ok"], true, "{response}");
+    owner.send(&Envelope::new("groups-after", "control", None, Message::ControlVoiceDevicesGet(ControlVoiceDevicesGet {}))).await.unwrap();
+    let Message::ControlVoiceDevicesResult(groups) = voice_reply(&mut owner, "groups-after").await.message else { panic!() };
+    assert_eq!(groups.groups.iter().find(|g| g.id == remaining).unwrap().devices, vec!["control"]);
+    let saved = store.get_scheduled_task(&task.id).unwrap();
+    assert!(saved.voice_targets.is_empty(), "{:?}", saved.voice_targets);
+    assert!(saved.deliver_ntfy && saved.deliver_conversation);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn location_settings_roundtrip_and_minor_gate() {
     let (tmp, store, server, mut client) = chat_fixture().await;
