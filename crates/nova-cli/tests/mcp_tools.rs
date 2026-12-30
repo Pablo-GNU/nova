@@ -69,7 +69,7 @@ fn run(name: &str, args: Value, response: Option<Value>) -> (Value, Option<Value
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
     command.arg("--state-dir").arg(dir.path()).arg("mcp");
-    if name.starts_with("file_") || name.starts_with("secret_") || name.starts_with("email_") || name == "http_request" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
+    if name.starts_with("file_") || name.starts_with("secret_") || name.starts_with("skill_") || name.starts_with("email_") || name == "http_request" { command.env("NOVA_BRAIN_TOKEN", "test-token"); }
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let params = if args.is_null() {
         json!({"name":name})
@@ -189,6 +189,46 @@ fn secret_tools_token_gate() {
         for response in &lines[1..] { assert_eq!(response["result"]["isError"], true); assert_eq!(response["result"]["content"][0]["text"], "tool unavailable"); }
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
+}
+
+#[test]
+fn skill_tools_gate_schema_forward_and_validate() {
+    for token in [None, Some(""), Some("test-token")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nova"));
+        command.arg("--state-dir").arg(dir.path()).arg("mcp").env_remove("NOVA_BRAIN_TOKEN");
+        if let Some(token) = token { command.env("NOVA_BRAIN_TOKEN", token); }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        if token != Some("test-token") {
+            for name in ["skill_propose", "skill_list"] { writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":{}}})).unwrap(); }
+        }
+        drop(input);
+        let out = wait_with_deadline(child); assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
+        let lines: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let tools = lines[0]["result"]["tools"].as_array().unwrap();
+        for name in ["skill_propose", "skill_list"] { assert_eq!(tools.iter().any(|t| t["name"] == name), token == Some("test-token")); }
+        for response in &lines[1..] { assert_eq!(response["result"]["content"][0]["text"], "tool unavailable"); assert_eq!(response["result"]["isError"], true); }
+        if token == Some("test-token") {
+            let propose = tools.iter().find(|t| t["name"] == "skill_propose").unwrap();
+            assert_eq!(propose["description"], "Proposes teaching Nova a reusable skill, or changing an existing one. Nothing is installed until the user approves the complete text in the Nova app; report it as pending. name: short lowercase words joined by hyphens. description: one line in Spanish saying when to use it, trigger words first. instructions: the steps in Spanish, short and concrete, about 900 words at most, without secrets. reason: why, up to 200 characters.");
+            assert_eq!(propose["inputSchema"], json!({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"instructions":{"type":"string"},"reason":{"type":"string"}},"required":["name","description","instructions","reason"],"additionalProperties":false}));
+            let list = tools.iter().find(|t| t["name"] == "skill_list").unwrap();
+            assert_eq!(list["description"], "Lists the installed skills; with name, returns its complete instructions. Call it before proposing a change.");
+            assert_eq!(list["inputSchema"], json!({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}));
+        }
+    }
+    for (name, args, op) in [("skill_propose", json!({"name":"test","description":"Prueba","instructions":"Hazlo","reason":"Petición"}), "skill.propose"), ("skill_list", json!({}), "skill.list"), ("skill_list", json!({"name":"test"}), "skill.list")] {
+        let (result, request) = run(name, args.clone(), Some(json!({"id":1,"ok":true,"message":"pending"})));
+        assert_eq!(result["structuredContent"], json!({"message":"pending"}));
+        let mut expected = args; expected["id"] = json!(1); expected["actor"] = json!("mcp"); expected["op"] = json!(op); assert_eq!(request.unwrap(), expected);
+    }
+    for (name, args, expected) in [("skill_propose", json!({}), "missing argument: name"), ("skill_propose", json!({"name":"x","description":"x","instructions":"x"}), "missing argument: reason"), ("skill_propose", json!({"name":"x","description":"x","instructions":"x","reason":"x","extra":1}), "unknown argument: extra"), ("skill_list", json!({"name":1}), "invalid argument: name"), ("skill_list", json!({"extra":1}), "unknown argument: extra")] {
+        let (result, _) = run(name, args, None); assert_eq!(result["isError"], true); assert_eq!(result["content"][0]["text"], expected);
+    }
+    let (result, _) = run("skill_list", json!({}), Some(json!({"id":1,"error":{"message":"Error específico"}})));
+    assert_eq!(result["content"][0]["text"], "Error específico");
 }
 
 #[test]
