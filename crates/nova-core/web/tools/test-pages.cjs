@@ -39,5 +39,6 @@ test('router accepts known hashes and defaults to home', async () => {
   const { routeFor } = await load('router.js');
   assert.equal(routeFor('#cerebro'), 'cerebro');
   assert.equal(routeFor('#actividad'), 'actividad');
+  assert.equal(routeFor('#copias'), 'copias');
   assert.equal(routeFor('#unknown'), 'inicio');
 });
