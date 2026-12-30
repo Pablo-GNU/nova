@@ -577,6 +577,7 @@ mod unix {
         client: Arc<GssClient>,
         buffers: Buffers,
         session: String,
+        answered: Vec<String>,
     }
     impl crate::question_replay::Session for ReplaySession {
         async fn current(&mut self) -> Option<Value> {
@@ -587,6 +588,7 @@ mod unix {
             let resolved = self.client.answer(&self.session, id, Answer::Value(value.to_owned())).await
                 .map_err(|e| e.to_string())? == AnswerOutcome::Resolved;
             if resolved {
+                self.answered.push(id.to_owned());
                 if let Some(buffer) = self.buffers.lock().unwrap().get_mut(&self.session) {
                     buffer.questions.retain(|q| q["id"] != id);
                 }
@@ -614,11 +616,31 @@ mod unix {
             .ok_or_else(|| (ErrorCode::NotFound, "La pregunta ha cambiado; vuelve a leerla".into()))?;
         let values_present = r.values.is_some();
         let wanted = r.values.clone().unwrap_or_else(|| r.value.clone().into_iter().collect());
-        let mut adapter = ReplaySession { client, buffers, session: r.session.clone() };
+        let mut adapter = ReplaySession { client, buffers, session: r.session.clone(), answered: Vec::new() };
         let result = if round(&question).is_some() {
-            let _replaying = Replaying::new(&r.session);
-            crate::question_replay::answer_many(&mut adapter, &r.question, &wanted,
-                if values_present { r.value.as_deref() } else { None }, std::time::Duration::from_secs(10)).await
+            let replaying = Replaying::new(&r.session);
+            let result = crate::question_replay::answer_many(&mut adapter, &r.question, &wanted,
+                if values_present { r.value.as_deref() } else { None }, std::time::Duration::from_secs(10)).await;
+            if result.is_ok() {
+                let buffers = adapter.buffers.clone();
+                let session = adapter.session.clone();
+                let answered = adapter.answered.clone();
+                tokio::spawn(async move {
+                    let _replaying = replaying;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        loop {
+                            let pending = buffers.lock().unwrap().get(&session).is_some_and(|buffer| {
+                                buffer.attached && buffer.questions.iter().any(|question| {
+                                    question["id"].as_str().is_some_and(|id| !answered.iter().any(|old| old == id))
+                                })
+                            });
+                            if pending { break; }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }).await;
+                });
+            }
+            result
         } else {
             let text = r.value.as_deref().filter(|v| !v.trim().is_empty());
             let value = match (wanted.as_slice(), text) {

@@ -32,15 +32,18 @@ async fn replay_rounds_and_allow_concurrent_reads() {
                         let value = m["value"].as_str().unwrap().to_owned();
                         sent_tx.send((session.to_owned(), value.clone())).unwrap();
                         let (checked, n) = states.get_mut(session).unwrap();
-                        if value != "Done" {
+                        if value != "Done" && value != "Type something." && value != "otra cosa" {
                             let index = ["A", "B", "C"].iter().position(|label| value.ends_with(label)).unwrap();
                             checked[index] = !checked[index]; *n += 1;
                         }
                         let resolved = json!({"type":"resolved","session":session,"id":m["id"]});
                         write.lock().await.write_all(format!("{resolved}\n").as_bytes()).await.unwrap();
-                        if value != "Done" {
+                        if value != "Done" && value != "otra cosa" {
                             let title = if session == "changed" { "Other" } else { "Q" };
-                            let event = json!({"type":"event","session":session,"record":question(*n, *checked, title)});
+                            let record = if value == "Type something." {
+                                json!({"type":"extension_ui_request","id":(*n + 1).to_string(),"method":"input","title":title})
+                            } else { question(*n, *checked, title) };
+                            let event = json!({"type":"event","session":session,"record":record});
                             if session == "delay" {
                                 let write = write.clone();
                                 let signal = release_rx.recv();
@@ -69,13 +72,14 @@ async fn replay_rounds_and_allow_concurrent_reads() {
         let (tx, mut rx) = mpsc::channel(16);
         let handler = std::sync::Arc::new(Handler::new("node", tx));
         let request = |id: &str, kind: &str, payload: Value| decode_frame(&json!({"v":1,"id":id,"node":"node","type":kind,"payload":payload}).to_string()).unwrap();
-        for session in ["many", "single", "invalid", "changed", "delay", "other"] {
+        for session in ["many", "single", "invalid", "changed", "delay", "other", "text"] {
             handler.handle(request(session, "session.read", json!({"session":session}))).await;
             assert_eq!(serde_json::to_value(rx.recv().await.unwrap().message).unwrap()["type"], "session.read.result");
         }
         for (session, payload, expected) in [
             ("many", json!({"values":["A","C"]}), vec!["[ ] A", "[ ] C", "Done"]),
             ("single", json!({"value":"B"}), vec!["[ ] B", "Done"]),
+            ("text", json!({"values":["A"], "value":"otra cosa"}), vec!["[ ] A", "Type something.", "otra cosa"]),
         ] {
             let mut payload = payload; payload["session"] = json!(session); payload["question"] = json!("0");
             handler.handle(request(session, "session.answer.verified", payload)).await;
