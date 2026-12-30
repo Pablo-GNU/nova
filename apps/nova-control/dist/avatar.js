@@ -226,6 +226,15 @@
       choices.replaceChildren();
       for (const ask of state.asks) {
         if (deferredAsks.has(ask.attention_id)) continue;
+        const question=ask.question;
+        const rich=ask.options.some(option=>typeof option === 'string' && /^\[(?: |x)\] /i.test(option)) || (question && (question.multi || (Array.isArray(question.following) && question.following.length) || (Array.isArray(question.descriptions) && question.descriptions.some(Boolean))));
+        if (rich && !ask.answered) {
+          const title=doc.createElement('span'); title.textContent=ask.title || ''; choices.append(title);
+          const button=doc.createElement('button'); button.type='button'; button.textContent='Responder…';
+          button.addEventListener('click',()=>{ const badge=doc.getElementById('attention-badge'); if (badge) badge.click(); });
+          choices.append(button);
+          continue;
+        }
         if (ask.answered) {
           const accepted=doc.createElement('span'); accepted.textContent='Respuesta: '+ask.choice; choices.append(accepted);
         }
@@ -305,6 +314,17 @@
       }
       const previous=state;
       state=reduceAvatar(state,event);
+      const newAsks=state.asks.filter(ask=>!previous.asks.includes(ask));
+      if (newAsks.length && transport.listAttention) {
+        Promise.resolve().then(()=>transport.listAttention()).then(result=>{
+          for (const ask of newAsks) {
+            if (!state.asks.includes(ask)) continue;
+            const item=(result.items || []).find(item=>item.id === ask.attention_id && item.question_id === ask.question_id);
+            if (item && item.question) ask.question=item.question;
+          }
+          render();
+        }).catch(()=>{});
+      }
       if (event.type === 'chat-event' && typeof payload.chat_id === 'string') {
         const latest=['final','error','cancelled'].includes(payload.kind) ? turns.get(payload.chat_id) : [...turns.values()].filter(turn=>turn.assistant !== undefined).pop();
         if (latest) state.lastMessage=latest.assistant;
