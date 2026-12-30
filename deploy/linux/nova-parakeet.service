@@ -1,0 +1,16 @@
+[Unit]
+Description=Nova Parakeet Wyoming sidecar
+
+[Service]
+ExecStart=%h/.local/share/nova-speech/parakeet/env/bin/python %h/.local/share/nova-speech/parakeet/nova-parakeet.py
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=default.target

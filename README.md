@@ -55,7 +55,7 @@ flowchart LR
 - Node.js to build and test the web pages, and for brain setup; the brain also requires bubblewrap on Linux.
 - A systemd user manager for the documented Linux services; Windows uses a logon task.
 - Tailscale on core and iPhone, with MagicDNS and HTTPS certificates enabled, for the PWA.
-- Optional speech services: faster-whisper and Piper on the core host for voice. Text and core operation do not require them. See [Linux deployment](docs/deploy-linux.md#speech-services-voice).
+- Optional speech services: faster-whisper and Piper on the core host for voice; [Parakeet](deploy/linux/parakeet.md) is an optional faster speech recognizer. Text and core operation do not require them. See [Linux deployment](docs/deploy-linux.md#speech-services-voice).
 - A configured brain provider and its credentials for answers. Network and build requirements vary by component; see the linked deployment guides.
 
 ## Quick start

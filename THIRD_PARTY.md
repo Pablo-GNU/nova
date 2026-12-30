@@ -2,6 +2,8 @@
 
 This inventory covers identified material present in the repository, not dependencies downloaded by Cargo or npm. Nova's MIT license does not replace the licenses below; retain the applicable notices in source and binary distributions.
 
+The optional Parakeet sidecar downloads NVIDIA's [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), converted to ONNX by [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx). Both model and conversion are CC BY 4.0; the conversion modifies the original. See the [CC BY 4.0 legal code](https://creativecommons.org/licenses/by/4.0/legalcode.en) and [provisioning guide](deploy/linux/parakeet.md). The optional onnx-asr dependency is MIT licensed.
+
 | Repository path | Origin and license | License text |
 | --- | --- | --- |
 | [`firmware/esp32/components/ui/qrcodegen.c`](firmware/esp32/components/ui/qrcodegen.c) and [`qrcodegen.h`](firmware/esp32/components/ui/include/ui/qrcodegen.h) | Project Nayuki QR-Code-generator v1.8.0; MIT. | [Source notice](firmware/esp32/components/ui/qrcodegen.c) |
