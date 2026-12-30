@@ -129,10 +129,10 @@ fn tools(allow_exec: bool, allow_write: bool, allow_sessions: bool, allow_deskto
         list.push(json!({"name":"fs_write","description":"Write a file, modifying the node; dispatch is audited.","inputSchema":{"type":"object","properties":{"node":node,"path":path,"content":{"type":"string"},"encoding":{"type":"string","enum":["utf-8","base64"],"default":"utf-8"},"overwrite":{"type":"boolean","default":false}},"required":["node","path","content"],"additionalProperties":false}}));
     }
     if allow_schedule {
-        let description = "Convert natural-language time to a 5-field cron in Europe/Madrid. ALWAYS confirm the returned describe_es and next run time to the user. For voice, ask which control device should read aloud; use node_list and select devices whose role is control.";
+        let description = "Convert natural-language time to a 5-field cron in Europe/Madrid. ALWAYS confirm the returned describe_es and next run time to the user. If the user writes and did not say it, ask once whether the result should be read aloud and where; if the user speaks, do not ask: it is read on the device they used. Several devices and named groups are allowed.";
         let id = json!({"type":"string","description":"Scheduled task ID."});
         let string = json!({"type":"string"});
-        let delivery = json!({"type":"object","properties":{"ntfy":{"type":"boolean"},"voice_device":{"type":["string","null"]},"conversation":{"type":"boolean"}},"additionalProperties":false});
+        let delivery = json!({"type":"object","properties":{"ntfy":{"type":"boolean"},"voice_device":{"type":["string","null"],"description":"Old single-device form; prefer voice_targets."},"voice_targets":{"type":"array","maxItems":16,"description":"Devices or groups that read the result aloud. Omit it when the user did not say where: a request made by voice is read on the same device.","items":{"oneOf":[{"type":"object","properties":{"device":{"type":"string","minLength":1}},"required":["device"],"additionalProperties":false},{"type":"object","properties":{"group":{"type":"string","minLength":1}},"required":["group"],"additionalProperties":false}]}},"conversation":{"type":"boolean"}},"additionalProperties":false});
         for (name, properties, required) in [
             ("schedule_list", json!({}), json!([])),
             ("schedule_create", json!({"name":string,"instruction":string,"cron":string,"deliver":delivery}), json!(["name","instruction","cron"])),
@@ -1390,7 +1390,16 @@ fn schedule_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> 
     if let Some(deliver) = args.get("deliver") {
         let deliver = deliver.as_object().ok_or("invalid argument: deliver")?;
         for (key, value) in deliver {
-            let valid = match key.as_str() { "ntfy" | "conversation" => value.is_boolean(), "voice_device" => value.is_null() || value.as_str().is_some_and(|s| !s.trim().is_empty()), _ => false };
+            let valid = match key.as_str() {
+                "ntfy" | "conversation" => value.is_boolean(),
+                "voice_device" => value.is_null() || value.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "voice_targets" => value.as_array().is_some_and(|targets| targets.len() <= 16 && targets.iter().all(|target| {
+                    target.as_object().is_some_and(|object| object.len() == 1 && object.iter().all(|(key, value)| {
+                        matches!(key.as_str(), "device" | "group") && value.as_str().is_some_and(|s| !s.trim().is_empty())
+                    }))
+                })),
+                _ => false,
+            };
             if !valid { return Err(format!("invalid argument: deliver.{key}")); }
         }
     }

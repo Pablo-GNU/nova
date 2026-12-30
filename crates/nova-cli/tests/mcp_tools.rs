@@ -1138,11 +1138,46 @@ fn schedule_tools_forward_gate_and_listing() {
         for (name, _, _, _) in &cases { assert_eq!(tools.iter().any(|t| t["name"] == *name), enabled, "{name}"); }
         if enabled {
             let description = tools.iter().find(|t| t["name"] == "schedule_create").unwrap()["description"].as_str().unwrap();
-            for phrase in ["5-field cron", "Europe/Madrid", "ALWAYS", "describe_es", "next", "node_list", "control"] { assert!(description.contains(phrase), "{phrase}"); }
+            for phrase in ["5-field cron", "Europe/Madrid", "ALWAYS", "describe_es", "next"] { assert!(description.contains(phrase), "{phrase}"); }
         }
     }
     let (result, requests) = mutating("schedule_create", json!({"name":"n","instruction":"i","cron":"bad"}), "--allow-schedule", vec![vec![json!({"id":1,"ok":false,"error":{"code":"invalid","message":"Expresión cron no válida"}})]]);
     assert_eq!(requests.len(), 1); assert_eq!(result["isError"], true); assert_eq!(result["content"][0]["text"], "invalid: Expresión cron no válida");
+}
+
+#[test]
+fn schedule_voice_targets_schema_and_description() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nova")).arg("mcp").arg("--allow-schedule").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+    let out = wait_with_deadline(child);
+    assert_eq!(out.status.code(), Some(0)); assert!(out.stderr.is_empty());
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for name in ["schedule_create", "schedule_update"] {
+        let tool = response["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        assert!(tool["description"].as_str().unwrap().contains("If the user writes and did not say it, ask once whether the result should be read aloud and where; if the user speaks, do not ask: it is read on the device they used. Several devices and named groups are allowed."));
+        let delivery = &tool["inputSchema"]["properties"]["deliver"]["properties"];
+        assert_eq!(delivery["voice_device"]["description"], "Old single-device form; prefer voice_targets.");
+        assert_eq!(delivery["voice_targets"], json!({"type":"array","maxItems":16,"description":"Devices or groups that read the result aloud. Omit it when the user did not say where: a request made by voice is read on the same device.","items":{"oneOf":[{"type":"object","properties":{"device":{"type":"string","minLength":1}},"required":["device"],"additionalProperties":false},{"type":"object","properties":{"group":{"type":"string","minLength":1}},"required":["group"],"additionalProperties":false}]}}));
+    }
+}
+
+#[test]
+fn schedule_voice_targets_validation_and_forwarding() {
+    for name in ["schedule_create", "schedule_update"] {
+        let base = if name == "schedule_create" { json!({"name":"n","instruction":"i","cron":"0 7 * * *"}) } else { json!({"task_id":"t"}) };
+        for targets in [json!([]), json!([{"device":" d "},{"group":"g"}]), json!((0..16).map(|i| json!({"device":format!("d{i}")})).collect::<Vec<_>>())] {
+            let mut args = base.clone(); args["deliver"] = json!({"voice_targets":targets});
+            let (result, requests) = mutating(name, args.clone(), "--allow-schedule", vec![vec![json!({"id":1,"ok":true})]]);
+            assert_eq!(result["structuredContent"], json!({}));
+            let mut expected = args; expected["id"] = json!(1); expected["actor"] = json!("mcp"); expected["op"] = json!("schedule"); expected["action"] = json!(if name == "schedule_create" {"create"} else {"update"});
+            assert_eq!(requests, vec![expected]);
+        }
+        for targets in [json!(null), json!({}), json!([{}]), json!([{"device":""}]), json!([{"group":"  "}]), json!([{"device":5}]), json!([{"other":"x"}]), json!([{"device":"x","group":"g"}]), json!([{"device":"x","extra":1}]), json!(["x"]), json!(vec![json!({"device":"x"});17])] {
+            let mut args = base.clone(); args["deliver"] = json!({"voice_targets":targets});
+            let (result, requests) = mutating(name, args, "--allow-schedule", vec![]);
+            assert_eq!(result["isError"], true); assert_eq!(result["content"][0]["text"], "invalid argument: deliver.voice_targets"); assert!(requests.is_empty());
+        }
+    }
 }
 
 #[test]
