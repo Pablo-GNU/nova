@@ -10,6 +10,7 @@
 })(typeof window === 'undefined' ? null : window, function () {
   'use strict';
   const ScheduleTime = typeof window !== 'undefined' ? window.ScheduleTime : require('./schedule-time.js');
+  const TaskEditor = typeof window !== 'undefined' ? window.TaskEditor : require('./task-editor.js');
   function client(invoke) {
     return {
       list: () => invoke('schedule_list'),
@@ -49,9 +50,8 @@
     const el = id => doc.getElementById(id);
     const dialog=el('schedules-dialog'), title=el('schedules-title'), status=el('schedules-status');
     const items=el('schedules-items'), back=el('schedules-back');
-    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, editing=false, editId=null, controlId=null, targetRun=null;
+    let tasks=[], selected=null, runs=[], loadingRuns=false, revision=0, detailRevision=0, active=null, controlId=null, targetRun=null;
     const pendingRuns=new Set(), expandedRuns=new Set();
-    const form=el('schedule-form'), field=id=>el('schedule-'+id);
     const confirmDelete=options.confirm || (message=>window.confirm(message));
     const element = (tag, text, className) => {
       const node=({button:()=>doc.createElement('button'),span:()=>doc.createElement('span'),p:()=>doc.createElement('p'),section:()=>doc.createElement('section'),div:()=>doc.createElement('div'),header:()=>doc.createElement('header'),h4:()=>doc.createElement('h4'),small:()=>doc.createElement('small'),pre:()=>doc.createElement('pre'),option:()=>doc.createElement('option')})[tag]();
@@ -101,19 +101,21 @@
       toggle.setAttribute('role','switch'); toggle.setAttribute('aria-checked',String(task.enabled)); toggle.setAttribute('aria-label',`Activar ${task.name}`);
       header.append(element('h4',task.name),toggle); card.append(header);
       const strip=element('div',undefined,'task-strip');
-      const panel=(label)=>{ const node=element('div',undefined,'task-panel'); node.append(element('span',label,'task-panel-label')); strip.append(node); return node; };
-      const when=panel('Cuándo'), whenBody=element('div',undefined,'task-panel-body'), whenText=element('span',ScheduleTime.describe(task.cron));
+      const panel=(label,part,aria)=>{ const node=button('',()=>openEditor(task,part)); node.className='task-panel'; node.setAttribute('aria-label',aria); node.append(element('span',label,'task-panel-label')); strip.append(node); return node; };
+      const when=panel('Cuándo','when','Cambiar cuándo'), whenBody=element('div',undefined,'task-panel-body'), whenText=element('span',ScheduleTime.describe(task.cron));
       if (task.enabled) whenText.append(element('small',ScheduleTime.nextText(task.next_run_at?.unix,Date.now())));
       whenBody.append(icon(icons.clock),whenText); when.append(whenBody);
-      const what=panel('Qué hace'), whatBody=element('div',undefined,'task-panel-body'), instruction=element('span',task.instruction || '','task-instruction');
+      const what=panel('Qué hace','what','Cambiar qué hace'), whatBody=element('div',undefined,'task-panel-body'), instruction=element('span',task.instruction || '','task-instruction');
       instruction.setAttribute('title',task.instruction || ''); whatBody.append(icon(icons.note),instruction); what.append(whatBody);
-      const where=panel('Te avisa en'), destinations=element('div',undefined,'task-destinations');
+      const where=panel('Te avisa en','where','Cambiar dónde te avisa'), destinations=element('div',undefined,'task-destinations');
       const addDestination=(label,path)=>{ const chip=element('span',undefined,'task-destination'); chip.append(icon(path),element('span',label)); destinations.append(chip); };
       if (task.deliver?.conversation) addDestination('Conversación',icons.chat);
       if (task.deliver?.ntfy) addDestination('Aviso en el móvil',icons.phone);
-      const devices=task.deliver?.voice_device; for (const id of (Array.isArray(devices) ? devices : devices ? [devices] : [])) addDestination(id===controlId ? 'Este dispositivo' : id,icons.device);
+      const devices=task.deliver?.voice_devices || task.deliver?.voice_device; for (const id of (Array.isArray(devices) ? devices : devices ? [devices] : [])) addDestination(id===controlId ? 'Este dispositivo' : id,icons.device);
       if (!destinations.children.length) addDestination('Solo queda guardado',icons.note);
-      where.append(destinations); card.append(strip);
+      where.append(destinations);
+      if (active?.id===task.id) { card.append(active.editor.element); }
+      else card.append(strip);
       const foot=element('div',undefined,'task-foot'), speech=element('div',undefined,'task-speech');
       const worried=task.last_run?.status==='error';
       const face=icon(worried ? 'M12 1a11 11 0 1 0 0 22 11 11 0 0 0 0-22zM6 9l3 1m6 0 3-1M8 18q4-4 8 0' : 'M12 1a11 11 0 1 0 0 22 11 11 0 0 0 0-22zM6 10h3m6 0h3M8 15q4 4 8 0','task-face');
@@ -125,7 +127,9 @@
       const running=task.last_run?.status==='running' || pendingRuns.has(task.id);
       const run=button(running ? 'Ejecutando…' : 'Ejecutar ahora',async()=>{ pendingRuns.add(task.id); render(); await action(()=>transport.runNow(task.id)); pendingRuns.delete(task.id); render(); });
       run.disabled=running; run.className='comic-button task-run'; foot.append(run);
-      const edit=button('Editar todo',()=>openForm(task)); edit.className='comic-button task-edit'; foot.append(edit); card.append(foot);
+      const edit=button('Editar todo',()=>openEditor(task,null)); edit.className='comic-button task-edit'; foot.append(edit);
+      if (!active || active.id!==task.id || active.part) card.append(foot);
+      card._openers={when,what,where,all:edit}; card._taskId=task.id;
       if (selected===task.id) {
         const historyList=element('div',undefined,'task-runs');
         if (loadingRuns) historyList.append(element('p','Cargando ejecuciones…'));
@@ -145,65 +149,51 @@
       return card;
     }
     function render() {
-      if (editing) return;
-      form.hidden=true; items.hidden=false; items.replaceChildren();
+      const focused=active?.editor.element.contains?.(doc.activeElement) ? doc.activeElement : null;
+      const selection=focused && typeof focused.selectionStart==='number' ? [focused.selectionStart,focused.selectionEnd] : null;
+      items.hidden=false; items.replaceChildren();
       if (selected && !tasks.some(value=>value.id===selected)) { selected=null; detailRevision++; }
       back.hidden=true; title.textContent='Tareas';
-      const create=button('+ Nueva tarea',()=>openForm(null)); create.className='comic-button task-new'; items.append(create);
-      if (!tasks.length) items.append(element('p','Todavía no tienes tareas programadas.'));
-      for (const task of tasks) items.append(taskCard(task));
+      const create=button('+ Nueva tarea',()=>openEditor(null,null)); create.className='comic-button task-new'; items.append(create);
+      if (active?.id===null) { if (!active.card) active.card=taskCard({id:null,name:'Nueva tarea',enabled:true,cron:'*/30 * * * *',deliver:{}}); items.append(active.card); }
+      if (!tasks.length && !active) items.append(element('p','Todavía no tienes tareas programadas.'));
+      for (const task of tasks) { if (active?.id===task.id) { if (!active.card) active.card=taskCard(task); items.append(active.card); } else items.append(taskCard(task)); }
+      if (active && active.id!==null && !tasks.some(t=>t.id===active.id)) items.append(active.card);
+      if (focused) { focused.focus(); if (selection) focused.setSelectionRange?.(...selection); }
     }
-    function updatePreset() {
-      const kind=field('preset').value;
-      field('time-row').hidden=kind==='advanced';
-      field('day-row').hidden=kind!=='weekly';
-      field('cron-row').hidden=kind!=='advanced';
+    function closeEditor() {
+      if (!active) return;
+      const previous=active; active=null; status.textContent=''; render();
+      const card=previous.isNew ? null : items.children && [...items.children].find(node=>node._taskId===previous.id);
+      (card?._openers?.[previous.part || 'all'] || items.children[0])?.focus?.();
     }
-    function openForm(task) {
-      editing=true; editId=task?.id || null; detailRevision++; status.textContent='';
-      items.hidden=true; form.hidden=false; back.hidden=false;
-      title.textContent=task ? 'Editar tarea' : 'Nueva tarea';
-      field('name').value=task?.name || ''; field('instruction').value=task?.instruction || '';
-      const preset=task ? cronToPreset(task.cron) : {kind:'daily',time:'07:00'};
-      field('preset').value=preset.kind; field('time').value=preset.time || '07:00';
-      field('day').value=String(preset.day ?? 1); field('cron').value=preset.cron || '';
-      field('ntfy').checked=!!task?.deliver?.ntfy; field('conversation').checked=!!task?.deliver?.conversation;
-      const voice=task?.deliver?.voice_device || null; field('voice').checked=!!voice;
-      const device=field('device'); device.replaceChildren();
-      for (const id of [...new Set([controlId,voice].filter(Boolean))]) {
-        const option=element('option',id===controlId ? 'Este dispositivo' : id); option.value=id; device.append(option);
-      }
-      device.value=voice || controlId || ''; device.disabled=!field('voice').checked;
-      field('delete').hidden=!task; updatePreset();
+    function openEditor(task, part) {
+      if (active && active.editor.isDirty() && !confirmDelete('Hay cambios sin guardar. ¿Descartarlos?')) return;
+      active=null;
+      const multiple=typeof transport.voiceTargets==='function';
+      const targets=multiple ? transport.voiceTargets() : [{id:controlId,name:'Este dispositivo',online:true,this_device:true}];
+      const state={id:task?.id ?? null,isNew:!task,part,card:null,editor:null}; active=state; status.textContent='';
+      state.editor=TaskEditor.create({doc,task,parts:part?[part]:['when','what','where'],targets,multiple,showUnknown:multiple,
+        onCancel:()=>closeEditor(),
+        onSave:async value=>{
+          const voices=value.deliver.voice_devices;
+          const deliver=multiple ? value.deliver : {conversation:value.deliver.conversation,ntfy:value.deliver.ntfy,voice_device:voices[0] || null};
+          const payload={...(state.id!==null ? {id:state.id} : {}),...value,deliver};
+          state.editor.setBusy(true); const before=revision, result=await action(()=>transport.upsert(payload)); state.editor.setBusy(false);
+          if (!result) { state.editor.setError(status.textContent); return; }
+          if (before===revision && result.task) tasks=[...tasks.filter(t=>t.id!==result.task.id),result.task];
+          if (active===state) { if (state.id===null && result.task) state.id=result.task.id; closeEditor(); }
+        },
+        onDelete:task ? async()=>{
+          if (!confirmDelete('¿Borrar esta tarea programada?')) return;
+          state.editor.setBusy(true); const before=revision, result=await action(()=>transport.delete(state.id)); state.editor.setBusy(false);
+          if (!result) { state.editor.setError(status.textContent); return; }
+          if (before===revision) tasks=tasks.filter(t=>t.id!==state.id);
+          if (active===state) closeEditor();
+        } : null
+      });
+      render(); state.editor.focus();
     }
-    field('preset').addEventListener('change',updatePreset);
-    field('voice').addEventListener('change',()=>{ field('device').disabled=!field('voice').checked; });
-    form.addEventListener('submit',async event=>{
-      event.preventDefault();
-      const name=field('name').value.trim(), instruction=field('instruction').value.trim();
-      let cron;
-      try {
-        if (!name || !instruction) throw new Error('Escribe un nombre y una instrucción.');
-        cron=presetToCron({kind:field('preset').value,time:field('time').value,day:Number(field('day').value),cron:field('cron').value});
-        if (field('voice').checked && !field('device').value) throw new Error('No se pudo identificar el dispositivo de voz.');
-      } catch (error) { status.textContent=error.message; return; }
-      const task={...(editId ? {id:editId} : {}),name,instruction,cron,deliver:{ntfy:field('ntfy').checked,conversation:field('conversation').checked,voice_device:field('voice').checked ? field('device').value : null}};
-      field('save').disabled=true; field('delete').disabled=true;
-      const before=revision, result=await action(()=>transport.upsert(task));
-      field('save').disabled=false; field('delete').disabled=false;
-      if (!result) return;
-      if (before===revision && result.task) tasks=[...tasks.filter(value=>value.id!==result.task.id),result.task];
-      editing=false; selected=null; render();
-    });
-    field('delete').addEventListener('click',async()=>{
-      if (!editId || !confirmDelete('¿Borrar esta tarea programada?')) return;
-      const id=editId, before=revision; field('save').disabled=true; field('delete').disabled=true;
-      const result=await action(()=>transport.delete(id));
-      field('save').disabled=false; field('delete').disabled=false;
-      if (!result) return;
-      if (before===revision) tasks=tasks.filter(task=>task.id!==id);
-      editing=false; selected=null; render();
-    });
     async function openTask(id, run=null) {
       targetRun=run; expandedRuns.clear(); if (run) expandedRuns.add(run); selected=id; runs=[]; loadingRuns=true; const request=++detailRevision; status.textContent=''; render();
       const result=await action(()=>transport.runs(id,20));
@@ -215,7 +205,7 @@
     }
     async function open() {
       if (typeof window !== 'undefined' && window.settingsView) await window.settingsView.openTab('schedules');
-      dialog.hidden=false; editing=false; selected=null; targetRun=null; const request=++detailRevision; status.textContent=''; render();
+      dialog.hidden=false; selected=null; targetRun=null; const request=++detailRevision; status.textContent=''; render();
       const before=revision;
       const result=await action(()=>transport.list());
       if (result && request===detailRevision && !dialog.hidden) {
@@ -246,7 +236,7 @@
     const openButton=el('schedules-open'), closeButton=el('schedules-close');
     if (openButton) openButton.addEventListener('click',()=>{ void open(); });
     if (closeButton) closeButton.addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
-    back.addEventListener('click',()=>{ if (editing) { editing=false; } else { selected=null; detailRevision++; } status.textContent=''; render(); });
+    back.addEventListener('click',()=>{ if (active) closeEditor(); else { selected=null; detailRevision++; status.textContent=''; render(); } });
     await listen('schedule-changed',event=>{
       if (!Array.isArray(event.payload)) return;
       revision++; tasks=event.payload; render();

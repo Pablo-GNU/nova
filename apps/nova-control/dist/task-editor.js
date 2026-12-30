@@ -4,7 +4,7 @@
   if (root) root.TaskEditor = api;
 })(typeof window === 'undefined' ? null : window, function (ScheduleTime) {
   'use strict';
-  function create({doc, task, parts = ['when','what','where'], targets = [], multiple = false, onSave, onCancel, onDelete}) {
+  function create({doc, task, parts = ['when','what','where'], targets = [], multiple = false, showUnknown = true, onSave, onCancel, onDelete}) {
     const base = task || {name:'', instruction:'', cron:'*/30 * * * *', deliver:{conversation:true, ntfy:false, voice_devices:[]}};
     const delivery = base.deliver || {};
     let voices = Array.isArray(delivery.voice_devices) ? [...delivery.voice_devices] : delivery.voice_device ? [delivery.voice_device] : [];
@@ -61,12 +61,14 @@
       whereBox.replaceChildren();
       function toggle(label, checked, action) { const b=btn(label,()=>{action();updateWhere();}); b.className='task-editor-toggle'; b.setAttribute('role','checkbox'); b.setAttribute('aria-checked',String(checked)); const mark=node('span','task-editor-check',checked?'✓':'');mark.setAttribute('aria-hidden','true');b.append(mark);whereBox.append(b); }
       toggle('Conversación',conversation,()=>{conversation=!conversation;});toggle('Aviso en el móvil',ntfy,()=>{ntfy=!ntfy;});whereBox.append(node('strong',null,'Leer en voz alta en'));
-      const rows=[...targets,...voices.filter(id=>!targets.some(t=>t.id===id)).map(id=>({id,name:id,online:true}))];
+      const rows=[...targets,...(showUnknown ? voices.filter(id=>!targets.some(t=>t.id===id)).map(id=>({id,name:id,online:true})) : [])];
       rows.forEach(t=>toggle(`${t.name}${t.this_device?' · este dispositivo':''}${t.online === false?' · sin conexión':''}`,voices.includes(t.id),()=>{voices=voices.includes(t.id)?voices.filter(id=>id!==t.id):multiple?[...voices,t.id]:[t.id];}));
       note.hidden=conversation || ntfy || voices.length>0;
     }
     if (parts.includes('where')) { const section=node('section','task-editor-section');right.append(section);section.append(node('strong',null,'Dónde'));whereBox=node('div','task-editor-targets');section.append(whereBox);note=node('p','task-editor-note','No te avisará; el resultado queda en el historial');section.append(note);updateWhere(); }
     const status=node('p','task-editor-error');status.setAttribute('role','alert');element.append(status);
+    const snapshot=()=>JSON.stringify([nameField?.input.value,instructionField?.input.value,kind,every,unit,time,days,cronText,conversation,ntfy,voices]);
+    const initialSnapshot=snapshot();
     function save() {
       if (busy) return;
       let first=null, cron=base.cron;
@@ -78,8 +80,8 @@
       if (onSave) onSave({name:nameField?nameField.input.value:base.name,instruction:instructionField?instructionField.input.value:base.instruction,cron,deliver:parts.includes('where')?{conversation,ntfy,voice_devices:[...voices]}:{conversation:!!delivery.conversation,ntfy:!!delivery.ntfy,voice_devices:[...voices]}});
     }
     const actions=node('div','task-editor-actions');element.append(actions);const saveButton=btn('Guardar',save);saveButton.className+=' task-editor-save';actions.append(saveButton,btn('Cancelar',()=>{if(onCancel)onCancel();}));if(onDelete && allParts){const d=btn('Borrar tarea',onDelete);d.className+=' task-editor-delete';actions.append(d);}
-    element.addEventListener('keydown',e=>{if(busy)return;if(e.key==='Escape'){e.preventDefault();if(onCancel)onCancel();}else if(e.key==='Enter' && String(e.target.tagName).toLowerCase()==='input'){e.preventDefault();save();}});
-    return {element,focus(){const target=nameField?.input || instructionField?.input || radioBox?.children[0] || whereBox?.children[0] || saveButton;target.focus();},setBusy(value){busy=!!value;controls.forEach(c=>{c.disabled=busy;});element.setAttribute('aria-busy',String(busy));},setError(text){status.textContent=text || '';}};
+    element.addEventListener('keydown',e=>{if(busy)return;if(e.key==='Escape'){e.preventDefault();e.stopPropagation?.();if(onCancel)onCancel();}else if(e.key==='Enter' && String(e.target.tagName).toLowerCase()==='input'){e.preventDefault();save();}});
+    return {element,isDirty(){return snapshot()!==initialSnapshot;},focus(){const target=nameField?.input || instructionField?.input || radioBox?.children[0] || whereBox?.children[0] || saveButton;target.focus();},setBusy(value){busy=!!value;controls.forEach(c=>{c.disabled=busy;});element.setAttribute('aria-busy',String(busy));},setError(text){status.textContent=text || '';}};
   }
   return {create};
 });

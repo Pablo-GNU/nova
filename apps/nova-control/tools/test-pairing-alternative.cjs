@@ -11,7 +11,7 @@ assert.match(html, /id="settings-core-alternative"/);
 assert.match(html, /id="pairing-error"/);
 assert.match(settings, /settings_set_core_alternative/);
 assert.doesNotMatch(html, /IP del iPhone:/);
-assert.match(html, /Avisar en el teléfono/);
+assert.match(fs.readFileSync(path.join(__dirname, '../dist/task-editor.js'), 'utf8'), /Aviso en el móvil/);
 const ids = ['pairing-error', 'pairing-details', 'fingerprint', 'endpoint', 'pairing-desktop'];
 const nodes = Object.fromEntries(ids.map(id => [id, {hidden: false, textContent: '', replaceChildren(){}, setAttribute(){}, append(){}}]));
 const document = {getElementById: id => nodes[id], createElement: () => ({textContent: ''})};
