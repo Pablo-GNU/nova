@@ -79,6 +79,43 @@ names or recovery; stop the daemon first and archive any existing `server/server
 using it.
 The CA rotation is described in the [CA rotation design](design/ca-rotation.md).
 
+## Backups
+
+Backups contain the core database, keys and certificates, settings, brain memory, sessions,
+credentials and custom skills. They exclude received files, reproducible runtime files, voice
+models, sockets and locks. The service environment file `~/.config/nova/core.env` and the speech
+services are outside the archive; save them separately.
+
+First set a passphrase as the core user. Losing it makes the copies unrecoverable.
+
+```sh
+STATE="$HOME/.local/state/nova-core"
+nova-core backup passphrase --state-dir "$STATE"
+nova-core backup now --state-dir "$STATE"
+nova-core backup list --state-dir "$STATE"
+nova-core backup verify NAME --state-dir "$STATE"
+```
+
+A downloaded archive can be verified without the old state:
+
+```sh
+nova-core backup verify /path/to/copy.novabackup
+```
+
+Stop core before restoring into a new, non-existing directory:
+
+```sh
+systemctl --user stop nova-core.service
+nova-core backup restore /path/to/copy.novabackup --to "$HOME/.local/state/nova-core-restored"
+```
+
+Move the previous state aside, put the restored directory in its place, run
+`nova-core brain --state-dir "$STATE" setup`, and start core. Devices paired after the copy
+must be paired again.
+
+Automatic copies run daily from 04:00 Europe/Madrid, with up to three attempts; the last seven
+days are kept. A notice appears only if the daily copy fails.
+
 ## Speech services (voice)
 
 Spanish is currently the only supported language for replies and speech recognition; Spanish sentences may include English technical terms such as push or deploy.
