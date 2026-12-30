@@ -3391,6 +3391,83 @@ async fn voice_devices_get_lists_online_control() {
 }
 
 #[tokio::test]
+async fn voice_devices_filter_stored_nodes() {
+    let (_tmp, store, server, mut client) = chat_fixture().await;
+    for (id, role, status) in [("offline-control", Role::Control, NodeStatus::Offline), ("revoked-control", Role::Control, NodeStatus::Revoked), ("ordinary-node", Role::Node, NodeStatus::Offline)] {
+        store.insert_node(&Node { id: id.into(), display_name: id.into(), parent_id: None, os: "linux".into(), user: "u".into(), host: "h".into(), fingerprint: id.into(), role, status, bound_at: 0, last_seen: None, client_version: None, inventory_json: None }).unwrap();
+    }
+    client.send(&Envelope::new("filtered", "control", None, Message::ControlVoiceDevicesGet(nova_proto::ControlVoiceDevicesGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert_eq!(reply.r#ref.as_deref(), Some("filtered"));
+    let Message::ControlVoiceDevicesResult(result) = reply.message else { panic!() };
+    assert!(result.devices.iter().any(|d| d.id == "control" && d.online));
+    assert!(result.devices.iter().any(|d| d.id == "offline-control" && !d.online));
+    assert!(!result.devices.iter().any(|d| d.id == "revoked-control" || d.id == "ordinary-node"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn voice_groups_roundtrip_broadcast_and_errors() {
+    use nova_proto::{ControlVoiceGroupDelete, ControlVoiceGroupPut, ErrorCode};
+    let (tmp, store, server, mut client) = chat_fixture().await;
+    let mut second = second_control_with_minor(&tmp, &store, &server, 20).await;
+    let mut old = named_control_with_minor(&tmp, &store, &server, "voice-old", 19).await;
+    store.set_setting("approvals.device.control", "1").unwrap();
+    let put = |id: Option<String>, name: &str, devices: Vec<String>| Message::ControlVoiceGroupPut(ControlVoiceGroupPut { id, name: name.into(), devices });
+    let mut group_id = String::new();
+    for (request, name) in [("create", "Sala"), ("rename", "Cocina"), ("delete", "")] {
+        let message = match request {
+            "create" => put(None, name, vec!["control".into()]),
+            "rename" => put(Some(group_id.clone()), name, vec!["control".into()]),
+            _ => Message::ControlVoiceGroupDelete(ControlVoiceGroupDelete { id: group_id.clone() }),
+        };
+        client.send(&Envelope::new(request, "control", None, message)).await.unwrap();
+        let Event::Message(reply) = tokio::time::timeout(Duration::from_secs(3), async { loop {
+            let event = next_reply(&mut client).await;
+            if matches!(&event, Event::Message(e) if e.r#ref.as_deref() == Some(request)) { break event; }
+        }}).await.unwrap() else { panic!() };
+        assert_eq!(reply.r#ref.as_deref(), Some(request));
+        let Message::ControlVoiceDevicesResult(result) = reply.message else { panic!("expected voice result") };
+        if request == "delete" { assert!(result.groups.is_empty()); } else {
+            assert_eq!(result.groups.len(), 1);
+            assert_eq!(result.groups[0].name, name);
+            assert_eq!(result.groups[0].devices, vec!["control"]);
+            group_id = result.groups[0].id.clone();
+        }
+        let Event::Message(push) = tokio::time::timeout(Duration::from_secs(3), async { loop {
+            let event = next_reply(&mut second).await;
+            if matches!(&event, Event::Message(e) if matches!(e.message, Message::ControlVoiceDevicesResult(_))) { break event; }
+        }}).await.unwrap() else { panic!() };
+        assert_eq!(push.r#ref, None);
+        assert!(matches!(push.message, Message::ControlVoiceDevicesResult(r) if r == result));
+        assert!(tokio::time::timeout(Duration::from_millis(200), async { loop {
+            if let Event::Message(e) = next_reply(&mut old).await { if matches!(e.message, Message::ControlVoiceDevicesResult(_)) { break; } }
+        }}).await.is_err());
+    }
+    old.send(&Envelope::new("old-get", "voice-old", None, Message::ControlVoiceDevicesGet(nova_proto::ControlVoiceDevicesGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut old).await else { panic!() };
+    assert_eq!(reply.r#ref.as_deref(), Some("old-get"));
+    assert!(matches!(reply.message, Message::Error(e) if e.code == ErrorCode::Unsupported));
+    client.send(&Envelope::new("seed", "control", None, put(None, "Sala", vec![]))).await.unwrap();
+    let reply = loop { if let Event::Message(reply) = next_reply(&mut client).await { if reply.r#ref.as_deref() == Some("seed") { break reply; } } };
+    let Message::ControlVoiceDevicesResult(seed) = reply.message else { panic!() };
+    for (id, message, code, text) in [
+        ("duplicate", put(None, "sala", vec![]), ErrorCode::Invalid, "Ya existe un grupo con ese nombre"),
+        ("device", put(None, "Other", vec!["missing".into()]), ErrorCode::Invalid, "Dispositivo desconocido: missing"),
+        ("group", Message::ControlVoiceGroupDelete(ControlVoiceGroupDelete { id: "missing".into() }), ErrorCode::NotFound, "El grupo no existe"),
+    ] {
+        client.send(&Envelope::new(id, "control", None, message)).await.unwrap();
+        let reply = loop { if let Event::Message(reply) = next_reply(&mut client).await { if reply.r#ref.as_deref() == Some(id) { break reply; } } };
+        assert_eq!(reply.r#ref.as_deref(), Some(id));
+        assert!(matches!(reply.message, Message::Error(e) if e.code == code && e.message == text));
+    }
+    client.send(&Envelope::new("check", "control", None, Message::ControlVoiceDevicesGet(nova_proto::ControlVoiceDevicesGet {}))).await.unwrap();
+    let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+    assert!(matches!(reply.message, Message::ControlVoiceDevicesResult(r) if r.groups == seed.groups));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn location_settings_roundtrip_and_minor_gate() {
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut second = second_control(&tmp, &store, &server).await;
