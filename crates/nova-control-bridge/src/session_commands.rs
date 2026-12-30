@@ -109,6 +109,8 @@ pub type QuestionFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, String>> 
 pub trait QuestionClient: Send + Sync {
     fn answer<'a>(&'a self, node: &'a str, session: &'a str, question: &'a str,
         value: String) -> QuestionFuture<'a>;
+    fn answer_attention(&self, id: i64, value: String, values: Option<Vec<String>>,
+        following: Vec<serde_json::Value>) -> QuestionFuture<'_>;
     fn resolve(&self, id: i64) -> QuestionFuture<'_>;
 }
 impl QuestionClient for ControlClient {
@@ -117,6 +119,15 @@ impl QuestionClient for ControlClient {
         Box::pin(async move {
             self.session_answer(node, session, question, nova_control_core::Answer::Value(value))
                 .await.map(|result| result.ok).map_err(|error| error.to_string())
+        })
+    }
+    fn answer_attention(&self, id: i64, value: String, values: Option<Vec<String>>,
+        following: Vec<serde_json::Value>) -> QuestionFuture<'_> {
+        Box::pin(async move {
+            let following = serde_json::from_value(serde_json::Value::Array(following))
+                .map_err(|error| error.to_string())?;
+            self.attention_answer(id, value, values, following).await.map(|_| true)
+                .map_err(|error| error.to_string())
         })
     }
     fn resolve(&self, id: i64) -> QuestionFuture<'_> {
@@ -130,6 +141,7 @@ impl QuestionClient for ControlClient {
 pub async fn answer_ask(
     session: &OwnedSession, client: &dyn QuestionClient, node: &str, session_id: &str,
     question_id: &str, attention_id: i64, value: String,
+    values: Option<Vec<String>>, following: Vec<serde_json::Value>,
 ) -> Result<(), String> {
     {
         let mut chats = session.state.chats.lock().unwrap();
@@ -137,25 +149,37 @@ pub async fn answer_ask(
             ask["attention_id"].as_i64() == Some(attention_id)
                 && ask["node"] == node && ask["session"] == session_id
                 && ask["question_id"] == question_id && ask["answered"] != true
-                && ask["options"].as_array()
-                    .is_some_and(|options| options.iter().any(|option| option == &value))
+                && ask["options"].as_array().is_some_and(|options| {
+                    if let Some(values) = &values {
+                        values.iter().all(|value| options.iter().any(|option| option == value))
+                    } else { options.iter().any(|option| option == &value) }
+                })
         });
         if !valid || !chats.in_flight.insert(attention_id) {
             return Err("La pregunta ya no está disponible".into());
         }
     }
-    let result = client.answer(node, session_id, question_id, value.clone()).await
-        .and_then(|ok| if ok { Ok(()) } else { Err("La sesión no aceptó la respuesta".into()) });
+    let extended = values.is_some() || !following.is_empty();
+    let choice = if extended {
+        let mut parts = values.clone().unwrap_or_default();
+        if !value.is_empty() { parts.push(value.clone()); }
+        parts.join(", ")
+    } else { value.clone() };
+    let result = if extended {
+        client.answer_attention(attention_id, value, values, following).await
+    } else {
+        client.answer(node, session_id, question_id, value).await
+    }.and_then(|ok| if ok { Ok(()) } else { Err("La sesión no aceptó la respuesta".into()) });
     let mut chats = session.state.chats.lock().unwrap();
     chats.in_flight.remove(&attention_id);
     if result.is_ok() {
         let len = chats.transcript.messages().len() + chats.turns.to_messages().len();
-        chats.choices.record(len, value.clone());
+        chats.choices.record(len, choice.clone());
         chats.version += 1;
         for ask in chats.asks.values_mut().flatten()
             .filter(|ask| ask["attention_id"].as_i64() == Some(attention_id)) {
             ask["answered"] = serde_json::json!(true);
-            ask["choice"] = serde_json::json!(value);
+            ask["choice"] = serde_json::json!(choice);
         }
     }
     result
@@ -467,7 +491,8 @@ pub async fn call_session(
             let attention = arg(args, "attentionId")?;
             let value = arg(args, "value")?;
             let client = client(&session)?;
-            answer_ask(&session, &*client, &node, &session_id, &question, attention, value).await?;
+            answer_ask(&session, &*client, &node, &session_id, &question, attention, value,
+                optional(args, "values")?, optional(args, "following")?.unwrap_or_default()).await?;
             Ok(serde_json::Value::Null)
         }
         "resolve_ask" => {
@@ -605,6 +630,19 @@ mod tests {
             json!({"token":token,"name":"test.txt","size":3}));
     }
 
+    #[test]
+    fn attention_list_json_keeps_question_metadata() {
+        let source = json!({"items":[{"id":1,"node":"n","session":"s","kind":"question",
+            "title":"Q","cwd":"/", "since":1,"created_at":1,"updated_at":1,
+            "options":["A"], "question":{"multi":true,"header":"H","text":"T",
+                "descriptions":["description"],"checked":[true],"free_text":true}}],
+            "counts":{"needs_you":1,"failed":0,"finished":0,"notice":0,"attention":1}});
+        let list: nova_control_core::AttentionList = serde_json::from_value(source.clone()).unwrap();
+        let view = json!(list);
+        assert_eq!(view["items"][0]["question"]["header"], "H");
+        assert_eq!(view["items"][0]["question"]["descriptions"], json!(["description"]));
+        assert_eq!(view["items"][0]["question"]["multi"], true);
+    }
     #[tokio::test]
     async fn dispatch_snapshot_and_unknown_work_without_client() {
         let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
@@ -689,10 +727,31 @@ mod tests {
             self.0.lock().unwrap().push("answer".into());
             Box::pin(async { Ok(true) })
         }
+        fn answer_attention(&self, id: i64, value: String, values: Option<Vec<String>>,
+            following: Vec<Value>) -> QuestionFuture<'_> {
+            self.0.lock().unwrap().push(json!([id, value, values, following]).to_string());
+            Box::pin(async { Ok(true) })
+        }
         fn resolve(&self, _: i64) -> QuestionFuture<'_> {
             self.0.lock().unwrap().push("resolve".into());
             Box::pin(async { Ok(true) })
         }
+    }
+    #[tokio::test]
+    async fn multi_answers_are_validated_forwarded_and_recorded() {
+        let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()),
+            host: Arc::new(FakeHost::default()), runtime: tokio::runtime::Handle::current() });
+        session.state.chats.lock().unwrap().asks.insert("chat".into(), vec![json!({
+            "attention_id": 4, "node":"n", "session":"s", "question_id":"q", "options":["A", "B"]
+        })]);
+        let client = FakeQuestions(Mutex::new(vec![]));
+        assert_eq!(answer_ask(&session, &client, "n", "s", "q", 4, "text".into(),
+            Some(vec!["bad".into()]), vec![]).await, Err("La pregunta ya no está disponible".into()));
+        assert!(client.0.lock().unwrap().is_empty());
+        assert_eq!(answer_ask(&session, &client, "n", "s", "q", 4, "text".into(),
+            Some(vec!["A".into(), "B".into()]), vec![json!({"values":[], "value":"next"})]).await, Ok(()));
+        assert_eq!(*client.0.lock().unwrap(), vec![json!([4, "text", ["A", "B"], [{"values":[], "value":"next"}]]).to_string()]);
+        assert_eq!(session.state.chats.lock().unwrap().asks["chat"][0]["choice"], "A, B, text");
     }
     #[tokio::test]
     async fn answers_and_resolves_only_once() {
@@ -703,9 +762,9 @@ mod tests {
             "options":["yes"]
         })]);
         let client = FakeQuestions(Mutex::new(vec![]));
-        assert_eq!(answer_ask(&session, &client, "n", "s", "q", 4, "yes".into()).await,
+        assert_eq!(answer_ask(&session, &client, "n", "s", "q", 4, "yes".into(), None, vec![]).await,
             Ok(()));
-        assert_eq!(answer_ask(&session, &client, "n", "s", "q", 4, "yes".into()).await,
+        assert_eq!(answer_ask(&session, &client, "n", "s", "q", 4, "yes".into(), None, vec![]).await,
             Err("La pregunta ya no está disponible".into()));
         assert_eq!(resolve_ask(&session, &client, 4).await, Ok(()));
         assert_eq!(resolve_ask(&session, &client, 4).await,

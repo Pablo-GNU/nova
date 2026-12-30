@@ -24,8 +24,10 @@ pub async fn attention_list(app: tauri::AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn attention_answer(app: tauri::AppHandle, attention_id: i64, value: String) -> Result<(), String> {
-    client(&app)?.attention_answer(attention_id, value).await.map_err(|e| e.to_string())
+pub async fn attention_answer(app: tauri::AppHandle, attention_id: i64, value: String,
+    values: Option<Vec<String>>, following: Option<Vec<Value>>) -> Result<(), String> {
+    let following = serde_json::from_value(json!(following.unwrap_or_default())).map_err(|e| format!("{e}"))?;
+    client(&app)?.attention_answer(attention_id, value, values, following).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -774,11 +776,12 @@ pub async fn chat_cancel(app: tauri::AppHandle, chat_id: String) {
 #[tauri::command]
 pub async fn answer_ask(
     app: tauri::AppHandle, node: String, session: String, question_id: String,
-    attention_id: i64, value: String,
+    attention_id: i64, value: String, values: Option<Vec<String>>, following: Option<Vec<Value>>,
 ) -> Result<(), String> {
     let client = client(&app)?;
     nova_control_bridge::session_commands::answer_ask(
         &owned_session(&app), &*client, &node, &session, &question_id, attention_id, value,
+        values, following.unwrap_or_default(),
     ).await
 }
 

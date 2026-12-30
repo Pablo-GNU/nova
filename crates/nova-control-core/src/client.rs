@@ -443,6 +443,46 @@ impl Drop for OutgoingGuard {
     }
 }
 
+fn answer_for_minor(id: i64, value: String, values: Option<Vec<String>>,
+    following: Vec<nova_proto::QuestionAnswer>, minor: u64)
+    -> Result<nova_proto::ControlAttentionAnswer, ClientError> {
+    if minor >= nova_proto::QUESTION_MINOR {
+        return Ok(nova_proto::ControlAttentionAnswer { attention_id: id, value, values, following });
+    }
+    let value = match (values, following.is_empty()) {
+        (None, true) => value,
+        (Some(mut values), true) if values.len() == 1 && value.trim().is_empty() => values.remove(0),
+        _ => return Err(ClientError::Core { code: "unsupported".into(), message: "Actualiza Nova en el servidor para responder con varias opciones.".into() }),
+    };
+    Ok(nova_proto::ControlAttentionAnswer { attention_id: id, value, values: None, following: vec![] })
+}
+
+#[cfg(test)]
+mod answer_minor_tests {
+    use super::*;
+
+    #[test]
+    fn answers_respect_negotiated_minor() {
+        let answer = |value: &str, values: Option<Vec<&str>>, minor| {
+            answer_for_minor(7, value.into(), values.map(|v| v.into_iter().map(str::to_owned).collect()), vec![], minor)
+        };
+        let old = nova_proto::QUESTION_MINOR - 1;
+        let single = answer("", Some(vec!["A"]), old).unwrap();
+        assert_eq!(single.value, "A");
+        assert_eq!(single.values, None);
+        assert_eq!(answer("yes", None, old).unwrap().value, "yes");
+        assert!(answer("", Some(vec!["A", "B"]), old).unwrap_err().to_string().contains("Actualiza Nova en el servidor para responder con varias opciones."));
+        assert!(answer("text", Some(vec!["A"]), old).is_err());
+        let modern = answer("text", Some(vec!["A", "B"]), nova_proto::QUESTION_MINOR).unwrap();
+        assert_eq!(modern.values, Some(vec!["A".into(), "B".into()]));
+        assert_eq!(modern.value, "text");
+        let following = vec![nova_proto::QuestionAnswer { values: vec!["B".into()], value: String::new() }];
+        assert!(answer_for_minor(7, "A".into(), None, following.clone(), old).is_err());
+        let modern = answer_for_minor(7, "A".into(), None, following.clone(), nova_proto::QUESTION_MINOR).unwrap();
+        assert_eq!(modern.following, following);
+    }
+}
+
 /// Owns the request channel to a single background link task.
 pub struct ControlClient {
     device_id: String,
@@ -1490,9 +1530,10 @@ impl ControlClient {
             )),
         }
     }
-    pub async fn attention_answer(&self, id: i64, value: String) -> Result<(), ClientError> {
+    pub async fn attention_answer(&self, id: i64, value: String, values: Option<Vec<String>>,
+        following: Vec<nova_proto::QuestionAnswer>) -> Result<(), ClientError> {
         attention_answer_result(self.request(Message::ControlAttentionAnswer(
-            nova_proto::ControlAttentionAnswer { following: vec![], attention_id: id, value, values: None },
+            nova_proto::ControlAttentionAnswer { following, attention_id: id, value, values },
         )).await?)
     }
     pub async fn attention_resolve(
@@ -2070,7 +2111,13 @@ async fn run(
                             Some(req) if accepted_minor < VOICE_MINOR && matches!(req.message, Message::ControlListenStart(_)) => {
                                 req.reply.fail(voice_unsupported());
                             },
-                            Some(req) => {
+                            Some(mut req) => {
+                                if let Message::ControlAttentionAnswer(answer) = req.message {
+                                    match answer_for_minor(answer.attention_id, answer.value, answer.values, answer.following, accepted_minor) {
+                                        Ok(answer) => req.message = Message::ControlAttentionAnswer(answer),
+                                        Err(error) => { req.reply.fail(error); continue; },
+                                    }
+                                }
                                 let id = match req.id { Some(id) => id, None => match next_id() { Ok(id) => id, Err(e) => { req.reply.fail(e); continue; } } };
                                 if matches!(req.message, Message::ControlScheduleList(_)) { schedule_lists.insert(id.clone(), schedule_generation); }
                                 if matches!(req.message, Message::ControlEmailAccounts(_)) { email_lists.insert(id.clone(), email_generation); }
@@ -3131,7 +3178,7 @@ mod tests {
             let Reply::Single(tx) = request.reply else { panic!("expected reply") };
             tx.send(Ok(Message::ControlAttentionAnswerResult(nova_proto::SessionAnswerResult { ok: true }))).unwrap();
         };
-        let call = async { client.attention_answer(7, "yes".into()).await.unwrap(); };
+        let call = async { client.attention_answer(7, "yes".into(), None, vec![]).await.unwrap(); };
         tokio::join!(server, call);
         assert!(requests.try_recv().is_err());
     }

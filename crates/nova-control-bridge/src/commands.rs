@@ -41,7 +41,8 @@ fn brain_error(error: ClientError) -> String {
 pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "attention_answer" => json(client.attention_answer(
-            arg(args, "attentionId")?, arg(args, "value")?).await),
+            arg(args, "attentionId")?, arg(args, "value")?, optional(args, "values")?,
+            optional(args, "following")?.unwrap_or_default()).await),
         "attention_dismiss" => json(client.attention_resolve(
             arg(args, "attentionId")?, None, true).await),
         "desktop_answer" => json(client.desktop_answer(
