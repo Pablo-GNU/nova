@@ -107,6 +107,43 @@ mod brain_executor_tests {
     }
 
     #[test]
+    fn scheduler_manual_runs_take_replace_bound_and_expiry() {
+        let runs = ManualRuns::new();
+        let now = std::time::Instant::now();
+        runs.add_at("first", Some("old"), now);
+        runs.add_at("first", Some("new"), now);
+        assert_eq!(runs.take_at("first", now), Some(Some("new".into())));
+        assert_eq!(runs.take_at("first", now), None);
+        for i in 0..65 { runs.add_at(&format!("task-{i}"), None, now); }
+        assert_eq!(runs.take_at("task-0", now), None);
+        assert_eq!(runs.take_at("task-1", now), Some(None));
+        assert_eq!(runs.take_at("task-2", now + Duration::from_secs(901)), None);
+        let earlier = runs.add("token-task", Some("earlier"));
+        let _later = runs.add("token-task", Some("later"));
+        runs.rollback(earlier);
+        assert_eq!(runs.take("token-task"), Some(Some("later".into())));
+    }
+
+    #[tokio::test]
+    async fn scheduler_manual_no_news_delivers_but_normal_is_silent() {
+        struct Fake { manual: bool, deliveries: Mutex<Vec<(bool, String)>> }
+        impl Executor for Fake {
+            fn run(&self, _: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> { Box::pin(async { Ok("SIN_NOVEDADES".into()) }) }
+            fn take_manual(&self, _: &str) -> Option<Option<String>> { self.manual.then(|| Some("requester".into())) }
+            fn deliver(&self, _: &ScheduledTask, _: &str, text: &str) -> Option<String> { self.deliveries.lock().unwrap().push((false, text.into())); None }
+            fn deliver_manual(&self, _: &ScheduledTask, _: &str, text: &str, requester: Option<&str>) -> Option<String> { assert_eq!(requester, Some("requester")); self.deliveries.lock().unwrap().push((true, text.into())); None }
+        }
+        for manual in [true, false] {
+            let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            let mut task = task(); task.next_run_at = Some(1_700_000_100);
+            store.lock().unwrap().create_scheduled_task(&task).unwrap();
+            let executor = Arc::new(Fake { manual, deliveries: Mutex::new(Vec::new()) });
+            Scheduler { store, executor: executor.clone() }.tick(1_700_000_100, false).await.unwrap();
+            assert_eq!(*executor.deliveries.lock().unwrap(), if manual { vec![(true, "Sin novedades.".into())] } else { vec![] });
+        }
+    }
+
+    #[test]
     fn scheduler_notice_outcomes() {
         for marker in ["SIN_NOVEDADES", " sin_novedades. ", "`\"Sin_Novedades.\"`", "'SIN_NOVEDADES'."] {
             assert_eq!(notice_outcome(marker, false), ("Sin novedades".into(), None));
@@ -136,7 +173,44 @@ mod brain_executor_tests {
     }
 }
 
+/// Requester of runs started by hand, kept in memory until the scheduler starts them.
+type ManualEntry = (String, Option<String>, std::time::Instant, Arc<()>);
+pub(crate) struct ManualToken { marker: Arc<()>, previous: Option<ManualEntry> }
+pub(crate) struct ManualRuns(Mutex<Vec<ManualEntry>>);
+impl ManualRuns {
+    pub(crate) const fn new() -> Self { Self(Mutex::new(Vec::new())) }
+    pub(crate) fn add(&self, task: &str, requester: Option<&str>) -> ManualToken { self.add_at(task, requester, std::time::Instant::now()) }
+    fn add_at(&self, task: &str, requester: Option<&str>, now: std::time::Instant) -> ManualToken {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        runs.retain(|(_, _, time, _)| now.saturating_duration_since(*time) < Duration::from_secs(900));
+        let previous = runs.iter().position(|(id, _, _, _)| id == task).map(|index| runs.remove(index));
+        if runs.len() >= 64 { runs.remove(0); }
+        let marker = Arc::new(());
+        runs.push((task.into(), requester.map(str::to_owned), now, marker.clone()));
+        ManualToken { marker, previous }
+    }
+    pub(crate) fn rollback(&self, token: ManualToken) {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = runs.iter().position(|(_, _, _, marker)| Arc::ptr_eq(marker, &token.marker)) {
+            runs.remove(index);
+            if let Some(previous) = token.previous {
+                if previous.2.elapsed() < Duration::from_secs(900) { runs.insert(0, previous); }
+            }
+        }
+    }
+    pub(crate) fn take(&self, task: &str) -> Option<Option<String>> { self.take_at(task, std::time::Instant::now()) }
+    fn take_at(&self, task: &str, now: std::time::Instant) -> Option<Option<String>> {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        runs.retain(|(_, _, time, _)| now.saturating_duration_since(*time) < Duration::from_secs(900));
+        runs.iter().position(|(id, _, _, _)| id == task).map(|index| runs.remove(index).1)
+    }
+}
+pub(crate) static MANUAL_RUNS: ManualRuns = ManualRuns::new();
+pub(crate) static MANUAL_REGISTRATION_LOCK: Mutex<()> = Mutex::new(());
+
 pub trait Executor: Send + Sync + 'static {
+    fn take_manual(&self, _task_id: &str) -> Option<Option<String>> { None }
+    fn deliver_manual(&self, task: &ScheduledTask, id: &str, text: &str, _requester: Option<&str>) -> Option<String> { self.deliver(task, id, text) }
     fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>>;
     fn deliver(&self, task: &ScheduledTask, _id: &str, _text: &str) -> Option<String> {
         task.deliver_voice_device.as_ref().map(|_| "voice: dispositivo no conectado".into())
@@ -286,6 +360,7 @@ impl<E: Executor> Scheduler<E> {
             };
             if skipped { self.executor.schedule_changed(); }
             if let Some((task, id)) = claimed {
+                let manual = self.executor.take_manual(&task.id);
                 let executor = self.executor.clone();
                 let store = self.store.clone();
                 let active = active.clone();
@@ -301,7 +376,7 @@ impl<E: Executor> Scheduler<E> {
                     };
                     if let Err(error) = &outcome { eprintln!("scheduler: execution {}: {error}", task.id); }
                     let (outcome, delivery) = match outcome {
-                        Ok(text) => { let (output, delivery) = notice_outcome(&text, false); (Ok(output), delivery) },
+                        Ok(text) => { let (output, delivery) = notice_outcome(&text, manual.is_some()); (Ok(output), delivery) },
                         Err(error) => (Err(error.clone()), Some(error)),
                     };
                     let finished = now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
@@ -350,7 +425,7 @@ impl<E: Executor> Scheduler<E> {
                     }
                     drop(store_guard);
                     if let Some(item) = attention { executor.attention_changed(&item, resolved); }
-                    let note_result = if let Some(note) = delivery.as_deref().and_then(|text| executor.deliver(&task, &id, text)) {
+                    let note_result = if let Some(note) = delivery.as_deref().and_then(|text| match &manual { Some(requester) => executor.deliver_manual(&task, &id, text, requester.as_deref()), None => executor.deliver(&task, &id, text) }) {
                         store.lock().map_err(|_| Error::InvalidState("schedule store lock poisoned".into())).and_then(|store| store.append_scheduled_run_note(&id, &note))
                     } else { Ok(()) };
                     executor.schedule_changed();

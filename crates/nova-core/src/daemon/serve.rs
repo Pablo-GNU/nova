@@ -3089,7 +3089,7 @@ fn control_schedule(shared: &Shared, wake: &Notify, actor: &str, message: &Messa
     let failure = |code: &str, message: &str| nova_proto::ControlScheduleResult { ok:false, tasks:None, task:None, runs:None, error:Some(nova_proto::ScheduleError { code:code.into(), message:message.into() }) };
     if let Some(error) = invalid { return Some(failure("invalid", error)); }
     let guard = match shared.lock() { Ok(guard) => guard, Err(_) => return Some(failure("internal", "store unavailable")) };
-    let response = super::schedule_ops::request(&guard.0, wake, &request, &format!("control:{actor}"), now());
+    let response = super::schedule_ops::run_now_registered(&guard.0, wake, &request, &format!("control:{actor}"), now(), Some(actor));
     if response["ok"] != true { return Some(failure(response["error"]["code"].as_str().unwrap_or("internal"), response["error"]["message"].as_str().unwrap_or("schedule operation failed"))); }
     let result = (|| -> Result<_, String> {
         let tasks = if response.get("tasks").is_some() { Some(super::schedule_ops::control_snapshot(&guard.0, wake, now()).map_err(|e| e.to_string())?) } else { None };
@@ -3286,17 +3286,11 @@ fn control_email(shared: &Shared, dir: &std::path::Path, actor: &str, message: &
 }
 
 struct ScheduledDelivery<E> { executor: E, shared: Shared }
-impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDelivery<E> {
-    fn run(&self, task: storage::ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + '_>> {
-        self.executor.run(task)
-    }
-    fn schedule_changed(&self) {
-        if let Ok(guard) = self.shared.lock() { broadcast_schedule(&guard, &Notify::new()); }
-    }
-    fn deliver(&self, task: &storage::ScheduledTask, id: &str, text: &str) -> Option<String> {
+impl<E> ScheduledDelivery<E> {
+    fn deliver_targets(&self, task: &storage::ScheduledTask, id: &str, text: &str, conversation: bool, requester: Option<&str>) -> Option<String> {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let mut notes = Vec::new();
-        if task.deliver_conversation {
+        if conversation {
             let event = Envelope::new(format!("schedule-{id}"), "core", None, Message::ControlChatPush(nova_proto::ControlChatPush {
                 chat_id: format!("schedule-{id}"), kind: nova_proto::ControlChatPushKind::Final, text: Some(text.into()), aborted: Some(false), code: None, message: None, origin: nova_proto::ControlChatOrigin::Nova, asks: None,
             }));
@@ -3307,22 +3301,39 @@ impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDeli
                 }
             }
         }
-        if let Some(device) = &task.deliver_voice_device {
-            match guard.7.get(device) {
-                None => notes.push("voice: dispositivo no conectado"),
+        for (device, configured) in task.deliver_voice_device.as_deref().map(|d| (d, true)).into_iter().chain(requester.filter(|r| Some(*r) != task.deliver_voice_device.as_deref()).map(|r| (r, false))) {
+            let note = match guard.7.get(device) {
+                None => Some("voice: dispositivo no conectado"),
                 Some(control) => match &control.schedule_voice {
-                    Some((sender, enabled)) if enabled.load(std::sync::atomic::Ordering::SeqCst) => {
-                        match sender.try_send(ScheduledVoice::Scheduled(text.into())) {
-                            Ok(()) => (),
-                            Err(mpsc::error::TrySendError::Closed(_)) => notes.push("voice: dispositivo no conectado"),
-                            Err(mpsc::error::TrySendError::Full(_)) => notes.push("voice: cola llena"),
-                        }
-                    }
-                    _ => notes.push("voz: salida de voz desactivada en el dispositivo"),
+                    Some((sender, enabled)) if enabled.load(std::sync::atomic::Ordering::SeqCst) => match sender.try_send(ScheduledVoice::Scheduled(text.into())) {
+                        Ok(()) => None,
+                        Err(mpsc::error::TrySendError::Closed(_)) => Some("voice: dispositivo no conectado"),
+                        Err(mpsc::error::TrySendError::Full(_)) => Some("voice: cola llena"),
+                    },
+                    _ => Some("voz: salida de voz desactivada en el dispositivo"),
                 }
-            }
+            };
+            if let Some(note) = note { if configured { notes.push(note); } }
         }
         if notes.is_empty() { None } else { Some(notes.join("\n")) }
+    }
+}
+impl<E: super::scheduler::Executor> super::scheduler::Executor for ScheduledDelivery<E> {
+    fn run(&self, task: storage::ScheduledTask) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send + '_>> {
+        self.executor.run(task)
+    }
+    fn schedule_changed(&self) {
+        if let Ok(guard) = self.shared.lock() { broadcast_schedule(&guard, &Notify::new()); }
+    }
+    fn take_manual(&self, task_id: &str) -> Option<Option<String>> {
+        let _guard = super::scheduler::MANUAL_REGISTRATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::scheduler::MANUAL_RUNS.take(task_id)
+    }
+    fn deliver(&self, task: &storage::ScheduledTask, id: &str, text: &str) -> Option<String> {
+        self.deliver_targets(task, id, text, task.deliver_conversation, None)
+    }
+    fn deliver_manual(&self, task: &storage::ScheduledTask, id: &str, text: &str, requester: Option<&str>) -> Option<String> {
+        self.deliver_targets(task, id, text, true, requester)
     }
     fn attention_changed(&self, item: &storage::Attention, resolved: Vec<i64>) {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -7259,6 +7270,29 @@ mod tests {
         }
         assert_eq!(schedule_maintenance(&store, 90 * 86400 + 2).unwrap(), (1, vec![]));
         assert_eq!(store.list_scheduled_runs("one", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn scheduled_manual_delivery_conversation_and_voice() {
+        use crate::daemon::scheduler::{Executor, PendingExecutor};
+        let (shared, _, mut chat) = announcement_fixture(Store::open_in_memory().unwrap());
+        let (voice, mut spoken) = mpsc::channel(4);
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        shared.lock().unwrap().7.get_mut("test").unwrap().schedule_voice = Some((voice, enabled.clone()));
+        let delivery = ScheduledDelivery { executor: PendingExecutor, shared };
+        let mut task = storage::ScheduledTask { id:"ebad5172".into(), name:"Tarea".into(), instruction:"hazlo".into(), cron:"* * * * *".into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        for device in [None, Some("test".into())] {
+            task.deliver_voice_device = device;
+            assert_eq!(delivery.deliver_manual(&task, "run", "resultado", Some("test")), None);
+            assert!(matches!(chat.try_recv().unwrap().message, Message::ControlChatPush(push) if push.text.as_deref() == Some("resultado")));
+            assert!(matches!(spoken.try_recv(), Ok(ScheduledVoice::Scheduled(text)) if text == "resultado"));
+            assert!(spoken.try_recv().is_err());
+        }
+        task.deliver_voice_device = None;
+        enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(delivery.deliver_manual(&task, "run", "resultado", Some("test")), None);
+        assert!(matches!(chat.try_recv().unwrap().message, Message::ControlChatPush(_)));
+        assert!(spoken.try_recv().is_err());
     }
 
     #[tokio::test]

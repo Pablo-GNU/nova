@@ -1545,7 +1545,8 @@ fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
             "La tarea ha cambiado desde que se pidió; pídela otra vez.".into());
     }
     let call = json!({"op":"schedule","action":"run_now","task_id":id});
-    let response = super::schedule_ops::request(&guard.0, wake, &call, "mcp", super::serve::now());
+    // The held action does not keep its requester.
+    let response = super::schedule_ops::run_now_registered(&guard.0, wake, &call, "mcp", super::serve::now(), None);
     if let Some(id) = response["attention_id"].as_i64() {
         if let Ok(item) = guard.0.get_attention(id) {
             crate::services::attention::broadcast_change(&guard.0, &guard.8, Some(&item), vec![]);

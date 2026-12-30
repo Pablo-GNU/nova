@@ -184,6 +184,66 @@ pub fn expire_confirmations(store: &Store, now: i64) -> Result<Vec<i64>, Error> 
     })
 }
 
+#[cfg(test)]
+mod registered_tests {
+    use super::*;
+    use crate::daemon::scheduler::MANUAL_RUNS;
+
+    #[test]
+    fn schedule_registered_before_request_and_cleanup() {
+        let task = "test-f095e14a-order";
+        let v = json!({"action":"run_now","task_id":task});
+        let result = registered_request(&v, Some("control-a"), || {
+            assert_eq!(MANUAL_RUNS.take(task), Some(Some("control-a".into())));
+            json!({"ok":true})
+        });
+        assert_eq!(result["ok"], true);
+        assert_eq!(MANUAL_RUNS.take(task), None);
+        let task = "test-e6cd41b0-pending";
+        let v = json!({"action":"run_now","task_id":task});
+        registered_request(&v, None, || json!({"ok":true,"attention_id":123}));
+        assert_eq!(MANUAL_RUNS.take(task), None);
+    }
+
+    #[test]
+    fn schedule_registered_rejections_preserve_previous_requester() {
+        let store = Store::open_in_memory().unwrap();
+        let wake = Notify::new();
+        let mut task = ScheduledTask { id:"test-4af671dc-disabled".into(), name:"test".into(), instruction:"test".into(), cron:"* * * * *".into(), enabled:false, deliver_ntfy:false, deliver_voice_device:None, deliver_conversation:false, created_at:1, updated_at:1, last_run_at:None, next_run_at:None };
+        store.create_scheduled_task(&task).unwrap();
+        for id in [&*task.id, "test-1fd82c9a-missing"] {
+            let v = json!({"action":"run_now","task_id":id});
+            assert_eq!(run_now_registered(&store, &wake, &v, "control:a", 100, Some("new"))["ok"], false);
+            assert_eq!(MANUAL_RUNS.take(id), None);
+            MANUAL_RUNS.add(id, Some("old"));
+            assert_eq!(run_now_registered(&store, &wake, &v, "control:a", 100, Some("new"))["ok"], false);
+            assert_eq!(MANUAL_RUNS.take(id), Some(Some("old".into())));
+        }
+        task.enabled = true;
+        store.update_scheduled_task(&task).unwrap();
+        store.insert_scheduled_run(&crate::storage::ScheduledRun { id:"test-aed73b81-run".into(), task_id:task.id.clone(), due_at:100, started_at:100, finished_at:None, status:"running".into(), delayed:false, output:None, error:None }).unwrap();
+        let v = json!({"action":"run_now","task_id":task.id});
+        MANUAL_RUNS.add(&task.id, Some("old"));
+        assert_eq!(run_now_registered(&store, &wake, &v, "control:a", 100, Some("new"))["ok"], false);
+        assert_eq!(MANUAL_RUNS.take(&task.id), Some(Some("old".into())));
+    }
+}
+
+fn registered_request(v: &Value, requester: Option<&str>, call: impl FnOnce() -> Value) -> Value {
+    let Some(task) = (v["action"] == "run_now").then(|| v["task_id"].as_str()).flatten() else { return call() };
+    let _guard = super::scheduler::MANUAL_REGISTRATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let token = super::scheduler::MANUAL_RUNS.add(task, requester);
+    let response = call();
+    if response["ok"] != true || response.get("attention_id").is_some_and(|id| !id.is_null()) {
+        super::scheduler::MANUAL_RUNS.rollback(token);
+    }
+    response
+}
+
+pub(crate) fn run_now_registered(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, requester: Option<&str>) -> Value {
+    registered_request(v, requester, || request(store, wake, v, actor, now))
+}
+
 pub fn request(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64) -> Value {
     request_impl(store, wake, v, actor, now, true)
 }
