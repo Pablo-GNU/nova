@@ -26,7 +26,10 @@ async fn replay_rounds_and_allow_concurrent_reads() {
                     "list" => json!({"type":"sessions","sessions":[]}),
                     "attach" => {
                         states.insert(session.into(), ([false; 3], 0));
-                        if session.starts_with("form") {
+                        if session == "form-first-multi" {
+                            let messages = vec![json!({"role":"assistant","content":[{"type":"toolCall","name":"ask_user_question","arguments":{"questions":[{"question":"First","multiSelect":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]},{"question":"Next","options":[{"label":"X"}]}]}}]})];
+                            json!({"type":"snapshot","session":session,"messages":messages,"state":"waiting","questions":[question(0, [false; 3], "First")]})
+                        } else if session.starts_with("form") {
                             let header = "H".repeat(100);
                             let messages = vec![json!({"role":"assistant","content":[{"type":"toolCall","name":"ask_user_question","arguments":{"questions":[{"question":"First","options":[{"label":"A"},{"label":"B"}]},{"question":"Second","header":header,"multiSelect":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]},{"question":"Third","options":[{"label":"X"}]}]}}]})];
                             json!({"type":"snapshot","session":session,"messages":messages,"state":"waiting","questions":[{"type":"extension_ui_request","id":"0","method":"select","title":"First","options":["A","B","Type something."]}]})
@@ -36,6 +39,14 @@ async fn replay_rounds_and_allow_concurrent_reads() {
                         let value = m["value"].as_str().unwrap().to_owned();
                         sent_tx.send((session.to_owned(), value.clone())).unwrap();
                         let (checked, n) = states.get_mut(session).unwrap();
+                        if session == "form-first-multi" {
+                            let resolved = json!({"type":"resolved","session":session,"id":m["id"]});
+                            write.lock().await.write_all(format!("{resolved}\n").as_bytes()).await.unwrap();
+                            let record = if value == "[ ] A" { question(1, [true, false, false], "First") } else if value == "Done" { json!({"type":"extension_ui_request","id":"2","method":"select","title":"Next","options":["X","Type something."]}) } else { continue };
+                            let event = json!({"type":"event","session":session,"record":record});
+                            write.lock().await.write_all(format!("{event}\n").as_bytes()).await.unwrap();
+                            continue;
+                        }
                         if session.starts_with("form") {
                             let resolved = json!({"type":"resolved","session":session,"id":m["id"]});
                             write.lock().await.write_all(format!("{resolved}\n").as_bytes()).await.unwrap();
@@ -91,10 +102,18 @@ async fn replay_rounds_and_allow_concurrent_reads() {
         let (tx, mut rx) = mpsc::channel(16);
         let handler = std::sync::Arc::new(Handler::new("node", tx));
         let request = |id: &str, kind: &str, payload: Value| decode_frame(&json!({"v":1,"id":id,"node":"node","type":kind,"payload":payload}).to_string()).unwrap();
-        for session in ["many", "single", "invalid", "changed", "delay", "other", "text", "form-ok", "form-changed", "form-count"] {
+        for session in ["many", "single", "invalid", "changed", "delay", "other", "text", "form-ok", "form-changed", "form-count", "form-first-multi"] {
             handler.handle(request(session, "session.read", json!({"session":session}))).await;
             assert_eq!(serde_json::to_value(rx.recv().await.unwrap().message).unwrap()["type"], "session.read.result");
         }
+        handler.handle(request("multi-form", "session.answer.verified", json!({"session":"form-first-multi","question":"0","value":"A","following":[{"value":"X"}]}))).await;
+        let response = serde_json::to_value(rx.recv().await.unwrap().message).unwrap();
+        assert_eq!(response["payload"]["ok"], true, "{response}");
+        for value in ["[ ] A", "Done", "X"] { assert_eq!(sent_rx.recv().await.unwrap(), ("form-first-multi".into(), value.into())); }
+        handler.handle(request("bad-select", "session.answer.verified", json!({"session":"form-count","question":"0","values":["bad"]}))).await;
+        let response = serde_json::to_value(rx.recv().await.unwrap().message).unwrap();
+        assert_eq!(response["payload"]["code"], "invalid", "{response}");
+        assert!(sent_rx.try_recv().is_err());
         for session in ["form-ok", "form-changed", "form-count"] {
             let following = if session == "form-count" { json!([{"values":["A"]}]) } else { json!([{"values":["A"]},{"value":"custom"}]) };
             handler.handle(request(session, "session.answer.verified", json!({"session":session,"question":"0","value":"B","following":following}))).await;

@@ -245,11 +245,11 @@ pub(crate) async fn watch_socket_inner(
                     }
                 },
                 replay = replay_done.recv() => if let Ok(id) = replay {
-                    generation += 1;
-                    generations.insert(id.clone(), generation);
-                    pending.remove(&id);
                     if let Some(session) = latest.get(&id) {
-                        if !crate::sessions::is_replaying(&id) && crate::sessions::has_pending_question(&id).await {
+                        if session.state.as_str() == Some("waiting") && !crate::sessions::is_replaying(&id) {
+                            generation += 1;
+                            generations.insert(id.clone(), generation);
+                            pending.remove(&id);
                             send_watched(&handler, make_event(session, AttentionKind::NeedsYou), &minor, generation, &fetched_tx, None).await;
                         }
                     }

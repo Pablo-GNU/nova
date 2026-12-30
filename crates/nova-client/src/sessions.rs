@@ -141,12 +141,6 @@ mod unix {
     pub(crate) fn replay_done() -> tokio::sync::broadcast::Receiver<String> {
         REPLAY_DONE.get_or_init(|| tokio::sync::broadcast::channel(256).0).subscribe()
     }
-    pub(crate) async fn has_pending_question(session: &str) -> bool {
-        let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
-        let buffers = bridge.buffers.lock().unwrap();
-        buffers.get(session).is_some_and(|buffer| buffer.attached && !buffer.questions.is_empty())
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn is_idle() -> bool {
         let Some(bridge) = BRIDGE.get() else { return true };
@@ -615,6 +609,20 @@ mod unix {
             }
         }).await;
     }
+    fn replay_error(session: &str, failure: crate::question_replay::Failure, progress: Option<(usize, usize)>) -> (ErrorCode, String) {
+        use crate::question_replay::Failure;
+        eprintln!("session {session}: replay failure {failure:?}");
+        let code = match failure { Failure::Invalid => ErrorCode::Invalid, Failure::Changed => ErrorCode::NotFound, Failure::Timeout => ErrorCode::Timeout, Failure::Unconfirmed => ErrorCode::Internal };
+        let message = match (failure, progress) {
+            (Failure::Invalid, _) => "respuesta no válida".into(),
+            (Failure::Changed, Some((answered, total))) if answered > 0 => format!("Se han contestado {answered} de {total} preguntas; la siguiente ha cambiado y sigue pendiente."),
+            (Failure::Changed, _) => "La pregunta ha cambiado; vuelve a leerla".into(),
+            (_, Some((answered, total))) if answered > 0 => format!("Se han contestado {answered} de {total} preguntas; no se sabe qué ha pasado con la siguiente. Mira la sesión antes de repetir."),
+            (Failure::Timeout, _) => "El agente no ha respondido a tiempo; mira la sesión antes de repetir.".into(),
+            (Failure::Unconfirmed, _) => "No se sabe si la respuesta ha llegado; mira la sesión antes de repetir.".into(),
+        };
+        (code, message)
+    }
     async fn answer_choices(r: SessionAnswer, verified: bool) -> Result<Message, (ErrorCode, String)> {
         let (client, buffers) = {
             let mut bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
@@ -640,13 +648,13 @@ mod unix {
             if info.following.len() != r.following.len() { return Err(invalid()); }
             let titles = crate::question_info::following_titles(&question, &records).ok_or_else(invalid)?;
             if titles.len() != r.following.len() { return Err(invalid()); }
-            let make = |title: String, labels: Vec<String>, info: &nova_proto::QuestionInfo, values: Vec<String>, text: String| {
-                let (values, text) = if !info.multi && values.is_empty() && labels.contains(&text) { (vec![text], String::new()) } else { (values, text) };
+            let make = |title: String, labels: Vec<String>, info: &nova_proto::QuestionInfo, values: Vec<String>, text: String, first: bool| {
+                let (values, text) = if (first || !info.multi) && values.is_empty() && labels.contains(&text) { (vec![text], String::new()) } else { (values, text) };
                 Planned { title, labels, multi: info.multi, free_text: info.free_text, values, text }
             };
-            let mut steps = vec![make(question["title"].as_str().ok_or_else(invalid)?.to_owned(), labels, &info, r.values.clone().unwrap_or_default(), r.value.clone().unwrap_or_default())];
+            let mut steps = vec![make(question["title"].as_str().ok_or_else(invalid)?.to_owned(), labels, &info, r.values.clone().unwrap_or_default(), r.value.clone().unwrap_or_default(), true)];
             for ((following, answer), title) in info.following.iter().zip(&r.following).zip(titles) {
-                steps.push(make(title, following.options.clone(), &following.question, answer.values.clone(), answer.value.clone()));
+                steps.push(make(title, following.options.clone(), &following.question, answer.values.clone(), answer.value.clone(), false));
             }
             let mut adapter = ReplaySession { client, buffers, session: r.session.clone(), answered: Vec::new() };
             let replaying = Replaying::new(&r.session);
@@ -656,9 +664,8 @@ mod unix {
             }
             return match result {
                 Ok(()) => Ok(if verified { Message::SessionAnswerVerifiedResult(SessionAnswerResult { ok: true }) } else { Message::SessionAnswerResult(SessionAnswerResult { ok: true }) }),
-                Err(Stopped::Invalid) => Err(invalid()),
-                Err(Stopped::After { answered: 0, .. }) => Err((ErrorCode::NotFound, "La pregunta ha cambiado; vuelve a leerla".into())),
-                Err(Stopped::After { answered, .. }) => Err((ErrorCode::NotFound, format!("Se han contestado {answered} de {} preguntas; la siguiente ha cambiado y sigue pendiente.", steps.len()))),
+                Err(Stopped::Invalid) => Err(replay_error(&r.session, crate::question_replay::Failure::Invalid, None)),
+                Err(Stopped::After { answered, failure }) => Err(replay_error(&r.session, failure, Some((answered, steps.len())))),
             };
         }
         let values_present = r.values.is_some();
@@ -678,7 +685,7 @@ mod unix {
         } else {
             let text = r.value.as_deref().filter(|v| !v.trim().is_empty());
             let value = match (wanted.as_slice(), text) {
-                ([value], None) => Some(value.as_str()),
+                ([value], None) if !values_present || (question["method"] == "select" && question["options"].as_array().is_some_and(|options| options.iter().any(|option| option.as_str() == Some(value)))) => Some(value.as_str()),
                 ([], Some(text)) => Some(text),
                 _ => None,
             };
@@ -694,8 +701,7 @@ mod unix {
         };
         match result {
             Ok(()) => Ok(if verified { Message::SessionAnswerVerifiedResult(SessionAnswerResult { ok: true }) } else { Message::SessionAnswerResult(SessionAnswerResult { ok: true }) }),
-            Err(crate::question_replay::Failure::Invalid) => Err((ErrorCode::Invalid, "respuesta no válida".into())),
-            Err(_) => Err((ErrorCode::NotFound, "La pregunta ha cambiado; vuelve a leerla".into())),
+            Err(failure) => Err(replay_error(&r.session, failure, None)),
         }
     }
     pub(crate) async fn dispatch(m: Message) -> Result<Message, (ErrorCode, String)> {
@@ -744,6 +750,21 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn replay_failures_keep_uncertain_codes_and_progress() {
+            use crate::question_replay::Failure;
+            for (failure, code, message) in [
+                (Failure::Changed, ErrorCode::NotFound, "La pregunta ha cambiado; vuelve a leerla"),
+                (Failure::Timeout, ErrorCode::Timeout, "El agente no ha respondido a tiempo; mira la sesión antes de repetir."),
+                (Failure::Unconfirmed, ErrorCode::Internal, "No se sabe si la respuesta ha llegado; mira la sesión antes de repetir."),
+            ] {
+                assert_eq!(replay_error("session", failure, None), (code, message.into()));
+            }
+            for (failure, code) in [(Failure::Timeout, ErrorCode::Timeout), (Failure::Unconfirmed, ErrorCode::Internal)] {
+                assert_eq!(replay_error("session", failure, Some((1, 3))), (code, "Se han contestado 1 de 3 preguntas; no se sabe qué ha pasado con la siguiente. Mira la sesión antes de repetir.".into()));
+            }
+            assert_eq!(replay_error("session", Failure::Changed, Some((1, 3))), (ErrorCode::NotFound, "Se han contestado 1 de 3 preguntas; la siguiente ha cambiado y sigue pendiente.".into()));
+        }
         #[test]
         fn refresh_and_reattachment_markers_preserve_sequence() {
             let mut buffer = Buffer::default();
@@ -864,10 +885,9 @@ mod unix {
                     buffers.get_mut(id).unwrap().questions = if has_question { vec![json!({"method":"select","id":"new","title":"Next","options":["B"]})] } else { vec![] };
                 }
                 drop(guard);
-                if has_question {
-                    let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
-                    assert_eq!(event.question_id.as_deref(), Some("new"));
-                }
+                let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
+                assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
+                assert_eq!(event.question_id.as_deref(), has_question.then_some("new"));
                 assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
                 task.abort();
                 let bridge = BRIDGE.get().unwrap().lock().await;
@@ -922,6 +942,9 @@ mod unix {
                     timeout(Duration::from_secs(2), release).await.unwrap().unwrap();
                     assert!(started.elapsed() >= Duration::from_millis(400));
                     assert!(!is_replaying(id));
+                    let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
+                    assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
+                    assert_eq!(event.question_id, None);
                 }
                 assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err(), "extra attention");
                 watcher.abort();
@@ -1074,6 +1097,6 @@ mod unix {
     }
 }
 #[cfg(unix)]
-pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields, refresh_snapshot, is_replaying, replay_done, has_pending_question};
+pub(crate) use unix::{dispatch, notices, question, question_complete, question_fields, refresh_snapshot, is_replaying, replay_done};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::is_idle;
