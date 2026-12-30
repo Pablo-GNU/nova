@@ -990,8 +990,9 @@ async fn backup_request(address: std::net::SocketAddr, method: &str, path: &str,
     let (head, bytes) = request_bytes_with_timeout(address, method, path, headers, body,
         Duration::from_secs(30)).await;
     let raw = String::from_utf8_lossy(&bytes);
-    assert!(!raw.contains("Distinctive backup passphrase 123"));
-    assert!(!raw.contains("Distinctive wrong passphrase 456"));
+    for secret in ["test-password-123", "Distinctive backup passphrase 123", "Distinctive wrong passphrase 456"] {
+        assert!(!head.contains(secret) && !raw.contains(secret));
+    }
     (head, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
 }
 
@@ -1070,6 +1071,111 @@ async fn backups_https_lifecycle_and_protections() {
     assert_eq!(result["error"], "last_copy");
     let audits = format!("{:?}", store.list_audit().unwrap());
     assert!(!audits.contains(PASS) && !audits.contains(WRONG));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_account_refusals_and_rate_limit() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let invalid = r#"{"account":42,"new":"Distinctive backup passphrase 123"}"#;
+    let (head, _) = backup_request(address, "POST", "/api/backups/passphrase", &headers, invalid).await;
+    assert!(head.starts_with("HTTP/1.1 403") || head.starts_with("HTTP/1.1 422"), "{head}");
+    let wrong = r#"{"account":"incorrect-account","new":"Distinctive backup passphrase 123"}"#;
+    for _ in 0..5 {
+        let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers, wrong).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head} {result}");
+        assert_eq!(result, serde_json::json!({"error":"wrong_account"}));
+        let (head, view) = backup_request(address, "GET", "/api/backups", &headers, "").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(view["configured"], false);
+    }
+    for account in ["incorrect-account", "test-password-123"] {
+        let body = serde_json::json!({"account":account,"new":"Distinctive backup passphrase 123"}).to_string();
+        let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers, &body).await;
+        assert!(head.starts_with("HTTP/1.1 429"), "{head} {result}");
+        assert_eq!(result["error"], "wait");
+        assert!(result["seconds"].as_u64().unwrap() > 0);
+        assert_eq!(result.as_object().unwrap().len(), 2);
+    }
+    let (_, view) = backup_request(address, "GET", "/api/backups", &headers, "").await;
+    assert_eq!(view["configured"], false);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_activation_preserves_session_and_requires_current() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, store, server) = start_fixture(listen, AdminNet::for_listen(listen),
+        AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let initial = r#"{"account":"test-password-123","new":"Distinctive backup passphrase 123"}"#;
+    let (head, result) = backup_request(address, "POST", "/api/backups/passphrase", &headers, initial).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+    assert!(!head.to_ascii_lowercase().contains("set-cookie:"));
+    assert!(request(address, "GET", "/api/session", &headers, "").await.0.starts_with("HTTP/1.1 200"));
+    assert!(request(address, "GET", "/api/session", "", "").await.0.starts_with("HTTP/1.1 401"));
+    let change = r#"{"account":"test-password-123","new":"Distinctive wrong passphrase 456"}"#;
+    let (head, _) = backup_request(address, "POST", "/api/backups/passphrase", &headers, change).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let verify = r#"{"current":"Distinctive backup passphrase 123","new":"Distinctive wrong passphrase 456"}"#;
+    let (head, _) = backup_request(address, "POST", "/api/backups/passphrase", &headers, verify).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (head, activity) = backup_request(address, "GET", "/api/activity", &headers, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    for secret in ["test-password-123", "Distinctive backup passphrase 123", "Distinctive wrong passphrase 456"] {
+        assert!(!activity.to_string().contains(secret));
+        assert!(!format!("{:?}", store.list_audit().unwrap()).contains(secret));
+    }
+    set_password(dir.path(), "different-password-123").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if request(address, "GET", "/api/session", &headers, "").await.0.starts_with("HTTP/1.1 401") { break; }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_delete_one_of_two_preserves_other_download() {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (dir, _, server) = start_fixture(listen, AdminNet::for_listen(listen), AdminLimits::default()).await;
+    set_password(dir.path(), "test-password-123").await;
+    let address = bound(&server).await;
+    let (headers, _) = pairing_login(address).await;
+    let initial = r#"{"account":"test-password-123","new":"Distinctive backup passphrase 123"}"#;
+    assert!(backup_request(address, "POST", "/api/backups/passphrase", &headers, initial).await.0.starts_with("HTTP/1.1 200"));
+    for count in 1..=2 {
+        let (head, result) = backup_request(address, "POST", "/api/backups/run", &headers, "{}").await;
+        assert!(head.starts_with("HTTP/1.1 202"), "{head} {result}");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (_, view) = backup_request(address, "GET", "/api/backups", &headers, "").await;
+                if view["items"].as_array().unwrap().len() >= count { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+    }
+    let (_, view) = backup_request(address, "GET", "/api/backups", &headers, "").await;
+    let deleted = view["items"][0]["file"].as_str().unwrap();
+    let kept = view["items"][1]["file"].as_str().unwrap();
+    let (head, result) = backup_request(address, "POST", "/api/backups/delete", &headers,
+        &serde_json::json!({"file":deleted}).to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {result}");
+    let (_, view) = backup_request(address, "GET", "/api/backups", &headers, "").await;
+    let items = view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["file"], kept);
+    let (head, bytes) = request_bytes_with_timeout(address, "GET", &format!("/api/backups/download?file={kept}"), &headers, "", Duration::from_secs(30)).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(!bytes.is_empty());
     server.shutdown().await;
 }
 
