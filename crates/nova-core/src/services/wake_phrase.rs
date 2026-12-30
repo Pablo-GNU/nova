@@ -167,7 +167,7 @@ fn analyze_inner(text: &str, check_similarity: bool)
             return None;
         }
         match normalized.get(index + 1)?.as_str() {
-            "nova" | "noba" | "nuova" => Some(index + 2),
+            "nova" | "noba" | "nuova" | "enova" | "enoba" | "noma" => Some(index + 2),
             "no" if (index == 0 || (index == 1
                 && matches!(normalized[0].as_str(), "eh" | "ah")))
                 && normalized.get(index + 2).is_some_and(|word| word == "va") => {
@@ -186,14 +186,14 @@ fn analyze_inner(text: &str, check_similarity: bool)
         let pair = normalized.get(index + 1).filter(|next| {
             index < 3 && (word != "oye" || near(next, "nova", 1))
         }).map(|next| format!("{word}{next}"));
-        [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
+        word == "enoba" || [("nova", 1), ("oyenova", 2)].iter().any(|(target, limit)| {
             near(word, target, *limit)
                 || pair.as_deref().is_some_and(|pair| near(pair, target, *limit))
         })
     }) { Similarity::Near } else { Similarity::Far };
     let found = (0..=3).find_map(|index| phrase_end(index).map(|end| (index, end)))
         .or_else(|| normalized.iter().take(3)
-            .position(|word| matches!(word.as_str(), "nova" | "noba" | "nuova"))
+            .position(|word| matches!(word.as_str(), "nova" | "noba" | "nuova" | "enova" | "enoba"))
             .map(|index| (index, index + 1)));
     let Some((index, mut end)) = found else {
         return (None, words.len(), None, similarity);
@@ -311,6 +311,32 @@ mod tests {
         assert!(!line.contains("Maple"));
         assert!(!line.contains("Nora"));
         assert!(line.contains("similarity=near"));
+    }
+
+    #[test]
+    fn parakeet_wake_spellings_and_boundaries() {
+        use super::Similarity::Near;
+        for (input, expected, index) in [
+            ("Hoy enova enciende la luz del salón y baja a las persianas.", "enciende la luz del salón y baja a las persianas.", 1),
+            ("Oye, enova, qué sesiones hay abiertas en el servidor.", "qué sesiones hay abiertas en el servidor.", 0),
+            ("Hoy enova hace un deploy del back-end y crea un pull request.", "hace un deploy del back-end y crea un pull request.", 1),
+            ("Oi enoba, prueba", "prueba", 0),
+            ("uno dos enoba, prueba", "prueba", 2),
+            ("Oye, Noma, ¿puedes mirar...?", "puedes mirar...?", 0),
+            ("Oi noma, prueba", "prueba", 0),
+            ("Oye noba, prueba", "prueba", 0),
+            ("uno nuova, prueba", "prueba", 1),
+        ] {
+            let (rest, _, actual_index, similarity) = super::analyze(input);
+            assert_eq!(rest.as_deref(), Some(expected), "{input}");
+            assert_eq!(actual_index, Some(index), "{input}");
+            assert_eq!(similarity, Near, "{input}");
+            assert_eq!(strip(input).as_deref(), Some(expected), "{input}");
+        }
+        for input in ["noma busca eso", "oye nomás busca eso", "oye, no, busca eso", "hoy no va nadie", "hoy", "uno dos tres enova prueba", "uno dos tres enoba prueba"] {
+            assert_eq!(strip(input), None, "{input}");
+            assert_eq!(super::analyze(input).0, None, "{input}");
+        }
     }
 
     #[test]
