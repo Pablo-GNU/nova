@@ -8,6 +8,18 @@ fn id(db: &Store, dir: &Path, p: &Value, now: i64) -> i64 { propose(db,dir,p,now
 fn skill(name: &str) -> Skill { Skill { name:name.into(),description:"Cuándo usarla".into(),instructions:"Paso uno\nPaso dos".into() } }
 
 #[test]
+fn retry_already_installed_and_damaged_proposal() {
+ let (t,db)=setup(); let n=id(&db,t.path(),&proposal("uno"),1);
+ skills::install(t.path(),&skill("uno")).unwrap();
+ assert_eq!(answer(&db,t.path(),n,"Permitir","control:test",2).unwrap(),Outcome::Allowed);
+ assert_eq!(db.get_attention(n).unwrap().resolution.as_deref(),Some("allowed"));
+ assert!(db.list_audit().unwrap().iter().any(|e| e.action == "skill.proposal_allowed" && e.actor == "control:test"));
+ std::fs::create_dir_all(t.path().join("brain/skills/broken")).unwrap();
+ std::fs::write(t.path().join("brain/skills/broken/SKILL.md"),"bad").unwrap();
+ assert!(propose(&db,t.path(),&proposal("broken"),3).unwrap_err().to_string().contains("Hay una skill dañada con ese nombre; bórrala antes en Ajustes"));
+}
+
+#[test]
 fn approval_and_rejection() {
  let (t,db)=setup(); let p=proposal("uno"); let result=propose(&db,t.path(),&p,1).unwrap(); assert_eq!(result["message"],"Pendiente de tu confirmación en la app"); let n=result["attention_id"].as_i64().unwrap(); let a=db.get_attention(n).unwrap(); assert!(is_proposal(&a.session)); assert_eq!(a.question_id.as_deref(),Some(a.session.as_str())); assert_eq!(a.kind,"needs_you"); assert_eq!(a.title,"Nova propone aprender «uno»"); assert_eq!(a.detail.as_deref(),Some("Motivo según Nova: «Hace falta»\n\nCuándo se usa: Cuándo usarla\n\nInstrucciones:\nPaso uno\nPaso dos")); assert!(skills::list(t.path()).unwrap().is_empty());
  assert!(answer(&db,t.path(),n,"Permitir","control:",2).is_err()); assert!(answer(&db,t.path(),n,"sí","control:test",2).is_err()); assert_eq!(answer(&db,t.path(),n,"Permitir","control:test",2).unwrap(),Outcome::Allowed); assert_eq!(skills::get(t.path(),"uno").unwrap().unwrap().skill,skill("uno")); assert!(propose(&db,t.path(),&p,3).unwrap_err().to_string().contains("Nova ya tiene esa skill igual"));

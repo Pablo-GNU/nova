@@ -8,7 +8,7 @@ fn error(code: &str, message: impl Into<String>) -> ServiceError {
     ServiceError { code: code.into(), message: message.into() }
 }
 fn service_error(message: String) -> ServiceError {
-    let code = if message == "Nombre de skill inválido" { "invalid" } else { "internal" };
+    let code = if message == "Nombre de skill inválido" || message == "La skill está dañada: solo se puede borrar" { "invalid" } else { "internal" };
     error(code, message)
 }
 fn info(item: skills::SkillInfo, instructions: bool) -> nova_proto::SkillInfo {
@@ -32,6 +32,7 @@ pub(super) fn handle(shared: &Shared, dir: &Path, turns: &crate::services::turns
         Message::ControlSkillSet(request) => {
             crate::services::approvals::refuse_unless_approver(&guard.0, id)?;
             let current = skills::get(dir, &request.name).map_err(service_error)?.ok_or_else(|| error("not_found", "No existe esa skill"))?;
+            if current.damaged { return Err(service_error("La skill está dañada: solo se puede borrar".into())); }
             if current.enabled == request.enabled { return Ok(Message::ControlSkillsResult(list(dir)?)); }
             skills::set_enabled(dir, &request.name, request.enabled).map_err(service_error)?;
             (request.name, if request.enabled { "skill.enabled" } else { "skill.disabled" })

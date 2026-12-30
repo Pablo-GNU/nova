@@ -10,7 +10,7 @@ const DISABLED: &str = "skills-disabled";
 pub struct Skill { pub name: String, pub description: String, pub instructions: String }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkillInfo { #[serde(flatten)] pub skill: Skill, pub enabled: bool, pub updated_at: i64 }
+pub struct SkillInfo { #[serde(flatten)] pub skill: Skill, pub enabled: bool, pub updated_at: i64, pub damaged: bool }
 
 pub fn normalize(mut skill: Skill) -> Skill {
     fn clean(s: &str) -> String { s.replace("\r\n", "\n").replace('\t', "    ").trim().to_owned() }
@@ -49,6 +49,7 @@ fn root(state: &Path) -> io::Result<BrainRoot> { BrainRoot::open(&state.join("br
 fn rel(group: &str, name: &str) -> std::path::PathBuf { Path::new(group).join(name).join("SKILL.md") }
 fn read_one(root: &BrainRoot, group: &str, name: &str, enabled: bool) -> Option<SkillInfo> {
     let path = rel(group, name);
+    if root.read_link(&Path::new(group).join(name)).is_ok() || root.read_link(&path).is_ok() { return None; }
     let mut file = root.open_file(&path).ok()?;
     let modified = file.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs().min(i64::MAX as u64) as i64;
     use std::io::Read;
@@ -56,14 +57,21 @@ fn read_one(root: &BrainRoot, group: &str, name: &str, enabled: bool) -> Option<
     if bytes.len() > MAX_BYTES { return None; }
     let skill = parse(std::str::from_utf8(&bytes).ok()?).ok()?;
     if skill.name != name { return None; }
-    Some(SkillInfo { skill, enabled, updated_at: modified })
+    Some(SkillInfo { skill, enabled, updated_at: modified, damaged: false })
 }
 pub fn list(state_dir: &Path) -> Result<Vec<SkillInfo>, String> {
     let root = match root(state_dir) { Ok(r) => r, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(err(e)) };
     let mut items = BTreeMap::new();
     for (group, enabled) in [(DISABLED, false), (ACTIVE, true)] {
         let names = match root.list(Path::new(group)) { Ok(n) => n, Err(e) if e.kind() == io::ErrorKind::NotFound => continue, Err(e) => return Err(err(e)) };
-        for name in names { if let Some(name) = name.to_str() { if valid_name(name) { if let Some(info) = read_one(&root, group, name, enabled) { items.insert(name.to_owned(), info); } } } }
+        for name in names { if let Some(name) = name.to_str() { if valid_name(name) {
+            let dir = Path::new(group).join(name);
+            let info = read_one(&root, group, name, enabled).or_else(|| {
+                let present = match root.list(&dir) { Ok(entries) => entries.iter().any(|e| e == "SKILL.md"), Err(_) => root.read_link(&dir).is_ok() || root.list(&dir).is_err_and(|e| e.kind() != io::ErrorKind::NotFound) };
+                present.then(|| SkillInfo { skill: Skill { name: name.into(), description: "Archivo dañado: solo se puede borrar".into(), instructions: String::new() }, enabled, updated_at: 0, damaged: true })
+            });
+            if let Some(info) = info { items.insert(name.to_owned(), info); }
+        } } }
     }
     Ok(items.into_values().collect())
 }
@@ -84,6 +92,8 @@ fn remove_dir(state: &Path, group: &str, name: &str) -> io::Result<()> {
 #[cfg(not(unix))]
 fn remove_dir(state: &Path, group: &str, name: &str) -> io::Result<()> { std::fs::remove_dir(state.join("brain").join(group).join(name)) }
 fn remove_copy(state: &Path, root: &BrainRoot, group: &str, name: &str) -> Result<(), String> {
+    let dir = Path::new(group).join(name);
+    if root.read_link(&dir).is_ok() { return root.remove_file(&dir).map_err(err); }
     match root.remove_file(&rel(group, name)) { Ok(()) => (), Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(err(e)) }
     match remove_dir(state, group, name) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()), Err(e) => Err(err(e)) }
 }
@@ -93,11 +103,13 @@ pub fn install(state_dir: &Path, skill: &Skill) -> Result<(), String> {
     if all.len() >= 50 && !all.iter().any(|i| i.skill.name == skill.name) { return Err("Hay demasiadas skills".into()); }
     let root = root(state_dir).map_err(err)?;
     write_skill(&root, ACTIVE, skill)?;
-    remove_copy(state_dir, &root, DISABLED, &skill.name)
+    if let Err(e) = remove_copy(state_dir, &root, DISABLED, &skill.name) { eprintln!("skill disabled copy removal failed: {e}"); }
+    Ok(())
 }
 pub fn set_enabled(state_dir: &Path, name: &str, enabled: bool) -> Result<(), String> {
     check_name(name)?;
     let info = get(state_dir, name)?.ok_or_else(|| "No existe esa skill".to_owned())?;
+    if info.damaged { return Err("La skill está dañada: solo se puede borrar".into()); }
     let root = root(state_dir).map_err(err)?;
     let (target, other) = if enabled { (ACTIVE, DISABLED) } else { (DISABLED, ACTIVE) };
     write_skill(&root, target, &info.skill)?;
@@ -157,17 +169,32 @@ mod tests {
         assert!(get(p, "../bad").is_err()); assert!(set_enabled(p, "../bad", true).is_err()); assert!(delete(p, "../bad").is_err());
     }
 
+    #[test]
+    fn damaged_entries_are_visible_and_deletable() {
+        let t = state(); let p = t.path();
+        for (name, data) in [("bad", "bad".to_owned()), ("large", "x".repeat(MAX_BYTES + 1)), ("wrong", render(&skill("other")))] {
+            let dir = p.join("brain/skills").join(name); fs::create_dir_all(&dir).unwrap(); fs::write(dir.join("SKILL.md"), data).unwrap();
+            let info = get(p, name).unwrap().unwrap(); assert_eq!(info.skill.description, "Archivo dañado: solo se puede borrar"); assert!(info.skill.instructions.is_empty()); assert!(info.enabled);
+            assert_eq!(set_enabled(p, name, false).unwrap_err(), "La skill está dañada: solo se puede borrar"); delete(p, name).unwrap(); assert!(get(p, name).unwrap().is_none());
+        }
+        fs::create_dir_all(p.join("brain/skills/empty")).unwrap(); assert!(get(p, "empty").unwrap().is_none());
+        let disabled = p.join("brain/skills-disabled/winner/SKILL.md"); fs::create_dir_all(disabled.parent().unwrap()).unwrap(); fs::write(&disabled, "bad").unwrap();
+        install(p, &skill("winner")).unwrap(); let info = get(p, "winner").unwrap().unwrap(); assert!(!info.damaged && info.enabled);
+        fs::create_dir_all(p.join("brain/skills-disabled/failure/SKILL.md")).unwrap();
+        install(p, &skill("failure")).unwrap(); assert_eq!(get(p, "failure").unwrap().unwrap().skill, skill("failure"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_are_confined() {
         use std::os::unix::fs::symlink;
         let t = state(); let p = t.path(); let outside = p.join("outside"); fs::create_dir(&outside).unwrap(); fs::write(outside.join("SKILL.md"), render(&skill("evil"))).unwrap();
         fs::create_dir(p.join("brain/skills")).unwrap(); symlink(&outside, p.join("brain/skills/evil")).unwrap();
-        assert!(list(p).unwrap().is_empty()); assert!(install(p, &skill("evil")).is_err()); assert!(delete(p, "evil").is_err());
+        assert!(get(p, "evil").unwrap().unwrap().damaged); assert!(install(p, &skill("evil")).is_err()); delete(p, "evil").unwrap();
         assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), render(&skill("evil")));
         fs::create_dir(p.join("brain/skills/linkfile")).unwrap(); symlink(outside.join("SKILL.md"), p.join("brain/skills/linkfile/SKILL.md")).unwrap();
-        assert!(get(p, "linkfile").unwrap().is_none());
-        let _ = install(p, &skill("linkfile")); let _ = delete(p, "linkfile");
+        assert!(get(p, "linkfile").unwrap().unwrap().damaged);
+        delete(p, "linkfile").unwrap();
         assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), render(&skill("evil")));
     }
 }

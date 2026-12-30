@@ -32,6 +32,7 @@ pub fn propose(store: &Store, dir: &Path, v: &Value, now: i64) -> Result<Value, 
         let raw=required(v,"reason")?; let reason=raw.trim();
         if reason.is_empty() || reason.chars().count()>200 || !safe_text(raw) || reason.contains(['«','»']) { return Err(invalid("Motivo inválido")); }
         let all=skills::list(dir).map_err(invalid)?;
+        if all.iter().any(|i| i.skill.name == skill.name && i.damaged) { return Err(invalid("Hay una skill dañada con ese nombre; bórrala antes en Ajustes")); }
         let previous=all.iter().find(|i|i.skill.name==skill.name).map(|i|(i.skill.clone(),i.enabled));
         if previous.as_ref().is_some_and(|(s,enabled)|*enabled && *s==skill) { return Err(invalid("Nova ya tiene esa skill igual")); }
         if previous.is_none() && all.len()>=50 { return Err(invalid("Hay demasiadas skills")); }
@@ -60,7 +61,7 @@ pub fn answer(store:&Store, dir:&Path, id:i64, value:&str, actor:&str, now:i64) 
         let pending:Option<(String,i64)>=store.conn.query_row("SELECT payload_json,expires_at FROM pending_skill_proposals WHERE attention_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let (data,expires)=pending.ok_or_else(||invalid("Esta solicitud ya no está pendiente"))?;
         let payload:Payload=serde_json::from_str(&data).map_err(|_|invalid("Propuesta guardada inválida"))?;
-        let outcome=if now>=expires {Outcome::Expired} else if !accept {Outcome::Rejected} else if baseline(dir,&payload.skill.name)?!=payload.baseline {Outcome::Stale} else {Outcome::Allowed};
+        let outcome=if now>=expires {Outcome::Expired} else if !accept {Outcome::Rejected} else { let current=baseline(dir,&payload.skill.name)?; if current != payload.baseline && current != Some((payload.skill.clone(),true)) {Outcome::Stale} else {Outcome::Allowed} };
         let resolution=match outcome {Outcome::Allowed=>"allowed",Outcome::Rejected=>"rejected",Outcome::Stale=>"stale",Outcome::Expired=>"expired"};
         store.resolve_attention(id,resolution,now)?; store.conn.execute("DELETE FROM pending_skill_proposals WHERE attention_id=?1",[id])?; audit(store,actor,&format!("skill.proposal_{resolution}"),id,now)?;
         if outcome==Outcome::Allowed {skills::install(dir,&payload.skill).map_err(invalid)?;}
