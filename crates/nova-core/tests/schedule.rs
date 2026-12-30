@@ -6,6 +6,49 @@ fn sample_task() -> ScheduledTask {
 
 
 #[test]
+fn schedule_voice_targets_api() {
+    use nova_core::{daemon::schedule_ops, storage::{Node, NodeStatus, Role}};
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("core.db");
+    let store = Store::open(&path).unwrap();
+    let wake = tokio::sync::Notify::new();
+    for (id, name) in [("a", "Cocina"), ("b", "Salón")] {
+        store.insert_node(&Node { id:id.into(), display_name:name.into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:id.into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    }
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute("INSERT INTO voice_groups(id,name,devices_json,updated_at) VALUES('home','Planta baja','[]',1)", []).unwrap();
+    let targets = json!([{"device":"a"},{"device":"b"},{"group":"home"}]);
+    let create = json!({"action":"create","name":"Informe","instruction":"Busca","cron":"0 7 * * *","deliver":{"voice_targets":targets}});
+    let pending = schedule_ops::request(&store, &wake, &create, "mcp", 100);
+    assert_eq!(pending["ok"], true, "{pending}");
+    let detail = store.get_attention(pending["attention_id"].as_i64().unwrap()).unwrap().detail.unwrap();
+    assert!(detail.contains("por voz en Cocina, Salón y el grupo Planta baja"), "{detail}");
+    schedule_ops::answer_confirmation(&store, &wake, pending["attention_id"].as_i64().unwrap(), "Permitir", "operator", 101).unwrap();
+    let task = store.list_scheduled_tasks().unwrap().remove(0);
+    let get = schedule_ops::request(&store, &wake, &json!({"action":"get","task_id":task.id}), "control:a", 102);
+    assert_eq!(get["task"]["deliver"]["voice_targets"], targets);
+    assert_eq!(get["task"]["deliver"]["voice_device"], "a");
+    for target in [json!({"device":"missing"}), json!({"group":"missing"})] {
+        let before = store.get_scheduled_task(&task.id).unwrap();
+        let audit = store.list_audit().unwrap().len();
+        let bad = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_targets":[target]}}), "control:a", 103);
+        assert_eq!(bad["ok"], false); assert!(bad["error"]["message"].as_str().unwrap().contains("missing"));
+        assert_eq!(store.get_scheduled_task(&task.id).unwrap(), before); assert_eq!(store.list_audit().unwrap().len(), audit);
+    }
+    let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_device":"b"}}), "control:a", 104);
+    assert_eq!(update["task"]["deliver"]["voice_targets"], json!([{"device":"b"}]));
+    for clear in [json!(null), json!([])] {
+        let update = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_targets":clear}}), "control:a", 105);
+        assert_eq!(update["task"]["deliver"]["voice_device"], json!(null));
+        assert!(update["task"]["deliver"].get("voice_targets").is_none());
+    }
+    let pending = schedule_ops::request(&store, &wake, &json!({"action":"update","task_id":task.id,"deliver":{"voice_targets":[{"group":"home"}]}}), "mcp", 106);
+    db.execute("DELETE FROM voice_groups WHERE id='home'", []).unwrap();
+    assert!(schedule_ops::answer_confirmation(&store, &wake, pending["attention_id"].as_i64().unwrap(), "Permitir", "operator", 108).is_err());
+}
+
+#[test]
 fn voice_targets_roundtrip_and_legacy_writes() {
     use nova_proto::VoiceTarget::{Device, Group};
     let store = Store::open_in_memory().unwrap();
@@ -54,8 +97,12 @@ fn v23_voice_device_migrates_to_target() {
 #[test]
 fn confirmation_detail_shows_full_instruction_delivery_and_update_changes() {
     use nova_core::daemon::schedule_ops;
+    use nova_core::storage::{Node, NodeStatus, Role};
     use serde_json::json;
     let store = Store::open_in_memory().unwrap();
+    for id in ["iphone", "pc"] {
+        store.insert_node(&Node { id:id.into(), display_name:id.into(), parent_id:None, os:"linux".into(), user:"u".into(), host:"h".into(), fingerprint:id.into(), role:Role::Control, status:NodeStatus::Offline, bound_at:1, last_seen:None, client_version:None, inventory_json:None }).unwrap();
+    }
     let wake = tokio::sync::Notify::new();
     let instruction = "á".repeat(250);
     let create = schedule_ops::request(&store, &wake, &json!({"action":"create","name":"Noticias","instruction":instruction,"cron":"0 7 * * *","deliver":{"ntfy":true,"voice_device":"iphone","conversation":true}}), "mcp", 100);

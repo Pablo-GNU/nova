@@ -1355,7 +1355,7 @@ pub(crate) fn hold_file(store: &Store, dir: &std::path::Path, request: &Value,
 fn schedule_hash(task: &crate::storage::ScheduledTask) -> String {
     use sha2::{Digest, Sha256};
     let fields = json!([task.id, task.name, task.instruction, task.cron, task.enabled,
-        task.deliver_ntfy, task.deliver_voice_device, task.deliver_conversation]);
+        task.deliver_ntfy, task.deliver_voice_device, task.voice_targets, task.deliver_conversation]);
     format!("{:x}", Sha256::digest(fields.to_string().as_bytes()))
 }
 
@@ -1543,6 +1543,11 @@ fn run_schedule(shared: &crate::daemon::serve::Shared, request: &Value,
     if !current.as_ref().is_some_and(|task| request["task_hash"] == schedule_hash(task)) {
         return Outcome::Rejected(
             "La tarea ha cambiado desde que se pidió; pídela otra vez.".into());
+    }
+    if let Some(task) = &current {
+        if super::schedule_ops::validate_targets(&guard.0, &task.voice_targets).is_err() {
+            return Outcome::Rejected("El dispositivo de voz ya no está disponible".into());
+        }
     }
     let call = json!({"op":"schedule","action":"run_now","task_id":id});
     // The held action does not keep its requester.

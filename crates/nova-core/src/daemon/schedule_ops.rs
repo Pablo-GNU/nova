@@ -11,9 +11,30 @@ fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str, Error> {
 fn task_json(t: &ScheduledTask) -> Result<Value, Error> {
     let schedule = Schedule::new(&t.cron).map_err(invalid)?;
     let next = t.next_run_at.and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)).map(|d| json!({"iso":d.to_rfc3339(),"madrid":d.with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y %H:%M %Z").to_string()}));
-    Ok(json!({"id":t.id,"name":t.name,"instruction":t.instruction,"cron":t.cron,"enabled":t.enabled,"deliver":{"ntfy":t.deliver_ntfy,"voice_device":t.deliver_voice_device,"conversation":t.deliver_conversation},"created_at":t.created_at,"updated_at":t.updated_at,"last_run_at":t.last_run_at,"next_run_at":next,"describe_es":schedule.describe_es()}))
+    let mut value = json!({"id":t.id,"name":t.name,"instruction":t.instruction,"cron":t.cron,"enabled":t.enabled,"deliver":{"ntfy":t.deliver_ntfy,"voice_device":t.deliver_voice_device,"conversation":t.deliver_conversation},"created_at":t.created_at,"updated_at":t.updated_at,"last_run_at":t.last_run_at,"next_run_at":next,"describe_es":schedule.describe_es()});
+    if !t.voice_targets.is_empty() { value["deliver"]["voice_targets"] = json!(t.voice_targets); }
+    Ok(value)
 }
-fn apply(t: &mut ScheduledTask, v: &Value) -> Result<(), Error> {
+pub(crate) fn validate_targets(store: &Store, targets: &[nova_proto::VoiceTarget]) -> Result<(), Error> {
+    use nova_proto::VoiceTarget;
+    use crate::storage::{NodeStatus, Role};
+    if targets.len() > 16 { return Err(invalid("Demasiados destinos de voz")); }
+    let groups = crate::services::voice_groups::list(store)?;
+    for (i, target) in targets.iter().enumerate() {
+        if targets[..i].contains(target) { return Err(invalid("Destino de voz duplicado")); }
+        match target {
+            VoiceTarget::Device(id) => match store.get_node(id) {
+                Ok(node) if node.role == Role::Control && node.status != NodeStatus::Revoked => (),
+                Ok(_) | Err(Error::NotFound { .. }) => return Err(invalid(format!("Dispositivo desconocido: {id}"))),
+                Err(e) => return Err(e),
+            },
+            VoiceTarget::Group(id) if !groups.iter().any(|g| g.id == *id) => return Err(invalid(format!("Grupo desconocido: {id}"))),
+            VoiceTarget::Group(_) => (),
+        }
+    }
+    Ok(())
+}
+fn apply(store: &Store, t: &mut ScheduledTask, v: &Value) -> Result<(), Error> {
     for key in ["name", "instruction", "cron"] {
         if v.get(key).is_some() {
             let val = required(v, key)?.to_string();
@@ -26,9 +47,18 @@ fn apply(t: &mut ScheduledTask, v: &Value) -> Result<(), Error> {
             match key.as_str() {
                 "ntfy" => t.deliver_ntfy = value.as_bool().ok_or_else(|| invalid("ntfy debe ser booleano"))?,
                 "conversation" => t.deliver_conversation = value.as_bool().ok_or_else(|| invalid("conversation debe ser booleano"))?,
-                "voice_device" => t.deliver_voice_device = if value.is_null() { None } else { Some(value.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid("voice_device debe ser un identificador válido"))?.to_owned()) },
+                "voice_device" | "voice_targets" => (),
                 _ => return Err(invalid(format!("Campo de entrega desconocido: {key}"))),
             }
+        }
+        if let Some(value) = d.get("voice_targets") {
+            let targets = if value.is_null() { vec![] } else { serde_json::from_value(value.clone()).map_err(|_| invalid("voice_targets debe ser una lista de destinos válidos"))? };
+            validate_targets(store, &targets)?;
+            t.set_voice_targets(targets);
+        } else if let Some(value) = d.get("voice_device") {
+            let targets = if value.is_null() { vec![] } else { vec![nova_proto::VoiceTarget::Device(value.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid("voice_device debe ser un identificador válido"))?.to_owned())] };
+            validate_targets(store, &targets)?;
+            t.set_voice_targets(targets);
         }
     }
     Schedule::new(&t.cron).map_err(invalid)?;
@@ -60,21 +90,33 @@ const CONFIRM_PREFIX: &str = "nova.schedule.confirm:";
 const CONFIRM_TTL: i64 = 24 * 60 * 60;
 
 fn configuration(task: &ScheduledTask) -> Value {
-    json!({"id":task.id,"name":task.name,"instruction":task.instruction,"cron":task.cron,"enabled":task.enabled,"ntfy":task.deliver_ntfy,"voice_device":task.deliver_voice_device,"conversation":task.deliver_conversation})
+    json!({"id":task.id,"name":task.name,"instruction":task.instruction,"cron":task.cron,"enabled":task.enabled,"ntfy":task.deliver_ntfy,"voice_device":task.deliver_voice_device,"voice_targets":task.voice_targets,"conversation":task.deliver_conversation})
 }
 
 fn clean(text: &str) -> String {
     text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect::<String>().split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-fn delivery(task: &ScheduledTask) -> String {
+fn delivery(store: &Store, task: &ScheduledTask) -> Result<String, Error> {
+    use nova_proto::VoiceTarget;
+    let groups = crate::services::voice_groups::list(store)?;
+    let mut names = Vec::new();
+    for target in &task.voice_targets {
+        names.push(match target {
+            VoiceTarget::Device(id) => clean(&store.get_node(id).map(|n| n.display_name).unwrap_or_else(|_| id.clone())),
+            VoiceTarget::Group(id) => format!("el grupo {}", clean(groups.iter().find(|g| g.id == *id).map(|g| g.name.as_str()).unwrap_or(id))),
+        });
+    }
     let mut parts = Vec::new();
     if task.deliver_conversation { parts.push("en la conversación".to_owned()); }
-    if let Some(device) = &task.deliver_voice_device { parts.push(format!("por voz en {}", clean(device))); }
+    if !names.is_empty() {
+        let last = names.pop().unwrap();
+        let text = if names.is_empty() { last } else { format!("{} y {last}", names.join(", ")) };
+        parts.push(format!("por voz en {text}"));
+    }
     if task.deliver_ntfy { parts.push("por notificación".to_owned()); }
-    if parts.is_empty() { return "no avisará".into(); }
-    if task.deliver_voice_device.is_none() { parts.push("sin voz".into()); }
-    parts.join(", ")
+    if task.voice_targets.is_empty() { parts.push("sin voz".into()); }
+    Ok(parts.join(", "))
 }
 
 fn next_text(schedule: &Schedule, now: i64) -> Option<String> {
@@ -93,7 +135,7 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
         (task, baseline)
     };
     let before = task.clone();
-    if matches!(action, "create" | "update") { apply(&mut task, v)?; }
+    if matches!(action, "create" | "update") { apply(store, &mut task, v)?; }
     if action == "set_enabled" { task.enabled = v.get("enabled").and_then(Value::as_bool).ok_or_else(|| invalid("enabled debe ser booleano"))?; }
     let mut random = [0u8;16];
     getrandom::fill(&mut random).map_err(|e| invalid(format!("No se pudo generar identificador: {e}")))?;
@@ -106,14 +148,14 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
         let schedule = Schedule::new(&task.cron).map_err(invalid)?;
         lines.push(format!("Cuándo: {}", schedule.approval_description()));
         if let Some(next) = next_text(&schedule, now) { lines.push(format!("Próxima vez: {next}")); }
-        lines.push(format!("Avisará: {}", delivery(&task)));
+        lines.push(format!("Avisará: {}", delivery(store, &task)?));
         if !task.enabled { lines.push("Estado: desactivada".into()); }
         lines.push(format!("Qué hará: {}", clean(&task.instruction)));
     } else if action == "update" {
         lines.push(format!("Tarea: {}", clean(&before.name)));
         if before.name != task.name { lines.push(format!("Nombre: antes {}, ahora {}", clean(&before.name), clean(&task.name))); }
         if before.cron != task.cron { lines.push(format!("Cuándo: antes {}, ahora {}", Schedule::new(&before.cron).map_err(invalid)?.approval_description(), Schedule::new(&task.cron).map_err(invalid)?.approval_description())); }
-        if delivery(&before) != delivery(&task) { lines.push(format!("Avisará: antes {}, ahora {}", delivery(&before), delivery(&task))); }
+        if before.voice_targets != task.voice_targets || before.deliver_ntfy != task.deliver_ntfy || before.deliver_conversation != task.deliver_conversation { lines.push(format!("Avisará: antes {}, ahora {}", delivery(store, &before)?, delivery(store, &task)?)); }
         if !task.enabled { lines.push("Estado: desactivada".into()); }
         if before.instruction != task.instruction { lines.push(format!("Qué hará: {}", clean(&task.instruction))); }
     } else {
@@ -122,7 +164,7 @@ fn pending_change(store: &Store, v: &Value, action: &str, now: i64) -> Result<Va
         let schedule = Schedule::new(&task.cron).map_err(invalid)?;
         lines.push(format!("Cuándo: {}", schedule.approval_description()));
         if action == "set_enabled" && task.enabled { if let Some(next) = next_text(&schedule, now) { lines.push(format!("Próxima vez: {next}")); } }
-        lines.push(format!("Avisará: {}", delivery(&task)));
+        lines.push(format!("Avisará: {}", delivery(store, &task)?));
         lines.push(format!("Qué hará: {}", clean(&task.instruction)));
     }
     let mut detail = lines.join("\n");
@@ -281,7 +323,7 @@ fn request_impl(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, 
             "create" => {
                 let mut bytes = [0u8;16]; getrandom::fill(&mut bytes).map_err(|e| invalid(format!("No se pudo generar identificador: {e}")))?;
                 let mut task = ScheduledTask { id: bytes.iter().map(|b| format!("{b:02x}")).collect(), name: required(v,"name")?.into(), instruction: required(v,"instruction")?.into(), cron: required(v,"cron")?.into(), enabled:true, deliver_ntfy:false, deliver_voice_device:None, voice_targets: vec![], deliver_conversation:false, created_at:now, updated_at:now, last_run_at:None, next_run_at:None };
-                apply(&mut task,v)?;
+                apply(store, &mut task,v)?;
                 if actor.starts_with("control:") { if let Some(enabled) = v.get("enabled") { task.enabled = enabled.as_bool().ok_or_else(|| invalid("enabled debe ser booleano"))?; } }
                 task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None };
                 store.create_scheduled_task(&task)?; audit(store,actor,action,&task.id,now)?;
@@ -291,7 +333,7 @@ fn request_impl(store: &Store, wake: &Notify, v: &Value, actor: &str, now: i64, 
                 let id = required(v,"task_id")?; let mut task = store.get_scheduled_task(id)?;
                 if action == "delete" { store.delete_scheduled_task(id)?; audit(store,actor,action,id,now)?; return Ok(json!({"deleted":true})); }
                 if action == "update" {
-                    let old_cron = task.cron.clone(); let old_enabled = task.enabled; apply(&mut task,v)?;
+                    let old_cron = task.cron.clone(); let old_enabled = task.enabled; apply(store, &mut task,v)?;
                     if actor.starts_with("control:") { if let Some(enabled) = v.get("enabled") { task.enabled = enabled.as_bool().ok_or_else(|| invalid("enabled debe ser booleano"))?; } }
                     if task.cron != old_cron || task.enabled != old_enabled { task.next_run_at = if task.enabled { Schedule::new(&task.cron).map_err(invalid)?.next_after(DateTime::from_timestamp(now,0).ok_or_else(|| invalid("Fecha inválida"))?).map(|d|d.timestamp()) } else { None }; }
                 } else if action == "set_enabled" {
