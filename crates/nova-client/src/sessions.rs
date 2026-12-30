@@ -601,6 +601,20 @@ mod unix {
         let options = question["options"].as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
         crate::question_rounds::parse_round(&options)
     }
+    async fn release_when_ready(guard: Replaying, buffers: Buffers, session: String, answered: Vec<String>, limit: std::time::Duration) {
+        let _guard = guard;
+        let _ = tokio::time::timeout(limit, async {
+            loop {
+                let pending = buffers.lock().unwrap().get(&session).is_some_and(|buffer| {
+                    buffer.attached && buffer.questions.iter().any(|question| {
+                        question["id"].as_str().is_some_and(|id| !answered.iter().any(|old| old == id))
+                    })
+                });
+                if pending { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }).await;
+    }
     async fn answer_choices(r: SessionAnswer, verified: bool) -> Result<Message, (ErrorCode, String)> {
         let (client, buffers) = {
             let mut bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
@@ -625,20 +639,7 @@ mod unix {
                 let buffers = adapter.buffers.clone();
                 let session = adapter.session.clone();
                 let answered = adapter.answered.clone();
-                tokio::spawn(async move {
-                    let _replaying = replaying;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                        loop {
-                            let pending = buffers.lock().unwrap().get(&session).is_some_and(|buffer| {
-                                buffer.attached && buffer.questions.iter().any(|question| {
-                                    question["id"].as_str().is_some_and(|id| !answered.iter().any(|old| old == id))
-                                })
-                            });
-                            if pending { break; }
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                    }).await;
-                });
+                tokio::spawn(release_when_ready(replaying, buffers, session, answered, std::time::Duration::from_secs(1)));
             }
             result
         } else {
@@ -830,6 +831,94 @@ mod unix {
                 task.abort();
                 let bridge = BRIDGE.get().unwrap().lock().await;
                 bridge.buffers.lock().unwrap().remove(id);
+            }
+        }
+
+        #[tokio::test]
+        async fn delayed_replay_release_and_timeout() {
+            use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{sleep, timeout, Duration}};
+            use std::sync::atomic::AtomicU16;
+            for next in [true, false] {
+                let id = if next { "delayed-replay-new" } else { "delayed-replay-timeout" };
+                let guard = Replaying::new(id);
+                let buffers = {
+                    let bridge = BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await;
+                    let buffers = bridge.buffers.clone();
+                    let mut buffer = Buffer { attached: true, questions: vec![json!({"method":"select","id":"old","title":"Old","options":["A"]})], ..Buffer::default() };
+                    buffer.record(json!({"role":"assistant","content":[{"type":"toolCall","name":"ask_user_question","arguments":{"questions":[{"question":"Q","header":"H","options":[{"label":"A","description":"Alpha"},{"label":"B","description":"Beta"}]}]}}]}));
+                    buffers.lock().unwrap().insert(id.into(), buffer);
+                    buffers
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("server.sock");
+                let listener = UnixListener::bind(&path).unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let watcher = tokio::spawn(crate::attention::watch_socket_inner(Arc::new(crate::Handler::new("node", tx)), Some(path), Arc::new(AtomicU16::new(19))));
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(b"{\"type\":\"hello\",\"version\":1}\n").await.unwrap();
+                lines.next_line().await.unwrap().unwrap();
+                write.write_all(format!("{}\n", json!({"type":"sessions","sessions":[{"id":id,"title":"t","cwd":"/tmp","state":"waiting","since":1}]})).as_bytes()).await.unwrap();
+                assert!(timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+                let started = tokio::time::Instant::now();
+                let release = tokio::spawn(release_when_ready(guard, buffers.clone(), id.into(), vec!["old".into()], Duration::from_millis(450)));
+                assert!(timeout(Duration::from_millis(200), rx.recv()).await.is_err(), "sent before next question");
+                assert!(is_replaying(id), "guard released early");
+                if next {
+                    buffers.lock().unwrap().get_mut(id).unwrap().questions.push(json!({"method":"select","id":"new","title":"H: Q","options":["[ ] A","[x] B","Done"]}));
+                    let Message::AttentionEvent(event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap().message else { panic!("expected attention") };
+                    assert_eq!(event.kind, nova_proto::AttentionKind::NeedsYou);
+                    assert_eq!(event.question_id.as_deref(), Some("new"));
+                    assert_eq!(event.options, Some(vec!["A".into(), "B".into()]));
+                    let info = event.question.unwrap();
+                    assert!(info.multi);
+                    assert_eq!(info.descriptions, vec![Some("Alpha".into()), Some("Beta".into())]);
+                } else {
+                    // The answered question remains in the buffer and must not extend replay.
+                    buffers.lock().unwrap().get_mut(id).unwrap().questions.clear();
+                    timeout(Duration::from_secs(2), release).await.unwrap().unwrap();
+                    assert!(started.elapsed() >= Duration::from_millis(400));
+                    assert!(!is_replaying(id));
+                }
+                assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err(), "extra attention");
+                watcher.abort();
+                buffers.lock().unwrap().remove(id);
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn fetched_question_respects_minor() {
+            use std::sync::atomic::AtomicU16;
+            let id = "fetched-question-test";
+            assert!(question(id).3, "question must not be in an attached buffer");
+            let read = SessionReadResult {
+                state: "waiting".into(), seq: 1,
+                records: vec![SessionRecord { seq: 1, record: json!({"role":"assistant","content":[{"type":"toolCall","name":"ask_user_question","arguments":{"questions":[{"question":"Q","header":"H","options":[{"label":"A","description":"Alpha"},{"label":"B","description":"Beta"}]}]}}]}) }],
+                questions: vec![json!({"method":"select","id":"fetched","title":"H: Q","options":["[ ] A","[x] B","Done"]})],
+            };
+            for version in [19, 18] {
+                let (detail, question_id, options, described) = crate::attention::question_fields_from_read(&read).unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+                let handler = crate::Handler::new("node", tx);
+                let event = nova_proto::AttentionEvent { session: id.into(), kind: nova_proto::AttentionKind::NeedsYou, title: "t".into(), cwd: "/tmp".into(), since: 1, detail, question_id, options, question: None, update_only: true };
+                crate::attention::send_for_minor_described(&handler, event, &AtomicU16::new(version), described).await;
+                let Message::AttentionEvent(event) = rx.recv().await.unwrap().message else { panic!("expected attention") };
+                assert_eq!(event.question_id.as_deref(), Some("fetched"));
+                assert_eq!(event.detail.as_deref(), Some("H: Q"));
+                assert!(event.update_only);
+                if version == 19 {
+                    assert_eq!(event.options, Some(vec!["A".into(), "B".into()]));
+                    let info = event.question.unwrap();
+                    assert!(info.multi);
+                    assert_eq!(info.descriptions, vec![Some("Alpha".into()), Some("Beta".into())]);
+                } else {
+                    assert_eq!(event.options, Some(vec!["[ ] A".into(), "[x] B".into(), "Done".into()]));
+                    assert!(event.question.is_none());
+                }
+                assert!(rx.try_recv().is_err());
             }
         }
 

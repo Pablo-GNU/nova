@@ -570,20 +570,7 @@ async fn send_watched(
                     session: event.session.clone(), since_seq: None, max: Some(500),
                 });
                 let result = match tokio::time::timeout(std::time::Duration::from_secs(10), crate::sessions::dispatch(request)).await {
-                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::NeedsYou && read.state == "waiting" => {
-                        match read.questions.last() {
-                            Some(question) => {
-                                let fields = crate::sessions::question_fields(question);
-                                if crate::sessions::question_complete(question, &fields.0, &fields.1, &fields.2) {
-                                    let records = read.records.iter().map(|record| record.record.clone()).collect::<Vec<_>>();
-                                    let described = (question["method"] == "select").then(|| crate::question_info::describe(question, &records)).flatten();
-                                    Ok((fields.0, fields.1, fields.2, described))
-                                }
-                                else { Err((true, "question text, id or options unavailable".into())) }
-                            }
-                            None => Err((true, "no pending question in session snapshot".into())),
-                        }
-                    }
+                    Ok(Ok(nova_proto::Message::SessionReadResult(read))) if event.kind == AttentionKind::NeedsYou && read.state == "waiting" => question_fields_from_read(&read),
                     Ok(Ok(nova_proto::Message::SessionReadResult(_))) => Err((false, "session state changed".into())),
                     Ok(Ok(_)) => Err((true, "unexpected session read result".into())),
                     Ok(Err((_, error))) => Err((true, error)),
@@ -609,6 +596,21 @@ async fn send_watched(
 }
 
 #[cfg(unix)]
+pub(crate) fn question_fields_from_read(read: &nova_proto::SessionReadResult) -> Result<QuestionFields, (bool, String)> {
+    match read.questions.last() {
+        Some(question) => {
+            let fields = crate::sessions::question_fields(question);
+            if crate::sessions::question_complete(question, &fields.0, &fields.1, &fields.2) {
+                let records = read.records.iter().map(|record| record.record.clone()).collect::<Vec<_>>();
+                let described = (question["method"] == "select").then(|| crate::question_info::describe(question, &records)).flatten();
+                Ok((fields.0, fields.1, fields.2, described))
+            } else { Err((true, "question text, id or options unavailable".into())) }
+        }
+        None => Err((true, "no pending question in session snapshot".into())),
+    }
+}
+
+#[cfg(unix)]
 async fn send_for_minor(
     handler: &crate::Handler,
     event: AttentionEvent,
@@ -618,7 +620,7 @@ async fn send_for_minor(
 }
 
 #[cfg(unix)]
-async fn send_for_minor_described(
+pub(crate) async fn send_for_minor_described(
     handler: &crate::Handler,
     mut event: AttentionEvent,
     minor: &std::sync::atomic::AtomicU16,
