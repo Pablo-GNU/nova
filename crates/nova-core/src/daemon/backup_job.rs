@@ -7,7 +7,10 @@ pub(super) trait Copies: Send + Sync + 'static {
     fn run(&self, now: i64) -> Result<Done, RunError>;
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Outcome { Failed(String), Recovered }
+pub(super) enum Outcome { Failed(String), Incomplete(String), Recovered, RecoveredFailure }
+fn incomplete(done: &Done) -> bool {
+    done.warnings.iter().any(|w| w.starts_with("incomplete:") || w == "memory_busy" || w == "memory_unreadable")
+}
 impl Copies for crate::services::backup::manager::Manager {
     fn due(&self, now: i64) -> bool { self.due(now) }
     fn status(&self) -> Status { self.status() }
@@ -41,6 +44,7 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
     let mut first_failure: Option<i64> = None;
     let mut memory_failure: Option<i64> = None;
     let mut notice_day = String::new();
+    let mut incomplete_count = 0u32;
     loop {
         tokio::select! { biased; _ = stopped(&mut shutdown) => return, _ = timer.tick() => {} }
         let now = clock();
@@ -54,7 +58,7 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
                 && last_ok.is_none_or(|last| ok.at > last) {
                 last_ok = Some(ok.at);
                 first_failure = None;
-                notify(Outcome::Recovered, now);
+                notify(if incomplete(ok) { Outcome::RecoveredFailure } else { Outcome::Recovered }, now);
             }
         }
         let due = copies.due(now);
@@ -76,9 +80,22 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
             result = &mut task => result,
         };
         match result {
-            Ok(Ok(done)) => { last_ok = Some(last_ok.map_or(done.at, |last| last.max(done.at))); good_day = day.clone(); first_failure = None; memory_failure = None; notify(Outcome::Recovered, now); }
+            Ok(Ok(done)) => {
+                last_ok = Some(last_ok.map_or(done.at, |last| last.max(done.at))); good_day = day.clone();
+                let had_failure = memory_failure.is_some() || status.last_failure.is_some();
+                first_failure = None; memory_failure = None;
+                if incomplete(&done) {
+                    incomplete_count = incomplete_count.saturating_add(1);
+                    if had_failure { notify(Outcome::RecoveredFailure, now); }
+                    if incomplete_count == 2 {
+                        let text = crate::services::backup::warning_text(&done.warnings[0]);
+                        notify(Outcome::Incomplete(format!("{text}. Las demás partes sí se han copiado.")), now);
+                    }
+                } else { incomplete_count = 0; notify(Outcome::Recovered, now); }
+            }
             Ok(Err(RunError::Busy | RunError::NotConfigured)) => {}
             failure => {
+                incomplete_count = 0;
                 let message = match failure { Ok(Err(RunError::Failed(message))) => message, Err(error) => format!("backup task failed: {error}"), _ => unreachable!() };
                 eprintln!("backup failed: {message}");
                 first_failure.get_or_insert(now);
@@ -94,7 +111,8 @@ pub(super) fn apply(store: &mut Store, outcome: &Outcome, now: i64) -> storage::
     store.transaction(|store| {
         let open = store.open_attention("core", "nova.backup", "failed")?;
         match outcome {
-            Outcome::Recovered => match open {
+            Outcome::Recovered | Outcome::RecoveredFailure => match open {
+                Some(item) if matches!(outcome, Outcome::RecoveredFailure) && item.title == "La copia de seguridad está incompleta" => Ok((None, vec![])),
                 Some(item) => {
                     let item = store.resolve_attention(item.id, "cleared", now)?;
                     super::serve::audit_attention(store, &item, "core", "attention.resolve", None, now)?;
@@ -102,8 +120,9 @@ pub(super) fn apply(store: &mut Store, outcome: &Outcome, now: i64) -> storage::
                 }
                 None => Ok((None, vec![])),
             },
-            Outcome::Failed(reason) => {
-                let item = Attention { question: None, id: 0, node: "core".into(), session: "nova.backup".into(), kind: "failed".into(), title: "No se pudo hacer la copia de seguridad".into(), cwd: String::new(), detail: Some(reason.clone()), question_id: None, options: None, since: open.as_ref().map_or(now, |item| item.since), created_at: now, updated_at: now, resolved_at: None, resolution: None };
+            Outcome::Failed(reason) | Outcome::Incomplete(reason) => {
+                let title = if matches!(outcome, Outcome::Incomplete(_)) { "La copia de seguridad está incompleta" } else { "No se pudo hacer la copia de seguridad" };
+                let item = Attention { question: None, id: 0, node: "core".into(), session: "nova.backup".into(), kind: "failed".into(), title: title.into(), cwd: String::new(), detail: Some(reason.clone()), question_id: None, options: None, since: open.as_ref().map_or(now, |item| item.since), created_at: now, updated_at: now, resolved_at: None, resolution: None };
                 let (item, created) = store.upsert_attention(&item)?;
                 super::serve::audit_attention(store, &item, "core", if created { "attention.create" } else { "attention.update" }, None, now)?;
                 Ok((Some(item), vec![]))
@@ -142,6 +161,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.mode.load(Ordering::SeqCst) {
                 1 => Ok(Done { at: now, file: String::new(), bytes: 0, automatic: true, warnings: vec![] }),
+                7 => Ok(Done { at: now, file: String::new(), bytes: 0, automatic: true, warnings: vec!["memory_busy".into()] }),
                 2 => Err(RunError::Busy),
                 3 => Err(RunError::NotConfigured),
                 4 => panic!("private path"),
@@ -151,6 +171,33 @@ mod tests {
         }
     }
     fn scenario(mode: usize) -> Arc<Scenario> { Arc::new(Scenario { mode: AtomicUsize::new(mode), calls: AtomicUsize::new(0), status: Mutex::new(Status::default()) }) }
+    #[tokio::test]
+    async fn backup_job_incomplete_persistent_notice() {
+        use std::sync::atomic::AtomicI64;
+        let fake = scenario(7); let now = Arc::new(AtomicI64::new(1700000000));
+        let seen = Arc::new(Mutex::new(Vec::new())); let (tx, rx) = tokio::sync::watch::channel(false);
+        let n=now.clone(); let s=seen.clone();
+        let task=tokio::spawn(run_loop(fake.clone(), move || n.load(Ordering::SeqCst), move |o,_| s.lock().unwrap().push(format!("{o:?}")), Duration::ZERO, Duration::from_millis(10), rx));
+        for day in 0..3 {
+            now.store(1700000000+day*86400, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(2), async { while fake.calls.load(Ordering::SeqCst)<day as usize+1 { tokio::time::sleep(Duration::from_millis(1)).await; } }).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(true).unwrap(); task.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["Incomplete(\"La memoria estaba ocupada y no se incluyó. Las demás partes sí se han copiado.\")"]);
+    }
+    #[test]
+    fn backup_job_incomplete_attention_recovery() {
+        let mut store = Store::open_in_memory().unwrap();
+        let failure = apply(&mut store, &Outcome::Failed("falló".into()), 1).unwrap().0.unwrap();
+        assert_eq!(apply(&mut store, &Outcome::RecoveredFailure, 2).unwrap().1, vec![failure.id]);
+        let item = apply(&mut store, &Outcome::Incomplete("detalle".into()), 3).unwrap().0.unwrap();
+        assert_eq!(item.title, "La copia de seguridad está incompleta");
+        assert_eq!((&*item.node, &*item.session, &*item.kind), ("core", "nova.backup", "failed"));
+        assert_eq!(item.detail.as_deref(), Some("detalle"));
+        assert!(apply(&mut store, &Outcome::RecoveredFailure, 4).unwrap().1.is_empty());
+        assert_eq!(apply(&mut store, &Outcome::Recovered, 5).unwrap().1, vec![item.id]);
+    }
     #[tokio::test]
     async fn backup_job_old_success_does_not_clear_newer_failure() {
         let fake = scenario(0);
@@ -190,16 +237,15 @@ mod tests {
         let task=tokio::spawn(run_loop(fake.clone(), move || n.load(Ordering::SeqCst), move |o,_| s.lock().unwrap().push(o), Duration::ZERO, Duration::from_millis(10), rx));
         for day in 0..3 {
             now.store(1700000000 + day*86401, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            fake.mode.store(0, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::timeout(Duration::from_secs(2), async { while fake.calls.load(Ordering::SeqCst) < day as usize + 1 { tokio::time::sleep(Duration::from_millis(1)).await; } }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async { while fake.mode.load(Ordering::SeqCst) != 0 { tokio::time::sleep(Duration::from_millis(1)).await; } }).await.unwrap();
             if day < 2 { assert!(seen.lock().unwrap().is_empty()); fake.mode.store(6, Ordering::SeqCst); }
         }
         assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
         let notice=Outcome::Failed("Hace más de dos días que no se completa una copia de seguridad.".into());
         assert_eq!(*seen.lock().unwrap(), vec![notice]);
         fake.mode.store(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::timeout(Duration::from_secs(2), async { while seen.lock().unwrap().last() != Some(&Outcome::Recovered) { tokio::time::sleep(Duration::from_millis(1)).await; } }).await.unwrap();
         tx.send(true).unwrap(); task.await.unwrap();
         assert_eq!(seen.lock().unwrap().last(), Some(&Outcome::Recovered));
     }

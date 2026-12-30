@@ -15,13 +15,14 @@ impl WebBackups {
         let manager = self.manager.clone();
         let running = self.running.clone();
         tokio::task::spawn_blocking(move || {
+            let running = running.load(Ordering::SeqCst);
             let status = manager.status();
             let items = manager.list().map_err(|_| Refusal::Unavailable)?.into_iter().map(|item| serde_json::json!({
                 "file": item.file, "at": item.created_at, "bytes": item.bytes, "automatic": item.kind == Kind::Automatic
             })).collect::<Vec<_>>();
             let failure = status.last_failure.filter(|failure| status.last_ok.as_ref().is_none_or(|ok| failure.at > ok.at));
             Ok(serde_json::json!({
-                "configured": manager.configured(), "running": running.load(Ordering::SeqCst),
+                "configured": manager.configured(), "running": running,
                 "lastOk": status.last_ok.map(|ok| serde_json::json!({"at":ok.at,"bytes":ok.bytes,"automatic":ok.automatic,"warnings":ok.warnings.iter().map(|w| crate::services::backup::warning_text(w)).collect::<Vec<_>>()})),
                 "lastFailure": failure.map(|f| serde_json::json!({"at":f.at,"automatic":f.automatic,"message":f.message})),
                 "items": items
@@ -51,7 +52,7 @@ impl WebBackups {
         let manager = self.manager.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            if manager.run(Kind::Manual, now).is_err() { eprintln!("No se pudo completar la copia de seguridad."); }
+            if let Err(error) = manager.run(Kind::Manual, now) { eprintln!("No se pudo completar la copia de seguridad: {error:?}"); }
         });
         Ok(())
     }

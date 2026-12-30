@@ -41,6 +41,11 @@ impl Manager {
     pub(crate) fn status(&self) -> Status {
         BrainRoot::open(&self.dir()).and_then(|root| root.read(Path::new("status.json"), 1024 * 1024)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
     }
+    fn legacy_status(&self) -> bool {
+        BrainRoot::open(&self.dir()).and_then(|root| root.read(Path::new("status.json"), 1024 * 1024)).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|value| value.as_object().is_some_and(|object| !object.contains_key("last_complete")))
+    }
     fn save_status(&self, status: &Status) -> Result<(), String> {
         let data=serde_json::to_vec(status).map_err(|_| "No se pudo guardar el estado.".to_string())?;
         BrainRoot::open(&self.dir()).and_then(|root| root.write_atomic(Path::new("status.json"), &data, 0o600)).map_err(|_| "No se pudo guardar el estado.".to_string())
@@ -83,15 +88,21 @@ impl Manager {
             Ok((info,warnings)) => {
                 let mut done=Done { at:now,file:info.file,bytes:info.bytes,automatic,warnings:warnings.into_iter().map(|w| w.code()).collect() };
                 let incomplete=done.warnings.iter().any(|w| w.starts_with("incomplete:") || w=="memory_busy" || w=="memory_unreadable");
+                let all = self.list();
                 if !incomplete { status.last_complete=Some(done.file.clone()); }
+                else if let Ok(ref all) = all {
+                    let missing = status.last_complete.as_ref().is_some_and(|file| !all.iter().any(|item| &item.file == file));
+                    if missing { status.last_complete=None; }
+                    if status.last_complete.is_none() && (missing || self.legacy_status() || status.last_ok.as_ref().is_none_or(|ok| !ok.warnings.iter().any(|w| w.starts_with("incomplete:") || w=="memory_busy" || w=="memory_unreadable"))) {
+                        status.last_complete=all.iter().filter(|item| item.created_at < now).max_by_key(|item| item.created_at).map(|item| item.file.clone());
+                    }
+                }
                 status.last_failure=None;
                 if automatic { status.attempts=policy::after(&status.attempts,now,true); }
                 status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); }
-                if !incomplete || status.last_complete.is_some() {
-                    match self.list() {
-                        Ok(all) => for file in policy::to_delete(&all,now) { if status.last_complete.as_deref()!=Some(&file) && fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
-                        Err(_) => done.warnings.push("rotation".into()),
-                    }
+                match all {
+                    Ok(all) => for file in policy::to_delete(&all,now) { if status.last_complete.as_deref()!=Some(&file) && fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
+                    Err(_) => done.warnings.push("rotation".into()),
                 }
                 if done.warnings.iter().any(|w| w == "rotation") { status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); } }
                 Ok(done)
@@ -145,12 +156,25 @@ mod tests {
         let new=simulated(&m,Kind::Automatic,NOW+11*86400,false).unwrap();
         assert!(m.path_of(&old.file).is_none()); assert!(m.path_of(&new.file).is_some());
     }
-    #[test] fn legacy_status_incomplete_does_not_rotate() {
+    #[test] fn incomplete_rotation_empty_start_is_bounded() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        for day in 0..30 { incomplete(&m,NOW+day*86400,Warning::MemoryBusy); }
+        assert_eq!(m.list().unwrap().len(),7);
+    }
+    #[test] fn legacy_status_incomplete_rotation_preserves_newest_old() {
+        let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
+        simulated(&m,Kind::Automatic,NOW,false).unwrap();
+        let old=simulated(&m,Kind::Automatic,NOW+86400,false).unwrap();
+        fs::write(m.dir().join("status.json"), br#"{"last_ok":null,"last_failure":null}"#).unwrap();
+        for day in 2..32 { incomplete(&m,NOW+day*86400,Warning::MemoryBusy); }
+        assert!(m.path_of(&old.file).is_some()); assert_eq!(m.list().unwrap().len(),8);
+    }
+    #[test] fn deleted_protected_copy_does_not_block_rotation() {
         let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
         let old=simulated(&m,Kind::Automatic,NOW,false).unwrap();
-        fs::write(m.dir().join("status.json"), br#"{"last_ok":null,"last_failure":null}"#).unwrap();
-        incomplete(&m,NOW+20*86400,Warning::MemoryBusy);
-        assert!(m.path_of(&old.file).is_some()); assert_eq!(m.list().unwrap().len(),2);
+        fs::remove_file(m.dir().join(old.file)).unwrap();
+        for day in 1..=30 { incomplete(&m,NOW+day*86400,Warning::MemoryBusy); }
+        assert!(m.list().unwrap().len()<=8);
     }
     #[test] fn backup_lock_failure_records_automatic_attempt() {
         let _guard=TEST.lock().unwrap(); let (_t,m)=setup();
