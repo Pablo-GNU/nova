@@ -849,6 +849,7 @@ impl ControlClient {
 
     /// Set or clear the installation's default location.
     pub async fn set_location(&self, location: &str) -> Result<String, ClientError> {
+        let location = location.trim();
         self.location_request(Message::ControlLocationSet(nova_proto::ControlLocationSet { location: location.into() }), Some(location)).await
     }
 
@@ -2886,6 +2887,28 @@ mod tests {
             assert_eq!(client.set_location("Villa Ejemplo").await.unwrap(), "Villa Ejemplo");
         };
         tokio::join!(server, calls);
+    }
+
+    #[tokio::test]
+    async fn set_location_trims_input() {
+        let (client, mut requests, _) = chat_test_client();
+        let server = async {
+            let mut sent = Vec::new();
+            for expected in ["Villa Ejemplo", ""] {
+                let request = requests.recv().await.unwrap();
+                sent.push(request.message);
+                let Reply::Single(tx) = request.reply else { panic!("expected single reply") };
+                tx.send(Ok(Message::ControlLocationResult(nova_proto::ControlLocationResult { location: expected.into() }))).unwrap();
+            }
+            sent
+        };
+        let calls = async {
+            (client.set_location("  Villa Ejemplo ").await, client.set_location("   ").await)
+        };
+        let (sent, (first, second)) = tokio::join!(server, calls);
+        assert_eq!(sent, ["Villa Ejemplo", ""].map(|location| Message::ControlLocationSet(nova_proto::ControlLocationSet { location: location.into() })));
+        assert_eq!(first.unwrap(), "Villa Ejemplo");
+        assert_eq!(second.unwrap(), "");
     }
 
     #[test]
