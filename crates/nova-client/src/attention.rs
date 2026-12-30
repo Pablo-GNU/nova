@@ -169,7 +169,7 @@ async fn watch_socket_inner(
                                 if changed && previous == Some("idle") && session.state.as_str() != Some("working") {
                                     run_starts.remove(&session.id);
                                 }
-                                if changed && session.state.as_str() == Some("working") && (previous == Some("idle") || !run_starts.contains_key(&session.id)) {
+                                if changed && session.state.as_str() == Some("working") && (matches!(previous, Some("idle" | "error")) || !run_starts.contains_key(&session.id)) {
                                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
                                     run_starts.insert(session.id.clone(), now);
                                 }
@@ -418,8 +418,10 @@ fn fallback_text(event: &AttentionEvent) -> String {
 
 #[cfg(unix)]
 pub(crate) fn message_timestamp(value: &serde_json::Value) -> Option<u64> {
-    let message = if value["type"] == "message_end" { &value["message"] } else { value };
-    if let Some(timestamp) = message["timestamp"].as_u64() { return Some(timestamp); }
+    if value["type"] == "message_end" {
+        if let Some(timestamp) = message_timestamp(&value["message"]) { return Some(timestamp); }
+    }
+    if let Some(timestamp) = value["timestamp"].as_u64() { return Some(timestamp); }
     let s = value["timestamp"].as_str()?;
     // Parse RFC 3339 timestamps without depending on the local timezone.
     let b = s.as_bytes();
@@ -464,21 +466,17 @@ fn finished_summary(records: &[nova_proto::SessionRecord], not_before: u64) -> O
         let message = if value["type"] == "message_end" { &value["message"] } else { value };
         if message["role"] == "user" { break; }
         if message["role"] != "assistant" || candidate.is_some() { continue; }
-        if message_timestamp(value)? < not_before.saturating_sub(5_000) { return None; }
         let text = match &message["content"] {
             serde_json::Value::String(text) => text.clone(),
             serde_json::Value::Array(blocks) => blocks.iter().filter(|block| block["type"] == "text")
                 .filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n"),
             _ => String::new(),
         };
+        if text.trim().is_empty() { continue; }
+        if message_timestamp(value)? < not_before.saturating_sub(5_000) { return None; }
         candidate = Some(text);
     }
-    let boundary = records.iter().rev().any(|record| {
-        let value = &record.record;
-        let message = if value["type"] == "message_end" { &value["message"] } else { value };
-        message["role"] == "user"
-    });
-    let text = candidate.filter(|text| !text.trim().is_empty()).filter(|_| boundary)?.trim().to_owned();
+    let text = candidate?.trim().to_owned();
     const LIMIT: usize = 400;
     if text.chars().count() <= LIMIT { return Some(text); }
     let boundary = text.char_indices().nth(LIMIT).map(|(index, _)| index).unwrap_or(text.len());
@@ -519,34 +517,34 @@ async fn send_watched(
         tokio::spawn(async move {
             if informational {
                 let lower = run_started.unwrap_or_else(|| event.since.saturating_sub(600_000));
-                let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    let read = || nova_proto::Message::SessionRead(nova_proto::SessionRead {
-                        session: event.session.clone(), since_seq: None, max: Some(500),
-                    });
-                    let expected = if event.kind == AttentionKind::Failed { "error" } else { "idle" };
-                    let first = match crate::sessions::dispatch(read()).await {
-                        Ok(nova_proto::Message::SessionReadResult(read)) if read.state == expected => read,
-                        Ok(nova_proto::Message::SessionReadResult(_)) => return Err("session state changed"),
-                        Ok(_) => return Err("unexpected session read result"),
-                        Err(_) => return Err("session read failed"),
-                    };
-                    if let Some(summary) = finished_summary(&first.records, lower) { return Ok(Some(summary)); }
-                    if summary_looks_old(&first.records, lower) {
-                        crate::sessions::refresh_snapshot(&event.session).await.map_err(|_| "snapshot refresh failed")?;
-                        return match crate::sessions::dispatch(read()).await {
-                            Ok(nova_proto::Message::SessionReadResult(read)) if read.state == expected => Ok(finished_summary(&read.records, lower)),
-                            Ok(nova_proto::Message::SessionReadResult(_)) => Err("session state changed"),
-                            Ok(_) => Err("unexpected session read result"),
-                            Err(_) => Err("session read failed"),
+                let mut refreshed = false;
+                for attempt in 0..3 {
+                    if fetched.is_closed() { return; }
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        let read = || nova_proto::Message::SessionRead(nova_proto::SessionRead {
+                            session: event.session.clone(), since_seq: None, max: Some(500),
+                        });
+                        let expected = if event.kind == AttentionKind::Failed { "error" } else { "idle" };
+                        let get = |result| match result {
+                            Ok(nova_proto::Message::SessionReadResult(read)) if read.state == expected => Ok(read),
+                            _ => Err("session read failed or state changed"),
                         };
+                        let first = get(crate::sessions::dispatch(read()).await)?;
+                        if let Some(summary) = finished_summary(&first.records, lower) { return Ok::<_, &str>(Some(summary)); }
+                        if !refreshed && summary_looks_old(&first.records, lower) {
+                            refreshed = true;
+                            crate::sessions::refresh_snapshot(&event.session).await.map_err(|_| "snapshot refresh failed")?;
+                            return Ok(finished_summary(&get(crate::sessions::dispatch(read()).await)?.records, lower));
+                        }
+                        Ok(None)
+                    }).await;
+                    match result {
+                        Ok(Ok(Some(summary))) => { let _ = fetched.send((event, generation, Ok((Some(summary), None, None)))); return; }
+                        Ok(Ok(None)) => return,
+                        Ok(Err(error)) => eprintln!("attention summary retrieval failed for session {}: {error}", event.session),
+                        Err(_) => eprintln!("attention summary retrieval failed for session {}: session read timed out", event.session),
                     }
-                    Ok(None)
-                }).await;
-                match result {
-                    Ok(Ok(Some(summary))) => { let _ = fetched.send((event, generation, Ok((Some(summary), None, None)))); }
-                    Ok(Ok(None)) => {},
-                    Ok(Err(error)) => eprintln!("attention summary retrieval failed for session {}: {error}", event.session),
-                    Err(_) => eprintln!("attention summary retrieval failed for session {}: session read timed out", event.session),
+                    if attempt < 2 { tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await; }
                 }
                 return;
             }
@@ -609,11 +607,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn terminal_summary_handles_window_and_textless_records() {
+        let mut records: Vec<_> = (1..=500).map(|seq| nova_proto::SessionRecord {
+            seq, record: json!({"role":"assistant","timestamp":10000,"content":"answer"}),
+        }).collect();
+        records.push(nova_proto::SessionRecord { seq: 501, record: json!({"role":"assistant","content":[{"type":"toolCall"}]}) });
+        assert_eq!(finished_summary(&records, 10000).as_deref(), Some("answer"));
+        records[499].record["timestamp"] = json!(1);
+        assert_eq!(finished_summary(&records[499..], 10000), None);
+        for value in [json!({"type":"message_end","timestamp":10000,"message":{}}), json!({"type":"message_end","message":{"timestamp":"1970-01-01T00:00:10Z"}})] {
+            assert_eq!(message_timestamp(&value), Some(10000));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn terminal_summary_respects_latest_user_boundary() {
         let records = vec![
-            nova_proto::SessionRecord { seq: 1, record: json!({"role":"assistant","content":"old answer"}) },
-            nova_proto::SessionRecord { seq: 2, record: json!({"type":"message_end","message":{"role":"user","content":"new question"}}) },
-            nova_proto::SessionRecord { seq: 3, record: json!({"role":"assistant","content":[{"type":"toolCall"}]}) },
+            nova_proto::SessionRecord { seq: 1, record: json!({"role":"assistant","timestamp":10000,"content":"old answer"}) },
+            nova_proto::SessionRecord { seq: 2, record: json!({"type":"message_end","message":{"role":"user","timestamp":10001,"content":"new question"}}) },
+            nova_proto::SessionRecord { seq: 3, record: json!({"role":"assistant","timestamp":10002,"content":[{"type":"toolCall"}]}) },
         ];
         assert_eq!(finished_summary(&records, 0), None);
     }

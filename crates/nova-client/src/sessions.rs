@@ -80,23 +80,24 @@ mod unix {
                 _ => {}
             }
         }
-        fn snapshot_messages(&mut self, messages: Vec<Value>) {
+        fn snapshot_messages(&mut self, messages: Vec<Value>, reattaching: bool) {
             let newest = messages.iter().rev().find_map(crate::attention::message_timestamp);
             let previous = self.records.iter().rev().find_map(|r| crate::attention::message_timestamp(&r.record));
             let newer = newest.is_some_and(|new| previous.is_none_or(|old| new > old));
             if !self.initialized || newer {
                 self.records.clear();
+                if reattaching && self.initialized { self.record(json!({"type":"nova_reattached"})); }
                 for m in messages {
                     self.record(m);
                 }
                 self.initialized = true;
-            } else {
+            } else if reattaching {
                 self.record(json!({"type":"nova_reattached"}));
             }
         }
         fn snapshot(&mut self, s: Snapshot) {
             self.state = s.state.as_str().unwrap_or("idle").to_owned();
-            self.snapshot_messages(s.messages);
+            self.snapshot_messages(s.messages, true);
             self.questions = s.questions;
             self.attached = true;
             for v in std::mem::take(&mut self.pending) {
@@ -573,7 +574,7 @@ mod unix {
             // The refresh uses another connection: its snapshot is not ordered
             // with question and state events on the bridge connection.
             let questions = std::mem::take(&mut buffer.questions);
-            buffer.snapshot_messages(snapshot.messages);
+            buffer.snapshot_messages(snapshot.messages, false);
             buffer.questions = questions;
         }
         Ok(())
@@ -582,6 +583,20 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn refresh_and_reattachment_markers_preserve_sequence() {
+            let mut buffer = Buffer::default();
+            buffer.snapshot(Snapshot { messages: vec![json!({"timestamp":1000})], state: json!("idle"), questions: vec![] });
+            let seq = buffer.seq;
+            buffer.snapshot_messages(vec![json!({"timestamp":1000})], false);
+            assert_eq!(buffer.seq, seq);
+            buffer.snapshot(Snapshot { messages: vec![json!({"timestamp":2000})], state: json!("idle"), questions: vec![] });
+            let records: Vec<_> = buffer.records.iter().filter(|r| r.seq > seq).collect();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].record["type"], "nova_reattached");
+            assert!(records[0].seq < records[1].seq);
+        }
+
         #[test]
         fn reattachment_replaces_older_snapshot_and_authoritative_questions() {
             let mut buffer = Buffer::default();
