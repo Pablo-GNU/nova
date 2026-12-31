@@ -44,6 +44,14 @@ impl DispatchTicket {
         count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Self(count)
     }
+    fn for_message(handler: &Handler, message: &Message) -> Self {
+        let count = if crate::sessions::is_session(message) {
+            &handler.session_dispatch_count
+        } else {
+            &handler.dispatch_count
+        };
+        Self::new(count.clone())
+    }
 }
 impl Drop for DispatchTicket {
     fn drop(&mut self) {
@@ -70,6 +78,40 @@ const ENROLLMENT_BACKOFF: Duration = Duration::from_secs(60); // Allow pairing t
 const MAX_ENROLLMENT_BACKOFF: Duration = Duration::from_secs(600); // Bound enrollment retries.
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15); // Match the link default.
 const DIAGNOSTIC_INTERVAL: u32 = 10; // Keep persistent outages visible without flooding.
+
+const SESSION_SCREEN_WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferralKind { Dispatch, Desktop, Command, Transfer, Sessions, Child, Queue, Rate }
+
+#[derive(Default)]
+struct ScreenDeferral {
+    since: Option<tokio::time::Instant>,
+    reason: Option<(DeferralKind, tokio::time::Instant)>,
+    logged: bool,
+}
+
+impl ScreenDeferral {
+    fn observe(&mut self, now: tokio::time::Instant, kind: Option<DeferralKind>, limit: Duration) -> (bool, Option<&'static str>) {
+        let Some(kind) = kind else { *self = Self::default(); return (false, None) };
+        let since = *self.since.get_or_insert(now);
+        if self.reason.is_none_or(|(old, _)| old != kind) { self.reason = Some((kind, now)); }
+        let log = if !self.logged && now.duration_since(since) >= Duration::from_secs(10) {
+            self.logged = true;
+            Some(match kind {
+                DeferralKind::Dispatch => "desktop: screen change waits for dispatch",
+                DeferralKind::Desktop => "desktop: screen change waits for desktop",
+                DeferralKind::Command => "desktop: screen change waits for command",
+                DeferralKind::Transfer => "desktop: screen change waits for transfer",
+                DeferralKind::Sessions => "desktop: screen change waits for sessions",
+                DeferralKind::Child => "desktop: screen change waits for child",
+                DeferralKind::Queue => "desktop: screen change waits for queued output",
+                DeferralKind::Rate => "desktop: screen change waits for reconnect rate limit",
+            })
+        } else { None };
+        (kind == DeferralKind::Sessions && now.duration_since(self.reason.unwrap().1) >= limit, log)
+    }
+}
 
 fn screen_reconnect_ready(
     last: Option<tokio::time::Instant>,
@@ -356,7 +398,7 @@ pub async fn serve_with_desktop_for_test(
     }).transpose()?;
     let result = serve_with_period(credentials, config, shutdown, QUEUE_CAPACITY,
         relay.as_ref().map(|(id, name, relay)| (id.as_str(), name.as_str(), relay)),
-        child_rx, online, None, Some(desktop), None, period,
+        child_rx, online, None, Some(desktop), None, period, SESSION_SCREEN_WAIT,
         |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) },
     ).await;
     if let Some((_, _, relay)) = relay { relay.shutdown().await; }
@@ -384,7 +426,7 @@ where
 {
     let desktop = desktop_backend.map(crate::desktop::DesktopSessions::new);
     serve_with_period(credentials, config, shutdown, outbound_capacity, child, child_rx,
-        online, state_dir, desktop, renewer, Duration::from_secs(10), inventory_provider).await
+        online, state_dir, desktop, renewer, Duration::from_secs(10), SESSION_SCREEN_WAIT, inventory_provider).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,6 +442,7 @@ async fn serve_with_period<F, Fut>(
     desktop_sessions: Option<crate::desktop::DesktopSessions>,
     mut renewer: Option<nova_pair::renewal::Renewer>,
     desktop_period: Duration,
+    session_screen_wait: Duration,
     inventory_provider: F,
 ) -> Result<(), String>
 where
@@ -643,7 +686,7 @@ where
         );
         desktop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut desktop_refresh: Option<tokio::task::JoinHandle<bool>> = None;
-        let mut child_notice = false;
+        let mut deferral = ScreenDeferral::default();
         loop {
             if inventory_failed_to_send {
                 break;
@@ -678,22 +721,31 @@ where
                     }
                     let current = handler.last_screen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let stale = current != advertised_screen;
+                    let now = tokio::time::Instant::now();
                     if !stale {
-                        child_notice = false;
+                        deferral.observe(now, None, session_screen_wait);
                         continue;
                     }
-                    if child.is_some_and(|(_, _, relay)| relay.is_running()) {
-                        if !child_notice {
-                            eprintln!("desktop: screen change will be announced on the next connection");
-                            child_notice = true;
-                        }
-                        continue;
-                    }
-                    let rate_ready = screen_reconnect_ready(
-                        last_screen_reconnect, tokio::time::Instant::now(), desktop_period,
-                    );
-                    if rate_ready && handler.is_idle() && pending.is_none() && rx.is_empty() {
-                        last_screen_reconnect = Some(tokio::time::Instant::now());
+                    let rate_ready = screen_reconnect_ready(last_screen_reconnect, now, desktop_period);
+                    let reason = if child.is_some_and(|(_, _, relay)| relay.is_running()) {
+                        Some(DeferralKind::Child)
+                    } else if let Some(busy) = handler.busy_reason() {
+                        Some(match busy {
+                            crate::Busy::Dispatch => DeferralKind::Dispatch,
+                            crate::Busy::Desktop => DeferralKind::Desktop,
+                            crate::Busy::Command => DeferralKind::Command,
+                            crate::Busy::Transfer => DeferralKind::Transfer,
+                            crate::Busy::Sessions => DeferralKind::Sessions,
+                        })
+                    } else if pending.is_some() || !rx.is_empty() {
+                        Some(DeferralKind::Queue)
+                    } else if !rate_ready {
+                        Some(DeferralKind::Rate)
+                    } else { None };
+                    let (force, log) = deferral.observe(now, reason, session_screen_wait);
+                    if let Some(log) = log { eprintln!("{log}"); }
+                    if rate_ready && pending.is_none() && rx.is_empty() && (reason.is_none() || force) {
+                        last_screen_reconnect = Some(now);
                         screen_reconnect = true;
                         break;
                     }
@@ -837,7 +889,7 @@ where
                         } else if let Message::NodeDesktopResult(result) = &envelope.message {
                             if let Some(ipc) = &ipc { ipc.deliver(result.clone()); }
                         } else if !matches!(envelope.message, Message::Heartbeat(_)) {
-                            let ticket = DispatchTicket::new(handler.dispatch_count.clone());
+                            let ticket = DispatchTicket::for_message(&handler, &envelope.message);
                             match dispatch_tx.try_send((generation, envelope, ticket)) {
                                 Ok(()) => {},
                                 Err(mpsc::error::TrySendError::Closed(_)) => return Err("dispatcher stopped".into()),
@@ -987,6 +1039,85 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn screen_deferral_limits_and_single_log() {
+        let now = tokio::time::Instant::now();
+        let mut deferral = ScreenDeferral::default();
+        let limit = Duration::from_secs(60);
+        assert_eq!(deferral.observe(now, Some(DeferralKind::Sessions), limit), (false, None));
+        assert_eq!(deferral.observe(now + Duration::from_secs(10), Some(DeferralKind::Sessions), limit), (false, Some("desktop: screen change waits for sessions")));
+        assert_eq!(deferral.observe(now + Duration::from_secs(59), Some(DeferralKind::Sessions), limit), (false, None));
+        assert_eq!(deferral.observe(now + limit, Some(DeferralKind::Sessions), limit), (true, None));
+        assert_eq!(deferral.observe(now + limit * 2, Some(DeferralKind::Command), limit), (false, None));
+        assert_eq!(deferral.observe(now + limit * 5, Some(DeferralKind::Command), limit), (false, None));
+        deferral.observe(now + limit * 6, None, limit);
+        assert_eq!(deferral.observe(now + limit * 7, Some(DeferralKind::Sessions), limit), (false, None));
+        assert_eq!(deferral.observe(now + limit * 7 + Duration::from_secs(10), Some(DeferralKind::Sessions), limit), (false, Some("desktop: screen change waits for sessions")));
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn busy_screen_reconnect(session_busy: bool) {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let ca = Ca::generate(now).unwrap();
+            let key = PkiKey::generate().unwrap();
+            let cert = ca.issue_server(&["127.0.0.1".into()], &key, now).unwrap();
+            let tls = nova_pki::server_config(ca.cert_der(), vec![cert.der.into()], &key).unwrap();
+            let acceptor = Acceptor::new(tls, ca.cert_der().to_vec(), nova_link::Config::new("core"), Arc::new(|_| CertStatus::Valid));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = Arc::new(PkiKey::generate().unwrap());
+            let cert = ca.issue_client(&key.csr_der().unwrap(), "node", Role::Node, now).unwrap();
+            let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], ca_certs_all: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
+            let fake = crate::desktop::Fake::default();
+            fake.set_screen_missing(true);
+            let next = fake.clone();
+            let desktop = crate::desktop::DesktopSessions::with_factory(Box::new(crate::desktop::NoScreen), Box::new(move || Some(Box::new(next.clone()))));
+            let (handler_tx, mut handler_rx) = mpsc::unbounded_channel();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let limit = Duration::from_millis(400);
+            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(desktop), None, Duration::from_millis(30), limit, move |handler| {
+                let _ = handler_tx.send(handler.clone());
+                async move { handler.inventory_report().await.map_err(|e| e.to_string()) }
+            }));
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut first = acceptor.accept(socket).await.unwrap();
+            assert!(first.serve_hello(&HelloPolicy::default()).await.unwrap().hello.capabilities.unwrap().screen.is_none());
+            let handler = handler_rx.recv().await.unwrap();
+            assert!(matches!(first.next().await.unwrap(), Event::Message(_)));
+            let _test_guard = if session_busy { Some(crate::sessions::REPLAY_TEST_LOCK.lock().await) } else { None };
+            let bridge = if session_busy { Some(crate::sessions::lock_for_test().await) } else { None };
+            if session_busy {
+                first.send(&nova_proto::Envelope::new("stuck", "core", None, Message::SessionList(nova_proto::SessionList {}))).await.unwrap();
+                while handler.session_dispatch_count.load(std::sync::atomic::Ordering::Acquire) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            } else {
+                first.send(&nova_proto::Envelope::new("command", "core", None, Message::ExecRequest(nova_proto::ExecRequest { command: nova_proto::ExecCommand::Shell { line: "sleep 2".into() }, cwd: None, env: Default::default(), stdin: false, timeout_secs: None, max_output_bytes: None }))).await.unwrap();
+                while handler.running.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await; }
+            }
+            fake.set_screen_missing(false);
+            assert!(tokio::time::timeout(if session_busy { Duration::from_millis(300) } else { limit * 3 }, listener.accept()).await.is_err());
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut second = acceptor.accept(socket).await.unwrap();
+            assert!(second.serve_hello(&HelloPolicy::default()).await.unwrap().hello.capabilities.unwrap().screen.is_some());
+            drop(bridge);
+            if session_busy {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while handler.session_dispatch_count.load(std::sync::atomic::Ordering::Acquire) != 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+                }).await.unwrap();
+            }
+            stop.send(()).unwrap();
+            client.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stuck_session_reconnects_after_limit() { busy_screen_reconnect(true).await; }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn running_command_delays_screen_reconnect() { busy_screen_reconnect(false).await; }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn idle_screen_loss_reconnects_with_updated_hello() {
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -1002,7 +1133,7 @@ mod tests {
             let credentials = BoundCredentials { node_id: "node".into(), role: "node".into(), ca_cert_der: ca.cert_der().to_vec(), ca_certs: vec![ca.cert_der().to_vec()], ca_certs_all: vec![ca.cert_der().to_vec()], core_addrs: vec![listener.local_addr().unwrap().to_string()], client_cert_chain: vec![cert.der], key };
             let fake = crate::desktop::Fake::default();
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(crate::desktop::DesktopSessions::new(Box::new(fake.clone()))), None, Duration::from_millis(100), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(crate::desktop::DesktopSessions::new(Box::new(fake.clone()))), None, Duration::from_millis(100), SESSION_SCREEN_WAIT, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut first = acceptor.accept(socket).await.unwrap();
             let hello = first.serve_hello(&HelloPolicy::default()).await.unwrap();
@@ -1058,7 +1189,7 @@ mod tests {
             let task = tokio::spawn(async move {
                 serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; },
                     64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0,
-                    Some(&state_dir), Some(desktop), Some(renewer), Duration::from_millis(100),
+                    Some(&state_dir), Some(desktop), Some(renewer), Duration::from_millis(100), SESSION_SCREEN_WAIT,
                     |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }).await
             });
             let (socket, _) = listener.accept().await.unwrap();
@@ -1093,6 +1224,17 @@ mod tests {
             stop.send(()).unwrap();
             task.await.unwrap().unwrap();
         }).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_dispatch_is_classified_separately() {
+        let (tx, _) = mpsc::channel(8);
+        let handler = Handler::with_desktop_backend("node", tx, Box::new(crate::desktop::Fake::default()));
+        let ticket = DispatchTicket::for_message(&handler, &Message::SessionList(nova_proto::SessionList {}));
+        assert_eq!(handler.busy_reason(), Some(crate::Busy::Sessions));
+        drop(ticket);
+        assert!(handler.is_idle());
     }
 
     #[cfg(target_os = "linux")]
@@ -1251,7 +1393,7 @@ mod tests {
                 }),
             );
             let (stop, stopped) = tokio::sync::oneshot::channel();
-            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(desktop), None, Duration::from_secs(3600), |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
+            let client = tokio::spawn(serve_with_period(credentials, nova_link::Config::new("node"), async { let _ = stopped.await; }, 64, None, mpsc::channel(1).1, tokio::sync::watch::channel(false).0, None, Some(desktop), None, Duration::from_secs(3600), SESSION_SCREEN_WAIT, |handler| async move { handler.inventory_report().await.map_err(|e| e.to_string()) }));
             let (socket, _) = listener.accept().await.unwrap();
             let mut session = acceptor.accept(socket).await.unwrap();
             let hello = session.serve_hello(&HelloPolicy::default()).await.unwrap();

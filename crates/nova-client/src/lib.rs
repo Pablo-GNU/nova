@@ -34,6 +34,9 @@ const CHUNK: usize = 256 * 1024;
 const READ_CAP: u64 = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Busy { Dispatch, Desktop, Command, Transfer, Sessions }
+
 #[derive(Clone)]
 pub struct Handler {
     outbound: mpsc::Sender<Envelope>,
@@ -49,6 +52,7 @@ pub struct Handler {
     desktop: Arc<Mutex<desktop::DesktopSessions>>,
     last_screen: Arc<Mutex<Option<nova_proto::Screen>>>,
     dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
+    session_dispatch_count: Arc<std::sync::atomic::AtomicUsize>,
     desktop_generation: Arc<std::sync::atomic::AtomicU64>,
     desktop_capture: Arc<tokio::sync::Semaphore>,
     desktop_exec: Arc<Mutex<HashMap<String, String>>>,
@@ -89,6 +93,7 @@ impl Handler {
             desktop: Arc::new(Mutex::new(desktop)),
             last_screen: Arc::new(Mutex::new(last_screen)),
             dispatch_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_dispatch_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             desktop_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             desktop_capture: Arc::new(tokio::sync::Semaphore::new(1)),
             desktop_exec: Arc::new(Mutex::new(HashMap::new())),
@@ -366,9 +371,10 @@ impl Handler {
                 .await.map_err(|e| (ErrorCode::Internal, e.to_string()))
                 .and_then(|result| result).map(|message| vec![message])
         } else if sessions::is_session(&envelope.message) {
-            sessions::dispatch(envelope.message)
-                .await
-                .map(|message| vec![message])
+            if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
+            let result = sessions::dispatch(envelope.message).await.map(|message| vec![message]);
+            if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
+            result
         } else {
             self.dispatch(&reference, envelope.message).await
         };
@@ -417,35 +423,35 @@ impl Handler {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn is_idle(&self) -> bool { false }
-
-    #[cfg(not(target_os = "linux"))]
     fn refresh_desktop(&self) -> bool { false }
 
+    #[cfg(test)]
+    fn is_idle(&self) -> bool { self.busy_reason().is_none() }
+
+    #[cfg(not(target_os = "linux"))]
+    fn busy_reason(&self) -> Option<Busy> { Some(Busy::Desktop) }
+
     #[cfg(target_os = "linux")]
-    fn is_idle(&self) -> bool {
+    fn busy_reason(&self) -> Option<Busy> {
         if self.dispatch_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
-            return false;
+            return Some(Busy::Dispatch);
         }
         if !self.desktop.try_lock().is_ok_and(|desktop| desktop.active_session().is_none()) {
-            return false;
+            return Some(Busy::Desktop);
         }
         if !self.running.try_lock().is_ok_and(|running| running.is_empty()) {
-            return false;
+            return Some(Busy::Command);
         }
-        if !self.transfers.try_lock().is_ok_and(|transfers| transfers.is_empty()) {
-            return false;
+        if !self.transfers.try_lock().is_ok_and(|transfers| transfers.is_empty())
+            || !self.files.try_lock().is_ok_and(|files| files.is_idle())
+            || !self.file_sends.try_lock().is_ok_and(|sends| sends.is_empty())
+            || !self.file_replies.try_lock().is_ok_and(|replies| replies.is_empty()) {
+            return Some(Busy::Transfer);
         }
-        if !self.files.try_lock().is_ok_and(|files| files.is_idle()) {
-            return false;
+        if self.session_dispatch_count.load(std::sync::atomic::Ordering::Acquire) != 0 || !sessions::is_idle() {
+            return Some(Busy::Sessions);
         }
-        if !self.file_sends.try_lock().is_ok_and(|sends| sends.is_empty()) {
-            return false;
-        }
-        if !self.file_replies.try_lock().is_ok_and(|replies| replies.is_empty()) {
-            return false;
-        }
-        sessions::is_idle()
+        None
     }
 
     #[cfg(target_os = "linux")]
