@@ -244,11 +244,17 @@ fn snapshot_in_zone(
         Source::Schedule(name) => (QuietSource::Schedule, Some(name)),
         Source::None => (QuietSource::None, None),
     };
+    let tz_posix = crate::services::time_zone::posix_rule(zone);
+    if tz_posix.is_none() {
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Tz>>> = std::sync::OnceLock::new();
+        let mut warned = WARNED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if warned.insert(zone) { eprintln!("no POSIX rule for {zone}: install tzdata; the boards keep their present zone"); }
+    }
     Ok(QuietSnapshot {
         revision,
         version: config.version,
         tz: zone.name().into(),
-        tz_posix: crate::services::time_zone::posix_rule(zone),
+        tz_posix,
         schedules: config.schedules.into_iter().map(|s| QuietScheduleWire {
             id: s.id, name: s.name, days: s.days, start: s.start, end: s.end,
             devices: s.devices.into_iter().map(Into::into).collect(), enabled: s.enabled,

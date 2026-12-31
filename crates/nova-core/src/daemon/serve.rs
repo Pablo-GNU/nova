@@ -1,5 +1,5 @@
 //! TLS listener with presence and queued delivery.
-type LocationZoneLookup = std::sync::Arc<dyn Fn(String) -> Option<chrono_tz::Tz> + Send + Sync>;
+type LocationZoneLookup = std::sync::Arc<dyn Fn(String) -> Result<Option<chrono_tz::Tz>, ()> + Send + Sync>;
 static LOCATION_ZONE_LOOKUP: std::sync::Mutex<Option<LocationZoneLookup>> = std::sync::Mutex::new(None);
 static LOCATION_ZONE_DELAYS: std::sync::Mutex<Option<&'static [std::time::Duration]>> = std::sync::Mutex::new(None);
 #[doc(hidden)]
@@ -1006,7 +1006,7 @@ async fn start_with_cert_options(
         }
     }
     let store = Store::open(config.state_dir.join("core.db"))?;
-    super::time_zone_ops::load(&store, &config.state_dir, now());
+    let zone_recalculation_pending = super::time_zone_ops::load(&store, &config.state_dir, now());
     let (cert_now, cert_monotonic) = cert_clock();
     #[cfg(unix)]
     if let Err(error) = super::ca_retire::retire_at_start(
@@ -1330,6 +1330,7 @@ async fn start_with_cert_options(
     let peer_shared = shared.clone();
     let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
         .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone(), brain_watch.clone());
+    turns.settings().zone_recalculation_pending.store(zone_recalculation_pending, std::sync::atomic::Ordering::SeqCst);
     let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.fallback_handle(), model_transactions: model_transactions.clone(), model_panic: model_panic.clone(), turns: turns.clone() };
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -1449,10 +1450,10 @@ async fn start_with_cert_options(
         let executor = ScheduledDelivery { executor, shared: shared.clone() };
         tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone(), schedule_wake.clone()));
         let weather = crate::services::weather::Weather::new().ok();
-        let lookup = move |place: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<chrono_tz::Tz>> + Send>> {
+        let lookup = move |place: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<chrono_tz::Tz>, ()>> + Send>> {
             let injected = LOCATION_ZONE_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let weather = weather.clone();
-            Box::pin(async move { if let Some(f) = injected { f(place) } else if let Some(weather) = weather { weather.time_zone(&place).await.ok().flatten() } else { None } })
+            Box::pin(async move { if let Some(f) = injected { f(place) } else if let Some(weather) = weather { weather.time_zone(&place).await.map_err(|_| ()) } else { Err(()) } })
         };
         const LOCATION_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(1800), Duration::from_secs(3600)];
         let delays = LOCATION_ZONE_DELAYS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(LOCATION_RETRY_DELAYS);

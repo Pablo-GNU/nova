@@ -32,7 +32,15 @@ pub fn resolve(state_dir: &Path) -> (Tz, Source) {
 }
 fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
     if let Ok(Some(zone)) = super::settings::get_time_zone(state_dir) { return (zone, Source::Manual); }
-    if let Some(zone) = super::settings::cached_location_zone(state_dir) { return (zone, Source::Location); }
+    if super::settings::get_location(state_dir).ok().flatten().is_some() {
+        match super::settings::cached_location_answer(state_dir) {
+            Some(Some(zone)) => return (zone, Source::Location),
+            Some(None) => {},
+            None => return super::settings::location_zone_cache(state_dir)
+                .and_then(|(_, zone)| zone).map(|zone| (zone, Source::Location))
+                .unwrap_or((chrono_tz::Europe::Madrid, Source::Default)),
+        }
+    }
     if let Some(zone) = server_zone_at(root) { return (zone, Source::Server); }
     (chrono_tz::Europe::Madrid, Source::Default)
 }
@@ -75,6 +83,22 @@ mod tests {
         }
         fs::write(&file, format!("TZif2data\n{}\n", "a".repeat(49))).unwrap();
         assert_eq!(posix_rule_at(chrono_tz::Europe::Madrid, &root.join("zones")), None);
+    }
+    #[test]
+    fn time_zone_pending_location_keeps_previous_zone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("etc")).unwrap();
+        fs::write(root.join("etc/timezone"), "UTC\n").unwrap();
+        super::super::settings::set_location(root, "Ejemplo").unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::Europe::Madrid, Source::Default));
+        super::super::settings::set_location_zone(root, "Ejemplo", chrono_tz::America::Mexico_City).unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
+        super::super::settings::set_location(root, "Otro Ejemplo").unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
+        super::super::settings::set_location_zone(root, "Otro Ejemplo", None).unwrap();
+        assert_eq!(super::super::settings::cached_location_answer(root), Some(None));
+        assert_eq!(resolve_at(root, root), (chrono_tz::UTC, Source::Server));
     }
     #[cfg(unix)]
     #[test]

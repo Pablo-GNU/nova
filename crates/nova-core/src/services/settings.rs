@@ -94,21 +94,32 @@ pub(crate) fn set_time_zone(state: &Path, zone: Option<&str>) -> io::Result<()> 
     atomic_write(&state.join("settings.json"), &data)
 }
 
-pub(crate) fn cached_location_zone(state: &Path) -> Option<chrono_tz::Tz> {
+pub(crate) fn location_zone_cache(state: &Path) -> Option<(String, Option<chrono_tz::Tz>)> {
     let settings = read_existing(state).ok()??;
-    let location = normalize_location(settings.default_location.as_deref()?).ok()??;
     let cache = settings.location_time_zone?;
-    let cached = normalize_location(cache.get("location")?.as_str()?).ok()??;
-    if location != cached { return None; }
-    super::time_zone::parse(cache.get("zone")?.as_str()?).ok()
+    let location = normalize_location(cache.get("location")?.as_str()?).ok()??;
+    let value = cache.get("zone")?;
+    let zone = if value.is_null() { None } else { Some(super::time_zone::parse(value.as_str()?).ok()?) };
+    Some((location, zone))
 }
 
-pub(crate) fn set_location_zone(state: &Path, location: &str, zone: chrono_tz::Tz) -> io::Result<()> {
+pub(crate) fn cached_location_answer(state: &Path) -> Option<Option<chrono_tz::Tz>> {
+    let location = get_location(state).ok()??;
+    let (cached, zone) = location_zone_cache(state)?;
+    (location == cached).then_some(zone)
+}
+
+pub(crate) fn cached_location_zone(state: &Path) -> Option<chrono_tz::Tz> {
+    cached_location_answer(state).flatten()
+}
+
+pub(crate) fn set_location_zone(state: &Path, location: &str, zone: impl Into<Option<chrono_tz::Tz>>) -> io::Result<()> {
+    let zone = zone.into();
     let Some(location) = normalize_location(location)? else { return Ok(()); };
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut settings) = read_existing(state)? else { return Ok(()); };
     if settings.default_location.as_deref().and_then(|s| normalize_location(s).ok().flatten()).as_deref() != Some(&location) { return Ok(()); }
-    settings.location_time_zone = Some(serde_json::json!({"location": location, "zone": zone.name()}));
+    settings.location_time_zone = Some(serde_json::json!({"location": location, "zone": zone.map(|z| z.name())}));
     let mut data = serde_json::to_vec(&settings)?; data.push(b'\n');
     atomic_write(&state.join("settings.json"), &data)
 }

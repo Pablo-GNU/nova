@@ -3798,7 +3798,7 @@ async fn voice_group_deletion_and_control_revocation_prune_schedule_targets() {
 
 #[tokio::test]
 async fn location_settings_roundtrip_and_minor_gate() {
-    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| None)));
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Err(()))));
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut second = second_control(&tmp, &store, &server).await;
     let mut old = named_control_with_minor(&tmp, &store, &server, "control-old", 17).await;
@@ -3818,6 +3818,7 @@ async fn location_settings_roundtrip_and_minor_gate() {
         match reply.message {
             Message::ControlLocationResult(r) => { assert_eq!(r.location, "Villa Ejemplo"); result = true; }
             Message::ControlLocationChanged(r) => { assert_eq!(r.location, "Villa Ejemplo"); changed = true; }
+            Message::ControlTimeZoneChanged(_) => {},
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -3833,11 +3834,17 @@ async fn location_settings_roundtrip_and_minor_gate() {
     assert!(!entries[0].params_json.contains("Villa Ejemplo"));
     for (id, value) in [("same", "Villa Ejemplo"), ("invalid", "bad\nvalue")] {
         client.send(&Envelope::new(id, "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: value.into() }))).await.unwrap();
-        let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+        let reply = loop {
+            let Event::Message(reply) = next_reply(&mut client).await else { continue };
+            if reply.r#ref.as_deref() == Some(id) { break reply; }
+        };
         if id == "same" { assert!(matches!(reply.message, Message::ControlLocationResult(r) if r.location == "Villa Ejemplo")); }
         else { assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid)); }
     }
-    assert!(tokio::time::timeout(Duration::from_millis(200), second.next()).await.is_err());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, second.next()).await {
+        assert!(matches!(event, Event::Message(Envelope { message: Message::ControlTimeZoneChanged(_), .. })));
+    }
     assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
     assert_eq!(store.list_audit().unwrap().iter().filter(|e| e.action == "settings.location.set").count(), 1);
     client.send(&Envelope::new("get-again", "control", None, Message::ControlLocationGet(nova_proto::ControlLocationGet {}))).await.unwrap();
@@ -3850,6 +3857,7 @@ async fn location_settings_roundtrip_and_minor_gate() {
         match reply.message {
             Message::ControlLocationResult(r) => { assert!(r.location.is_empty()); result = true; }
             Message::ControlLocationChanged(r) => { assert!(r.location.is_empty()); changed = true; }
+            Message::ControlTimeZoneChanged(_) => {},
             other => panic!("unexpected {other:?}"),
         }
     }

@@ -46,7 +46,11 @@ impl Weather {
         let (place, name) = validate_place(place)?;
         #[cfg(test)] let timeout = self.timeout;
         #[cfg(not(test))] let timeout = Duration::from_secs(5);
-        let geo = tokio::time::timeout(timeout, self.geocode(place, name)).await.map_err(|_| WeatherError::Unavailable)??;
+        let geo = match tokio::time::timeout(timeout, self.geocode(place, name)).await.map_err(|_| WeatherError::Unavailable)? {
+            Ok(geo) => geo,
+            Err(WeatherError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         Ok(geo.get("timezone").and_then(Value::as_str).and_then(|s| super::time_zone::parse(s).ok()))
     }
     async fn geocode(&self, place: &str, name: &str) -> Result<Value, WeatherError> {

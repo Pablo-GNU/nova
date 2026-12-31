@@ -16,17 +16,23 @@ pub(crate) fn apply(shared: &super::serve::Shared, turns: &crate::services::turn
     use crate::services::time_zone;
     let (zone, source) = time_zone::resolve(dir);
     let old = time_zone::current();
-    if old == zone { return false; }
+    let changed = old != zone;
+    let settings = turns.settings();
+    let pending = &settings.zone_recalculation_pending;
+    if !changed && !pending.load(std::sync::atomic::Ordering::SeqCst) { return false; }
     time_zone::set(zone);
     let now = chrono::Utc::now();
     {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(error) = recalculate(&guard.0, zone, now.timestamp()) { eprintln!("time zone recalculation failed: {error}"); }
+        match recalculate(&guard.0, zone, now.timestamp()) {
+            Ok(_) => pending.store(false, std::sync::atomic::Ordering::SeqCst),
+            Err(error) => { if !pending.swap(true, std::sync::atomic::Ordering::SeqCst) { settings.location_zone_changed.notify_one(); } eprintln!("time zone recalculation failed: {error}"); }
+        }
         super::serve::broadcast_schedule(&guard, wake);
         for control in guard.7.values_mut() { control.quiet_last = None; }
         super::quiet_ops::broadcast(&mut guard, now.with_timezone(&zone));
     }
-    turns.request_settings_restart();
+    if changed { turns.request_settings_restart(); }
     wake.notify_one();
     let source = match source { time_zone::Source::Manual => "manual", time_zone::Source::Location => "location", time_zone::Source::Server => "server", time_zone::Source::Default => "default" };
     eprintln!("time zone changed: {old} -> {zone} ({source})");
@@ -46,13 +52,13 @@ pub(crate) fn apply_and_announce(shared: &super::serve::Shared, turns: &crate::s
     apply(shared, turns, wake, dir);
     let result = state(dir);
     let mut last = turns.settings().announced_zone.lock().unwrap_or_else(|e| e.into_inner());
-    let current = (result.effective.clone(), result.source.clone());
+    let current = (result.setting.clone(), result.effective.clone(), result.source.clone(), result.server.clone(), result.location.clone());
     if last.as_ref() != Some(&current) { announce(shared, &result, except); *last = Some(current); }
     result
 }
 
 pub(crate) async fn follow_location<F>(shared: super::serve::Shared, turns: crate::services::turns::TurnHub, wake: std::sync::Arc<tokio::sync::Notify>, dir: std::path::PathBuf, geocode: F, changed: std::sync::Arc<tokio::sync::Notify>, mut shutdown: tokio::sync::watch::Receiver<bool>, delays: &'static [std::time::Duration])
-where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<chrono_tz::Tz>> + Send>> + Send + Sync + 'static {
+where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<chrono_tz::Tz>, ()>> + Send>> + Send + Sync + 'static {
     let mut retry = 0usize;
     loop {
         if *shutdown.borrow() { break; }
@@ -60,14 +66,14 @@ where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option
         let snapshot = tokio::task::spawn_blocking(move || {
             let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
             let location = crate::services::settings::get_location(&d).ok().flatten();
-            let cached = crate::services::settings::cached_location_zone(&d);
+            let cached = crate::services::settings::cached_location_answer(&d);
             apply_and_announce(&s, &t, &w, &d, None);
             (location, cached)
         }).await;
         let Ok((location, cached)) = snapshot else { break };
         if let Some(location) = location.filter(|_| cached.is_none()) {
             let answer = tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => { retry = 0; continue }, result = geocode(location.clone()) => result };
-            let failed = if let Some(zone) = answer {
+            let failed = if let Ok(zone) = answer {
                 let t = turns.clone(); let s = shared.clone(); let w = wake.clone(); let d = dir.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,8 +95,13 @@ where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option
                 continue;
             }
         }
-        retry = 0;
-        tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => {} }
+        if turns.settings().zone_recalculation_pending.load(std::sync::atomic::Ordering::SeqCst) {
+            let delay = delays[retry.min(delays.len() - 1)]; retry = retry.saturating_add(1);
+            tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => { retry = 0; }, _ = tokio::time::sleep(delay) => {} }
+        } else {
+            retry = 0;
+            tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => {} }
+        }
     }
 }
 
@@ -113,14 +124,14 @@ pub(crate) fn recalculate(store: &Store, tz: chrono_tz::Tz, now: i64) -> storage
     })
 }
 
-pub(crate) fn load(store: &Store, state_dir: &std::path::Path, now: i64) {
+pub(crate) fn load(store: &Store, state_dir: &std::path::Path, now: i64) -> bool {
     use crate::services::time_zone::{self, Source};
     let (zone, source) = time_zone::resolve(state_dir);
     time_zone::set(zone);
     let source = match source { Source::Manual => "manual", Source::Location => "location", Source::Server => "server", Source::Default => "default" };
     match recalculate(store, zone, now) {
-        Ok(moved) => eprintln!("time zone: {zone} ({source}), {moved} tasks moved"),
-        Err(error) => eprintln!("time zone: {zone} ({source}), recalculation failed: {error}"),
+        Ok(moved) => { eprintln!("time zone: {zone} ({source}), {moved} tasks moved"); false },
+        Err(error) => { eprintln!("time zone: {zone} ({source}), recalculation failed: {error}"); true },
     }
 }
 

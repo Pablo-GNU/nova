@@ -83,7 +83,7 @@ async fn startup_recalculates_tasks_in_configured_time_zone() {
     assert_eq!(r.setting, "auto");
     assert!(r.source == "server" || r.source == "default");
     assert_eq!(r.effective, r.server.unwrap_or_else(|| "Europe/Madrid".into()));
-    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Some(chrono_tz::America::Mexico_City))));
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Ok(Some(chrono_tz::America::Mexico_City)))));
     client.send(&Envelope::new("location", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo".into() }))).await.unwrap();
     let mut announced = false;
     while !announced { if let Event::Message(e) = next(&mut second).await { if let Message::ControlTimeZoneChanged(r) = e.message { if r.source == "location" { assert_eq!(r.effective, "America/Mexico_City"); announced = true; } } } }
@@ -115,8 +115,8 @@ async fn startup_recalculates_tasks_in_configured_time_zone() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let release_rx = std::sync::Mutex::new(release_rx);
     serve::set_location_zone_lookup_for_test(Some(Arc::new(move |place| {
-        if place == "Ejemplo Antiguo" { started_tx.send(()).unwrap(); release_rx.lock().unwrap().recv().unwrap(); Some(chrono_tz::Europe::Lisbon) }
-        else { Some(chrono_tz::America::Mexico_City) }
+        if place == "Ejemplo Antiguo" { started_tx.send(()).unwrap(); release_rx.lock().unwrap().recv().unwrap(); Ok(Some(chrono_tz::Europe::Lisbon)) }
+        else { Ok(Some(chrono_tz::America::Mexico_City)) }
     })));
     client.send(&Envelope::new("old-location", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Antiguo".into() }))).await.unwrap();
     reply(&mut client, "old-location").await;
@@ -146,7 +146,7 @@ async fn retry_series_child() {
     serve::set_location_zone_delays_for_test(Some(DELAYS));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
-    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 { None } else { Some(chrono_tz::America::Mexico_City) })));
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 { Err(()) } else { Ok(Some(chrono_tz::America::Mexico_City)) })));
     let store = Store::open(dir.join("core.db")).unwrap();
     let started = std::time::Instant::now();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
@@ -173,7 +173,7 @@ async fn retry_series_child() {
             let path = state_path.clone();
             std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(75)); std::fs::set_permissions(path, original).unwrap(); });
         }
-        Some(chrono_tz::America::Mexico_City)
+        Ok(Some(chrono_tz::America::Mexico_City))
     })));
     client.send(&Envelope::new("write-fail", "retry", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Escritura".into() }))).await.unwrap();
     reply(&mut client, "write-fail").await;
@@ -191,11 +191,141 @@ async fn retry_series_child() {
     // Force a new failing series, then stop while its long retry delay is pending.
     let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failure_count = failures.clone();
-    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| { failure_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); None })));
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| { failure_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Err(()) })));
     client.send(&Envelope::new("fail", "retry", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Fallo".into() }))).await.unwrap();
     reply(&mut client, "fail").await;
     tokio::time::timeout(Duration::from_secs(5), async { while failures.load(std::sync::atomic::Ordering::SeqCst) < 3 { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn startup_recalculation_retry_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], Utc::now().timestamp()).unwrap();
+    std::fs::write(dir.join("settings.json"), r#"{"persona":"gentleman","time_zone":"America/Mexico_City"}"#).unwrap();
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let now = Utc::now();
+    let madrid = next_daily(now, chrono_tz::Europe::Madrid).timestamp();
+    let mexico = next_daily(now, chrono_tz::America::Mexico_City).timestamp();
+    let task = ScheduledTask { id: "retry".into(), name: "name".into(), instruction: "instruction".into(), cron: "30 7 * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, voice_targets: vec![], deliver_conversation: false, created_at: now.timestamp(), updated_at: now.timestamp(), last_run_at: None, next_run_at: Some(madrid) };
+    store.create_scheduled_task(&task).unwrap();
+    let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_zone_update BEFORE UPDATE ON scheduled_tasks BEGIN SELECT RAISE(FAIL, 'injected recalculation failure'); END;").unwrap();
+    static DELAYS: &[Duration] = &[Duration::from_millis(300)];
+    serve::set_location_zone_delays_for_test(Some(DELAYS));
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    assert_eq!(store.get_scheduled_task("retry").unwrap().next_run_at, Some(madrid));
+    db.execute_batch("DROP TRIGGER reject_zone_update;").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.get_scheduled_task("retry").unwrap().next_run_at != Some(mexico) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("startup failure must be retried by follower");
+
+    let mut client = control(&dir, &store, &server, "retry-apply", 22).await;
+    store.set_setting("approvals.device.retry-apply", "1").unwrap();
+    db.execute_batch("CREATE TRIGGER reject_zone_update BEFORE UPDATE ON scheduled_tasks BEGIN SELECT RAISE(FAIL, 'injected recalculation failure'); END;").unwrap();
+    client.send(&Envelope::new("fail-apply", "retry-apply", None, Message::ControlTimeZoneSet(nova_proto::ControlTimeZoneSet { setting: "Europe/Madrid".into() }))).await.unwrap();
+    assert!(matches!(reply(&mut client, "fail-apply").await.message, Message::ControlTimeZoneResult(r) if r.effective == "Europe/Madrid"));
+    assert_eq!(store.get_scheduled_task("retry").unwrap().next_run_at, Some(mexico));
+    db.execute_batch("DROP TRIGGER reject_zone_update;").unwrap();
+    client.send(&Envelope::new("retry-apply", "retry-apply", None, Message::ControlTimeZoneSet(nova_proto::ControlTimeZoneSet { setting: "Europe/Madrid".into() }))).await.unwrap();
+    assert!(matches!(reply(&mut client, "retry-apply").await.message, Message::ControlTimeZoneResult(r) if r.effective == "Europe/Madrid"));
+    assert_eq!(store.get_scheduled_task("retry").unwrap().next_run_at, Some(madrid));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn unknown_and_manual_announcement_child() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], Utc::now().timestamp()).unwrap();
+    std::fs::write(dir.join("settings.json"), r#"{"persona":"gentleman","default_location":"Ejemplo"}"#).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| { count.fetch_add(1, Ordering::SeqCst); Ok(None) })));
+    static DELAYS: &[Duration] = &[Duration::from_millis(100)];
+    serve::set_location_zone_delays_for_test(Some(DELAYS));
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut client = control(&dir, &store, &server, "unknown", 22).await;
+    store.set_setting("approvals.device.unknown", "1").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+            if value["location_time_zone"] == serde_json::json!({"location": "Ejemplo", "zone": null}) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    client.send(&Envelope::new("unknown-get", "unknown", None, Message::ControlTimeZoneGet(nova_proto::ControlTimeZoneGet {}))).await.unwrap();
+    let Message::ControlTimeZoneResult(r) = reply(&mut client, "unknown-get").await.message else { panic!("expected zone") };
+    assert_eq!(r.effective, r.server.clone().unwrap_or_else(|| "Europe/Madrid".into()));
+    assert_eq!(r.source, if r.server.is_some() { "server" } else { "default" });
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    client.send(&Envelope::new("new-place", "unknown", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Otro Ejemplo".into() }))).await.unwrap();
+    reply(&mut client, "new-place").await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+            if value["location_time_zone"] == serde_json::json!({"location": "Otro Ejemplo", "zone": null}) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.shutdown().await;
+
+    let manual_dir = tmp.path().join("manual");
+    init::init(&manual_dir, &["127.0.0.1".into()], Utc::now().timestamp()).unwrap();
+    std::fs::write(manual_dir.join("settings.json"), r#"{"persona":"gentleman","time_zone":"Europe/Lisbon"}"#).unwrap();
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Ok(Some(chrono_tz::America::Mexico_City)))));
+    let manual_store = Store::open(manual_dir.join("core.db")).unwrap();
+    let server = serve::start(Config { state_dir: manual_dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut sender = control(&manual_dir, &manual_store, &server, "manual-sender", 22).await;
+    manual_store.set_setting("approvals.device.manual-sender", "1").unwrap();
+    let mut observer = control(&manual_dir, &manual_store, &server, "manual-observer", 22).await;
+    let now = Utc::now();
+    let deliberately_wrong = now.timestamp() + 7200;
+    let task = ScheduledTask { id: "unchanged".into(), name: "name".into(), instruction: "instruction".into(), cron: "30 7 * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, voice_targets: vec![], deliver_conversation: false, created_at: now.timestamp(), updated_at: now.timestamp(), last_run_at: None, next_run_at: Some(deliberately_wrong) };
+    manual_store.create_scheduled_task(&task).unwrap();
+    sender.send(&Envelope::new("manual-location", "manual-sender", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo".into() }))).await.unwrap();
+    reply(&mut sender, "manual-location").await;
+    let mut announcements = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let event = tokio::time::timeout_at(deadline, observer.next()).await.expect("missing location-only announcement").unwrap();
+        if let Event::Message(e) = event {
+            if let Message::ControlTimeZoneChanged(r) = e.message {
+                assert_eq!((r.effective.as_str(), r.source.as_str(), r.location.as_deref()), ("Europe/Lisbon", "manual", Some("America/Mexico_City")));
+                announcements += 1;
+                break;
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, observer.next()).await {
+        if matches!(event, Event::Message(Envelope { message: Message::ControlTimeZoneChanged(_), .. })) { announcements += 1; }
+    }
+    assert_eq!(announcements, 1);
+    assert_eq!(manual_store.get_scheduled_task("unchanged").unwrap(), task);
+    server.shutdown().await;
+}
+
+#[test]
+fn unknown_and_manual_announcement() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "unknown_and_manual_announcement_child", "--nocapture"]).output().unwrap();
+    assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn startup_recalculation_retry() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "startup_recalculation_retry_child", "--nocapture"]).output().unwrap();
+    assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]
