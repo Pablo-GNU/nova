@@ -87,11 +87,20 @@ test('error rolls back, and newer event wins over success or failure',async()=>{
   assert.equal(select.value,'auto'); assert.equal(e.window.TimeZone.get(),'America/Mexico_City'); assert.equal(error.textContent,'No se pudo guardar la zona horaria. Inténtalo de nuevo.'); assert.equal(select.disabled,false);
 });
 
+test('unrecognized save response restores newest known selection',async()=>{
+  const e=await settingsEnv(); await e.open(); const select=e.nodes['settings-time-zone'], error=e.nodes['settings-time-zone-error'];
+  e.setSave(()=>Promise.resolve({setting:'Future/Zone',effective:'Future/Zone',source:'manual'}));
+  select.value='America/Mexico_City'; await select.fire('change');
+  assert.equal(select.value,'auto'); assert.equal(select.disabled,false); assert.equal(e.window.TimeZone.get(),'Europe/Madrid');
+  assert.equal(error.textContent,'Este dispositivo no reconoce esa zona horaria.');
+});
+
 test('unsupported core differs from offline and retries after reopening',async()=>{
   const e=await settingsEnv(); let count=0; e.setGet(()=>{count++;return Promise.reject('unknown command time_zone_get');}); await e.open();
   assert.equal(e.nodes['settings-time-zone-status'].textContent,'Actualiza Nova para elegir la zona horaria'); assert.equal(e.nodes['settings-time-zone'].disabled,true); assert.equal(e.window.TimeZone.get(),'Europe/Madrid');
+  e.close(); e.setGet(()=>{count++;return Promise.reject('core error "unsupported": time zone requires protocol minor 22');}); await e.open(); assert.equal(e.nodes['settings-time-zone-status'].textContent,'Actualiza Nova para elegir la zona horaria'); assert.equal(e.nodes['settings-time-zone'].disabled,true);
   e.close(); e.setGet(()=>{count++;return Promise.reject('offline');}); await e.open(); assert.equal(e.nodes['settings-time-zone-status'].textContent,'No se pudo leer la zona horaria.'); assert.equal(e.nodes['settings-time-zone'].disabled,true);
-  e.close(); e.setGet(()=>{count++;return Promise.resolve(mexico);}); await e.open(); assert.equal(count,3); assert.equal(e.nodes['settings-time-zone-status'].textContent,'Ahora: America/Mexico City, por tu ubicación'); assert.equal(e.nodes['settings-time-zone'].disabled,false);
+  e.close(); e.setGet(()=>{count++;return Promise.resolve(mexico);}); await e.open(); assert.equal(count,4); assert.equal(e.nodes['settings-time-zone-status'].textContent,'Ahora: America/Mexico City, por tu ubicación'); assert.equal(e.nodes['settings-time-zone'].disabled,false);
 });
 
 test('startup get cannot overwrite a newer settings result',async()=>{

@@ -203,9 +203,6 @@ function create({invoke}) {
   }
   const zoneSelect = el('time-zone'), zoneStatus = el('time-zone-status'), zoneError = el('time-zone-error');
   let zoneValue = null, zoneRevision = 0, zoneBusy = false;
-  function zoneChanged(value) {
-    if (!zoneSelect || !value || !window.TimeZone?.update(value)) return;
-  }
   function renderZone(value) {
     if (!zoneSelect) return;
     zoneRevision++; zoneValue = value;
@@ -231,7 +228,13 @@ function create({invoke}) {
       if (zoneBusy || !zoneValue) return;
       const before = zoneRevision, setting = zoneSelect.value;
       zoneBusy = true; zoneSelect.disabled = true; zoneError.textContent = '';
-      try { const saved = await invoke('time_zone_set', {setting}); if (before === zoneRevision) zoneChanged(saved); }
+      try {
+        const saved = await invoke('time_zone_set', {setting});
+        if (before === zoneRevision && !window.TimeZone.update(saved)) {
+          zoneSelect.value = zoneValue.setting;
+          zoneError.textContent = 'Este dispositivo no reconoce esa zona horaria.';
+        }
+      }
       catch (_) { zoneSelect.value = zoneValue.setting; zoneError.textContent = 'No se pudo guardar la zona horaria. Inténtalo de nuevo.'; }
       finally { zoneBusy = false; zoneSelect.disabled = !zoneValue; }
     });

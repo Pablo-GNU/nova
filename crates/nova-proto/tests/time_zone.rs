@@ -18,7 +18,7 @@ fn timezone_wire_and_validation() {
         assert_eq!(envelope.refusal(), None);
         assert_eq!(serde_json::from_str::<Value>(&encode_frame(&envelope).unwrap()).unwrap()["payload"], payload);
     }
-    for (name, valid) in [("",false), ("a",true), ("x/y_+ -",false), ("é",false), ("A/B_C+-",true), (&"x".repeat(64),true), (&"x".repeat(65),false)] {
+    for (name, valid) in [("",false), ("a",true), ("x/y_+ -",false), ("x\ny",false), ("é",false), ("A/B_C+-",true), ("A/B/C_D+-",true), (&"x".repeat(64),true), (&"x".repeat(65),false)] {
         assert_eq!(frame("control.timezone.set", json!({"setting":name})).refusal(), if valid { None } else { Some(ErrorCode::Invalid) });
     }
     for source in ["manual", "location", "server", "default", "invalid"] {
@@ -29,7 +29,7 @@ fn timezone_wire_and_validation() {
 #[test]
 fn optional_snapshot_and_schedule_fields_roundtrip() {
     let base = json!({"version":1,"tz":"Europe/Madrid","schedules":[],"manual":[],"skips":[],"state":{"active":false,"source":"none","schedule_name":null,"until_ms":null},"revision":1});
-    for (value, valid) in [(None,true), (Some("CST6".to_string()),true), (Some("x".repeat(48)),true), (Some("x".repeat(49)),false), (Some("x\n".to_string()),false)] {
+    for (value, valid) in [(None,true), (Some("CST6".to_string()),true), (Some("x".repeat(48)),true), (Some("x".repeat(49)),false), (Some("x\n".to_string()),false), (Some("é".to_string()),false)] {
         let mut snapshot = base.clone();
         if let Some(value) = value { snapshot["tz_posix"] = json!(value); }
         let envelope = frame("control.quiet.changed", json!({"snapshot":snapshot}));
