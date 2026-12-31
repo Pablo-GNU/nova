@@ -1039,7 +1039,12 @@ async fn control_chat_delivers_attachment_and_rejects_foreign_upload() {
     assert!(matches!(call(&mut control,"image-done",Message::FileDone(FileDone { transfer_id:"image".into() })).await,Message::FileResult(FileResult { ok:true,.. })));
     control.send(&Envelope::new("chat-image","control",None,Message::ControlTextInput(ControlTextInput { text:"hello".into(),timeout_secs:None,attachments:vec!["image".into()] }))).await.unwrap();
     let prompt=tokio::time::timeout(Duration::from_secs(5),prompt_rx).await.unwrap().unwrap();
-    assert_eq!(prompt["message"],"hello\n\n[Adjuntos: attachments/session01/test.png (image/png, 8)]");
+    let message = prompt["message"].as_str().unwrap();
+    let note = "\n\n[Nota interna de Nova] Ahora: ";
+    assert_eq!(message.matches(note).count(), 1);
+    let (body, time) = message.split_once(note).unwrap();
+    assert_eq!(body, "hello\n\n[Adjuntos: attachments/session01/test.png (image/png, 8)]");
+    assert!(!time.is_empty());
     assert_eq!(prompt["images"],serde_json::json!([{"type":"image","data":STANDARD.encode(data),"mimeType":"image/png"}]));
     assert_eq!(std::fs::read(work.join("attachments/session01/test.png")).unwrap(),data);
     let db=rusqlite::Connection::open(tmp.path().join("state/core.db")).unwrap();
