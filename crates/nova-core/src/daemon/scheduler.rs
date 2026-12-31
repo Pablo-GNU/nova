@@ -296,7 +296,7 @@ mod brain_executor_tests {
             assert_eq!(executor.run(task()).await, expected);
             let messages = brain.1.lock().unwrap();
             if calls == 0 { assert!(messages.len() >= 2); } else { assert_eq!(messages.len(), calls); }
-            assert_eq!(messages[0], "[Tarea programada «Noticias» — 01/01 01:00 Madrid]\nBusca\n\n[Si esta tarea solo sirve para avisar de novedades y ahora no hay ninguna (por ejemplo, cero elementos nuevos), responde exactamente SIN_NOVEDADES. En cualquier otro caso responde con normalidad.]");
+            assert_eq!(messages[0], "[Tarea programada «Noticias» — 01/01 01:00 Europe/Madrid]\nBusca\n\n[Si esta tarea solo sirve para avisar de novedades y ahora no hay ninguna (por ejemplo, cero elementos nuevos), responde exactamente SIN_NOVEDADES. En cualquier otro caso responde con normalidad.]");
         }
     }
 }
@@ -364,8 +364,9 @@ impl<B: ScheduledBrain> Executor for BrainExecutor<B> {
     fn run(&self, task: ScheduledTask) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>> {
         Box::pin(async move {
             use crate::brain::client::BrainError;
-            let time = DateTime::from_timestamp((self.clock)(), 0).ok_or_else(|| "fecha de tarea inválida".to_string())?.with_timezone(&chrono_tz::Europe::Madrid);
-            let message = format!("[Tarea programada «{}» — {} Madrid]\n{}\n\n[Si esta tarea solo sirve para avisar de novedades y ahora no hay ninguna (por ejemplo, cero elementos nuevos), responde exactamente SIN_NOVEDADES. En cualquier otro caso responde con normalidad.]", task.name, time.format("%d/%m %H:%M"), task.instruction);
+            let tz = crate::services::time_zone::current();
+            let time = DateTime::from_timestamp((self.clock)(), 0).ok_or_else(|| "fecha de tarea inválida".to_string())?.with_timezone(&tz);
+            let message = format!("[Tarea programada «{}» — {} {}]\n{}\n\n[Si esta tarea solo sirve para avisar de novedades y ahora no hay ninguna (por ejemplo, cero elementos nuevos), responde exactamente SIN_NOVEDADES. En cualquier otro caso responde con normalidad.]", task.name, time.format("%d/%m %H:%M"), tz.name(), task.instruction);
             let deadline = tokio::time::Instant::now() + self.retry_limit;
             let mut delay = self.initial_backoff;
             loop {
