@@ -67,7 +67,6 @@ pub(crate) fn is_quiet(store: &Store, device_id: &str, now: DateTime<Tz>) -> boo
     let result = store.get_node(device_id).map_err(ServiceError::from).and_then(|node| {
         let kind = kind_of(&node).ok_or_else(|| error("invalid", "Dispositivo desconocido"))?;
         let (_, config) = load(store)?;
-        let now = now.with_timezone(&chrono_tz::Europe::Madrid);
         Ok(quiet::status(&config, device_id, kind, now).active)
     });
     match result {
@@ -140,7 +139,6 @@ fn change<T>(
 pub(crate) fn set_manual(
     store: &Store, targets: &[Target], on: bool, actor: &str, now: DateTime<Tz>,
 ) -> Result<(), ServiceError> {
-    let now = now.with_timezone(&chrono_tz::Europe::Madrid);
     change(store, actor, "manual", now, |config, devices| {
         if targets.is_empty() || targets.iter().any(|target| match target {
             Target::Device(id) => !devices.iter().any(|(known, _)| known == id),
@@ -162,7 +160,6 @@ pub(crate) fn set_manual(
 pub(crate) fn save_schedule(
     store: &Store, schedule: QuietSchedule, actor: &str, now: DateTime<Tz>,
 ) -> Result<String, ServiceError> {
-    let now = now.with_timezone(&chrono_tz::Europe::Madrid);
     change(store, actor, "schedule", now, |config, devices| {
         let previous = config.schedules.iter().find(|old| old.id == schedule.id);
         if schedule.devices.iter().any(|target| match target {
@@ -188,7 +185,6 @@ pub(crate) fn save_schedule(
 pub(crate) fn remove_schedule(
     store: &Store, id: &str, actor: &str, now: DateTime<Tz>,
 ) -> Result<(), ServiceError> {
-    let now = now.with_timezone(&chrono_tz::Europe::Madrid);
     change(store, actor, "remove", now, |config, _| quiet::remove_schedule(config, id, now))
 }
 
@@ -234,8 +230,14 @@ pub(crate) fn parse_target(text: &str) -> Target {
 pub(crate) fn snapshot(
     store: &Store, device_id: &str, kind: Kind, now: DateTime<Tz>,
 ) -> Result<QuietSnapshot, ServiceError> {
+    snapshot_in_zone(store, device_id, kind, now, now.timezone())
+}
+
+fn snapshot_in_zone(
+    store: &Store, device_id: &str, kind: Kind, now: DateTime<Tz>, zone: Tz,
+) -> Result<QuietSnapshot, ServiceError> {
     let (revision, config) = load(store)?;
-    let now = now.with_timezone(&chrono_tz::Europe::Madrid);
+    let now = now.with_timezone(&zone);
     let status = quiet::status(&config, device_id, kind, now);
     let (source, schedule_name) = match status.source {
         Source::Manual => (QuietSource::Manual, None),
@@ -245,7 +247,7 @@ pub(crate) fn snapshot(
     Ok(QuietSnapshot {
         revision,
         version: config.version,
-        tz: "Europe/Madrid".into(),
+        tz: zone.name().into(),
         schedules: config.schedules.into_iter().map(|s| QuietScheduleWire {
             id: s.id, name: s.name, days: s.days, start: s.start, end: s.end,
             devices: s.devices.into_iter().map(Into::into).collect(), enabled: s.enabled,
@@ -303,7 +305,7 @@ pub(crate) fn control(
         }
         let node = guard.0.get_node(id)?;
         let kind = kind_of(&node).ok_or_else(|| error("forbidden", "Dispositivo no disponible"))?;
-        let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+        let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
         let actor = crate::services::Actor::Control(id.into()).as_audit();
         let changed = match message {
             nova_proto::Message::ControlQuietGet(_) => false,
@@ -512,6 +514,18 @@ mod tests {
             assert_eq!(audit.action, "settings.quiet.set");
             assert!(!audit.params_json.contains("private"));
         }
+    }
+
+    #[test]
+    fn quiet_snapshot_zone_matches_until() {
+        let s = store();
+        save_schedule(&s, schedule("night", vec![1], Target::All), "test", time(4)).unwrap();
+        let zone = chrono_tz::America::Mexico_City;
+        let now = zone.with_ymd_and_hms(2027, 1, 4, 1, 0, 0).unwrap().with_timezone(&Madrid);
+        let snap = snapshot_in_zone(&s, "pc", Kind::Desktop, now, zone).unwrap();
+        assert!(snap.state.active);
+        assert_eq!(snap.tz, zone.name());
+        assert_eq!(snap.state.until_ms, Some(zone.with_ymd_and_hms(2027, 1, 4, 7, 30, 0).unwrap().timestamp_millis() as u64));
     }
 
     #[test]

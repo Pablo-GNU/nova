@@ -117,7 +117,7 @@ pub(crate) async fn run<D: Destination>(shared: Shared, destination: Arc<D>, mut
         let items = match shared.lock() { Ok(g) => match g.0.list_attention(true) { Ok(items) => Some(items), Err(e) => { eprintln!("{prefix} list attention: {e}"); None } }, Err(e) => { eprintln!("{prefix} lock: {e}"); None } };
         if let Some(items) = items {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-            let quiet_now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+            let quiet_now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
             let quiet = shared.lock().ok().is_some_and(|g| destination.quiet(&g.0, quiet_now));
             if !quiet && !held.is_empty() && jobs.is_empty() {
                 held.retain(|key, id| current(&shared, *id, key, prefix).is_some());
@@ -231,7 +231,7 @@ async fn publish<D: Destination>(shared: Shared, destination: Arc<D>, id: i64, k
     let delays = [1, 2, 5, 15, 30, 60];
     for attempt in 0..=delays.len() {
         let Some(item) = current(&shared, id, key, prefix) else { return Outcome::Done };
-        let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+        let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
         let quiet = shared.lock().ok().is_some_and(|guard| destination.quiet(&guard.0, now));
         let decision = plan(quiet, &item);
         if decision == Plan::Hold { return Outcome::Held; }
@@ -332,7 +332,7 @@ async fn publish_summary<D: Destination>(
     let body = format!("Mientras estabas en no molestar han llegado {} avisos.", keys.len());
     let delays = [1, 2, 5, 15, 30, 60];
     for attempt in 0..=delays.len() {
-        let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+        let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
         if shared.lock().ok().is_some_and(|guard| destination.quiet(&guard.0, now)) {
             return Outcome::Held;
         }

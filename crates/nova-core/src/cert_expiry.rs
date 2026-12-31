@@ -13,6 +13,7 @@ pub struct Reconciled {
 }
 
 pub fn reconcile(store: &Store, now: i64) -> storage::Result<Reconciled> {
+    let zone = crate::services::time_zone::current();
     store.transaction(|store| {
         let mut result = Reconciled { raised: Vec::new(), resolved: Vec::new() };
         let mut eligible = HashSet::new();
@@ -36,7 +37,7 @@ pub fn reconcile(store: &Store, now: i64) -> storage::Result<Reconciled> {
             let name = if node.display_name.is_empty() { &node.id } else { &node.display_name };
             let date = DateTime::from_timestamp(expiry, 0)
                 .ok_or_else(|| storage::Error::InvalidState("invalid certificate expiry timestamp".into()))?
-                .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y");
+                .with_timezone(&zone).format("%d/%m/%Y");
             let (title, detail) = if expiry <= now {
                 (format!("Certificado caducado: {name}"), format!("El certificado de {name} caducó el {date}. Hay que emparejar el equipo de nuevo."))
             } else {

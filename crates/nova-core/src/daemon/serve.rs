@@ -1527,7 +1527,7 @@ async fn start_with_cert_options(
                     _ = tick.tick() => if let Ok(mut guard) = expiry_shared.lock() {
                         super::quiet_ops::broadcast(
                             &mut guard,
-                            chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid),
+                            chrono::Utc::now().with_timezone(&crate::services::time_zone::current()),
                         );
                         match super::schedule_ops::expire_confirmations(&guard.0, now()) {
                             Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
@@ -2286,7 +2286,7 @@ fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Re
     let last_year = expiry.saturating_sub(at) <= 365 * 86_400;
     let date = chrono::DateTime::from_timestamp(expiry, 0)
         .ok_or_else(|| std::io::Error::other("invalid CA expiry"))?
-        .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y").to_string();
+        .with_timezone(&crate::services::time_zone::current()).format("%d/%m/%Y").to_string();
     let (raised, resolved) = guard.0.transaction(|store| {
         let mut raised = Vec::new();
         let mut resolved = Vec::new();
@@ -2778,7 +2778,7 @@ fn server_cert_notice(shared: &Shared, expiry: i64, at: i64, failed: bool) {
         }
         let date = chrono::DateTime::from_timestamp(expiry, 0)
             .ok_or_else(|| storage::Error::InvalidState("invalid certificate expiry timestamp".into()))?
-            .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y");
+            .with_timezone(&crate::services::time_zone::current()).format("%d/%m/%Y");
         let item = storage::Attention { question: None,
             id: 0, node: NODE.into(), session: SESSION.into(), kind: KIND.into(),
             title: format!("El certificado del servidor caduca el {date}"), cwd: String::new(),
@@ -4545,7 +4545,7 @@ fn notice_still_due(shared: &Shared, id: &str, keys: &[String]) -> Due {
     let pending = items.iter().any(|item| item.kind == "needs_you"
         && keys.contains(&crate::services::notice_engine::event_key(item)));
     if !pending { return Due::Gone; }
-    let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+    let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
     if super::quiet_ops::is_quiet(&guard.0, id, now) { Due::Quiet } else { Due::Speak }
 }
 
@@ -4647,7 +4647,7 @@ async fn control_connection(
         }
         super::quiet_ops::broadcast(
             &mut guard,
-            chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid),
+            chrono::Utc::now().with_timezone(&crate::services::time_zone::current()),
         );
     }
     let pending = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, &state_dir).pending_deliveries(now()).ok()).unwrap_or_default();
@@ -4794,7 +4794,7 @@ async fn control_connection(
             if let Some(ids) = pending_terminal_notice.as_ref() {
                 let state = shared.lock().ok().and_then(|guard| {
                     let quiet = super::quiet_ops::is_quiet(&guard.0, &id,
-                        chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid));
+                        chrono::Utc::now().with_timezone(&crate::services::time_zone::current()));
                     guard.0.list_attention(true).ok().map(|items| {
                         let keys: Vec<_> = items.iter().filter(|item| item.kind == "needs_you")
                             .map(crate::services::notice_engine::event_key)

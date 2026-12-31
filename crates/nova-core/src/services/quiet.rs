@@ -430,6 +430,26 @@ mod tests {
     }
 
     #[test]
+    fn quiet_mexico_and_new_york_spring_change() {
+        let mut c = config();
+        c.schedules.truncate(1);
+        c.schedules[0].days = vec![1, 2, 3, 4, 5, 6, 7];
+        c.schedules[0].start = "23:00".into();
+        c.schedules[0].end = "07:00".into();
+        let utc = |m, d, h, min| Utc.with_ymd_and_hms(2027, m, d, h, min, 0).unwrap();
+        let mexico = chrono_tz::America::Mexico_City;
+        assert!(status(&c, "a", Kind::Phone, utc(1, 5, 5, 30).with_timezone(&mexico)).active);
+        assert!(!status(&c, "a", Kind::Phone, utc(1, 5, 14, 0).with_timezone(&mexico)).active);
+        let ny = chrono_tz::America::New_York;
+        let before = status(&c, "a", Kind::Phone, utc(3, 14, 6, 30).with_timezone(&ny));
+        let after = status(&c, "a", Kind::Phone, utc(3, 14, 7, 30).with_timezone(&ny));
+        assert!(before.active && after.active);
+        assert_eq!(before.until.unwrap().with_timezone(&Utc), utc(3, 14, 11, 0));
+        assert_eq!(after.until, before.until);
+        assert!(!status(&c, "a", Kind::Phone, utc(3, 14, 11, 0).with_timezone(&ny)).active);
+    }
+
+    #[test]
     fn quiet_dst() {
         let mut c = config();
         c.schedules.truncate(1);

@@ -220,7 +220,7 @@ pub(crate) async fn run(shared: Shared, mut shutdown: watch::Receiver<bool>) {
                             }
                         }
                     }
-                    let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+                    let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
                     let ids: Vec<_> = guard.7.keys().cloned().collect();
                     for id in ids {
                         let Ok(node) = guard.0.get_node(&id) else { continue };

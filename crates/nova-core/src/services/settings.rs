@@ -18,6 +18,8 @@ struct Settings {
     location_time_zone: Option<serde_json::Value>,
 }
 
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn valid(persona: &str) -> bool {
     matches!(persona, "gentleman" | "neutral")
 }
@@ -66,6 +68,7 @@ pub(crate) fn get_location(state: &Path) -> io::Result<Option<String>> {
 
 pub(crate) fn set_location(state: &Path, value: &str) -> io::Result<Option<String>> {
     let location = normalize_location(value)?;
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
     settings.default_location = location.clone();
     let mut data = serde_json::to_vec(&settings)?;
@@ -84,6 +87,7 @@ pub(crate) fn get_time_zone(state: &Path) -> io::Result<Option<chrono_tz::Tz>> {
 
 pub(crate) fn set_time_zone(state: &Path, zone: Option<&str>) -> io::Result<()> {
     let zone = zone.map(|s| super::time_zone::parse(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))).transpose()?;
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
     settings.time_zone = zone.map(|z| serde_json::Value::String(z.name().into()));
     let mut data = serde_json::to_vec(&settings)?; data.push(b'\n');
@@ -101,6 +105,7 @@ pub(crate) fn cached_location_zone(state: &Path) -> Option<chrono_tz::Tz> {
 
 pub(crate) fn set_location_zone(state: &Path, location: &str, zone: chrono_tz::Tz) -> io::Result<()> {
     let Some(location) = normalize_location(location)? else { return Ok(()); };
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut settings) = read_existing(state)? else { return Ok(()); };
     if settings.default_location.as_deref().and_then(|s| normalize_location(s).ok().flatten()).as_deref() != Some(&location) { return Ok(()); }
     settings.location_time_zone = Some(serde_json::json!({"location": location, "zone": zone.name()}));
@@ -109,6 +114,7 @@ pub(crate) fn set_location_zone(state: &Path, location: &str, zone: chrono_tz::T
 }
 
 pub(crate) fn set_brain(state: &Path, model: &str, level: &str) -> io::Result<()> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
     settings.brain_model = Some(model.into());
     settings.brain_thinking = Some(level.into());
@@ -118,6 +124,7 @@ pub(crate) fn set_brain(state: &Path, model: &str, level: &str) -> io::Result<()
 }
 
 pub(crate) fn clear_brain(state: &Path) -> io::Result<()> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut settings) = read_existing(state)? else { return Ok(()); };
     settings.brain_model = None;
     settings.brain_thinking = None;
@@ -169,6 +176,7 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
     let data = format!("{{\"mode\":\"{persona}\"}}\n");
     // A persona set has historically repaired malformed settings. Preserve that
     // behavior while retaining brain fields when the existing file is valid.
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let existing = match read_existing(state) {
         Ok(existing) => existing,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
@@ -337,6 +345,24 @@ mod tests {
         assert_eq!(get_time_zone(state).unwrap(), None);
         assert_eq!(cached_location_zone(state), None);
         assert_eq!(get(state).unwrap(), "neutral");
+    }
+
+    #[test]
+    fn settings_concurrent_brain_and_time_zone_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        for _ in 0..100 {
+            clear_brain(state).unwrap();
+            set_time_zone(state, None).unwrap();
+            std::thread::scope(|scope| {
+                let a = scope.spawn(|| set_brain(state, "provider/model", "high").unwrap());
+                let b = scope.spawn(|| set_time_zone(state, Some("America/Mexico_City")).unwrap());
+                a.join().unwrap();
+                b.join().unwrap();
+            });
+            assert_eq!(get_brain(state).unwrap(), Some(("provider/model".into(), "high".into())));
+            assert_eq!(get_time_zone(state).unwrap(), Some(chrono_tz::America::Mexico_City));
+        }
     }
 
     #[test]
