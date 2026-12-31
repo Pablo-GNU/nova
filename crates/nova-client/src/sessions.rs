@@ -141,12 +141,22 @@ mod unix {
     pub(crate) fn replay_done() -> tokio::sync::broadcast::Receiver<String> {
         REPLAY_DONE.get_or_init(|| tokio::sync::broadcast::channel(256).0).subscribe()
     }
+    #[cfg(test)]
+    pub(crate) static REPLAY_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn lock_for_test() -> impl Drop {
+        BRIDGE.get_or_init(|| AsyncMutex::new(Bridge::default())).lock().await
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn is_idle() -> bool {
-        let Some(bridge) = BRIDGE.get() else { return true };
-        let Ok(bridge) = bridge.try_lock() else { return false };
-        let Ok(buffers) = bridge.buffers.try_lock() else { return false };
-        buffers.is_empty()
+        BRIDGE.get().is_none_or(bridge_is_idle)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bridge_is_idle(bridge: &AsyncMutex<Bridge>) -> bool {
+        bridge.try_lock().is_ok()
     }
 
     pub(crate) fn notices() -> tokio::sync::broadcast::Receiver<(String, String)> {
@@ -758,7 +768,18 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
-        static REPLAY_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn attached_buffer_does_not_make_bridge_busy() {
+            let bridge = AsyncMutex::new(Bridge::default());
+            {
+                let bridge = bridge.lock().await;
+                bridge.buffers.lock().unwrap().insert("idle-screen-test".into(), Buffer { attached: true, ..Buffer::default() });
+            }
+            assert!(bridge_is_idle(&bridge), "attached buffers must not block screen announcement");
+            let _locked = bridge.lock().await;
+            assert!(!bridge_is_idle(&bridge), "a bridge operation must remain busy");
+        }
         #[test]
         fn replay_failures_keep_uncertain_codes_and_progress() {
             use crate::question_replay::Failure;
@@ -804,6 +825,7 @@ mod unix {
 
         #[tokio::test(start_paused = true)]
         async fn busy_bridge_does_not_block_waiting_event() {
+            let _test_guard = REPLAY_TEST_LOCK.lock().await;
             use tokio::{
                 io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
                 net::UnixListener,
@@ -1053,6 +1075,7 @@ mod unix {
 
         #[tokio::test]
         async fn waiting_select_respects_question_minor() {
+            let _test_guard = REPLAY_TEST_LOCK.lock().await;
             use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
             use std::sync::atomic::AtomicU16;
             let id = "select-minor-test";
@@ -1093,6 +1116,7 @@ mod unix {
 
         #[tokio::test]
         async fn waiting_event_carries_select_options_from_attached_session() {
+            let _test_guard = REPLAY_TEST_LOCK.lock().await;
             use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener, time::{timeout, Duration}};
             let id = "select-options-test";
             {
@@ -1165,3 +1189,5 @@ mod unix {
 pub(crate) use unix::{dispatch, notices, question, question_state, question_complete, question_fields, refresh_snapshot, is_replaying, replay_done};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::is_idle;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use unix::{lock_for_test, REPLAY_TEST_LOCK};

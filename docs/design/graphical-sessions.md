@@ -4,8 +4,9 @@ On Linux, the client discovers a usable display from its environment, the user s
 or same-user processes. It checks for changes every 10 seconds and retries on desktop open when
 no screen is known. A lost display ends local desktop control and releases input; the client
 announces changed screen capabilities through a fresh hello on a clean reconnect when the node is
-idle. Running commands, agent sessions, file transfers, queued dispatches, desktop control, or a
-connected child defer this reconnect. A connected child defers it until the next ordinary
+idle. Running commands, file transfers, queued dispatches, desktop control, an agent session
+operation, or a connected child defer this reconnect. An open agent session alone does not defer it;
+if only a session operation holds the bridge, the reconnect proceeds after one minute. A connected child defers it until the next ordinary
 connection. The core records the disconnect and online transitions immediately, without creating
 an offline attention item. A disconnect ends active desktop control with the audit reason
 `disconnected`, but preserves waiting requests and the 30-minute permission. If the next hello
