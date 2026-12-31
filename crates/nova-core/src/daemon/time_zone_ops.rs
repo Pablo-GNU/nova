@@ -67,17 +67,22 @@ where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option
         let Ok((location, cached)) = snapshot else { break };
         if let Some(location) = location.filter(|_| cached.is_none()) {
             let answer = tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => { retry = 0; continue }, result = geocode(location.clone()) => result };
-            if let Some(zone) = answer {
+            let failed = if let Some(zone) = answer {
                 let t = turns.clone(); let s = shared.clone(); let w = wake.clone(); let d = dir.clone();
-                let same = tokio::task::spawn_blocking(move || {
+                let outcome = tokio::task::spawn_blocking(move || {
                     let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(error) = crate::services::settings::set_location_zone(&d, &location, zone) { eprintln!("time zone cache save failed: {error}"); }
+                    let saved = crate::services::settings::set_location_zone(&d, &location, zone).is_ok();
+                    if !saved { return None; }
                     apply_and_announce(&s, &t, &w, &d, None);
-                    crate::services::settings::get_location(&d).ok().flatten().as_deref() == Some(location.as_str())
-                }).await.unwrap_or(false);
-                retry = 0;
-                if !same { continue; }
-            } else {
+                    Some(crate::services::settings::get_location(&d).ok().flatten().as_deref() == Some(location.as_str()))
+                }).await.unwrap_or(None);
+                match outcome {
+                    Some(true) => false,
+                    Some(false) => { retry = 0; continue; },
+                    None => true,
+                }
+            } else { true };
+            if failed {
                 if retry == 0 { eprintln!("time zone lookup failed; retrying"); }
                 let delay = delays[retry.min(delays.len() - 1)]; retry = retry.saturating_add(1);
                 tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => { retry = 0; }, _ = tokio::time::sleep(delay) => {} }

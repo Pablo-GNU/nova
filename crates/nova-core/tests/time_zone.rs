@@ -90,6 +90,120 @@ async fn startup_recalculates_tasks_in_configured_time_zone() {
     assert_eq!(store.get_scheduled_task("one").unwrap().next_run_at, Some(next_daily(Utc::now(), chrono_tz::America::Mexico_City).timestamp()));
     client.send(&Envelope::new("clear", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "".into() }))).await.unwrap();
     loop { if let Event::Message(e) = next(&mut second).await { if let Message::ControlTimeZoneChanged(r) = e.message { if r.source == "server" || r.source == "default" { break; } } } }
-    server.shutdown().await;
+    // A manually selected zone wins while geocoding still populates the cache.
+    client.send(&Envelope::new("manual-lisbon", "control", None, Message::ControlTimeZoneSet(nova_proto::ControlTimeZoneSet { setting: "Europe/Lisbon".into() }))).await.unwrap();
+    let Message::ControlTimeZoneResult(r) = reply(&mut client, "manual-lisbon").await.message else { panic!("expected zone") };
+    assert_eq!((r.effective.as_str(), r.source.as_str()), ("Europe/Lisbon", "manual"));
+    let manual_task = store.get_scheduled_task("one").unwrap();
+    client.send(&Envelope::new("manual-location", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Dos".into() }))).await.unwrap();
+    reply(&mut client, "manual-location").await;
+    let r = loop {
+        client.send(&Envelope::new("manual-get", "control", None, Message::ControlTimeZoneGet(nova_proto::ControlTimeZoneGet {}))).await.unwrap();
+        let Message::ControlTimeZoneResult(r) = reply(&mut client, "manual-get").await.message else { panic!("expected zone") };
+        if r.location.as_deref() == Some("America/Mexico_City") { break r; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!((r.effective.as_str(), r.source.as_str()), ("Europe/Lisbon", "manual"));
+    assert_eq!(store.get_scheduled_task("one").unwrap(), manual_task);
+    client.send(&Envelope::new("cached-auto", "control", None, Message::ControlTimeZoneSet(nova_proto::ControlTimeZoneSet { setting: "auto".into() }))).await.unwrap();
+    let Message::ControlTimeZoneResult(r) = reply(&mut client, "cached-auto").await.message else { panic!("expected zone") };
+    assert_eq!((r.effective.as_str(), r.source.as_str()), ("America/Mexico_City", "location"));
+    assert_eq!(store.get_scheduled_task("one").unwrap().next_run_at, Some(next_daily(Utc::now(), chrono_tz::America::Mexico_City).timestamp()));
+
+    // Hold the old lookup while a newer location is saved.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |place| {
+        if place == "Ejemplo Antiguo" { started_tx.send(()).unwrap(); release_rx.lock().unwrap().recv().unwrap(); Some(chrono_tz::Europe::Lisbon) }
+        else { Some(chrono_tz::America::Mexico_City) }
+    })));
+    client.send(&Envelope::new("old-location", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Antiguo".into() }))).await.unwrap();
+    reply(&mut client, "old-location").await;
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)).unwrap()).await.unwrap();
+    client.send(&Envelope::new("new-location", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Nuevo".into() }))).await.unwrap();
+    reply(&mut client, "new-location").await;
+    release_tx.send(()).unwrap();
+    loop {
+        client.send(&Envelope::new("new-get", "control", None, Message::ControlTimeZoneGet(nova_proto::ControlTimeZoneGet {}))).await.unwrap();
+        let Message::ControlTimeZoneResult(r) = reply(&mut client, "new-get").await.message else { panic!("expected zone") };
+        assert_ne!(r.effective, "Europe/Lisbon");
+        if r.location.as_deref() == Some("America/Mexico_City") { assert_eq!(r.source, "location"); break; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await.unwrap();
     serve::set_location_zone_lookup_for_test(None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn retry_series_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    init::init(&dir, &["127.0.0.1".into()], Utc::now().timestamp()).unwrap();
+    std::fs::write(dir.join("settings.json"), r#"{"persona":"gentleman","default_location":"Ejemplo"}"#).unwrap();
+    static DELAYS: &[Duration] = &[Duration::from_millis(200), Duration::from_millis(200), Duration::from_secs(3600)];
+    serve::set_location_zone_delays_for_test(Some(DELAYS));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 { None } else { Some(chrono_tz::America::Mexico_City) })));
+    let store = Store::open(dir.join("core.db")).unwrap();
+    let started = std::time::Instant::now();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut client = control(&dir, &store, &server, "retry", 22).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            client.send(&Envelope::new("get", "retry", None, Message::ControlTimeZoneGet(nova_proto::ControlTimeZoneGet {}))).await.unwrap();
+            let Message::ControlTimeZoneResult(r) = reply(&mut client, "get").await.message else { panic!("expected zone") };
+            if r.source == "location" { assert_eq!(r.effective, "America/Mexico_City"); break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    // Deny the first cache write, then restore permissions before retry.
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let write_count = writes.clone();
+    let state_path = dir.clone();
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| {
+        if write_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let original = std::fs::metadata(&state_path).unwrap().permissions();
+            std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let path = state_path.clone();
+            std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(75)); std::fs::set_permissions(path, original).unwrap(); });
+        }
+        Some(chrono_tz::America::Mexico_City)
+    })));
+    client.send(&Envelope::new("write-fail", "retry", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Escritura".into() }))).await.unwrap();
+    reply(&mut client, "write-fail").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if writes.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                client.send(&Envelope::new("write-get", "retry", None, Message::ControlTimeZoneGet(nova_proto::ControlTimeZoneGet {}))).await.unwrap();
+                let Message::ControlTimeZoneResult(r) = reply(&mut client, "write-get").await.message else { panic!("expected zone") };
+                if r.source == "location" { assert_eq!(r.effective, "America/Mexico_City"); break; }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Force a new failing series, then stop while its long retry delay is pending.
+    let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failure_count = failures.clone();
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(move |_| { failure_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); None })));
+    client.send(&Envelope::new("fail", "retry", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo Fallo".into() }))).await.unwrap();
+    reply(&mut client, "fail").await;
+    tokio::time::timeout(Duration::from_secs(5), async { while failures.load(std::sync::atomic::Ordering::SeqCst) < 3 { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server.shutdown()).await.unwrap();
+}
+
+#[test]
+fn retry_series_logs_once() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "retry_series_child", "--nocapture"]).output().unwrap();
+    assert!(output.status.success(), "child failed: {}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("time zone lookup failed; retrying").count(), 3, "{stderr}");
+    assert!(!stderr.contains("Ejemplo"), "location leaked in log: {stderr}");
+}
+

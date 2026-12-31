@@ -1,9 +1,15 @@
 //! TLS listener with presence and queued delivery.
 type LocationZoneLookup = std::sync::Arc<dyn Fn(String) -> Option<chrono_tz::Tz> + Send + Sync>;
 static LOCATION_ZONE_LOOKUP: std::sync::Mutex<Option<LocationZoneLookup>> = std::sync::Mutex::new(None);
+static LOCATION_ZONE_DELAYS: std::sync::Mutex<Option<&'static [std::time::Duration]>> = std::sync::Mutex::new(None);
 #[doc(hidden)]
 pub fn set_location_zone_lookup_for_test(f: Option<LocationZoneLookup>) {
     *LOCATION_ZONE_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+#[doc(hidden)]
+pub fn set_location_zone_delays_for_test(delays: Option<&'static [std::time::Duration]>) {
+    assert!(delays.is_none_or(|d| !d.is_empty()));
+    *LOCATION_ZONE_DELAYS.lock().unwrap_or_else(|e| e.into_inner()) = delays;
 }
 use crate::{
     runtime::{Dispatch, DispatchRequest, Runtime},
@@ -1449,7 +1455,8 @@ async fn start_with_cert_options(
             Box::pin(async move { if let Some(f) = injected { f(place) } else if let Some(weather) = weather { weather.time_zone(&place).await.ok().flatten() } else { None } })
         };
         const LOCATION_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(1800), Duration::from_secs(3600)];
-        tasks.spawn(super::time_zone_ops::follow_location(shared.clone(), turns.clone(), schedule_wake.clone(), config.state_dir.clone(), lookup, turns.settings().location_zone_changed.clone(), shutdown.clone(), LOCATION_RETRY_DELAYS));
+        let delays = LOCATION_ZONE_DELAYS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(LOCATION_RETRY_DELAYS);
+        tasks.spawn(super::time_zone_ops::follow_location(shared.clone(), turns.clone(), schedule_wake.clone(), config.state_dir.clone(), lookup, turns.settings().location_zone_changed.clone(), shutdown.clone(), delays));
         let file_shared = shared.clone();
         let file_dir = config.state_dir.clone();
         let mut file_shutdown = shutdown.clone();
