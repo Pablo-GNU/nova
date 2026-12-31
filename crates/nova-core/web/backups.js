@@ -104,10 +104,9 @@ export function createBackups({ api, render, expire = () => {}, csrf = () => nul
   };
 }
 
-const zone = 'Europe/Madrid';
-const calendar = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
-const dateLabel = new Intl.DateTimeFormat('es-ES', { timeZone: zone, day: 'numeric', month: 'long' });
-const clock = new Intl.DateTimeFormat('es-ES', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const calendar = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' });
+const dateLabel = new Intl.DateTimeFormat('es-ES', { day: 'numeric', month: 'long' });
+const clock = new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 function dayNumber(date) {
   const parts = Object.fromEntries(calendar.formatToParts(date).map(p => [p.type, p.value]));
   return Date.UTC(+parts.year, +parts.month - 1, +parts.day) / 86400000;

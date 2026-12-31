@@ -105,16 +105,16 @@ test('401 expires for reads and actions', async () => {
   const h = await setup(); h.get({ status: 401 }); await h.flow.open(); assert.equal(h.expired(), 1);
   h.response({ status: 401 }); await h.flow.run(); assert.equal(h.expired(), 2);
 });
-test('labels use Madrid calendar days, sizes and encoded URLs', async () => {
+test('labels use browser calendar days, sizes and encoded URLs', async () => {
   const { describe, itemLabel, size, downloadHref } = await load();
-  const now = Date.parse('2025-01-01T23:30:00Z');
-  const item = { at: Date.parse('2025-01-01T23:00:00Z') / 1000, bytes: 38 * 1024 * 1024, automatic: true };
+  const now = new Date(2025, 0, 2, 0, 30).getTime();
+  const item = { at: new Date(2025, 0, 2, 0, 0).getTime() / 1000, bytes: 38 * 1024 * 1024, automatic: true };
   assert.deepEqual(itemLabel(item, now), { when: 'hoy a las 00:00', size: '38 MB', kind: 'Automática' });
   assert.equal(describe(data({ lastOk: item, lastFailure: { message: 'error' } }), now).last, 'Última copia: hoy a las 00:00 · 38 MB');
   assert.equal(describe(data({ lastFailure: { message: 'error' } }), now).failure, 'La última copia falló: error');
   assert.equal(describe(data(), now).last, 'Todavía no hay copias.');
-  assert.equal(itemLabel({ ...item, at: Date.parse('2025-01-01T22:59:00Z') / 1000, automatic: false }, now).when, 'ayer a las 23:59');
-  assert.equal(itemLabel({ ...item, at: Date.parse('2024-12-28T12:00:00Z') / 1000 }, now).when, '28 de diciembre a las 13:00');
+  assert.equal(itemLabel({ ...item, at: new Date(2025, 0, 1, 23, 59).getTime() / 1000, automatic: false }, now).when, 'ayer a las 23:59');
+  assert.equal(itemLabel({ ...item, at: new Date(2024, 11, 28, 13, 0).getTime() / 1000 }, now).when, '28 de diciembre a las 13:00');
   assert.equal(size(1536), '1,5 KB'); assert.equal(size(1024 ** 3), '1 GB');
   assert.equal(downloadHref('a &?.novabackup'), '/api/backups/download?file=a%20%26%3F.novabackup');
 });
