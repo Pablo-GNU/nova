@@ -94,6 +94,7 @@ pub mod brain {
             command
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &self.root)
+                .env("TZ", crate::services::time_zone::current().name())
                 .env("ENGRAM_STARTUP_POLICY", "disabled")
                 .env("ENGRAM_DATA_DIR", self.root.join(".engram-brain"));
         }

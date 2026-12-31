@@ -138,7 +138,7 @@ async fn brain_ask_socket() {
             let (r,mut w) = tokio::io::split(fake);
             let mut lines = BufReader::new(r).lines();
             let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"], "secret message");
+            assert!(prompt["message"].as_str().unwrap().starts_with("secret message\n\n[Nota interna de Nova] Ahora: "));
             for value in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"tool_execution_start","toolName":"search"}), json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hel"}}), json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"lo"}}), json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{value}\n").as_bytes()).await.unwrap(); }
             let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(last["type"], "get_last_assistant_text");
@@ -202,7 +202,8 @@ async fn brain_limits_and_non_brain_read_limit() {
             let (r, mut w) = tokio::io::split(fake);
             let mut lines = BufReader::new(r).lines();
             let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"].as_str().unwrap().len(), 48 * 1024);
+            let message = prompt["message"].as_str().unwrap();
+            assert_eq!(message.split_once("\n\n[Nota interna de Nova] Ahora: ").unwrap().0.len(), 48 * 1024);
             w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
             let last: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             w.write_all(format!("{}\n", json!({"type":"response","id":last["id"],"success":true,"data":{"text":"ok"}})).as_bytes()).await.unwrap();
@@ -236,7 +237,7 @@ async fn queued_brain_ask_timeout_does_not_abort_active_ask() {
             let (r, mut w) = tokio::io::split(fake);
             let mut lines = BufReader::new(r).lines();
             let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"], "first");
+            assert!(prompt["message"].as_str().unwrap().starts_with("first\n\n[Nota interna de Nova] Ahora: "));
             w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
             started_tx.send(()).unwrap();
             finish_rx.await.unwrap();

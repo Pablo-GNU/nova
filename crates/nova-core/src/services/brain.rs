@@ -122,6 +122,8 @@ pub async fn ask_with_images(
             _ => crate::services::turn_origin::TurnOrigin::new(actor.as_audit(), false),
         };
         let mut brain_message = message.to_owned();
+        brain_message.push_str(crate::services::repeats::MARK);
+        brain_message.push_str(&crate::services::repeats::time_note(chrono::Utc::now(), crate::services::time_zone::current()));
         let mut pending_offer = PendingOffer { shared, at: None };
         if matches!(actor, Actor::Control(_)) {
             let owner_text = message.rsplit_once("\n\n[Adjuntos: ")
@@ -133,7 +135,7 @@ pub async fn ask_with_images(
             match recorded {
                 Ok(Some(count)) => {
                     pending_offer.at = Some(recorded_at);
-                    brain_message.push_str(crate::services::repeats::MARK);
+                    brain_message.push(' ');
                     brain_message.push_str(&crate::services::repeats::hint(count));
                 }
                 Ok(None) => {}
@@ -343,8 +345,13 @@ mod tests {
                 ask(&shared, Some(client), BrainStatus::Ready, &actor, &original, None, events, rx).await
             }});
             let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let expected = if expected_hint { format!("{original}\n\n[Nota interna de Nova] {}", crate::services::repeats::hint(3)) } else { original.clone() };
-            assert_eq!(prompt["message"], expected);
+            let sent = prompt["message"].as_str().unwrap();
+            assert_eq!(crate::services::repeats::without_hint(sent), original);
+            let note = sent.strip_prefix(&format!("{original}{}", crate::services::repeats::MARK)).unwrap();
+            assert!(note.starts_with("Ahora: "), "{note}");
+            assert!(note.contains(&format!(" ({}).", crate::services::time_zone::current().name())), "{note}");
+            assert_eq!(note.contains(&crate::services::repeats::hint(3)), expected_hint);
+            assert_eq!(sent.matches(crate::services::repeats::MARK).count(), 1);
             assert_eq!(client.effective_origin().request.as_deref(), Some("resumen semanal tareas equipo proyecto  [Adjuntos: archivo]"));
             assert!(shared.try_lock().is_ok());
             task.abort(); let _ = task.await;
@@ -563,7 +570,7 @@ mod tests {
             let mut lines = BufReader::new(r).lines();
             let prompt: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"], "first");
+            assert!(prompt["message"].as_str().unwrap().starts_with("first\n\n[Nota interna de Nova] Ahora: "));
             w.write_all(format!("{}\n", json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
             started_tx.send(()).unwrap();
             finish_rx.await.unwrap();
