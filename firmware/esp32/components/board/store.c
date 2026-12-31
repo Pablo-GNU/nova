@@ -338,6 +338,32 @@ int store_save_style(int gentleman)
     return error == ESP_OK;
 }
 
+int store_load_zone(char out[NOVA_ZONE_RULE_MAX + 1])
+{
+    char rule[NOVA_ZONE_RULE_MAX + 1];
+    if (!available || !out) return 0;
+    nvs_handle_t handle;
+    if (nvs_open("ui", NVS_READONLY, &handle) != ESP_OK) return 0;
+    size_t length = sizeof rule;
+    esp_err_t error = nvs_get_blob(handle, "zone", rule, &length);
+    nvs_close(handle);
+    if (error != ESP_OK || !length || length > sizeof rule ||
+        rule[length - 1] != '\0' || strlen(rule) != length - 1 || !nova_zone_valid(rule)) return 0;
+    memcpy(out, rule, length);
+    return 1;
+}
+
+int store_save_zone(const char *rule)
+{
+    if (!available || !nova_zone_valid(rule)) return 0;
+    nvs_handle_t handle;
+    if (nvs_open("ui", NVS_READWRITE, &handle) != ESP_OK) return 0;
+    esp_err_t error = nvs_set_blob(handle, "zone", rule, strlen(rule) + 1);
+    if (error == ESP_OK) error = nvs_commit(handle);
+    nvs_close(handle);
+    return error == ESP_OK;
+}
+
 int store_load_quiet(nova_quiet_config *config)
 {
     static EXT_RAM_BSS_ATTR uint8_t blob[NOVA_QUIET_ENCODED_MAX];

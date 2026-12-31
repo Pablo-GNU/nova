@@ -242,6 +242,21 @@ static void samples(void *ctx, const int16_t *data, size_t count)
     nova_voice_mic(voice, data, count);
 }
 
+static void recalculate_quiet(int ready)
+{
+    time_t current = time(NULL);
+    struct tm local;
+    int clock_valid = board_clock_valid() && board_clock_local(current, &local);
+    int local_value = quiet.manual_on;
+    if (clock_valid) {
+        int weekday = local.tm_wday == 0 ? 7 : local.tm_wday;
+        int minute = local.tm_hour * 60 + local.tm_min;
+        local_value = nova_quiet_now(&quiet, 0, weekday, minute, (uint64_t)current * 1000);
+    }
+    quiet_value = nova_quiet_sync_value(ready, quiet_sync.snapshot, clock_valid,
+                                        quiet.state_active, local_value);
+}
+
 static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t length)
 {
     (void)ctx;
@@ -275,6 +290,14 @@ static void message(void *ctx, nova_ws_type type, const uint8_t *data, size_t le
                     quiet = quiet_next;
                     nova_quiet_sync_snapshot(&quiet_sync, 1);
                     atomic_store(&quiet_failed, 0);
+                    char rule[NOVA_ZONE_RULE_MAX + 1];
+                    int zone = nova_zone_from_message(rule, (const char *)data, length);
+                    if (zone == 1) {
+                        board_clock_set_zone(rule);
+                        recalculate_quiet(atomic_load(&quiet_connected));
+                    } else if (zone < 0) {
+                        ESP_LOGW("nova-service", "invalid time zone in quiet snapshot");
+                    }
                     if ((!quiet_stored || quiet.revision != quiet_stored_revision) &&
                         store_save_quiet(&quiet)) {
                         quiet_stored = 1;
@@ -537,18 +560,7 @@ static void service_task(void *arg)
         if (!quiet_evaluated || quiet_tick - last_quiet >= 1000) {
             quiet_evaluated = 1;
             last_quiet = quiet_tick;
-            time_t current = time(NULL);
-            struct tm local;
-            int clock_valid = board_clock_valid() && localtime_r(&current, &local);
-            int local_value = quiet.manual_on;
-            if (clock_valid) {
-                int weekday = local.tm_wday == 0 ? 7 : local.tm_wday;
-                int minute = local.tm_hour * 60 + local.tm_min;
-                local_value = nova_quiet_now(&quiet, 0, weekday, minute,
-                                             (uint64_t)current * 1000);
-            }
-            quiet_value = nova_quiet_sync_value(quiet_ready, quiet_sync.snapshot, clock_valid,
-                                                quiet.state_active, local_value);
+            recalculate_quiet(quiet_ready);
         }
         crypto_session_set(connected);
         if (pause_delivery && (!connected || ticks_ms(NULL) - pause_started >= 1000)) {

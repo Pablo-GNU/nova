@@ -225,9 +225,9 @@ build/test_turn_report: test_turn_report.c ../components/board/turn_report.c
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../components/board -I../components/nova/include $(filter %.c,$^) -o $@
 
-build/test_store: test_store.c ../components/board/store.c ../components/ui/net_policy.c ../components/ui/wifi_networks.c ../components/ui/wifi_portable.c
+build/test_store: test_store.c ../components/board/store.c ../components/ui/net_policy.c ../components/ui/wifi_networks.c ../components/ui/wifi_portable.c ../components/nova/zone.c ../components/nova/quiet.c ../components/nova/parse.c $(CJSON_DIR)/cJSON.c
 	mkdir -p build
-	$(CC) $(CFLAGS) -O2 -Istubs -I../components/board -I../components/ui/include -I../components/nova/include $^ -o $@
+	$(CC) $(CFLAGS) -O2 -Istubs -I../components/board -I../components/ui/include $(INCLUDES) $^ -lm -o $@
 
 build/test_unlink: test_unlink.c ../components/board/unlink.c ../components/board/identity_store.c ../components/ui/record.c
 	mkdir -p build

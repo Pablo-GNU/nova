@@ -1,5 +1,7 @@
 # ESP32 voice terminal
 
+The board receives its time zone from core and remembers it across restarts. Boards with older firmware show Spanish time until they are flashed.
+
 The Freenove FNK0104N board provides a 3.5-inch touch screen, microphone and speaker for Nova. Recognition, synthesis and the brain run on core; the board detects the wake phrase locally.
 
 See the [printable terminal case](../hardware/esp32-case/README.md) for printing and assembly.
