@@ -73,11 +73,17 @@
     label = label[0].toUpperCase() + label.slice(1);
     return `${label} a las ${value.time}`;
   }
-  const formatter = new Intl.DateTimeFormat('es-ES', {timeZone:'Europe/Madrid', year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
+  const zone = typeof window !== 'undefined' ? window.TimeZone : require('./time-zone.js');
+  let formatter, formatterZone;
+  function getFormatter() {
+    const current = zone ? zone.get() : 'Europe/Madrid';
+    if (formatterZone !== current) { formatterZone = current; formatter = new Intl.DateTimeFormat('es-ES', {timeZone:current, year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23'}); }
+    return formatter;
+  }
   const months = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
   function parts(ms) {
     if (!Number.isFinite(ms) || !Number.isFinite(new Date(ms).getTime())) return null;
-    const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+    const p = Object.fromEntries(getFormatter().formatToParts(new Date(ms)).map(x => [x.type, x.value]));
     const day = Date.UTC(Number(p.year), Number(p.month)-1, Number(p.day)) / 86400000;
     return {day, date:`${Number(p.day)} de ${months[Number(p.month)-1]}`, time:`${p.hour}:${p.minute}`, weekday:names[new Date(day * 86400000).getUTCDay()]};
   }
