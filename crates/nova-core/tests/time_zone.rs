@@ -47,7 +47,7 @@ async fn startup_recalculates_tasks_in_configured_time_zone() {
     store.create_scheduled_task(&task).unwrap();
     let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
-    assert_eq!(saved["last_time_zone"], "America/Mexico_City");
+    assert_eq!(saved, serde_json::json!({"persona":"gentleman","time_zone":"America/Mexico_City"}));
     task.next_run_at = Some(mexico.timestamp());
     assert_eq!(store.get_scheduled_task("one").unwrap(), task);
     server.shutdown().await;

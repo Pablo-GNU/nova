@@ -10,7 +10,10 @@ pub fn parse(name: &str) -> Result<Tz, String> {
 pub fn current() -> Tz { *CURRENT.read().unwrap_or_else(|e| e.into_inner()) }
 pub fn set(zone: Tz) { *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = zone; }
 
+#[cfg(not(test))]
 pub fn server_zone() -> Option<Tz> { server_zone_at(Path::new("/")) }
+#[cfg(test)]
+pub fn server_zone() -> Option<Tz> { None }
 fn server_zone_at(root: &Path) -> Option<Tz> {
     let localtime = || {
         let target = fs::read_link(root.join("etc/localtime")).ok()?;
@@ -28,9 +31,13 @@ fn server_zone_at(root: &Path) -> Option<Tz> {
 pub enum Source { Manual, Location, Server, Default }
 
 pub fn resolve(state_dir: &Path) -> (Tz, Source) {
-    resolve_at(state_dir, Path::new("/"))
+    resolve_with_server(state_dir, server_zone())
 }
+#[cfg(test)]
 fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
+    resolve_with_server(state_dir, server_zone_at(root))
+}
+fn resolve_with_server(state_dir: &Path, server: Option<Tz>) -> (Tz, Source) {
     if let Ok(Some(zone)) = super::settings::get_time_zone(state_dir) { return (zone, Source::Manual); }
     if super::settings::get_location(state_dir).ok().flatten().is_some() {
         match super::settings::cached_location_answer(state_dir) {
@@ -38,7 +45,6 @@ fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
             Some(None) => {},
             None => {
                 let previous = super::settings::location_zone_cache(state_dir).and_then(|(_, zone)| zone);
-                let server = server_zone_at(root);
                 if let Ok(Some(zone)) = super::settings::get_last_time_zone(state_dir) {
                     let source = if previous == Some(zone) { Source::Location } else if server == Some(zone) { Source::Server } else { Source::Default };
                     return (zone, source);
@@ -52,7 +58,7 @@ fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
             },
         }
     }
-    if let Some(zone) = server_zone_at(root) { return (zone, Source::Server); }
+    if let Some(zone) = server { return (zone, Source::Server); }
     (chrono_tz::Europe::Madrid, Source::Default)
 }
 

@@ -21,7 +21,9 @@ pub(crate) fn apply(shared: &super::serve::Shared, turns: &crate::services::turn
     let pending = &settings.zone_recalculation_pending;
     if !changed && !pending.load(std::sync::atomic::Ordering::SeqCst) { return false; }
     time_zone::set(zone);
-    if let Err(error) = crate::services::settings::set_last_time_zone(dir, zone) { eprintln!("failed to save last time zone: {error}"); }
+    if crate::services::settings::get_location(dir).ok().flatten().is_some() {
+        if let Err(error) = crate::services::settings::set_last_time_zone(dir, zone) { eprintln!("failed to save last time zone: {error}"); }
+    }
     let now = chrono::Utc::now();
     {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -70,6 +72,9 @@ where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result
             let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
             let location = crate::services::settings::get_location(&d).ok().flatten();
             let cached = crate::services::settings::cached_location_answer(&d);
+            if location.is_some() && cached.is_none() {
+                if let Err(error) = crate::services::settings::set_last_time_zone(&d, crate::services::time_zone::current()) { eprintln!("failed to save last time zone: {error}"); }
+            }
             if location.is_none() || cached.is_some() || settings.zone_recalculation_pending.load(std::sync::atomic::Ordering::SeqCst) {
                 apply_and_announce(&s, &t, &w, &d, None);
             }
@@ -133,7 +138,9 @@ pub(crate) fn load(store: &Store, state_dir: &std::path::Path, now: i64) -> bool
     use crate::services::time_zone::{self, Source};
     let (zone, source) = time_zone::resolve(state_dir);
     time_zone::set(zone);
-    if let Err(error) = crate::services::settings::set_last_time_zone(state_dir, zone) { eprintln!("failed to save last time zone: {error}"); }
+    if crate::services::settings::get_location(state_dir).ok().flatten().is_some() {
+        if let Err(error) = crate::services::settings::set_last_time_zone(state_dir, zone) { eprintln!("failed to save last time zone: {error}"); }
+    }
     let source = match source { Source::Manual => "manual", Source::Location => "location", Source::Server => "server", Source::Default => "default" };
     match recalculate(store, zone, now) {
         Ok(moved) => { eprintln!("time zone: {zone} ({source}), {moved} tasks moved"); false },
