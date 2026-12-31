@@ -16,6 +16,8 @@ struct Settings {
     time_zone: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     location_time_zone: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_time_zone: Option<serde_json::Value>,
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -78,11 +80,24 @@ pub(crate) fn set_location(state: &Path, value: &str) -> io::Result<Option<Strin
 }
 
 fn default_settings() -> Settings {
-    Settings { persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None, time_zone: None, location_time_zone: None }
+    Settings { persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None, time_zone: None, location_time_zone: None, last_time_zone: None }
 }
 
 pub(crate) fn get_time_zone(state: &Path) -> io::Result<Option<chrono_tz::Tz>> {
     Ok(read_existing(state)?.and_then(|s| s.time_zone).and_then(|v| v.as_str().and_then(|s| super::time_zone::parse(s).ok())))
+}
+
+pub(crate) fn get_last_time_zone(state: &Path) -> io::Result<Option<chrono_tz::Tz>> {
+    Ok(read_existing(state)?.and_then(|s| s.last_time_zone).and_then(|v| v.as_str().and_then(|s| super::time_zone::parse(s).ok())))
+}
+
+pub(crate) fn set_last_time_zone(state: &Path, zone: chrono_tz::Tz) -> io::Result<()> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
+    if settings.last_time_zone.as_ref().and_then(|v| v.as_str()).and_then(|s| super::time_zone::parse(s).ok()) == Some(zone) { return Ok(()); }
+    settings.last_time_zone = Some(serde_json::Value::String(zone.name().into()));
+    let mut data = serde_json::to_vec(&settings)?; data.push(b'\n');
+    atomic_write(&state.join("settings.json"), &data)
 }
 
 pub(crate) fn set_time_zone(state: &Path, zone: Option<&str>) -> io::Result<()> {
@@ -356,6 +371,25 @@ mod tests {
         assert_eq!(get_time_zone(state).unwrap(), None);
         assert_eq!(cached_location_zone(state), None);
         assert_eq!(get(state).unwrap(), "neutral");
+    }
+
+    #[test]
+    fn last_time_zone_round_trip_and_damaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        assert_eq!(get_last_time_zone(state).unwrap(), None);
+        set_last_time_zone(state, chrono_tz::UTC).unwrap();
+        assert_eq!(fs::read_to_string(state.join("settings.json")).unwrap(), "{\"persona\":\"gentleman\",\"last_time_zone\":\"UTC\"}\n");
+        let before = fs::metadata(state.join("settings.json")).unwrap().modified().unwrap();
+        set_last_time_zone(state, chrono_tz::UTC).unwrap();
+        assert_eq!(fs::metadata(state.join("settings.json")).unwrap().modified().unwrap(), before);
+        for value in [serde_json::json!(42), serde_json::json!("bad"), serde_json::json!({})] {
+            fs::write(state.join("settings.json"), serde_json::json!({"persona":"neutral", "last_time_zone":value}).to_string()).unwrap();
+            assert_eq!(get_last_time_zone(state).unwrap(), None);
+            set_last_time_zone(state, chrono_tz::America::Mexico_City).unwrap();
+            assert_eq!(get(state).unwrap(), "neutral");
+            assert_eq!(get_last_time_zone(state).unwrap(), Some(chrono_tz::America::Mexico_City));
+        }
     }
 
     #[test]

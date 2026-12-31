@@ -45,10 +45,22 @@ async fn startup_recalculates_tasks_in_configured_time_zone() {
     assert_eq!((mexico.hour(), mexico.minute()), (13, 30));
     let mut task = ScheduledTask { id: "one".into(), name: "name".into(), instruction: "instruction".into(), cron: "30 7 * * *".into(), enabled: true, deliver_ntfy: false, deliver_voice_device: None, voice_targets: vec![], deliver_conversation: false, created_at: now.timestamp(), updated_at: now.timestamp(), last_run_at: None, next_run_at: Some(madrid.timestamp()) };
     store.create_scheduled_task(&task).unwrap();
-    let server = serve::start(Config { state_dir: dir, listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved["last_time_zone"], "America/Mexico_City");
     task.next_run_at = Some(mexico.timestamp());
     assert_eq!(store.get_scheduled_task("one").unwrap(), task);
     server.shutdown().await;
+
+    // A failed lookup after restart must retain the previously effective zone.
+    std::fs::write(dir.join("settings.json"), r#"{"persona":"gentleman","default_location":"Ejemplo","last_time_zone":"America/Mexico_City"}"#).unwrap();
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Err(()))));
+    let server = serve::start(Config { state_dir: dir.clone(), listen: "127.0.0.1:0".parse().unwrap() }).await.unwrap();
+    let mut restart_client = control(&dir, &store, &server, "restart", 22).await;
+    restart_client.send(&Envelope::new("get", "restart", None, Message::ControlTimeZoneGet(nova_proto::ControlTimeZoneGet {}))).await.unwrap();
+    assert!(matches!(reply(&mut restart_client, "get").await.message, Message::ControlTimeZoneResult(r) if r.effective == "America/Mexico_City"));
+    server.shutdown().await;
+    serve::set_location_zone_lookup_for_test(None);
 
     // Exercise a live change separately from startup, in this same process-wide test.
     std::fs::write(tmp.path().join("state/settings.json"), r#"{"persona":"gentleman","time_zone":"Europe/Madrid"}"#).unwrap();

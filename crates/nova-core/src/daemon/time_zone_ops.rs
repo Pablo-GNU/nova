@@ -21,6 +21,7 @@ pub(crate) fn apply(shared: &super::serve::Shared, turns: &crate::services::turn
     let pending = &settings.zone_recalculation_pending;
     if !changed && !pending.load(std::sync::atomic::Ordering::SeqCst) { return false; }
     time_zone::set(zone);
+    if let Err(error) = crate::services::settings::set_last_time_zone(dir, zone) { eprintln!("failed to save last time zone: {error}"); }
     let now = chrono::Utc::now();
     {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -132,6 +133,7 @@ pub(crate) fn load(store: &Store, state_dir: &std::path::Path, now: i64) -> bool
     use crate::services::time_zone::{self, Source};
     let (zone, source) = time_zone::resolve(state_dir);
     time_zone::set(zone);
+    if let Err(error) = crate::services::settings::set_last_time_zone(state_dir, zone) { eprintln!("failed to save last time zone: {error}"); }
     let source = match source { Source::Manual => "manual", Source::Location => "location", Source::Server => "server", Source::Default => "default" };
     match recalculate(store, zone, now) {
         Ok(moved) => { eprintln!("time zone: {zone} ({source}), {moved} tasks moved"); false },

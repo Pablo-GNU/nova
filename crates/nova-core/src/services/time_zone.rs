@@ -36,13 +36,20 @@ fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
         match super::settings::cached_location_answer(state_dir) {
             Some(Some(zone)) => return (zone, Source::Location),
             Some(None) => {},
-            None => return super::settings::location_zone_cache(state_dir)
-                .and_then(|(_, zone)| zone).map(|zone| (zone, Source::Location))
-                .or_else(|| server_zone_at(root).filter(|zone| {
-                    let name = zone.name();
-                    !name.starts_with("Etc/") && !matches!(name, "UTC" | "UCT" | "Zulu" | "Universal" | "GMT")
-                }).map(|zone| (zone, Source::Server)))
-                .unwrap_or((chrono_tz::Europe::Madrid, Source::Default)),
+            None => {
+                let previous = super::settings::location_zone_cache(state_dir).and_then(|(_, zone)| zone);
+                let server = server_zone_at(root);
+                if let Ok(Some(zone)) = super::settings::get_last_time_zone(state_dir) {
+                    let source = if previous == Some(zone) { Source::Location } else if server == Some(zone) { Source::Server } else { Source::Default };
+                    return (zone, source);
+                }
+                return previous.map(|zone| (zone, Source::Location))
+                    .or_else(|| server.filter(|zone| {
+                        let name = zone.name().strip_prefix("Etc/").unwrap_or(zone.name());
+                        !matches!(name, "UTC" | "UCT" | "Zulu" | "Universal" | "GMT" | "Greenwich" | "GMT0" | "GMT+0" | "GMT-0")
+                    }).map(|zone| (zone, Source::Server)))
+                    .unwrap_or((chrono_tz::Europe::Madrid, Source::Default));
+            },
         }
     }
     if let Some(zone) = server_zone_at(root) { return (zone, Source::Server); }
@@ -96,13 +103,18 @@ mod tests {
         fs::write(root.join("etc/timezone"), "America/Mexico_City\n").unwrap();
         super::super::settings::set_location(root, "Ejemplo").unwrap();
         assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Server));
-        for name in ["UTC", "Etc/UTC", "UCT", "Zulu", "Universal", "GMT", "Etc/GMT+5"] {
+        fs::write(root.join("etc/timezone"), "Etc/GMT+5").unwrap();
+        assert_eq!(resolve_at(root, root), (parse("Etc/GMT+5").unwrap(), Source::Server));
+        for name in ["UTC", "Etc/UTC", "UCT", "Zulu", "Universal", "GMT", "Greenwich", "GMT0", "GMT+0", "GMT-0", "Etc/Greenwich", "Etc/GMT0", "Etc/GMT+0", "Etc/GMT-0"] {
             fs::write(root.join("etc/timezone"), name).unwrap();
             assert_eq!(resolve_at(root, root), (chrono_tz::Europe::Madrid, Source::Default), "{name}");
         }
         fs::write(root.join("etc/timezone"), "UTC\n").unwrap();
+        super::super::settings::set_last_time_zone(root, chrono_tz::UTC).unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::UTC, Source::Server));
         super::super::settings::set_location_zone(root, "Ejemplo", chrono_tz::America::Mexico_City).unwrap();
         assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
+        super::super::settings::set_last_time_zone(root, chrono_tz::America::Mexico_City).unwrap();
         super::super::settings::set_location(root, "Otro Ejemplo").unwrap();
         assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
         fs::write(root.join("etc/timezone"), "Europe/Lisbon\n").unwrap();
