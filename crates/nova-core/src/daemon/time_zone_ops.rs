@@ -1,5 +1,38 @@
 use crate::storage::{self, Store};
 
+pub(crate) fn state(dir: &std::path::Path) -> nova_proto::ControlTimeZoneResult {
+    use crate::services::{settings, time_zone::{self, Source}};
+    let (zone, source) = time_zone::resolve(dir);
+    nova_proto::ControlTimeZoneResult {
+        setting: settings::get_time_zone(dir).ok().flatten().map(|z| z.name().to_owned()).unwrap_or_else(|| "auto".into()),
+        effective: zone.name().into(),
+        source: match source { Source::Manual => "manual", Source::Location => "location", Source::Server => "server", Source::Default => "default" }.into(),
+        server: time_zone::server_zone().map(|z| z.name().into()),
+        location: settings::cached_location_zone(dir).map(|z| z.name().into()),
+    }
+}
+
+pub(crate) fn apply(shared: &super::serve::Shared, turns: &crate::services::turns::TurnHub, wake: &tokio::sync::Notify, dir: &std::path::Path) -> bool {
+    use crate::services::time_zone;
+    let (zone, source) = time_zone::resolve(dir);
+    let old = time_zone::current();
+    if old == zone { return false; }
+    time_zone::set(zone);
+    let now = chrono::Utc::now();
+    {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = recalculate(&guard.0, zone, now.timestamp()) { eprintln!("time zone recalculation failed: {error}"); }
+        super::serve::broadcast_schedule(&guard, wake);
+        for control in guard.7.values_mut() { control.quiet_last = None; }
+        super::quiet_ops::broadcast(&mut guard, now.with_timezone(&zone));
+    }
+    turns.request_settings_restart();
+    wake.notify_one();
+    let source = match source { time_zone::Source::Manual => "manual", time_zone::Source::Location => "location", time_zone::Source::Server => "server", time_zone::Source::Default => "default" };
+    eprintln!("time zone changed: {old} -> {zone} ({source})");
+    true
+}
+
 pub(crate) fn recalculate(store: &Store, tz: chrono_tz::Tz, now: i64) -> storage::Result<usize> {
     store.transaction(|store| {
         let Some(after) = chrono::DateTime::from_timestamp(now, 0) else { return Ok(0) };

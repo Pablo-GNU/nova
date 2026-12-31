@@ -4369,6 +4369,8 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.settings.set"
             | "control.location.get"
             | "control.location.set"
+            | "control.timezone.get"
+            | "control.timezone.set"
             | "control.style.get"
             | "control.style.set"
             | "control.quiet.get"
@@ -5190,6 +5192,12 @@ async fn control_connection(
                         if priority_sender.try_send(reply).is_err() { break "voice targets reply delivery failed"; }
                         continue;
                     }
+                    if minor < nova_proto::TIME_ZONE_MINOR && matches!(&envelope.message, Message::ControlTimeZoneGet(_) | Message::ControlTimeZoneSet(_)) {
+                        let request_id = envelope.id;
+                        let reply = Envelope::new("timezone-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
+                        if priority_sender.try_send(reply).is_err() { break "timezone reply delivery failed"; }
+                        continue;
+                    }
                     if minor < nova_proto::LOCATION_MINOR && matches!(&envelope.message, Message::ControlLocationGet(_) | Message::ControlLocationSet(_)) {
                         let request_id = envelope.id;
                         let reply = Envelope::new("location-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
@@ -5410,6 +5418,7 @@ async fn control_connection(
                     let transaction_permit = if model_set { brain.model_transactions.clone().try_acquire_owned().ok() } else { None };
                     let model_panic = brain.model_panic.clone();
                     let email_dir = state_dir.clone();
+                    let schedule_wake = schedule_wake.clone();
                     if model_set && transaction_permit.is_none() {
                         let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many model transactions".into(), r#ref: Some(request_id) }));
                         drop(guard);
@@ -5515,7 +5524,7 @@ async fn control_connection(
                                 let _transaction_permit = transaction_permit;
                                 let operation = tokio::spawn(async move {
                                     if model_panic.swap(false, std::sync::atomic::Ordering::SeqCst) { panic!("injected model transaction panic"); }
-                                    control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, cancelled, minor).await
+                                    control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, &schedule_wake, cancelled, minor).await
                                 });
                                 let reply = match operation.await {
                                     Ok(reply) => reply,
@@ -5538,7 +5547,7 @@ async fn control_connection(
                             });
                             let _ = monitor.await;
                         } else {
-                            let reply = control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, cancelled, minor).await;
+                            let reply = control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, &schedule_wake, cancelled, minor).await;
                             let _ = sender.send(reply).await;
                         }
                         drop(guard);
@@ -5803,7 +5812,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
+async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, schedule_wake: &Arc<Notify>, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -6046,6 +6055,39 @@ async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str,
                     }
                     message @ (Message::ControlSkillsGet(_) | Message::ControlSkillSet(_) | Message::ControlSkillDelete(_)) => super::skill_ops::handle(shared, state_dir, turns, id, message),
                     message @ (Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) => super::voice_ops::handle(shared, id, message),
+                    Message::ControlTimeZoneGet(_) => {
+                        let turns = turns.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            Ok(Message::ControlTimeZoneResult(super::time_zone_ops::state(&settings.state)))
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                    }
+                    Message::ControlTimeZoneSet(request) => {
+                        let permitted = shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "store unavailable".into() }).and_then(|guard| crate::services::approvals::refuse_unless_approver(&guard.0, id));
+                        if let Err(error) = permitted { Err(error) } else {
+                        let turns = turns.clone();
+                        let shared = shared.clone();
+                        let wake = schedule_wake.clone();
+                        let id = id.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::services::settings::set_time_zone(&settings.state, (request.setting != "auto").then_some(request.setting.as_str()))
+                                .map_err(|error| ServiceError { code: if error.kind() == std::io::ErrorKind::InvalidInput { "invalid" } else { "internal" }.into(), message: error.to_string() })?;
+                            super::time_zone_ops::apply(&shared, &turns, &wake, &settings.state);
+                            let result = super::time_zone_ops::state(&settings.state);
+                            let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.clone()).as_audit(), action: "settings.time_zone.set".into(), target_node: None, params_json: "{}".into(), outcome: "ok".into() };
+                            let event = Envelope::new("timezone-changed", "core", None, Message::ControlTimeZoneChanged(nova_proto::ControlTimeZoneChanged { setting: result.setting.clone(), effective: result.effective.clone(), source: result.source.clone(), server: result.server.clone(), location: result.location.clone() }));
+                            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(error) = guard.0.append_audit(&audit) { eprintln!("settings time zone audit failed: actor={}: {error}", audit.actor); }
+                            for control in guard.7.values().filter(|control| control.minor >= nova_proto::TIME_ZONE_MINOR && control.id != id) {
+                                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: time zone change dropped: outbound queue full", control.id); }
+                            }
+                            Ok(Message::ControlTimeZoneResult(result))
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                        }
+                    }
                     Message::ControlLocationGet(_) => {
                         let turns = turns.clone();
                         tokio::task::spawn_blocking(move || {
