@@ -248,6 +248,7 @@ fn snapshot_in_zone(
         revision,
         version: config.version,
         tz: zone.name().into(),
+        tz_posix: crate::services::time_zone::posix_rule(zone),
         schedules: config.schedules.into_iter().map(|s| QuietScheduleWire {
             id: s.id, name: s.name, days: s.days, start: s.start, end: s.end,
             devices: s.devices.into_iter().map(Into::into).collect(), enabled: s.enabled,
@@ -525,6 +526,7 @@ mod tests {
         let snap = snapshot_in_zone(&s, "pc", Kind::Desktop, now, zone).unwrap();
         assert!(snap.state.active);
         assert_eq!(snap.tz, zone.name());
+        assert_eq!(snap.tz_posix, crate::services::time_zone::posix_rule(zone));
         assert_eq!(snap.state.until_ms, Some(zone.with_ymd_and_hms(2027, 1, 4, 7, 30, 0).unwrap().timestamp_millis() as u64));
     }
 
