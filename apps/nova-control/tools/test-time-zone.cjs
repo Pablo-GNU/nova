@@ -58,7 +58,9 @@ const all=node=>[node,...node.children.flatMap(all)], find=(node,p)=>all(node).f
 
 test('native select layout and accessibility match settings controls',()=>{
   const html=read('index.html'), css=read('app.css');
-  assert.match(html, /<legend>Zona horaria<\/legend><div class="settings-row">\s*<label class="[^"]+" for="settings-time-zone">Zona horaria<\/label><select id="settings-time-zone"/);
+  assert.match(html, /<legend>Zona horaria<\/legend><div class="settings-row"><span>Zona<\/span><select id="settings-time-zone" aria-label="Zona horaria"/);
+  assert.match(html, /<div class="settings-row"><span>Modelo<\/span>/);
+  assert.doesNotMatch(css, /settings-time-zone-label/);
   assert.match(css, /#settings-time-zone\s*\{[^}]*border:\s*3px solid var\(--ink\)[^}]*background:\s*var\(--paper\)[^}]*font:[^;]*[89]00[^;]*[^}]*box-shadow:/);
   assert.match(css, /#settings-time-zone\s*\{[^}]*height:\s*44px/);
   assert.match(css, /#settings-time-zone\s*\{[^}]*width:\s*100%/);
