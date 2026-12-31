@@ -994,6 +994,7 @@ async fn start_with_cert_options(
         }
     }
     let store = Store::open(config.state_dir.join("core.db"))?;
+    super::time_zone_ops::load(&store, &config.state_dir, now());
     let (cert_now, cert_monotonic) = cert_clock();
     #[cfg(unix)]
     if let Err(error) = super::ca_retire::retire_at_start(
