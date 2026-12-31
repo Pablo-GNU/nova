@@ -76,6 +76,13 @@ pub fn withdraw_offer(store: &Store, now: i64) -> Result<(), storage::Error> {
     Ok(())
 }
 
+pub fn time_note(now: chrono::DateTime<chrono::Utc>, zone: chrono_tz::Tz) -> String {
+    use chrono::Datelike;
+    let local = now.with_timezone(&zone);
+    let weekdays = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
+    format!("Ahora: {} {} ({}).", weekdays[local.weekday().num_days_from_monday() as usize], local.format("%d/%m/%Y %H:%M"), zone.name())
+}
+
 pub fn hint(count: u32) -> String {
     format!("The user has asked for something like this {count} times in the last 30 days. Do the task first. Then, only if it takes several steps or follows a fixed way of doing it, offer in one short sentence to learn it as a skill; otherwise say nothing about this.")
 }
@@ -147,6 +154,14 @@ mod tests {
     fn without_hint_uses_last_marker() {
         assert_eq!(without_hint("hola"), "hola");
         assert_eq!(without_hint("a\n\n[Nota interna de Nova] b\n\n[Nota interna de Nova] c"), "a\n\n[Nota interna de Nova] b");
+    }
+
+    #[test]
+    fn time_note_formats_owner_zone() {
+        use chrono::TimeZone;
+        let instant = chrono::Utc.with_ymd_and_hms(2026, 12, 31, 12, 18, 0).unwrap();
+        assert_eq!(time_note(instant, chrono_tz::Europe::Madrid), "Ahora: jueves 31/12/2026 13:18 (Europe/Madrid).");
+        assert_eq!(time_note(instant, chrono_tz::America::Mexico_City), "Ahora: jueves 31/12/2026 06:18 (America/Mexico_City).");
     }
 
     #[test]

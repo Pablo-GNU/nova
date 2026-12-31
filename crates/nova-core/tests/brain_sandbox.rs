@@ -107,6 +107,7 @@ fn sandbox_runtime_environment() {
         assert!(!stdout.lines().any(|line| line.starts_with("NOVA_SANDBOX_CANARY=")));
         assert!(stdout.lines().any(|line| line == format!("HOME={}", env.root.display())));
         assert!(stdout.lines().any(|line| line == "PATH=/usr/bin:/bin"));
+        assert!(stdout.lines().any(|line| line == "TZ=Europe/Madrid"));
         return;
     }
     let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "sandbox_runtime_environment"]).env("NOVA_SANDBOX_WRAPPER", "1").env("NOVA_SANDBOX_CANARY", "private").output().unwrap();
@@ -211,6 +212,7 @@ fn parent_environment_is_cleared() {
         std::fs::create_dir_all(&env.root).unwrap();
         let cmd = command(&env, Mode::Operator, Path::new("/bin/sh"), &[], &env.root, &Mounts::default()).unwrap();
         assert!(!cmd.get_envs().any(|(key, _)| key == "NOVA_SANDBOX_CANARY"));
+        assert!(cmd.get_envs().any(|(key, value)| key == "TZ" && value == Some(std::ffi::OsStr::new("Europe/Madrid"))));
         return;
     }
     let output = Command::new(std::env::current_exe().unwrap()).args(["--exact", "parent_environment_is_cleared"]).env("NOVA_SANDBOX_WRAPPER", "1").env("NOVA_SANDBOX_CANARY", "private").output().unwrap();

@@ -1077,8 +1077,8 @@ async fn backups_https_lifecycle_and_protections() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_account_refusals_and_rate_limit() {
     let listen = "127.0.0.1:0".parse().unwrap();
-    let (dir, _, server) = start_fixture(listen, AdminNet::for_listen(listen),
-        AdminLimits::default()).await;
+    let limits = AdminLimits { clock: Arc::new(|| 1000), ..Default::default() };
+    let (dir, _, server) = start_fixture(listen, AdminNet::for_listen(listen), limits).await;
     set_password(dir.path(), "test-password-123").await;
     let address = bound(&server).await;
     let (headers, _) = pairing_login(address).await;

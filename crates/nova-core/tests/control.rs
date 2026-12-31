@@ -5415,7 +5415,7 @@ async fn wake_test_transcript_and_brain() {
         let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
             .await.unwrap().unwrap().unwrap();
         let prompt: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(prompt["message"], expected);
+        assert!(prompt["message"].as_str().unwrap().starts_with(&format!("{expected}\n\n[Nota interna de Nova] Ahora: ")));
         fake.abort();
         server.shutdown().await;
     }
@@ -11059,7 +11059,7 @@ async fn proactive_attention_waits_for_inflight_chat() {
             let prompt: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             if turn == 0 {
-                assert_eq!(prompt["message"], "hello");
+                assert!(prompt["message"].as_str().unwrap().starts_with("hello\n\n[Nota interna de Nova] Ahora: "));
             } else {
                 assert!(prompt["message"].as_str().unwrap().contains("question"));
             }
@@ -11158,7 +11158,7 @@ async fn control_chat_streams_and_does_not_block_attention() {
             let (r, mut w) = tokio::io::split(fake);
             let mut lines = BufReader::new(r).lines();
             let prompt: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"], "hello");
+            assert!(prompt["message"].as_str().unwrap().starts_with("hello\n\n[Nota interna de Nova] Ahora: "));
             for event in [json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}}), json!({"type":"tool_execution_start","toolName":"search"}), json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hel"}})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
             started_tx.send(()).unwrap();
             finish_rx.await.unwrap();
@@ -11403,7 +11403,7 @@ async fn shared_streams_and_fifo_reach_both_controls() {
         let mut wait = Some(wait);
         for (index, text) in ["first", "second"].into_iter().enumerate() {
             let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"], text);
+            assert!(prompt["message"].as_str().unwrap().starts_with(&format!("{text}\n\n[Nota interna de Nova] Ahora: ")));
             w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
             if index == 0 { wait.take().unwrap().await.unwrap(); }
             for event in [serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":text}}), serde_json::json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
@@ -11640,7 +11640,7 @@ async fn cancelled_turn_gates_next_prompt() {
     assert!(tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await.is_err());
     w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n").await.unwrap();
     let p: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
-    assert_eq!(p["type"], "prompt"); assert_eq!(p["message"], "blocked");
+    assert_eq!(p["type"], "prompt"); assert!(p["message"].as_str().unwrap().starts_with("blocked\n\n[Nota interna de Nova] Ahora: "));
     for event in [serde_json::json!({"type":"response","id":p["id"],"success":true,"data":{"disposition":"started"}}), serde_json::json!({"type":"agent_settled","aborted":false})] { w.write_all(format!("{event}\n").as_bytes()).await.unwrap(); }
     let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":last["id"],"success":true,"data":{"text":"answer"}})).as_bytes()).await.unwrap();
@@ -11782,7 +11782,7 @@ async fn user_turn_preempts_scheduled_brain_run() {
     w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":true}\n").await.unwrap();
     let prompt: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
     assert_eq!(prompt["type"], "prompt");
-    assert_eq!(prompt["message"], "user");
+    assert!(prompt["message"].as_str().unwrap().starts_with("user\n\n[Nota interna de Nova] Ahora: "));
     w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"handled"}})).as_bytes()).await.unwrap();
     let last: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(last["type"], "get_last_assistant_text");
@@ -11819,7 +11819,7 @@ async fn user_turn_waits_for_non_turn_brain_run_without_aborting() {
     w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();
     let p: serde_json::Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
     assert_eq!(p["type"], "prompt");
-    assert_eq!(p["message"], "user");
+    assert!(p["message"].as_str().unwrap().starts_with("user\n\n[Nota interna de Nova] Ahora: "));
     drop(w); server.shutdown().await;
 }
 
@@ -11866,7 +11866,7 @@ async fn cross_connection_fifo_and_cancellation_identity() {
     let task = tokio::spawn(async move {
         let (r, mut w) = tokio::io::split(fake); let mut lines = BufReader::new(r).lines();
         let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(prompt["message"], "a-turn");
+        assert!(prompt["message"].as_str().unwrap().starts_with("a-turn\n\n[Nota interna de Nova] Ahora: "));
         w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
         std::future::pending::<()>().await;
     });
@@ -11896,7 +11896,7 @@ async fn cancelled_turn_settles_before_next_prompt_deadline() {
         let (r, mut w) = tokio::io::split(fake);
         let mut lines = BufReader::new(r).lines();
         let first: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(first["message"], "first");
+        assert!(first["message"].as_str().unwrap().starts_with("first\n\n[Nota interna de Nova] Ahora: "));
         w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":first["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
         loop {
             let line: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
@@ -11920,7 +11920,7 @@ async fn cancelled_turn_settles_before_next_prompt_deadline() {
             if line["type"] == "prompt" { break line; }
         };
         assert!(tokio::time::Instant::now() >= settled_at);
-        assert_eq!(second["message"], "second");
+        assert!(second["message"].as_str().unwrap().starts_with("second\n\n[Nota interna de Nova] Ahora: "));
         for event in [serde_json::json!({"type":"response","id":second["id"],"success":true,"data":{"disposition":"started"}}), serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"second answer"}}), serde_json::json!({"type":"agent_settled","aborted":false})] {
             w.write_all(format!("{event}\n").as_bytes()).await.unwrap();
         }
@@ -12054,7 +12054,8 @@ async fn queued_timeout_starts_when_turn_starts() {
         let mut wait = Some(wait);
         for n in 0..2 {
             let prompt: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(prompt["message"], if n == 0 { "first" } else { "second" });
+            let text = if n == 0 { "first" } else { "second" };
+            assert!(prompt["message"].as_str().unwrap().starts_with(&format!("{text}\n\n[Nota interna de Nova] Ahora: ")));
             w.write_all(format!("{}\n", serde_json::json!({"type":"response","id":prompt["id"],"success":true,"data":{"disposition":"started"}})).as_bytes()).await.unwrap();
             if n == 0 { let _ = wait.take().unwrap().await; }
             w.write_all(b"{\"type\":\"agent_settled\",\"aborted\":false}\n").await.unwrap();

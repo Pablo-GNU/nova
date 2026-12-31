@@ -79,7 +79,7 @@ pub fn configure_with_proxy(env: &BrainEnv, nova: &Path, token: Option<&str>, pr
     let guidance = guidance.replacen("To act on a computer", &format!("{weather}To act on a computer"), 1);
     let zone = crate::services::time_zone::current().name();
     let guidance = guidance.replace("__NOVA_TIME_ZONE__", zone);
-    let guidance = guidance.replacen("To act on a computer", &format!("The user's time zone is {zone}: every time you say or show is in it.\n\nTo act on a computer"), 1);
+    let guidance = guidance.replacen("To act on a computer", &format!("The user's time zone is {zone}: every time you say or show is in it. The internal note of each message gives the present date and time; use it, and never guess the time.\n\nTo act on a computer"), 1);
     let location = brain.parent().and_then(|state| crate::services::settings::get_location(state).ok().flatten());
     let guidance = if let Some(location) = location {
         let quoted = serde_json::to_string(&location)?;
