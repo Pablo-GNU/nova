@@ -1,5 +1,7 @@
 # ESP32 portable protocol (in progress)
 
+The board receives its time zone from core and remembers it across restarts. Boards with older firmware show Spanish time until they are flashed.
+
 The bundled [wake model](components/wake/model/README.md) is licensed under CC BY-NC-SA 4.0; a firmware image containing it is not for commercial use. For commercial use, train your own model using the [wake tooling](wake/README.md).
 
 The wake engine uses [esp-tflite-micro](https://github.com/espressif/esp-tflite-micro)

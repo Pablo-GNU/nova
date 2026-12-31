@@ -10,7 +10,7 @@ static const cJSON *field(const cJSON *object, const char *name)
     return cJSON_GetObjectItemCaseSensitive(object, name);
 }
 
-static int object_valid(const cJSON *object)
+int nova_json_object_valid(const cJSON *object)
 {
     const cJSON *a;
     const cJSON *b;
@@ -25,6 +25,14 @@ static int object_valid(const cJSON *object)
         }
     }
     return 1;
+}
+
+#define object_valid nova_json_object_valid
+
+const cJSON *nova_json_message_snapshot(const cJSON *root)
+{
+    const cJSON *payload = field(root, "payload");
+    return object_valid(payload) ? field(payload, "snapshot") : NULL;
 }
 
 static const char *string_value(const cJSON *value, size_t max)
@@ -271,8 +279,7 @@ static int quiet_parse_text(nova_quiet_config *out, const char *json, size_t len
     }
     snapshot = root;
     if (envelope) {
-        const cJSON *payload = field(root, "payload");
-        snapshot = object_valid(payload) ? field(payload, "snapshot") : NULL;
+        snapshot = nova_json_message_snapshot(root);
     }
     result = quiet_from_object(out, snapshot, device_id);
     cJSON_Delete(root);

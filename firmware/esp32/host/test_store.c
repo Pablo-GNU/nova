@@ -13,6 +13,7 @@ typedef struct {
 
 static record legacy_record;
 static record list_record;
+static record zone_record;
 static int writes;
 static int commits;
 static int cut_after;
@@ -27,6 +28,7 @@ static record *lookup(const char *key)
 {
     if (!strcmp(key, "credentials")) return &legacy_record;
     if (!strcmp(key, "networks")) return &list_record;
+    if (!strcmp(key, "zone")) return &zone_record;
     assert(!"unexpected key");
     return NULL;
 }
@@ -37,7 +39,7 @@ esp_err_t nvs_flash_init(void)
 }
 esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *out)
 {
-    assert(!strcmp(name, "wifi"));
+    assert(!strcmp(name, "wifi") || !strcmp(name, "ui"));
     if (fail_open || (fail_open_read && mode == NVS_READONLY)) return 99;
     *out = 1;
     return ESP_OK;
@@ -100,28 +102,26 @@ esp_err_t nvs_set_u8(nvs_handle_t h, const char *k, uint8_t v)
     (void)v;
     return 99;
 }
-int nova_quiet_encode(const nova_quiet_config *c, uint8_t *b, size_t n)
-{
-    (void)c;
-    (void)b;
-    (void)n;
-    return -1;
-}
-int nova_quiet_decode(nova_quiet_config *c, const uint8_t *b, size_t n)
-{
-    (void)c;
-    (void)b;
-    (void)n;
-    return -1;
-}
-
 static void reset(void)
 {
     memset(&legacy_record, 0, sizeof legacy_record);
     memset(&list_record, 0, sizeof list_record);
+    memset(&zone_record, 0, sizeof zone_record);
     writes = commits = cut_after = fail_open = fail_open_read = fail_read = fail_list_read = 0;
     fail_legacy_read = 0;
     fail_list_remaining = fail_legacy_remaining = fail_legacy_write = 0;
+}
+static void test_zone_store(void)
+{
+    char out[NOVA_ZONE_RULE_MAX + 1];
+    reset();
+    assert(!store_load_zone(out));
+    assert(store_save_zone("CST6"));
+    assert(store_load_zone(out) && !strcmp(out, "CST6"));
+    memcpy(zone_record.bytes, "bad", 4);
+    zone_record.len = 4;
+    assert(!store_load_zone(out));
+    assert(!store_save_zone("bad"));
 }
 static wifi_credentials credential(char name, const char *password)
 {
@@ -881,6 +881,7 @@ int main(void)
     test_unreadable_legacy_preserved();
     test_forget_restore();
     test_forget_save_results();
+    test_zone_store();
     test_load_and_migration();
     test_read_error_recovery();
     test_forget_cuts();
