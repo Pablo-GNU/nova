@@ -13,6 +13,7 @@
 
 static atomic_bool synced;
 static int started;
+static int zone_stored, zone_save_failed;
 static StaticSemaphore_t zone_mutex_buffer, update_mutex_buffer;
 static SemaphoreHandle_t zone_mutex, update_mutex;
 static portMUX_TYPE init_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -30,19 +31,26 @@ static void ensure_mutexes(void)
 
 void board_clock_set_zone(const char *rule)
 {
-    if (!nova_zone_valid(rule)) return;
     ensure_mutexes();
     xSemaphoreTake(update_mutex, portMAX_DELAY);
     xSemaphoreTake(zone_mutex, portMAX_DELAY);
-    int changed = strcmp(current_zone, rule) != 0;
-    if (changed && setenv("TZ", rule, 1) == 0) {
-        tzset();
-        strcpy(current_zone, rule);
-    } else changed = 0;
+    nova_zone_action action = nova_zone_decide(current_zone, rule, zone_stored);
+    if (action.apply) {
+        if (setenv("TZ", rule, 1) == 0) {
+            tzset();
+            strcpy(current_zone, rule);
+            zone_stored = 0;
+            ESP_LOGI("clock", "Time zone: %s", rule);
+        } else action.save = 0;
+    }
     xSemaphoreGive(zone_mutex);
-    if (changed) {
-        (void)store_save_zone(rule);
-        ESP_LOGI("clock", "Time zone: %s", rule);
+    if (action.save) {
+        zone_stored = store_save_zone(rule);
+        if (zone_stored) zone_save_failed = 0;
+        else if (!zone_save_failed) {
+            ESP_LOGW("clock", "Time zone could not be saved; will retry");
+            zone_save_failed = 1;
+        }
     }
     xSemaphoreGive(update_mutex);
 }
@@ -70,12 +78,14 @@ void board_clock_start(void)
     started = 1;
     ensure_mutexes();
     char rule[NOVA_ZONE_RULE_MAX + 1];
-    if (!store_load_zone(rule)) strcpy(rule, current_zone);
     xSemaphoreTake(update_mutex, portMAX_DELAY);
+    int loaded = store_load_zone(rule);
+    if (!loaded) strcpy(rule, current_zone);
     xSemaphoreTake(zone_mutex, portMAX_DELAY);
     if (setenv("TZ", rule, 1) == 0) {
         tzset();
         strcpy(current_zone, rule);
+        zone_stored = loaded;
     }
     xSemaphoreGive(zone_mutex);
     xSemaphoreGive(update_mutex);

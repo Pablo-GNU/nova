@@ -24,6 +24,28 @@ int main(void)
         if (expected[i] == 1) assert(!strcmp(out, "CST6"));
         else for (size_t j = 0; j < sizeof(out); ++j) assert(out[j] == 'X');
     }
+    nova_zone_action action = nova_zone_decide("CST6", "EST5", 1);
+    assert(action.apply && action.save);
+    action = nova_zone_decide("CST6", "CST6", 1);
+    assert(!action.apply && !action.save);
+    action = nova_zone_decide("CST6", "CST6", 0);
+    assert(!action.apply && action.save);
+    action = nova_zone_decide("CST6", "invalid", 0);
+    assert(!action.apply && !action.save);
+    const char *rules[][2] = {
+        {"<-02>2<-01>,M3.5.0/-1,M10.5.0/0", "<-02>2<-01>,M3.5.0/0,M10.5.0/0"},
+        {"AAA0BBB,M3.1.0/-1:30,M10.1.0/-2:15:30", "AAA0BBB,M3.1.0/0,M10.1.0/0"},
+        {"EET-2EEST,M3.4.4/50,M10.4.4/50", "EET-2EEST,M3.4.4/50,M10.4.4/50"},
+        {"EET-2EEST,M4.5.5/0,M10.5.4/24", "EET-2EEST,M4.5.5/0,M10.5.4/24"}
+    };
+    for (size_t i = 0; i < sizeof(rules)/sizeof(rules[0]); ++i) {
+        char message[512];
+        assert(nova_zone_valid(rules[i][0]));
+        snprintf(message, sizeof(message), ENVELOPE ",\"tz_posix\":\"%s\"}}}", rules[i][0]);
+        assert(nova_zone_from_message(out, message, strlen(message)) == 1);
+        assert(!strcmp(out, rules[i][1]));
+        assert(nova_zone_valid(out) && strlen(out) <= NOVA_ZONE_RULE_MAX);
+    }
     char mutated[sizeof(ENVELOPE) + 32];
     const char *original = messages[0];
     unsigned seed = 1;

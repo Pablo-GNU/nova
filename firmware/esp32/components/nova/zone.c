@@ -82,6 +82,15 @@ int nova_zone_valid(const char *rule)
     return !*s;
 }
 
+nova_zone_action nova_zone_decide(const char *current, const char *rule, int stored)
+{
+    nova_zone_action action = {0, 0};
+    if (!current || !nova_zone_valid(rule)) return action;
+    action.apply = strcmp(current, rule) != 0;
+    action.save = action.apply || !stored;
+    return action;
+}
+
 int nova_zone_from_message(char out[NOVA_ZONE_RULE_MAX + 1], const char *json, size_t len)
 {
     cJSON *root;
@@ -95,7 +104,18 @@ int nova_zone_from_message(char out[NOVA_ZONE_RULE_MAX + 1], const char *json, s
     value = cJSON_GetObjectItemCaseSensitive(snapshot, "tz_posix");
     if (!value) result = 0;
     else if (cJSON_IsString(value) && value->valuestring && !(value->type & NOVA_EMBEDDED_NUL) && nova_zone_valid(value->valuestring)) {
-        memcpy(out, value->valuestring, strlen(value->valuestring) + 1);
+        const char *src = value->valuestring;
+        char *dst = out;
+        while (*src) {
+            if (src[0] == '/' && src[1] == '-') {
+                /* newlib scans hours unsigned: clamp negative transitions to midnight.
+                 * For Nuuk this shifts each transition by one hour twice a year. */
+                *dst++ = '/'; *dst++ = '0';
+                src += 2;
+                while (digit(*src) || *src == ':') ++src;
+            } else *dst++ = *src++;
+        }
+        *dst = '\0';
         result = 1;
     }
 done:
