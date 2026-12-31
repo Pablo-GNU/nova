@@ -327,6 +327,9 @@ impl nova_control_bridge::subscribe::AuxiliarySource for TauriAuxiliarySource {
                 .map_err(|error| error.to_string())
         })
     }
+    fn time_zone(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
+        Box::pin(async move { self.client.time_zone_get().await.map(|value| json!(value)).map_err(|error| error.to_string()) })
+    }
     fn location(&self) -> nova_control_bridge::conversations::ConversationFuture<'_> {
         Box::pin(async move { self.client.location().await.map(|value| json!(value)).map_err(|error| error.to_string()) })
     }
@@ -376,6 +379,9 @@ impl nova_control_bridge::supervisor::ConnectionSync for TauriConnectionSync {
     }
     fn persona(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
         Box::pin(async move { resync_persona(&self.0.app, &self.0.client).await; })
+    }
+    fn time_zone(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
+        Box::pin(async move { nova_control_bridge::subscribe::resync_time_zone(&owned_session(&self.0.app), &self.0).await; })
     }
     fn location(&self) -> nova_control_bridge::supervisor::SyncFuture<'_> {
         Box::pin(async move { nova_control_bridge::subscribe::resync_location(&owned_session(&self.0.app), &self.0).await; })
@@ -523,6 +529,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let conversations = client.subscribe_conversation();
     let settings = client.subscribe_settings();
     let locations = client.subscribe_location();
+    let time_zones = client.subscribe_time_zone();
     let voice_devices = client.subscribe_voice_devices();
     let styles = client.subscribe_style();
     let quiets = client.subscribe_quiet();
@@ -534,6 +541,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
     let conversation_client = client.clone();
     let auxiliary_source = source.clone();
     let location_source = source.clone();
+    let time_zone_source = source.clone();
     let voice_devices_source = source.clone();
     let starters: Vec<nova_control_bridge::subscribe::SubscriptionStarter> = vec![
         Box::new(move |session| nova_control_bridge::subscribe::start_snapshot_subscribers(
@@ -544,6 +552,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             nova_control_bridge::subscribe::ConversationChannels { push: pushes, turns, conversations },
         )),
         Box::new(move |session| nova_control_bridge::subscribe::start_location_subscriber(session, location_source, locations)),
+        Box::new(move |session| nova_control_bridge::subscribe::start_time_zone_subscriber(session, time_zone_source, time_zones)),
         Box::new(move |session| nova_control_bridge::subscribe::start_voice_devices_subscriber(session, voice_devices_source, voice_devices)),
         Box::new(move |session| nova_control_bridge::subscribe::start_auxiliary_subscribers(
             session, auxiliary_source,
@@ -644,6 +653,14 @@ pub async fn location_get(app: tauri::AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub async fn location_set(app: tauri::AppHandle, location: String) -> Result<String, String> {
     client(&app)?.set_location(&location).await.map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn time_zone_get(app: tauri::AppHandle) -> Result<Value, String> {
+    client(&app)?.time_zone_get().await.map(|value| json!(value)).map_err(|error| error.to_string())
+}
+#[tauri::command]
+pub async fn time_zone_set(app: tauri::AppHandle, setting: String) -> Result<Value, String> {
+    client(&app)?.time_zone_set(setting).await.map(|value| json!(value)).map_err(|error| error.to_string())
 }
 #[tauri::command]
 pub async fn skills_get(app: tauri::AppHandle, name: Option<String>) -> Result<Value, String> {

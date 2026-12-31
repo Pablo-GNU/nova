@@ -36,6 +36,7 @@ pub(crate) mod web_providers;
 mod http_request;
 pub(crate) mod pending_actions;
 pub(crate) mod quiet_ops;
+pub(crate) mod time_zone_ops;
 
 pub(crate) fn is_chunked(write: &nova_proto::FsWrite) -> bool {
     !write.last || write.transfer.is_some()

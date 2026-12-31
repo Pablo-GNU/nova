@@ -19,12 +19,13 @@ fn invalid(message: impl Into<String>) -> Error { Error::InvalidState(message.in
 fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str, Error> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid(format!("El campo {key} es obligatorio")))
 }
-pub(crate) fn madrid_text(date: DateTime<Utc>) -> String {
-    date.with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y %H:%M %Z").to_string()
+pub(crate) fn local_text(date: DateTime<Utc>) -> String {
+    date.with_timezone(&crate::services::time_zone::current()).format("%d/%m/%Y %H:%M %Z").to_string()
 }
 fn task_json(t: &ScheduledTask) -> Result<Value, Error> {
     let schedule = Schedule::new(&t.cron).map_err(invalid)?;
-    let next = t.next_run_at.and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)).map(|d| json!({"iso":d.to_rfc3339(),"madrid":madrid_text(d)}));
+    // The legacy `madrid` key contains the installation-local text.
+    let next = t.next_run_at.and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)).map(|d| json!({"iso":d.to_rfc3339(),"madrid":local_text(d),"time_zone":crate::services::time_zone::current().name()}));
     let mut value = json!({"id":t.id,"name":t.name,"instruction":t.instruction,"cron":t.cron,"enabled":t.enabled,"deliver":{"ntfy":t.deliver_ntfy,"voice_device":t.deliver_voice_device,"conversation":t.deliver_conversation},"created_at":t.created_at,"updated_at":t.updated_at,"last_run_at":t.last_run_at,"next_run_at":next,"describe_es":schedule.describe_es()});
     if !t.voice_targets.is_empty() { value["deliver"]["voice_targets"] = json!(t.voice_targets); }
     Ok(value)
@@ -138,7 +139,7 @@ pub(super) fn delivery(store: &Store, task: &ScheduledTask) -> Result<String, Er
 }
 
 fn next_text(schedule: &Schedule, now: i64) -> Option<String> {
-    let date = schedule.next_after(DateTime::from_timestamp(now, 0)?)?.with_timezone(&chrono_tz::Europe::Madrid);
+    let date = schedule.next_after(DateTime::from_timestamp(now, 0)?)?.with_timezone(&crate::services::time_zone::current());
     let days = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
     let months = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
     Some(format!("{} {} de {}, {:02}:{:02}", days[date.weekday().num_days_from_monday() as usize], date.day(), months[date.month0() as usize], date.hour(), date.minute()))

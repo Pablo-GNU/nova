@@ -36,18 +36,24 @@ impl Weather {
         let mut weather = Self::new().unwrap(); weather.address = Some(address); weather
     }
     pub(crate) async fn report(&self, place: &str, days: u8) -> Result<Value, WeatherError> {
-        if place.chars().any(char::is_control) { return Err(WeatherError::Invalid); }
-        let place = place.trim();
-        if place.is_empty() || place.chars().count() > 100 || !(1..=7).contains(&days) {
-            return Err(WeatherError::Invalid);
-        }
-        let name = place.split(',').next().unwrap_or("").trim();
-        if name.is_empty() { return Err(WeatherError::Invalid); }
+        let (place, name) = validate_place(place)?;
+        if !(1..=7).contains(&days) { return Err(WeatherError::Invalid); }
         #[cfg(test)] let timeout = self.timeout;
         #[cfg(not(test))] let timeout = Duration::from_secs(5);
         tokio::time::timeout(timeout, self.report_inner(place, name, days)).await.map_err(|_| WeatherError::Unavailable)?
     }
-    async fn report_inner(&self, place: &str, name: &str, days: u8) -> Result<Value, WeatherError> {
+    pub(crate) async fn time_zone(&self, place: &str) -> Result<Option<chrono_tz::Tz>, WeatherError> {
+        let (place, name) = validate_place(place)?;
+        #[cfg(test)] let timeout = self.timeout;
+        #[cfg(not(test))] let timeout = Duration::from_secs(5);
+        let geo = match tokio::time::timeout(timeout, self.geocode(place, name)).await.map_err(|_| WeatherError::Unavailable)? {
+            Ok(geo) => geo,
+            Err(WeatherError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(geo.get("timezone").and_then(Value::as_str).and_then(|s| super::time_zone::parse(s).ok()))
+    }
+    async fn geocode(&self, place: &str, name: &str) -> Result<Value, WeatherError> {
         let cached = { self.cache.lock().await.iter().find(|(key, _)| key == place).map(|(_, value)| value.clone()) };
         let geo = {
             if let Some(value) = cached { value } else {
@@ -71,6 +77,10 @@ impl Weather {
                 selected
             }
         };
+        Ok(geo)
+    }
+    async fn report_inner(&self, place: &str, name: &str, days: u8) -> Result<Value, WeatherError> {
+        let geo = self.geocode(place, name).await?;
         let latitude = number(&geo, "latitude")?; let longitude = number(&geo, "longitude")?;
         if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) { return Err(WeatherError::Unavailable); }
         let path = format!("/v1/forecast?latitude={latitude}&longitude={longitude}&timezone=auto&forecast_days={days}&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m&hourly=temperature_2m,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max");
@@ -97,6 +107,14 @@ impl Weather {
         let body = http_body_util::Limited::new(response.into_body(), 256 * 1024).collect().await.map_err(|_| WeatherError::Unavailable)?.to_bytes();
         serde_json::from_slice(&body).map_err(|_| WeatherError::Unavailable)
     }
+}
+fn validate_place(place: &str) -> Result<(&str, &str), WeatherError> {
+    if place.chars().any(char::is_control) { return Err(WeatherError::Invalid); }
+    let place = place.trim();
+    if place.is_empty() || place.chars().count() > 100 { return Err(WeatherError::Invalid); }
+    let name = place.split(',').next().unwrap_or("").trim();
+    if name.is_empty() { return Err(WeatherError::Invalid); }
+    Ok((place, name))
 }
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
@@ -187,6 +205,17 @@ mod tests {
         (Weather::local(address), paths, task)
     }
     fn geo() -> String { json!({"results":[{"name":"Villa Ejemplo","country":"Paisejemplo","country_code":"PE","admin1":"Región","latitude":1.0,"longitude":2.0},{"name":"Villa Ejemplo Dos","country":"Paíséjemplo","country_code":"PX","admin1":"Otra","latitude":3.0,"longitude":4.0}]}).to_string() }
+    #[tokio::test]
+    async fn weather_time_zone_geocoding() {
+        let geo = json!({"results":[{"name":"Ejemplo","country":"Uno","timezone":"Europe/Madrid"},{"name":"Ejemplo","country":"Dos","timezone":"America/Mexico_City"},{"name":"Ejemplo","country":"Tres","timezone":"invalid"},{"name":"Ejemplo","country":"Cuatro"}]});
+        let (w, paths, task) = server(geo.to_string(), forecast().to_string(), 200).await;
+        assert_eq!(w.time_zone("Ejemplo, Dos").await.unwrap(), Some(chrono_tz::America::Mexico_City));
+        assert_eq!(w.time_zone("Ejemplo, Tres").await.unwrap(), None);
+        assert_eq!(w.time_zone("Ejemplo, Cuatro").await.unwrap(), None);
+        assert_eq!(w.time_zone("\n").await.unwrap_err(), WeatherError::Invalid);
+        assert!(paths.lock().unwrap().iter().all(|p| p.starts_with("/v1/search?")));
+        task.abort();
+    }
     #[tokio::test]
     async fn weather_multiple_qualifiers_rank_and_tie() {
         let places = json!({"results":[

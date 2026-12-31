@@ -811,8 +811,9 @@ pub(super) mod server {
                             let copies = manager.list().map_err(|_| ())?;
                             let failure = status.last_failure.as_ref().filter(|failure| status.last_ok.as_ref().is_none_or(|ok| failure.at > ok.at));
                             let incomplete = status.last_ok.as_ref().is_some_and(|ok| ok.warnings.iter().any(|w| w.starts_with("incomplete:") || w == "memory_busy" || w == "memory_unreadable"));
-                            let local_time = |ts| chrono::DateTime::from_timestamp(ts, 0).map(|date| serde_json::json!({"unix":ts,"madrid":super::super::schedule_ops::madrid_text(date)}));
-                            Ok::<_, ()>(serde_json::json!({"configured": manager.configured(), "last_ok_at": status.last_ok.as_ref().and_then(|ok| local_time(ok.at)), "last_error_at": failure.and_then(|f| local_time(f.at)), "last_error": failure.map(|_| "No se pudo hacer la copia de seguridad."), "incomplete": incomplete, "copies": copies.len(), "total_bytes": copies.iter().fold(0u64, |sum, item| sum.saturating_add(item.bytes))}))
+                            let tz = crate::services::time_zone::current();
+                            let local_time = |ts| chrono::DateTime::from_timestamp(ts, 0).map(|date| serde_json::json!({"unix":ts,"local":date.with_timezone(&tz).format("%d/%m/%Y %H:%M %Z").to_string()}));
+                            Ok::<_, ()>(serde_json::json!({"time_zone":tz.name(), "configured": manager.configured(), "last_ok_at": status.last_ok.as_ref().and_then(|ok| local_time(ok.at)), "last_error_at": failure.and_then(|f| local_time(f.at)), "last_error": failure.map(|_| "No se pudo hacer la copia de seguridad."), "incomplete": incomplete, "copies": copies.len(), "total_bytes": copies.iter().fold(0u64, |sum, item| sum.saturating_add(item.bytes))}))
                         }).await;
                         let response = match result {
                             Ok(Ok(mut data)) => { data["id"] = id; data["ok"] = serde_json::json!(true); data },
@@ -1202,7 +1203,7 @@ pub(super) mod server {
             let manual: Vec<Value> = config.manual.iter().map(|r| {
                 serde_json::json!({"target":target(&r.target),"on":r.on})
             }).collect();
-            let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+            let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
             let devices: Vec<Value> = guard.0.list_nodes()?.into_iter().filter_map(|node| {
                 let kind = quiet_ops::kind_of(&node)?;
                 let status = quiet::status(&config, &node.id, kind, now);
@@ -1282,7 +1283,7 @@ pub(super) mod server {
             let mut guard = shared.lock().map_err(|_| ServiceError {
                 code: "internal".into(), message: "Almacenamiento no disponible".into(),
             })?;
-            let time = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+            let time = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
             let result = match op {
                 Op::QuietSet => {
                     let r: QuietSetRequest = serde_json::from_value(request.clone())

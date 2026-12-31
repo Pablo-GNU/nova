@@ -11,7 +11,7 @@ pub const COMMANDS: &[&str] = &[
     "secret_list", "secret_upsert", "secret_delete", "email_accounts", "email_upsert",
     "email_delete", "email_test", "files_targets", "files_sessions", "schedule_upsert",
     "schedule_delete", "schedule_enable", "schedule_run_now", "schedule_runs",
-    "conversation_list", "persona_set", "location_get", "location_set", "voice_targets_get", "voice_group_put", "voice_group_delete", "skills_get", "skill_set", "skill_delete", "style_get", "style_set", "brain_options_get",
+    "conversation_list", "persona_set", "location_get", "location_set", "time_zone_get", "time_zone_set", "voice_targets_get", "voice_group_put", "voice_group_delete", "skills_get", "skill_set", "skill_delete", "style_get", "style_set", "brain_options_get",
     "brain_model_set", "quiet_get", "quiet_set", "quiet_schedule_save", "quiet_schedule_remove",
 ];
 
@@ -80,6 +80,8 @@ pub async fn call(client: &ControlClient, name: &str, args: &Value) -> Result<Va
         "voice_group_delete" => json(client.voice_group_delete(arg(args, "id")?).await.map_err(brain_error)),
         "location_get" => json(client.location().await),
         "location_set" => json(client.set_location(&arg::<String>(args, "location")?).await),
+        "time_zone_get" => json(client.time_zone_get().await),
+        "time_zone_set" => json(client.time_zone_set(arg(args, "setting")?).await),
         "persona_set" => {
             let persona: String = arg(args, "persona")?;
             if !matches!(persona.as_str(), "gentleman" | "neutral") {
@@ -159,6 +161,14 @@ mod tests {
         for command in ["voice_targets_get", "voice_group_put", "voice_group_delete"] {
             assert!(COMMANDS.contains(&command), "missing {command}");
         }
+    }
+
+    #[test]
+    fn time_zone_commands_are_registered_and_require_string_setting() {
+        assert!(COMMANDS.contains(&"time_zone_get"));
+        assert!(COMMANDS.contains(&"time_zone_set"));
+        assert_eq!(arg::<String>(&json!({"setting":"auto"}), "setting").unwrap(), "auto");
+        assert_eq!(arg::<String>(&json!({}), "setting").unwrap_err(), "falta o no es válido: setting");
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub(super) async fn run_loop(copies: Arc<dyn Copies>, clock: impl Fn() -> i64 + 
         tokio::select! { biased; _ = stopped(&mut shutdown) => return, _ = timer.tick() => {} }
         let now = clock();
         let Some(date) = chrono::DateTime::from_timestamp(now, 0) else { continue };
-        let today = date.with_timezone(&chrono_tz::Europe::Madrid).format("%Y-%m-%d").to_string();
+        let today = date.with_timezone(&crate::services::time_zone::current()).format("%Y-%m-%d").to_string();
         if day != today { day = today; failures = 0; }
         let status = copies.status();
         let incomplete_count = incomplete_count.get_or_insert_with(|| u32::from(status.last_ok.as_ref().is_some_and(|ok| ok.automatic && incomplete(ok))));

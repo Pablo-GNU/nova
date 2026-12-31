@@ -1,4 +1,16 @@
 //! TLS listener with presence and queued delivery.
+type LocationZoneLookup = std::sync::Arc<dyn Fn(String) -> Result<Option<chrono_tz::Tz>, ()> + Send + Sync>;
+static LOCATION_ZONE_LOOKUP: std::sync::Mutex<Option<LocationZoneLookup>> = std::sync::Mutex::new(None);
+static LOCATION_ZONE_DELAYS: std::sync::Mutex<Option<&'static [std::time::Duration]>> = std::sync::Mutex::new(None);
+#[doc(hidden)]
+pub fn set_location_zone_lookup_for_test(f: Option<LocationZoneLookup>) {
+    *LOCATION_ZONE_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+#[doc(hidden)]
+pub fn set_location_zone_delays_for_test(delays: Option<&'static [std::time::Duration]>) {
+    assert!(delays.is_none_or(|d| !d.is_empty()));
+    *LOCATION_ZONE_DELAYS.lock().unwrap_or_else(|e| e.into_inner()) = delays;
+}
 use crate::{
     runtime::{Dispatch, DispatchRequest, Runtime},
     storage::{self, Store},
@@ -994,6 +1006,7 @@ async fn start_with_cert_options(
         }
     }
     let store = Store::open(config.state_dir.join("core.db"))?;
+    let zone_recalculation_pending = super::time_zone_ops::load(&store, &config.state_dir, now());
     let (cert_now, cert_monotonic) = cert_clock();
     #[cfg(unix)]
     if let Err(error) = super::ca_retire::retire_at_start(
@@ -1317,6 +1330,7 @@ async fn start_with_cert_options(
     let peer_shared = shared.clone();
     let turns = crate::services::turns::TurnHub::with_peers(heartbeat_send_timeout, Arc::new(move || peer_shared.lock().unwrap_or_else(|e| e.into_inner()).7.values().map(|e| (e.id.clone(), e.minor, e.sender.clone(), e.replaced.clone())).collect()))
         .with_settings(config.state_dir.clone(), brain_restart.clone(), brain_restart_observed.clone(), brain_watch.clone());
+    turns.settings().zone_recalculation_pending.store(zone_recalculation_pending, std::sync::atomic::Ordering::SeqCst);
     let brain_sources = BrainSources { clients: brain_watch.clone(), client_override: brain_override.clone(), restart: brain_restart.clone(), status: brain_status.clone(), fallback: brain.fallback_handle(), model_transactions: model_transactions.clone(), model_panic: model_panic.clone(), turns: turns.clone() };
     let handle_cancelled_turn = turns.cancelled_turn_flag();
     let next_connection = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -1435,6 +1449,15 @@ async fn start_with_cert_options(
         };
         let executor = ScheduledDelivery { executor, shared: shared.clone() };
         tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone(), schedule_wake.clone()));
+        let weather = crate::services::weather::Weather::new().ok();
+        let lookup = move |place: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<chrono_tz::Tz>, ()>> + Send>> {
+            let injected = LOCATION_ZONE_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let weather = weather.clone();
+            Box::pin(async move { if let Some(f) = injected { f(place) } else if let Some(weather) = weather { weather.time_zone(&place).await.map_err(|_| ()) } else { Err(()) } })
+        };
+        const LOCATION_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(1800), Duration::from_secs(3600)];
+        let delays = LOCATION_ZONE_DELAYS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(LOCATION_RETRY_DELAYS);
+        tasks.spawn(super::time_zone_ops::follow_location(shared.clone(), turns.clone(), schedule_wake.clone(), config.state_dir.clone(), lookup, turns.settings().location_zone_changed.clone(), shutdown.clone(), delays));
         let file_shared = shared.clone();
         let file_dir = config.state_dir.clone();
         let mut file_shutdown = shutdown.clone();
@@ -1527,7 +1550,7 @@ async fn start_with_cert_options(
                     _ = tick.tick() => if let Ok(mut guard) = expiry_shared.lock() {
                         super::quiet_ops::broadcast(
                             &mut guard,
-                            chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid),
+                            chrono::Utc::now().with_timezone(&crate::services::time_zone::current()),
                         );
                         match super::schedule_ops::expire_confirmations(&guard.0, now()) {
                             Ok(expired) if !expired.is_empty() => crate::services::attention::broadcast_change(&guard.0, &guard.8, None, expired),
@@ -2286,7 +2309,7 @@ fn reconcile_ca_attention(dir: &std::path::Path, shared: &Shared, at: i64) -> Re
     let last_year = expiry.saturating_sub(at) <= 365 * 86_400;
     let date = chrono::DateTime::from_timestamp(expiry, 0)
         .ok_or_else(|| std::io::Error::other("invalid CA expiry"))?
-        .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y").to_string();
+        .with_timezone(&crate::services::time_zone::current()).format("%d/%m/%Y").to_string();
     let (raised, resolved) = guard.0.transaction(|store| {
         let mut raised = Vec::new();
         let mut resolved = Vec::new();
@@ -2778,7 +2801,7 @@ fn server_cert_notice(shared: &Shared, expiry: i64, at: i64, failed: bool) {
         }
         let date = chrono::DateTime::from_timestamp(expiry, 0)
             .ok_or_else(|| storage::Error::InvalidState("invalid certificate expiry timestamp".into()))?
-            .with_timezone(&chrono_tz::Europe::Madrid).format("%d/%m/%Y");
+            .with_timezone(&crate::services::time_zone::current()).format("%d/%m/%Y");
         let item = storage::Attention { question: None,
             id: 0, node: NODE.into(), session: SESSION.into(), kind: KIND.into(),
             title: format!("El certificado del servidor caduca el {date}"), cwd: String::new(),
@@ -4368,6 +4391,8 @@ fn authorize(_control_id: &str, kind: &str) -> bool {
             | "control.settings.set"
             | "control.location.get"
             | "control.location.set"
+            | "control.timezone.get"
+            | "control.timezone.set"
             | "control.style.get"
             | "control.style.set"
             | "control.quiet.get"
@@ -4545,7 +4570,7 @@ fn notice_still_due(shared: &Shared, id: &str, keys: &[String]) -> Due {
     let pending = items.iter().any(|item| item.kind == "needs_you"
         && keys.contains(&crate::services::notice_engine::event_key(item)));
     if !pending { return Due::Gone; }
-    let now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid);
+    let now = chrono::Utc::now().with_timezone(&crate::services::time_zone::current());
     if super::quiet_ops::is_quiet(&guard.0, id, now) { Due::Quiet } else { Due::Speak }
 }
 
@@ -4647,7 +4672,7 @@ async fn control_connection(
         }
         super::quiet_ops::broadcast(
             &mut guard,
-            chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid),
+            chrono::Utc::now().with_timezone(&crate::services::time_zone::current()),
         );
     }
     let pending = shared.lock().ok().and_then(|guard| crate::services::file_store::FileStore::new(&guard.0, &state_dir).pending_deliveries(now()).ok()).unwrap_or_default();
@@ -4794,7 +4819,7 @@ async fn control_connection(
             if let Some(ids) = pending_terminal_notice.as_ref() {
                 let state = shared.lock().ok().and_then(|guard| {
                     let quiet = super::quiet_ops::is_quiet(&guard.0, &id,
-                        chrono::Utc::now().with_timezone(&chrono_tz::Europe::Madrid));
+                        chrono::Utc::now().with_timezone(&crate::services::time_zone::current()));
                     guard.0.list_attention(true).ok().map(|items| {
                         let keys: Vec<_> = items.iter().filter(|item| item.kind == "needs_you")
                             .map(crate::services::notice_engine::event_key)
@@ -5189,6 +5214,12 @@ async fn control_connection(
                         if priority_sender.try_send(reply).is_err() { break "voice targets reply delivery failed"; }
                         continue;
                     }
+                    if minor < nova_proto::TIME_ZONE_MINOR && matches!(&envelope.message, Message::ControlTimeZoneGet(_) | Message::ControlTimeZoneSet(_)) {
+                        let request_id = envelope.id;
+                        let reply = Envelope::new("timezone-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
+                        if priority_sender.try_send(reply).is_err() { break "timezone reply delivery failed"; }
+                        continue;
+                    }
                     if minor < nova_proto::LOCATION_MINOR && matches!(&envelope.message, Message::ControlLocationGet(_) | Message::ControlLocationSet(_)) {
                         let request_id = envelope.id;
                         let reply = Envelope::new("location-unsupported", "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Unsupported, message: "unsupported control operation".into(), r#ref: Some(request_id) }));
@@ -5409,6 +5440,7 @@ async fn control_connection(
                     let transaction_permit = if model_set { brain.model_transactions.clone().try_acquire_owned().ok() } else { None };
                     let model_panic = brain.model_panic.clone();
                     let email_dir = state_dir.clone();
+                    let schedule_wake = schedule_wake.clone();
                     if model_set && transaction_permit.is_none() {
                         let error = Envelope::new(format!("busy-{request_id}"), "core", Some(request_id.clone()), Message::Error(nova_proto::ErrorPayload { code: nova_proto::ErrorCode::Busy, message: "too many model transactions".into(), r#ref: Some(request_id) }));
                         drop(guard);
@@ -5514,7 +5546,7 @@ async fn control_connection(
                                 let _transaction_permit = transaction_permit;
                                 let operation = tokio::spawn(async move {
                                     if model_panic.swap(false, std::sync::atomic::Ordering::SeqCst) { panic!("injected model transaction panic"); }
-                                    control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, cancelled, minor).await
+                                    control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, &schedule_wake, cancelled, minor).await
                                 });
                                 let reply = match operation.await {
                                     Ok(reply) => reply,
@@ -5537,7 +5569,7 @@ async fn control_connection(
                             });
                             let _ = monitor.await;
                         } else {
-                            let reply = control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, cancelled, minor).await;
+                            let reply = control_request(&shared, &email_dir, &id, envelope, client, status, fallback, &turns, &schedule_wake, cancelled, minor).await;
                             let _ = sender.send(reply).await;
                         }
                         drop(guard);
@@ -5802,7 +5834,7 @@ async fn control_chat(
     let _ = sender.send(reply);
 }
 
-async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
+async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str, request: Envelope, client: Option<crate::brain::client::BrainClient>, status: crate::brain::supervisor::BrainStatus, fallback: watch::Sender<Option<(String, String)>>, turns: &crate::services::turns::TurnHub, schedule_wake: &Arc<Notify>, mut cancelled: watch::Receiver<bool>, minor: u64) -> Envelope {
     use crate::services::{attention, brain, sessions, Actor, ServiceError};
     use nova_proto::{ErrorCode, ErrorPayload, SessionCloseResult};
     let request_id = request.id;
@@ -6045,6 +6077,34 @@ async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str,
                     }
                     message @ (Message::ControlSkillsGet(_) | Message::ControlSkillSet(_) | Message::ControlSkillDelete(_)) => super::skill_ops::handle(shared, state_dir, turns, id, message),
                     message @ (Message::ControlVoiceDevicesGet(_) | Message::ControlVoiceGroupPut(_) | Message::ControlVoiceGroupDelete(_)) => super::voice_ops::handle(shared, id, message),
+                    Message::ControlTimeZoneGet(_) => {
+                        let turns = turns.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            Ok(Message::ControlTimeZoneResult(super::time_zone_ops::state(&settings.state)))
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                    }
+                    Message::ControlTimeZoneSet(request) => {
+                        let permitted = shared.lock().map_err(|_| ServiceError { code: "internal".into(), message: "store unavailable".into() }).and_then(|guard| crate::services::approvals::refuse_unless_approver(&guard.0, id));
+                        if let Err(error) = permitted { Err(error) } else {
+                        let turns = turns.clone();
+                        let shared = shared.clone();
+                        let wake = schedule_wake.clone();
+                        let id = id.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            let settings = turns.settings();
+                            let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::services::settings::set_time_zone(&settings.state, (request.setting != "auto").then_some(request.setting.as_str()))
+                                .map_err(|error| ServiceError { code: if error.kind() == std::io::ErrorKind::InvalidInput { "invalid" } else { "internal" }.into(), message: error.to_string() })?;
+                            let result = super::time_zone_ops::apply_and_announce(&shared, &turns, &wake, &settings.state, Some(&id));
+                            let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.clone()).as_audit(), action: "settings.time_zone.set".into(), target_node: None, params_json: "{}".into(), outcome: "ok".into() };
+                            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(error) = guard.0.append_audit(&audit) { eprintln!("settings time zone audit failed: actor={}: {error}", audit.actor); }
+                            Ok(Message::ControlTimeZoneResult(result))
+                        }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
+                        }
+                    }
                     Message::ControlLocationGet(_) => {
                         let turns = turns.clone();
                         tokio::task::spawn_blocking(move || {
@@ -6070,6 +6130,7 @@ async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str,
                             }
                             let location = crate::services::settings::set_location(&settings.state, &request.location)
                                 .map_err(|error| ServiceError { code: if error.kind() == std::io::ErrorKind::InvalidInput { "invalid" } else { "internal" }.into(), message: error.to_string() })?.unwrap_or_default();
+                            settings.location_zone_changed.notify_one();
                             let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.location.set".into(), target_node: None, params_json: "{}".into(), outcome: "ok".into() };
                             let audit_result = match shared.lock() {
                                 Ok(guard) => guard.0.append_audit(&audit).map_err(|error| error.to_string()),

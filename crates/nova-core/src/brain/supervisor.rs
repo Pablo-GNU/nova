@@ -704,6 +704,7 @@ mod tests {
         let system = fs::read_to_string(&prompt).unwrap();
         assert!(system.contains("screenshot before acting"));
         assert!(system.contains("5-field cron in Europe/Madrid"));
+         assert!(system.contains("The user's time zone is Europe/Madrid: every time you say or show is in it."));
         assert!(system.contains("describe_es"));
         assert!(system.contains("node_list"));
         let mut child = spawn_with_nova_token(&env, &mut logged, &nova, Some("fixed-test-token")).unwrap();

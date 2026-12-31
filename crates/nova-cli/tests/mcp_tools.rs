@@ -1183,7 +1183,7 @@ fn schedule_tools_forward_gate_and_listing() {
         for (name, _, _, _) in &cases { assert_eq!(tools.iter().any(|t| t["name"] == *name), enabled, "{name}"); }
         if enabled {
             let description = tools.iter().find(|t| t["name"] == "schedule_create").unwrap()["description"].as_str().unwrap();
-            for phrase in ["5-field cron", "Europe/Madrid", "ALWAYS", "describe_es", "next"] { assert!(description.contains(phrase), "{phrase}"); }
+            for phrase in ["5-field cron in the user's time zone (given in your instructions)", "ALWAYS", "describe_es", "next"] { assert!(description.contains(phrase), "{phrase}"); }
         }
     }
     let (result, requests) = mutating("schedule_create", json!({"name":"n","instruction":"i","cron":"bad"}), "--allow-schedule", vec![vec![json!({"id":1,"ok":false,"error":{"code":"invalid","message":"Expresión cron no válida"}})]]);

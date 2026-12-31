@@ -88,7 +88,7 @@
     }
     function time(value) {
       if (!Number.isFinite(value)) return 'Sin fecha';
-      return new Date(value * 1000).toLocaleString('es-ES', {timeZone:'Europe/Madrid'});
+      return new Date(value * 1000).toLocaleString('es-ES', {timeZone:typeof window !== 'undefined' && window.TimeZone ? window.TimeZone.get() : 'Europe/Madrid'});
     }
     function chip(run) {
       const labels={ok:'Completada',error:'Error',running:'En curso',skipped:'Omitida'};
@@ -261,6 +261,7 @@
     if (openButton) openButton.addEventListener('click',()=>{ void open(); });
     if (closeButton) closeButton.addEventListener('click',()=>{ dialog.hidden=true; detailRevision++; });
     back.addEventListener('click',()=>{ if (active) closeEditor(); else { selected=null; detailRevision++; status.textContent=''; render(); } });
+    if (typeof window !== 'undefined' && window.TimeZone) window.TimeZone.subscribe(() => { if (!active) render(); });
     await listen('voice-targets-changed',event=>{ if (!applyVoiceData(event?.payload)) void loadVoiceData(); });
     await listen('schedule-changed',event=>{
       if (!Array.isArray(event.payload)) return;

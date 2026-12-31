@@ -201,6 +201,44 @@ function create({invoke}) {
     } catch (_) { locationError.textContent = 'No se pudo guardar la ubicación. Inténtalo de nuevo.'; }
     finally { busy = false; update(); }
   }
+  const zoneSelect = el('time-zone'), zoneStatus = el('time-zone-status'), zoneError = el('time-zone-error');
+  let zoneValue = null, zoneRevision = 0, zoneBusy = false;
+  function renderZone(value) {
+    if (!zoneSelect) return;
+    zoneRevision++; zoneValue = value;
+    const names = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
+    for (const name of [value.setting, value.effective]) if (name !== 'auto' && !names.includes(name)) names.push(name);
+    names.sort(); zoneSelect.replaceChildren();
+    const automatic = document.createElement('option'); automatic.value = 'auto'; automatic.textContent = 'Automática'; zoneSelect.appendChild(automatic);
+    let group, previous;
+    for (const name of names) {
+      const continent = name.split('/')[0];
+      if (continent !== previous) { group = document.createElement('optgroup'); group.label = continent; zoneSelect.appendChild(group); previous = continent; }
+      const option = document.createElement('option'); option.value = name; option.textContent = name.replaceAll('_', ' '); group.appendChild(option);
+    }
+    zoneSelect.value = value.setting;
+    const reason = {location:'por tu ubicación', server:'por el servidor', manual:'elegida por ti', default:'por defecto'}[value.source];
+    zoneStatus.textContent = `Ahora: ${value.effective.replaceAll('_', ' ')}, ${reason}`;
+    zoneError.textContent = ''; zoneSelect.disabled = zoneBusy;
+  }
+  if (zoneSelect && window.TimeZone) {
+    window.TimeZone.subscribe(renderZone);
+    if (window.TimeZone.snapshot()) renderZone(window.TimeZone.snapshot());
+    zoneSelect.addEventListener('change', async () => {
+      if (zoneBusy || !zoneValue) return;
+      const before = zoneRevision, setting = zoneSelect.value;
+      zoneBusy = true; zoneSelect.disabled = true; zoneError.textContent = '';
+      try {
+        const saved = await invoke('time_zone_set', {setting});
+        if (before === zoneRevision && !window.TimeZone.update(saved)) {
+          zoneSelect.value = zoneValue.setting;
+          zoneError.textContent = 'Este dispositivo no reconoce esa zona horaria.';
+        }
+      }
+      catch (_) { zoneSelect.value = zoneValue.setting; zoneError.textContent = 'No se pudo guardar la zona horaria. Inténtalo de nuevo.'; }
+      finally { zoneBusy = false; zoneSelect.disabled = !zoneValue; }
+    });
+  }
   const gentleman = el('persona-gentleman'), neutral = el('persona-neutral'), personaError = el('persona-error');
   const radios = [gentleman, neutral];
   let personaValue = null, personaReady = false, personaRevision = 0;
@@ -233,6 +271,14 @@ function create({invoke}) {
       Promise.resolve(invoke('location_get')).then(value => {
         if (locationLoadRevision === locationRevision) { if (typeof value !== 'string') throw new Error('invalid location'); locationChanged(value); }
       }).catch(() => { if (locationLoadRevision === locationRevision) { locationError.textContent = 'No se pudo cargar la ubicación.'; update(); } });
+    }
+    if (zoneSelect && !zoneValue) {
+      const before = zoneRevision;
+      Promise.resolve(invoke('time_zone_get')).then(value => { if (before === zoneRevision && !window.TimeZone?.update(value)) throw new Error('invalid time zone'); }).catch(error => {
+        if (before !== zoneRevision) return;
+        const unsupported = /unknown command|command \S+ not found|not supported|unsupported|no such method|actualiza/i.test(String(error?.message || error));
+        zoneStatus.textContent = unsupported ? 'Actualiza Nova para elegir la zona horaria' : 'No se pudo leer la zona horaria.';
+      });
     }
     platformSettings = invoke('settings_get');
     loadDevices();

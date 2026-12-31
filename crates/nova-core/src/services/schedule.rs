@@ -1,11 +1,11 @@
 use chrono::{DateTime, Duration, Utc};
-use chrono_tz::Europe::Madrid;
+use chrono_tz::Tz;
 use croner::Cron;
 
 /// Default startup catch-up window.
 pub const DEFAULT_HORIZON: Duration = Duration::hours(12);
 
-/// A validated five-field cron expression interpreted in Europe/Madrid.
+/// A validated five-field cron expression interpreted in the installation time zone.
 #[derive(Debug, Clone)]
 pub struct Schedule {
     expr: String,
@@ -27,14 +27,22 @@ impl Schedule {
     /// fixed-time jobs in the autumn overlap run at the earlier occurrence.
     /// Interval jobs follow the actual clock, including both sides of an overlap.
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.cron.find_next_occurrence(&after.with_timezone(&Madrid), false)
+        self.next_after_in(after, crate::services::time_zone::current())
+    }
+
+    pub fn next_after_in(&self, after: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
+        self.cron.find_next_occurrence(&after.with_timezone(&tz), false)
             .ok().map(|time| time.with_timezone(&Utc))
     }
 
     /// Returns at most the latest occurrence in (last_run, now] and the horizon.
     pub fn missed_since(&self, last_run: DateTime<Utc>, now: DateTime<Utc>, horizon: Duration) -> Option<DateTime<Utc>> {
+        self.missed_since_in(last_run, now, horizon, crate::services::time_zone::current())
+    }
+
+    pub fn missed_since_in(&self, last_run: DateTime<Utc>, now: DateTime<Utc>, horizon: Duration, tz: Tz) -> Option<DateTime<Utc>> {
         if horizon < Duration::zero() || last_run >= now { return None; }
-        let due = self.cron.find_previous_occurrence(&now.with_timezone(&Madrid), true)
+        let due = self.cron.find_previous_occurrence(&now.with_timezone(&tz), true)
             .ok()?.with_timezone(&Utc);
         (due > last_run && due <= now && now.signed_duration_since(due) <= horizon).then_some(due)
     }
@@ -106,6 +114,17 @@ mod tests {
         assert!(Schedule::new("0 7 * * *").is_ok());
         for expr in ["bad", "60 7 * * *", "0 7 * * * *"] {
             assert!(Schedule::new(expr).err().unwrap().starts_with("Expresión cron no válida:"));
+        }
+    }
+
+    #[test]
+    fn explicit_time_zones() {
+        let s = Schedule::new("30 7 * * *").unwrap();
+        let start = utc(2027, 1, 1, 0, 0);
+        let end = utc(2027, 1, 1, 14, 0);
+        for (tz, expected) in [(chrono_tz::America::Mexico_City, utc(2027, 1, 1, 13, 30)), (chrono_tz::Europe::Madrid, utc(2027, 1, 1, 6, 30))] {
+            assert_eq!(s.next_after_in(start, tz), Some(expected));
+            assert_eq!(s.missed_since_in(start, end, Duration::hours(14), tz), Some(expected));
         }
     }
 

@@ -116,8 +116,9 @@ Move the previous state aside, put the restored directory in its place, run
 `nova-core brain --state-dir "$STATE" setup`, and start core. Devices paired after the copy
 must be paired again.
 
-Automatic copies run daily from 04:00 Europe/Madrid, with up to three attempts; the last seven
-days are kept. A notice appears if the daily copy fails or after two days without a good copy.
+Automatic copies run daily from 04:00 in the installation's time zone, with up to three attempts; the last seven
+days are kept. Nova uses the zone chosen in Ajustes, or that of the default location, or that of the server.
+A notice appears if the daily copy fails or after two days without a good copy.
 
 ## Speech services (voice)
 

@@ -62,7 +62,7 @@ impl Manager {
         let data=serde_json::to_vec(status).map_err(|_| "No se pudo guardar el estado.".to_string())?;
         BrainRoot::open(&self.dir()).and_then(|root| root.write_atomic(Path::new("status.json"), &data, 0o600)).map_err(|_| "No se pudo guardar el estado.".to_string())
     }
-    pub(crate) fn due(&self, now: i64) -> bool { self.configured() && policy::due(&self.status().attempts, now) }
+    pub(crate) fn due(&self, now: i64) -> bool { self.configured() && policy::due(&self.status().attempts, now, crate::services::time_zone::current()) }
     pub(crate) fn list(&self) -> std::io::Result<Vec<BackupInfo>> { archive::list(&self.dir()) }
     pub(crate) fn path_of(&self, file: &str) -> Option<PathBuf> {
         self.list().ok()?.iter().any(|info| info.file == file).then(|| self.dir().join(file))
@@ -78,13 +78,14 @@ impl Manager {
         self.run_inner(kind, now, |state,keys,dest,kind,now| archive::create(state,keys,dest,kind,now,&archive::disk_space))
     }
     fn run_inner(&self, kind: Kind, now: i64, create: impl FnOnce(&Path, &BackupKeys, &Path, Kind, i64) -> Result<(BackupInfo, Vec<Warning>), BackupError>) -> Result<Done, RunError> {
+        let tz = crate::services::time_zone::current();
         let _guard=match self.lock() {
             Ok(guard) => guard,
             Err(RunError::Failed(message)) => {
                 if kind==Kind::Automatic && self.configured() {
                     let mut status=self.status();
                     status.last_failure=Some(Failed { at:now,automatic:true,message:message.clone() });
-                    status.attempts=policy::after(&status.attempts,now,false);
+                    status.attempts=policy::after(&status.attempts,now,false,tz);
                     if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); }
                 }
                 return Err(RunError::Failed(message));
@@ -110,10 +111,10 @@ impl Manager {
                     }
                 }
                 status.last_failure=None;
-                if automatic { status.attempts=policy::after(&status.attempts,now,true); }
+                if automatic { status.attempts=policy::after(&status.attempts,now,true,tz); }
                 status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); }
                 match all {
-                    Ok(all) => for file in policy::to_delete(&all,now) { if status.last_complete.as_deref()!=Some(&file) && fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
+                    Ok(all) => for file in policy::to_delete(&all,now,tz) { if status.last_complete.as_deref()!=Some(&file) && fs::remove_file(self.dir().join(file)).is_err() && !done.warnings.iter().any(|w|w=="rotation") { done.warnings.push("rotation".into()); } },
                     Err(_) => done.warnings.push("rotation".into()),
                 }
                 if done.warnings.iter().any(|w| w == "rotation") { status.last_ok=Some(done.clone()); if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); } }
@@ -121,7 +122,7 @@ impl Manager {
             }
             Err(error) => {
                 let message=error.to_string(); status.last_failure=Some(Failed { at:now,automatic,message:message.clone() });
-                if automatic { status.attempts=policy::after(&status.attempts,now,false); }
+                if automatic { status.attempts=policy::after(&status.attempts,now,false,tz); }
                 if let Err(error)=self.save_status(&status) { eprintln!("backup: status: {error}"); } Err(RunError::Failed(message))
             }
         }

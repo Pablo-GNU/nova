@@ -1260,7 +1260,9 @@ async fn backup_status_brain_reports_redacted_summary() {
     let file = "nova-20231114-221320-auto.novabackup";
     let (raw, empty) = call(&socket).await;
     assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
-    assert_eq!(empty, json!({"id":1,"ok":true,"configured":false,"last_ok_at":null,"last_error_at":null,"last_error":null,"incomplete":false,"copies":0,"total_bytes":0}));
+    let zone: chrono_tz::Tz = empty["time_zone"].as_str().unwrap().parse().expect("valid IANA time zone");
+    let local = |timestamp| chrono::DateTime::from_timestamp(timestamp, 0).unwrap().with_timezone(&zone).format("%d/%m/%Y %H:%M %Z").to_string();
+    assert_eq!(empty, json!({"id":1,"ok":true,"time_zone":zone.name(),"configured":false,"last_ok_at":null,"last_error_at":null,"last_error":null,"incomplete":false,"copies":0,"total_bytes":0}));
 
     let backups = dir.join("backups");
     std::fs::create_dir_all(&backups).unwrap();
@@ -1274,13 +1276,13 @@ async fn backup_status_brain_reports_redacted_summary() {
     std::fs::write(backups.join("status.json"), status.to_string()).unwrap();
     let (raw, populated) = call(&socket).await;
     assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
-    assert_eq!(populated, json!({"id":1,"ok":true,"configured":true,"last_ok_at":{"unix":1704067200,"madrid":"01/01/2024 01:00 CET"},"last_error_at":{"unix":1719792000,"madrid":"01/07/2024 02:00 CEST"},"last_error":"No se pudo hacer la copia de seguridad.","incomplete":true,"copies":1,"total_bytes":12}));
+    assert_eq!(populated, json!({"id":1,"ok":true,"time_zone":zone.name(),"configured":true,"last_ok_at":{"unix":1704067200,"local":local(1704067200)},"last_error_at":{"unix":1719792000,"local":local(1719792000)},"last_error":"No se pudo hacer la copia de seguridad.","incomplete":true,"copies":1,"total_bytes":12}));
 
     status["last_failure"]["at"] = json!(1704067199);
     std::fs::write(backups.join("status.json"), status.to_string()).unwrap();
     let (raw, older) = call(&socket).await;
     assert!(!raw.contains(private_path) && !raw.contains(file), "{raw}");
-    assert_eq!(older, json!({"id":1,"ok":true,"configured":true,"last_ok_at":{"unix":1704067200,"madrid":"01/01/2024 01:00 CET"},"last_error_at":null,"last_error":null,"incomplete":true,"copies":1,"total_bytes":12}));
+    assert_eq!(older, json!({"id":1,"ok":true,"time_zone":zone.name(),"configured":true,"last_ok_at":{"unix":1704067200,"local":local(1704067200)},"last_error_at":null,"last_error":null,"incomplete":true,"copies":1,"total_bytes":12}));
     server.shutdown().await;
 }
 
@@ -3798,6 +3800,7 @@ async fn voice_group_deletion_and_control_revocation_prune_schedule_targets() {
 
 #[tokio::test]
 async fn location_settings_roundtrip_and_minor_gate() {
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Err(()))));
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut second = second_control(&tmp, &store, &server).await;
     let mut old = named_control_with_minor(&tmp, &store, &server, "control-old", 17).await;
@@ -3817,6 +3820,7 @@ async fn location_settings_roundtrip_and_minor_gate() {
         match reply.message {
             Message::ControlLocationResult(r) => { assert_eq!(r.location, "Villa Ejemplo"); result = true; }
             Message::ControlLocationChanged(r) => { assert_eq!(r.location, "Villa Ejemplo"); changed = true; }
+            Message::ControlTimeZoneChanged(_) => {},
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -3832,11 +3836,17 @@ async fn location_settings_roundtrip_and_minor_gate() {
     assert!(!entries[0].params_json.contains("Villa Ejemplo"));
     for (id, value) in [("same", "Villa Ejemplo"), ("invalid", "bad\nvalue")] {
         client.send(&Envelope::new(id, "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: value.into() }))).await.unwrap();
-        let Event::Message(reply) = next_reply(&mut client).await else { panic!() };
+        let reply = loop {
+            let Event::Message(reply) = next_reply(&mut client).await else { continue };
+            if reply.r#ref.as_deref() == Some(id) { break reply; }
+        };
         if id == "same" { assert!(matches!(reply.message, Message::ControlLocationResult(r) if r.location == "Villa Ejemplo")); }
         else { assert!(matches!(reply.message, Message::Error(e) if e.code == nova_proto::ErrorCode::Invalid)); }
     }
-    assert!(tokio::time::timeout(Duration::from_millis(200), second.next()).await.is_err());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, second.next()).await {
+        assert!(matches!(event, Event::Message(Envelope { message: Message::ControlTimeZoneChanged(_), .. })));
+    }
     assert!(tokio::time::timeout(Duration::from_millis(200), restart.notified()).await.is_err());
     assert_eq!(store.list_audit().unwrap().iter().filter(|e| e.action == "settings.location.set").count(), 1);
     client.send(&Envelope::new("get-again", "control", None, Message::ControlLocationGet(nova_proto::ControlLocationGet {}))).await.unwrap();
@@ -3849,6 +3859,7 @@ async fn location_settings_roundtrip_and_minor_gate() {
         match reply.message {
             Message::ControlLocationResult(r) => { assert!(r.location.is_empty()); result = true; }
             Message::ControlLocationChanged(r) => { assert!(r.location.is_empty()); changed = true; }
+            Message::ControlTimeZoneChanged(_) => {},
             other => panic!("unexpected {other:?}"),
         }
     }
