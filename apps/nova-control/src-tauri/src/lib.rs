@@ -358,6 +358,8 @@ pub fn run() {
             bridge::persona_set,
             bridge::location_get,
             bridge::location_set,
+            bridge::time_zone_get,
+            bridge::time_zone_set,
             bridge::voice_targets_get,
             bridge::voice_group_put,
             bridge::voice_group_delete,

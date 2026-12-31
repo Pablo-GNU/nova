@@ -218,6 +218,10 @@ impl crate::subscribe::AuxiliarySource for Source {
         })
     }
 
+    fn time_zone(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async move { self.client.time_zone_get().await.map(|value| serde_json::json!(value)).map_err(|error| error.to_string()) })
+    }
+
     fn location(&self) -> crate::conversations::ConversationFuture<'_> {
         Box::pin(async move {
             self.client.location().await.map(|value| serde_json::json!(value))
@@ -284,6 +288,14 @@ impl crate::supervisor::ConnectionSync for ConnectionAdapter {
         Box::pin(async move {
             if let Some(session) = self.0.session.upgrade() {
                 crate::subscribe::resync_voice_devices(&session, &*self.0).await;
+            }
+        })
+    }
+
+    fn time_zone(&self) -> crate::supervisor::SyncFuture<'_> {
+        Box::pin(async move {
+            if let Some(session) = self.0.session.upgrade() {
+                crate::subscribe::resync_time_zone(&session, &*self.0).await;
             }
         })
     }
@@ -389,6 +401,7 @@ pub async fn run(
     let conversations = client.subscribe_conversation();
     let settings = client.subscribe_settings();
     let locations = client.subscribe_location();
+    let time_zones = client.subscribe_time_zone();
     let voice_devices = client.subscribe_voice_devices();
     let styles = client.subscribe_style();
     let quiets = client.subscribe_quiet();
@@ -398,6 +411,7 @@ pub async fn run(
     let conversation_client = client.clone();
     let auxiliary_source = source.clone();
     let location_source = source.clone();
+    let time_zone_source = source.clone();
     let voice_devices_source = source.clone();
     let notice_source = source.clone();
     let starters: Vec<SubscriptionStarter> = vec![
@@ -407,6 +421,7 @@ pub async fn run(
             conversation_client,
             subscribe::ConversationChannels { push: pushes, turns, conversations })),
         Box::new(move |session| subscribe::start_location_subscriber(session, location_source, locations)),
+        Box::new(move |session| subscribe::start_time_zone_subscriber(session, time_zone_source, time_zones)),
         Box::new(move |session| subscribe::start_voice_devices_subscriber(session, voice_devices_source, voice_devices)),
         Box::new(move |session| subscribe::start_auxiliary_subscribers(session, auxiliary_source,
             subscribe::AuxiliaryChannels { received, outgoing, settings, styles, brain_models },

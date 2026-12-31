@@ -188,6 +188,10 @@ messages! {
     ControlLocationSet(ControlLocationSet) = "control.location.set" ["location"],
     ControlLocationResult(ControlLocationResult) = "control.location.result" ["location"],
     ControlLocationChanged(ControlLocationChanged) = "control.location.changed" ["location"],
+    ControlTimeZoneGet(ControlTimeZoneGet) = "control.timezone.get" [],
+    ControlTimeZoneSet(ControlTimeZoneSet) = "control.timezone.set" ["setting"],
+    ControlTimeZoneResult(ControlTimeZoneResult) = "control.timezone.result" ["setting", "effective", "source", "server", "location"],
+    ControlTimeZoneChanged(ControlTimeZoneChanged) = "control.timezone.changed" ["setting", "effective", "source", "server", "location"],
     ControlSettingsGet(ControlSettingsGet) = "control.settings.get" [],
     ControlSettingsResult(ControlSettingsResult) = "control.settings.result" ["persona"],
     ControlSettingsSet(ControlSettingsSet) = "control.settings.set" ["persona"],
@@ -1139,7 +1143,13 @@ pub struct ScheduleDelivery {
     pub voice_targets: Vec<VoiceTarget>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ScheduleNextRun { pub iso: String, pub madrid: String }
+pub struct ScheduleNextRun {
+    pub iso: String,
+    /// Local text in the installation's time zone; the name is retained for old readers.
+    pub madrid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleLastRun {
     pub status: String,
@@ -1254,6 +1264,8 @@ pub struct QuietState {
 pub struct QuietSnapshot {
     pub version: u8,
     pub tz: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_posix: Option<String>,
     pub schedules: Vec<QuietScheduleWire>,
     pub manual: Vec<QuietManualRule>,
     pub skips: Vec<QuietSkip>,
@@ -1315,6 +1327,28 @@ pub struct ControlLocationSet { pub location: String }
 pub struct ControlLocationResult { pub location: String }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlLocationChanged { pub location: String }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTimeZoneGet {}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlTimeZoneSet { pub setting: String }
+
+macro_rules! time_zone_state {
+    ($name:ident) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct $name {
+            pub setting: String,
+            pub effective: String,
+            pub source: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub server: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub location: Option<String>,
+        }
+    };
+}
+time_zone_state!(ControlTimeZoneResult);
+time_zone_state!(ControlTimeZoneChanged);
 
 /// Request the core-wide brain settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

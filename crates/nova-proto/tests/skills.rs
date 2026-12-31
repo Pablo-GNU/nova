@@ -7,7 +7,7 @@ fn envelope(kind: &str, payload: Value) -> nova_proto::Envelope {
 
 #[test]
 fn skills_wire_and_minor() {
-    assert_eq!(PROTOCOL_MINOR, 21);
+    assert_eq!(PROTOCOL_MINOR, 22);
     for (kind, payload) in [
         ("control.skills.get", json!({})),
         ("control.skills.get", json!({"name":"skill"})),

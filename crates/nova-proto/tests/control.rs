@@ -271,7 +271,7 @@ fn conversation_history_and_changed_wire_and_bounds() {
         assert!(decode_frame(&json!({"v":1,"id":"a","node":"n","type":"control.conversation.history.result","payload":payload}).to_string()).is_err());
     }
     assert!(!valid_brain_result(&json!({"id":"i","messages":[],"last_turn_id":0})));
-    assert_eq!(PROTOCOL_MINOR, 21);
+    assert_eq!(PROTOCOL_MINOR, 22);
 }
 
 #[test]
@@ -397,7 +397,7 @@ fn cancel_roundtrip_and_validation() {
         assert_eq!(decode_frame(&encoded).unwrap(), cancel);
     }
     assert_eq!(envelope("control.text.cancel", json!({})).refusal(), Some(ErrorCode::Invalid));
-    assert_eq!(PROTOCOL_MINOR, 21);
+    assert_eq!(PROTOCOL_MINOR, 22);
 }
 
 #[test]

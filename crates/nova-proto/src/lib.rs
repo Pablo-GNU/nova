@@ -49,6 +49,18 @@ fn valid_voice_targets(targets: &[VoiceTarget]) -> bool {
     })
 }
 fn valid_voice_delivery(delivery: &ScheduleDelivery) -> bool { valid_voice_targets(&delivery.voice_targets) }
+/// Whether time-zone messages require a newer negotiated minor.
+pub fn time_zone_unsupported(message: &Message, minor: u64) -> bool {
+    minor < TIME_ZONE_MINOR && matches!(message, Message::ControlTimeZoneGet(_) | Message::ControlTimeZoneSet(_) | Message::ControlTimeZoneResult(_) | Message::ControlTimeZoneChanged(_))
+}
+fn valid_time_zone(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+}
+fn valid_time_zone_state(setting: &str, effective: &str, source: &str, server: Option<&str>, location: Option<&str>) -> bool {
+    valid_time_zone(setting) && valid_time_zone(effective)
+        && matches!(source, "manual" | "location" | "server" | "default")
+        && server.is_none_or(valid_time_zone) && location.is_none_or(valid_time_zone)
+}
 fn invalid_location(location: &str) -> bool {
     location.chars().count() > 100 || location.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
@@ -71,6 +83,7 @@ fn valid_quiet_schedule(schedule: &QuietScheduleWire) -> bool {
 
 fn valid_quiet_snapshot(snapshot: &QuietSnapshot) -> bool {
     snapshot.tz.len() <= 64
+        && snapshot.tz_posix.as_ref().is_none_or(|value| value.len() <= 48 && value.bytes().all(|b| (0x20..=0x7e).contains(&b)))
         && snapshot.schedules.len() <= 20
         && snapshot.manual.len() <= 50
         && snapshot.skips.len() <= 100
@@ -105,9 +118,11 @@ pub fn launch_unverified(message: &str) -> bool {
 /// Protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Highest minor version this crate speaks (wire 1.21).
+/// Highest minor version this crate speaks (wire 1.22).
 /// `hello_ack.accepted_minor = min(both sides)`.
-pub const PROTOCOL_MINOR: u64 = 21;
+pub const PROTOCOL_MINOR: u64 = 22;
+/// Minimum negotiated minor for time-zone messages.
+pub const TIME_ZONE_MINOR: u64 = 22;
 /// Minimum negotiated minor for skill-management messages.
 pub const SKILLS_MINOR: u64 = 21;
 /// Minimum negotiated minor for voice target messages.
@@ -432,6 +447,9 @@ impl Envelope {
             Message::ControlLocationSet(r) => invalid_location(&r.location),
             Message::ControlLocationResult(r) => invalid_location(&r.location),
             Message::ControlLocationChanged(r) => invalid_location(&r.location),
+            Message::ControlTimeZoneSet(r) => !valid_time_zone(&r.setting),
+            Message::ControlTimeZoneResult(r) => !valid_time_zone_state(&r.setting, &r.effective, &r.source, r.server.as_deref(), r.location.as_deref()),
+            Message::ControlTimeZoneChanged(r) => !valid_time_zone_state(&r.setting, &r.effective, &r.source, r.server.as_deref(), r.location.as_deref()),
             Message::ControlSettingsSet(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsResult(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),
             Message::ControlSettingsChanged(r) => !matches!(r.persona.as_str(), "gentleman" | "neutral"),

@@ -23,6 +23,7 @@ impl AuxiliarySource for FakeSource {
     fn received_snapshot(&self) -> Result<Value, String> { Ok(self.0.lock().unwrap().clone()) }
     fn persona(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("gentleman")) }) }
     fn location(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("Villa Ejemplo")) }) }
+    fn time_zone(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!({"setting":"auto","effective":"UTC","source":"server"})) }) }
     fn voice_devices(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!({"devices":[], "groups":[]})) }) }
     fn style(&self) -> ConversationFuture<'_> { Box::pin(async { Ok(json!("pablo")) }) }
 }
@@ -47,6 +48,20 @@ async fn voice_devices_events_and_resync() {
     wait_for(&host, "voice-targets-changed", &push).await;
     crate::subscribe::resync_voice_devices(&session, &*source).await;
     wait_for(&host, "voice-targets-changed", &json!({"devices":[], "groups":[]})).await;
+}
+
+#[tokio::test]
+async fn time_zone_events_and_resync() {
+    let host = Arc::new(FakeHost::default());
+    let session = Arc::new(OwnedSession { state: Arc::new(Bridge::default()), host: host.clone(), runtime: tokio::runtime::Handle::current() });
+    let source = Arc::new(FakeSource(Mutex::new(json!([]))));
+    let (tx, rx) = broadcast::channel::<Value>(4);
+    let _handle = crate::subscribe::start_time_zone_subscriber(session.clone(), source.clone(), rx);
+    let push = json!({"setting":"UTC","effective":"UTC","source":"manual","server":"UTC"});
+    tx.send(push.clone()).unwrap();
+    wait_for(&host, "time-zone-changed", &push).await;
+    crate::subscribe::resync_time_zone(&session, &*source).await;
+    wait_for(&host, "time-zone-changed", &json!({"setting":"auto","effective":"UTC","source":"server"})).await;
 }
 
 #[tokio::test]

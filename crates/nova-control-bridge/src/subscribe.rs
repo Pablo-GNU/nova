@@ -275,6 +275,9 @@ where C: Clone + Serialize + Send + 'static {
 pub trait AuxiliarySource: Send + Sync + 'static {
     fn received_snapshot(&self) -> Result<serde_json::Value, String>;
     fn persona(&self) -> crate::conversations::ConversationFuture<'_>;
+    fn time_zone(&self) -> crate::conversations::ConversationFuture<'_> {
+        Box::pin(async { Err("time zone unavailable".into()) })
+    }
     fn location(&self) -> crate::conversations::ConversationFuture<'_> {
         Box::pin(async { Err("location unavailable".into()) })
     }
@@ -298,6 +301,28 @@ pub fn start_voice_devices_subscriber<L: Clone + Serialize + Send + 'static>(
             match changes.recv().await {
                 Ok(change) => session.view().emit("voice-targets-changed", json!(change)),
                 Err(RecvError::Lagged(_)) => resync_voice_devices(&session, &*source).await,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }).abort_handle()])
+}
+
+pub async fn resync_time_zone(session: &OwnedSession, source: &dyn AuxiliarySource) {
+    if let Ok(value) = source.time_zone().await {
+        session.view().emit("time-zone-changed", value);
+    }
+}
+
+pub fn start_time_zone_subscriber<L: Clone + Serialize + Send + 'static>(
+    session: Arc<OwnedSession>, source: Arc<dyn AuxiliarySource>, mut changes: tokio::sync::broadcast::Receiver<L>,
+) -> SubscriptionHandle {
+    use tokio::sync::broadcast::error::RecvError;
+    let runtime = session.runtime.clone();
+    SubscriptionHandle(vec![runtime.spawn(async move {
+        loop {
+            match changes.recv().await {
+                Ok(change) => session.view().emit("time-zone-changed", json!(change)),
+                Err(RecvError::Lagged(_)) => resync_time_zone(&session, &*source).await,
                 Err(RecvError::Closed) => break,
             }
         }

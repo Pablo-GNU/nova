@@ -1,3 +1,9 @@
+# Installation time zone (protocol 1.22)
+
+These messages require negotiated minor 22 (`TIME_ZONE_MINOR`). `control.timezone.get {}` reads the setting; `control.timezone.set {setting}` changes it. Replies use `control.timezone.result`, and changes are broadcast as `control.timezone.changed`. Both contain `setting` (`auto` or an IANA name), `effective` (IANA name), `source` (`manual`, `location`, `server` or `default`), and optional IANA names `server` and `location`. Zone names are 1–64 bytes of ASCII letters, digits, `/`, `_`, `+` or `-`; the core checks that a name exists.
+
+Automatic selection prefers the default location, then the server, then Europe/Madrid. The optional quiet snapshot `tz_posix` is at most 48 printable ASCII characters; old readers ignore it. `ScheduleNextRun.madrid` retains its wire name but contains the installation's local text; optional `time_zone` names its zone.
+
 # Skill management (protocol 1.21)
 
 These messages require negotiated minor 21 (`SKILLS_MINOR`). Older peers must not receive them.
