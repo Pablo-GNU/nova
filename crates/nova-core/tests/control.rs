@@ -3798,6 +3798,7 @@ async fn voice_group_deletion_and_control_revocation_prune_schedule_targets() {
 
 #[tokio::test]
 async fn location_settings_roundtrip_and_minor_gate() {
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| None)));
     let (tmp, store, server, mut client) = chat_fixture().await;
     let mut second = second_control(&tmp, &store, &server).await;
     let mut old = named_control_with_minor(&tmp, &store, &server, "control-old", 17).await;

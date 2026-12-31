@@ -83,5 +83,13 @@ async fn startup_recalculates_tasks_in_configured_time_zone() {
     assert_eq!(r.setting, "auto");
     assert!(r.source == "server" || r.source == "default");
     assert_eq!(r.effective, r.server.unwrap_or_else(|| "Europe/Madrid".into()));
+    serve::set_location_zone_lookup_for_test(Some(Arc::new(|_| Some(chrono_tz::America::Mexico_City))));
+    client.send(&Envelope::new("location", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "Ejemplo".into() }))).await.unwrap();
+    let mut announced = false;
+    while !announced { if let Event::Message(e) = next(&mut second).await { if let Message::ControlTimeZoneChanged(r) = e.message { if r.source == "location" { assert_eq!(r.effective, "America/Mexico_City"); announced = true; } } } }
+    assert_eq!(store.get_scheduled_task("one").unwrap().next_run_at, Some(next_daily(Utc::now(), chrono_tz::America::Mexico_City).timestamp()));
+    client.send(&Envelope::new("clear", "control", None, Message::ControlLocationSet(nova_proto::ControlLocationSet { location: "".into() }))).await.unwrap();
+    loop { if let Event::Message(e) = next(&mut second).await { if let Message::ControlTimeZoneChanged(r) = e.message { if r.source == "server" || r.source == "default" { break; } } } }
     server.shutdown().await;
+    serve::set_location_zone_lookup_for_test(None);
 }

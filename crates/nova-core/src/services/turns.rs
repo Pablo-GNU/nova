@@ -240,6 +240,8 @@ pub(crate) struct SettingsContext {
     pub state: std::path::PathBuf,
     pub lock: Mutex<()>,
     pub model_gate: tokio::sync::Mutex<()>,
+    pub location_zone_changed: Arc<Notify>,
+    pub announced_zone: Mutex<Option<(String, String)>>,
     restart: Arc<Notify>,
     observed: Arc<Notify>,
     clients: watch::Receiver<Option<crate::brain::client::BrainClient>>,
@@ -286,7 +288,7 @@ impl TurnHub {
     }
 
     pub fn with_settings(mut self, state: std::path::PathBuf, restart: Arc<Notify>, observed: Arc<Notify>, clients: watch::Receiver<Option<crate::brain::client::BrainClient>>) -> Self {
-        self.settings = Some(Arc::new(SettingsContext { state, lock: Mutex::new(()), model_gate: tokio::sync::Mutex::new(()), restart, observed, clients }));
+        self.settings = Some(Arc::new(SettingsContext { state, lock: Mutex::new(()), model_gate: tokio::sync::Mutex::new(()), location_zone_changed: Arc::new(Notify::new()), announced_zone: Mutex::new(None), restart, observed, clients }));
         self
     }
 

@@ -33,6 +33,62 @@ pub(crate) fn apply(shared: &super::serve::Shared, turns: &crate::services::turn
     true
 }
 
+pub(crate) fn announce(shared: &super::serve::Shared, result: &nova_proto::ControlTimeZoneResult, except: Option<&str>) {
+    use nova_proto::{Envelope, Message};
+    let event = Envelope::new("timezone-changed", "core", None, Message::ControlTimeZoneChanged(nova_proto::ControlTimeZoneChanged { setting: result.setting.clone(), effective: result.effective.clone(), source: result.source.clone(), server: result.server.clone(), location: result.location.clone() }));
+    let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    for control in guard.7.values().filter(|c| c.minor >= nova_proto::TIME_ZONE_MINOR && Some(c.id.as_str()) != except) {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: time zone change dropped: outbound queue full", control.id); }
+    }
+}
+
+pub(crate) fn apply_and_announce(shared: &super::serve::Shared, turns: &crate::services::turns::TurnHub, wake: &tokio::sync::Notify, dir: &std::path::Path, except: Option<&str>) -> nova_proto::ControlTimeZoneResult {
+    apply(shared, turns, wake, dir);
+    let result = state(dir);
+    let mut last = turns.settings().announced_zone.lock().unwrap_or_else(|e| e.into_inner());
+    let current = (result.effective.clone(), result.source.clone());
+    if last.as_ref() != Some(&current) { announce(shared, &result, except); *last = Some(current); }
+    result
+}
+
+pub(crate) async fn follow_location<F>(shared: super::serve::Shared, turns: crate::services::turns::TurnHub, wake: std::sync::Arc<tokio::sync::Notify>, dir: std::path::PathBuf, geocode: F, changed: std::sync::Arc<tokio::sync::Notify>, mut shutdown: tokio::sync::watch::Receiver<bool>, delays: &'static [std::time::Duration])
+where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<chrono_tz::Tz>> + Send>> + Send + Sync + 'static {
+    let mut retry = 0usize;
+    loop {
+        if *shutdown.borrow() { break; }
+        let t = turns.clone(); let s = shared.clone(); let w = wake.clone(); let d = dir.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let location = crate::services::settings::get_location(&d).ok().flatten();
+            let cached = crate::services::settings::cached_location_zone(&d);
+            apply_and_announce(&s, &t, &w, &d, None);
+            (location, cached)
+        }).await;
+        let Ok((location, cached)) = snapshot else { break };
+        if let Some(location) = location.filter(|_| cached.is_none()) {
+            let answer = tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => { retry = 0; continue }, result = geocode(location.clone()) => result };
+            if let Some(zone) = answer {
+                let t = turns.clone(); let s = shared.clone(); let w = wake.clone(); let d = dir.clone();
+                let same = tokio::task::spawn_blocking(move || {
+                    let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(error) = crate::services::settings::set_location_zone(&d, &location, zone) { eprintln!("time zone cache save failed: {error}"); }
+                    apply_and_announce(&s, &t, &w, &d, None);
+                    crate::services::settings::get_location(&d).ok().flatten().as_deref() == Some(location.as_str())
+                }).await.unwrap_or(false);
+                retry = 0;
+                if !same { continue; }
+            } else {
+                if retry == 0 { eprintln!("time zone lookup failed; retrying"); }
+                let delay = delays[retry.min(delays.len() - 1)]; retry = retry.saturating_add(1);
+                tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => { retry = 0; }, _ = tokio::time::sleep(delay) => {} }
+                continue;
+            }
+        }
+        retry = 0;
+        tokio::select! { _ = shutdown.changed() => break, _ = changed.notified() => {} }
+    }
+}
+
 pub(crate) fn recalculate(store: &Store, tz: chrono_tz::Tz, now: i64) -> storage::Result<usize> {
     store.transaction(|store| {
         let Some(after) = chrono::DateTime::from_timestamp(now, 0) else { return Ok(0) };

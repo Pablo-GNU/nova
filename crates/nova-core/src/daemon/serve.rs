@@ -1,4 +1,10 @@
 //! TLS listener with presence and queued delivery.
+type LocationZoneLookup = std::sync::Arc<dyn Fn(String) -> Option<chrono_tz::Tz> + Send + Sync>;
+static LOCATION_ZONE_LOOKUP: std::sync::Mutex<Option<LocationZoneLookup>> = std::sync::Mutex::new(None);
+#[doc(hidden)]
+pub fn set_location_zone_lookup_for_test(f: Option<LocationZoneLookup>) {
+    *LOCATION_ZONE_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
 use crate::{
     runtime::{Dispatch, DispatchRequest, Runtime},
     storage::{self, Store},
@@ -1436,6 +1442,14 @@ async fn start_with_cert_options(
         };
         let executor = ScheduledDelivery { executor, shared: shared.clone() };
         tasks.spawn(super::scheduler::run(scheduler_store, Arc::new(executor), shutdown.clone(), schedule_wake.clone()));
+        let weather = crate::services::weather::Weather::new().ok();
+        let lookup = move |place: String| -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<chrono_tz::Tz>> + Send>> {
+            let injected = LOCATION_ZONE_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let weather = weather.clone();
+            Box::pin(async move { if let Some(f) = injected { f(place) } else if let Some(weather) = weather { weather.time_zone(&place).await.ok().flatten() } else { None } })
+        };
+        const LOCATION_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(1800), Duration::from_secs(3600)];
+        tasks.spawn(super::time_zone_ops::follow_location(shared.clone(), turns.clone(), schedule_wake.clone(), config.state_dir.clone(), lookup, turns.settings().location_zone_changed.clone(), shutdown.clone(), LOCATION_RETRY_DELAYS));
         let file_shared = shared.clone();
         let file_dir = config.state_dir.clone();
         let mut file_shutdown = shutdown.clone();
@@ -6075,15 +6089,10 @@ async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str,
                             let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
                             crate::services::settings::set_time_zone(&settings.state, (request.setting != "auto").then_some(request.setting.as_str()))
                                 .map_err(|error| ServiceError { code: if error.kind() == std::io::ErrorKind::InvalidInput { "invalid" } else { "internal" }.into(), message: error.to_string() })?;
-                            super::time_zone_ops::apply(&shared, &turns, &wake, &settings.state);
-                            let result = super::time_zone_ops::state(&settings.state);
+                            let result = super::time_zone_ops::apply_and_announce(&shared, &turns, &wake, &settings.state, Some(&id));
                             let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id.clone()).as_audit(), action: "settings.time_zone.set".into(), target_node: None, params_json: "{}".into(), outcome: "ok".into() };
-                            let event = Envelope::new("timezone-changed", "core", None, Message::ControlTimeZoneChanged(nova_proto::ControlTimeZoneChanged { setting: result.setting.clone(), effective: result.effective.clone(), source: result.source.clone(), server: result.server.clone(), location: result.location.clone() }));
                             let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                             if let Err(error) = guard.0.append_audit(&audit) { eprintln!("settings time zone audit failed: actor={}: {error}", audit.actor); }
-                            for control in guard.7.values().filter(|control| control.minor >= nova_proto::TIME_ZONE_MINOR && control.id != id) {
-                                if let Err(mpsc::error::TrySendError::Full(_)) = control.sender.try_send(event.clone()) { eprintln!("control {}: time zone change dropped: outbound queue full", control.id); }
-                            }
                             Ok(Message::ControlTimeZoneResult(result))
                         }).await.map_err(|error| ServiceError { code: "internal".into(), message: error.to_string() }).and_then(|result| result)
                         }
@@ -6113,6 +6122,7 @@ async fn control_request(shared: &Shared, state_dir: &std::path::Path, id: &str,
                             }
                             let location = crate::services::settings::set_location(&settings.state, &request.location)
                                 .map_err(|error| ServiceError { code: if error.kind() == std::io::ErrorKind::InvalidInput { "invalid" } else { "internal" }.into(), message: error.to_string() })?.unwrap_or_default();
+                            settings.location_zone_changed.notify_one();
                             let audit = storage::NewAuditEntry { ts: now(), actor: Actor::Control(id).as_audit(), action: "settings.location.set".into(), target_node: None, params_json: "{}".into(), outcome: "ok".into() };
                             let audit_result = match shared.lock() {
                                 Ok(guard) => guard.0.append_audit(&audit).map_err(|error| error.to_string()),
