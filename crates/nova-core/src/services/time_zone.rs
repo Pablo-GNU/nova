@@ -1,0 +1,95 @@
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path, sync::RwLock};
+
+static CURRENT: RwLock<Tz> = RwLock::new(chrono_tz::Europe::Madrid);
+
+pub fn parse(name: &str) -> Result<Tz, String> {
+    name.parse().map_err(|_| "Zona horaria no válida".to_owned())
+}
+pub fn current() -> Tz { *CURRENT.read().unwrap_or_else(|e| e.into_inner()) }
+pub fn set(zone: Tz) { *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = zone; }
+
+pub fn server_zone() -> Option<Tz> { server_zone_at(Path::new("/")) }
+fn server_zone_at(root: &Path) -> Option<Tz> {
+    if let Some(zone) = fs::read_to_string(root.join("etc/timezone")).ok()
+        .and_then(|s| s.lines().next().and_then(|line| parse(line).ok())) { return Some(zone); }
+    let target = fs::read_link(root.join("etc/localtime")).ok()?;
+    let components: Vec<_> = target.components().collect();
+    let index = components.iter().rposition(|c| c.as_os_str() == "zoneinfo")?;
+    let name = components[index + 1..].iter().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>()?.join("/");
+    parse(&name).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source { Manual, Location, Server, Default }
+
+pub fn resolve(state_dir: &Path) -> (Tz, Source) {
+    resolve_at(state_dir, Path::new("/"))
+}
+fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
+    if let Ok(Some(zone)) = super::settings::get_time_zone(state_dir) { return (zone, Source::Manual); }
+    if let Some(zone) = super::settings::cached_location_zone(state_dir) { return (zone, Source::Location); }
+    if let Some(zone) = server_zone_at(root) { return (zone, Source::Server); }
+    (chrono_tz::Europe::Madrid, Source::Default)
+}
+
+pub fn posix_rule(zone: Tz) -> Option<String> { posix_rule_at(zone, Path::new("/usr/share/zoneinfo")) }
+fn posix_rule_at(zone: Tz, directory: &Path) -> Option<String> {
+    let data = fs::read(directory.join(zone.name())).ok()?;
+    if data.len() < 5 || &data[..4] != b"TZif" || !matches!(data[4], b'2' | b'3' | b'4') || data.last() != Some(&b'\n') { return None; }
+    let end = data.len() - 1;
+    let start = data[..end].iter().rposition(|b| *b == b'\n')? + 1;
+    let rule = &data[start..end];
+    if rule.is_empty() || rule.len() > 48 || !rule.iter().all(|b| (0x20..=0x7e).contains(b)) { return None; }
+    String::from_utf8(rule.to_vec()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn time_zone_parse_resolve_and_footer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(parse("Europe/Madrid"), Ok(chrono_tz::Europe::Madrid));
+        assert_eq!(parse(" europe/madrid"), Err("Zona horaria no válida".into()));
+        assert_eq!(resolve_at(root, root), (chrono_tz::Europe::Madrid, Source::Default));
+        fs::create_dir(root.join("etc")).unwrap();
+        fs::write(root.join("etc/timezone"), "America/Mexico_City\nignored\n").unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Server));
+        super::super::settings::set_location(root, "Ejemplo").unwrap();
+        super::super::settings::set_location_zone(root, "Ejemplo", chrono_tz::UTC).unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::UTC, Source::Location));
+        super::super::settings::set_time_zone(root, Some("Europe/Madrid")).unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::Europe::Madrid, Source::Manual));
+        assert_eq!(serde_json::to_string(&Source::Location).unwrap(), "\"location\"");
+        let dir = root.join("zones/Europe"); fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Madrid");
+        for (contents, expected) in [(b"TZif2data\nCET-1\n".as_slice(), Some("CET-1")), (b"TZif\0data\nCET-1\n", None), (b"TZif2data\n\n", None), (b"TZif2data\nCET\x01\n", None), (b"TZif2data\nCET", None)] {
+            fs::write(&file, contents).unwrap();
+            assert_eq!(posix_rule_at(chrono_tz::Europe::Madrid, &root.join("zones")).as_deref(), expected);
+        }
+        fs::write(&file, format!("TZif2data\n{}\n", "a".repeat(49))).unwrap();
+        assert_eq!(posix_rule_at(chrono_tz::Europe::Madrid, &root.join("zones")), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn time_zone_server_symlink_fallback() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap(); fs::create_dir(tmp.path().join("etc")).unwrap();
+        fs::write(tmp.path().join("etc/timezone"), "invalid\n").unwrap();
+        symlink("/usr/share/zoneinfo/Europe/Madrid", tmp.path().join("etc/localtime")).unwrap();
+        assert_eq!(server_zone_at(tmp.path()), Some(chrono_tz::Europe::Madrid));
+    }
+    #[test]
+    fn time_zone_system_footers() {
+        if Path::new("/usr/share/zoneinfo/Europe/Madrid").exists() {
+            assert_eq!(posix_rule(chrono_tz::Europe::Madrid).as_deref(), Some("CET-1CEST,M3.5.0,M10.5.0/3"));
+        }
+        if Path::new("/usr/share/zoneinfo/America/Mexico_City").exists() {
+            assert_eq!(posix_rule(chrono_tz::America::Mexico_City).as_deref(), Some("CST6"));
+        }
+    }
+}

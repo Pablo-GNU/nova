@@ -42,6 +42,7 @@ pub mod skills;
 pub mod sessions;
 pub mod speech;
 pub(crate) mod settings;
+pub mod time_zone;
 #[allow(dead_code)]
 pub(crate) mod turn_origin;
 pub(crate) mod turns;

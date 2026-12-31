@@ -12,6 +12,10 @@ struct Settings {
     brain_thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_zone: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location_time_zone: Option<serde_json::Value>,
 }
 
 fn valid(persona: &str) -> bool {
@@ -62,9 +66,7 @@ pub(crate) fn get_location(state: &Path) -> io::Result<Option<String>> {
 
 pub(crate) fn set_location(state: &Path, value: &str) -> io::Result<Option<String>> {
     let location = normalize_location(value)?;
-    let mut settings = read_existing(state)?.unwrap_or_else(|| Settings {
-        persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None,
-    });
+    let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
     settings.default_location = location.clone();
     let mut data = serde_json::to_vec(&settings)?;
     data.push(b'\n');
@@ -72,10 +74,42 @@ pub(crate) fn set_location(state: &Path, value: &str) -> io::Result<Option<Strin
     Ok(location)
 }
 
+fn default_settings() -> Settings {
+    Settings { persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None, time_zone: None, location_time_zone: None }
+}
+
+pub(crate) fn get_time_zone(state: &Path) -> io::Result<Option<chrono_tz::Tz>> {
+    Ok(read_existing(state)?.and_then(|s| s.time_zone).and_then(|v| v.as_str().and_then(|s| super::time_zone::parse(s).ok())))
+}
+
+pub(crate) fn set_time_zone(state: &Path, zone: Option<&str>) -> io::Result<()> {
+    let zone = zone.map(|s| super::time_zone::parse(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))).transpose()?;
+    let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
+    settings.time_zone = zone.map(|z| serde_json::Value::String(z.name().into()));
+    let mut data = serde_json::to_vec(&settings)?; data.push(b'\n');
+    atomic_write(&state.join("settings.json"), &data)
+}
+
+pub(crate) fn cached_location_zone(state: &Path) -> Option<chrono_tz::Tz> {
+    let settings = read_existing(state).ok()??;
+    let location = normalize_location(settings.default_location.as_deref()?).ok()??;
+    let cache = settings.location_time_zone?;
+    let cached = normalize_location(cache.get("location")?.as_str()?).ok()??;
+    if location != cached { return None; }
+    super::time_zone::parse(cache.get("zone")?.as_str()?).ok()
+}
+
+pub(crate) fn set_location_zone(state: &Path, location: &str, zone: chrono_tz::Tz) -> io::Result<()> {
+    let Some(location) = normalize_location(location)? else { return Ok(()); };
+    let Some(mut settings) = read_existing(state)? else { return Ok(()); };
+    if settings.default_location.as_deref().and_then(|s| normalize_location(s).ok().flatten()).as_deref() != Some(&location) { return Ok(()); }
+    settings.location_time_zone = Some(serde_json::json!({"location": location, "zone": zone.name()}));
+    let mut data = serde_json::to_vec(&settings)?; data.push(b'\n');
+    atomic_write(&state.join("settings.json"), &data)
+}
+
 pub(crate) fn set_brain(state: &Path, model: &str, level: &str) -> io::Result<()> {
-    let mut settings = read_existing(state)?.unwrap_or_else(|| Settings {
-        persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None,
-    });
+    let mut settings = read_existing(state)?.unwrap_or_else(default_settings);
     settings.brain_model = Some(model.into());
     settings.brain_thinking = Some(level.into());
     let mut data = serde_json::to_vec(&settings)?;
@@ -140,9 +174,7 @@ pub(crate) fn set(state: &Path, env: &BrainEnv, persona: &str) -> io::Result<()>
         Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
         Err(error) => return Err(error),
     };
-    let mut settings = existing.unwrap_or_else(|| Settings {
-        persona: "gentleman".into(), brain_model: None, brain_thinking: None, default_location: None,
-    });
+    let mut settings = existing.unwrap_or_else(default_settings);
     settings.persona = persona.into();
     let mut settings = serde_json::to_vec(&settings)?;
     settings.push(b'\n');
@@ -282,6 +314,29 @@ mod tests {
             fs::write(state.join("settings.json"), serde_json::json!({"persona":"neutral", "default_location":invalid}).to_string()).unwrap();
             assert_eq!(get_location(state).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn time_zone_settings_cache_and_invalid_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        set_location(state, "  Villa Ejemplo ").unwrap();
+        set_location_zone(state, "Villa Ejemplo", chrono_tz::Europe::Madrid).unwrap();
+        assert_eq!(cached_location_zone(state), Some(chrono_tz::Europe::Madrid));
+        set_time_zone(state, Some("America/Mexico_City")).unwrap();
+        assert_eq!(get_time_zone(state).unwrap(), Some(chrono_tz::America::Mexico_City));
+        let before = fs::read(state.join("settings.json")).unwrap();
+        assert!(set_time_zone(state, Some("bad")).is_err());
+        assert_eq!(fs::read(state.join("settings.json")).unwrap(), before);
+        set_location(state, "Otro Ejemplo").unwrap();
+        set_location_zone(state, "Villa Ejemplo", chrono_tz::UTC).unwrap();
+        assert_eq!(cached_location_zone(state), None);
+        set_time_zone(state, None).unwrap();
+        assert_eq!(get_time_zone(state).unwrap(), None);
+        fs::write(state.join("settings.json"), r#"{"persona":"neutral","time_zone":42,"location_time_zone":{"zone":false}}"#).unwrap();
+        assert_eq!(get_time_zone(state).unwrap(), None);
+        assert_eq!(cached_location_zone(state), None);
+        assert_eq!(get(state).unwrap(), "neutral");
     }
 
     #[test]
