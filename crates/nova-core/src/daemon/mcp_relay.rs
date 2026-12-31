@@ -25,9 +25,9 @@ type Audit = std::sync::Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 pub(crate) async fn relay_filtered<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     program: &std::path::Path, args: &[String], reader: R, writer: W,
-    shutdown: watch::Receiver<bool>, id: &serde_json::Value, trusted: Trust, audit: Audit,
+    shutdown: watch::Receiver<bool>, id: &serde_json::Value, trusted: Trust, audit: Audit, secrets: Vec<Vec<u8>>,
 ) -> io::Result<RelayExit> {
-    relay_with_policy(program, args, reader, writer, shutdown, id, Duration::from_secs(60), trusted, audit).await
+    relay_with_policy(program, args, reader, writer, shutdown, id, Duration::from_secs(60), trusted, audit, secrets).await
 }
 
 #[cfg(test)]
@@ -43,12 +43,12 @@ async fn relay_with_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     program: &std::path::Path, args: &[String], reader: R, writer: W,
     shutdown: watch::Receiver<bool>, id: &serde_json::Value, input_timeout: Duration,
 ) -> io::Result<RelayExit> {
-    relay_with_policy(program, args, reader, writer, shutdown, id, input_timeout, std::sync::Arc::new(|| true), std::sync::Arc::new(|_| {})).await
+    relay_with_policy(program, args, reader, writer, shutdown, id, input_timeout, std::sync::Arc::new(|| true), std::sync::Arc::new(|_| {}), Vec::new()).await
 }
 
 async fn relay_with_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     program: &std::path::Path, args: &[String], mut reader: R, mut writer: W,
-    mut shutdown: watch::Receiver<bool>, id: &serde_json::Value, input_timeout: Duration, trusted: Trust, audit: Audit,
+    mut shutdown: watch::Receiver<bool>, id: &serde_json::Value, input_timeout: Duration, trusted: Trust, audit: Audit, secrets: Vec<Vec<u8>>,
 ) -> io::Result<RelayExit> {
     let mut client_ended = false;
     let mut stalled = false;
@@ -71,7 +71,7 @@ async fn relay_with_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if sent.is_ok() {
         // Read independently of the child pipe so a blocked write cannot hide EOF.
         let (mut buffer_read, mut buffer_write) = tokio::io::duplex(1024 * 1024);
-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let (reply_tx, reply_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
         let input = async { let result = filter_input(&mut reader, &mut buffer_write, reply_tx, trusted, audit).await; drop(buffer_write); result };
         let drain = async {
             let mut buffer = [0u8; 8192];
@@ -84,31 +84,7 @@ async fn relay_with_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             drop(stdin);
             Ok::<(), io::Error>(())
         };
-        let output = async {
-            let mut buffer = [0u8; 8192];
-            let mut pending = std::collections::VecDeque::new();
-            let mut boundary = true;
-            let mut replies_open = true;
-            loop {
-                tokio::select! {
-                    reply = reply_rx.recv(), if replies_open && pending.len() < 32 => match reply {
-                        Some(reply) if boundary => { writer.write_all(&reply).await?; writer.flush().await?; },
-                        Some(reply) => pending.push_back(reply),
-                        None => replies_open = false,
-                    },
-                    result = stdout.read(&mut buffer) => {
-                        let n = result?; if n == 0 { return Ok::<(), io::Error>(()); }
-                        let mut start = 0;
-                        for end in (0..n).filter(|i| buffer[*i] == b'\n') {
-                            writer.write_all(&buffer[start..=end]).await?; start = end + 1; boundary = true;
-                            while let Some(reply) = pending.pop_front() { writer.write_all(&reply).await?; }
-                        }
-                        if start < n { writer.write_all(&buffer[start..n]).await?; boundary = false; }
-                        writer.flush().await?;
-                    }
-                }
-            }
-        };
+        let output = forward_output(&mut stdout, &mut writer, reply_rx, secrets);
         tokio::pin!(input, drain, output);
         tokio::select! {
             result = &mut input => {
@@ -153,6 +129,81 @@ async fn relay_with_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let status = child.wait().await;
     let _ = writer.shutdown().await;
     status.map(|status| RelayExit { status, client_ended, stalled, unfinished })
+}
+
+fn with_json_escaped_secrets(secrets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    use std::fmt::Write;
+    fn add(forms: &mut Vec<Vec<u8>>, value: Vec<u8>) {
+        if !forms.contains(&value) { forms.push(value); }
+    }
+    fn add_forms(forms: &mut Vec<Vec<u8>>, value: &str) {
+        add(forms, value.as_bytes().to_vec());
+        let json = serde_json::to_string(value).expect("serializing a string cannot fail");
+        let normal = &json[1..json.len() - 1];
+        let mut lower = String::new();
+        let mut upper = String::new();
+        for ch in normal.chars() {
+            if ch >= '\u{7f}' {
+                let mut encoded = [0; 2];
+                for unit in ch.encode_utf16(&mut encoded).iter() {
+                    write!(&mut lower, "\\u{unit:04x}").unwrap();
+                    write!(&mut upper, "\\u{unit:04X}").unwrap();
+                }
+            } else {
+                lower.push(ch);
+                upper.push(ch);
+            }
+        }
+        for form in [normal, lower.as_str(), upper.as_str()] {
+            add(forms, form.as_bytes().to_vec());
+            if form.contains('/') { add(forms, form.replace('/', "\\/").into_bytes()); }
+        }
+    }
+    let mut forms = Vec::new();
+    for secret in secrets {
+        if let Ok(value) = std::str::from_utf8(&secret) {
+            add_forms(&mut forms, value);
+            if value.contains('\n') {
+                for line in value.lines().map(str::trim).filter(|line| line.chars().count() >= 8) {
+                    add_forms(&mut forms, line);
+                }
+            }
+        } else {
+            add(&mut forms, secret);
+        }
+    }
+    forms
+}
+
+async fn forward_output<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    stdout: &mut R, writer: &mut W, mut replies: tokio::sync::mpsc::Receiver<Vec<u8>>, secrets: Vec<Vec<u8>>,
+) -> io::Result<()> {
+    let mut masker = super::mcp_proxy::Masker::new(with_json_escaped_secrets(secrets));
+    let mut buffer = [0u8; 8192];
+    let mut pending = std::collections::VecDeque::new();
+    let mut boundary = true;
+    let mut replies_open = true;
+    loop {
+        tokio::select! {
+            reply = replies.recv(), if replies_open && pending.len() < 32 => match reply {
+                Some(reply) if boundary => { writer.write_all(&reply).await?; writer.flush().await?; },
+                Some(reply) => pending.push_back(reply),
+                None => replies_open = false,
+            },
+            result = stdout.read(&mut buffer) => {
+                let n = result?; if n == 0 { writer.write_all(&masker.finish()).await?; writer.flush().await?; return Ok(()); }
+                let mut start = 0;
+                for end in (0..n).filter(|i| buffer[*i] == b'\n') {
+                    writer.write_all(&masker.push(&buffer[start..=end])).await?;
+                    writer.write_all(&masker.finish()).await?;
+                    start = end + 1; boundary = true;
+                    while let Some(reply) = pending.pop_front() { writer.write_all(&reply).await?; }
+                }
+                if start < n { writer.write_all(&masker.push(&buffer[start..n])).await?; boundary = false; }
+                writer.flush().await?;
+            }
+        }
+    }
 }
 
 async fn filter_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -227,6 +278,98 @@ async fn filter_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn relay_output_bytes(chunks: Vec<Vec<u8>>, secrets: Vec<Vec<u8>>) -> Vec<u8> {
+        let (mut input, mut stdout) = tokio::io::duplex(8192);
+        let (mut output, mut client) = tokio::io::duplex(8192);
+        let (_tx, rx) = tokio::sync::mpsc::channel(32);
+        let task = tokio::spawn(async move { forward_output(&mut stdout, &mut output, rx, secrets).await.unwrap() });
+        let send = tokio::spawn(async move {
+            for chunk in chunks { input.write_all(&chunk).await.unwrap(); tokio::task::yield_now().await; }
+            input.shutdown().await.unwrap();
+        });
+        let mut bytes = Vec::new(); client.read_to_end(&mut bytes).await.unwrap();
+        send.await.unwrap(); task.await.unwrap(); bytes
+    }
+
+    #[tokio::test]
+    async fn relay_output_masks_unicode_and_slash_forms() {
+        let secret = "niño café 😀/path".as_bytes().to_vec();
+        for form in [
+            "niño café 😀/path",
+            r"niño café 😀\/path",
+            r"ni\u00f1o caf\u00e9 \ud83d\ude00/path",
+            r"ni\u00F1o caf\u00E9 \uD83D\uDE00/path",
+            r"ni\u00f1o caf\u00e9 \ud83d\ude00\/path",
+            r"ni\u00F1o caf\u00E9 \uD83D\uDE00\/path",
+        ] {
+            let input = format!("[{form}]\n");
+            let expected = format!("[{}]\n", "*".repeat(form.len()));
+            assert_eq!(relay_output_bytes(vec![input.into_bytes()], vec![secret.clone()]).await, expected.as_bytes(), "{form}");
+        }
+        let plain = b"plainsecret".to_vec();
+        assert_eq!(with_json_escaped_secrets(vec![plain.clone(), plain.clone()]), vec![plain]);
+    }
+
+    #[tokio::test]
+    async fn relay_output_masks_multiline_secret_forms() {
+        let secret = "  first/ñline  \nsecondline\nthirdline\nshort";
+        let raw = "  first/ñline  \nsecondline\nthirdline\nshort\n";
+        let expected = "  ************  \n**********\n*********\nshort\n";
+        assert_eq!(relay_output_bytes(vec![raw.as_bytes().to_vec()], vec![secret.as_bytes().to_vec()]).await, expected.as_bytes());
+        for form in [
+            r"  first/ñline  \nsecondline\nthirdline\nshort",
+            r"  first\/ñline  \nsecondline\nthirdline\nshort",
+            r"  first/\u00f1line  \nsecondline\nthirdline\nshort",
+            r"  first\/\u00F1line  \nsecondline\nthirdline\nshort",
+        ] {
+            let input = format!("[{form}]\n");
+            let expected = format!("[{}]\n", "*".repeat(form.len()));
+            assert_eq!(relay_output_bytes(vec![input.into_bytes()], vec![secret.as_bytes().to_vec()]).await, expected.as_bytes(), "{form}");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_output_masks_chunks_and_preserves_binary() {
+        let secret = b"secret".to_vec();
+        for (input, expected) in [
+            (b"a secret z\n".as_slice(), b"a ****** z\n".as_slice()),
+            (b"secret secret\n", b"****** ******\n"),
+            (b"end secret", b"end ******"),
+            (b"secreX other\n", b"secreX other\n"),
+        ] {
+            assert_eq!(relay_output_bytes(vec![input.to_vec()], vec![secret.clone()]).await, expected);
+            for split in 1..input.len() {
+                assert_eq!(relay_output_bytes(vec![input[..split].to_vec(), input[split..].to_vec()], vec![secret.clone()]).await, expected, "split {split}");
+            }
+        }
+        let raw = br#"a"b\c"#.to_vec();
+        assert_eq!(relay_output_bytes(vec![br#"a\"b\\c\n"#.to_vec()], vec![raw]).await, b"*******\\n");
+        let binary = vec![0, 255, b'\n', 128, 0];
+        assert_eq!(relay_output_bytes(vec![binary.clone()], vec![]).await, binary);
+        let mut large = vec![b'x'; 5 * 1024 * 1024]; large.push(b'\n');
+        assert_eq!(relay_output_bytes(vec![large.clone()], vec![secret]).await, large);
+    }
+
+    #[tokio::test]
+    async fn relay_output_flushes_lines_and_replies_at_boundaries() {
+        let (mut input, mut stdout) = tokio::io::duplex(128);
+        let (mut output, mut client) = tokio::io::duplex(128);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let task = tokio::spawn(async move { forward_output(&mut stdout, &mut output, rx, vec![b"secret".to_vec()]).await.unwrap() });
+        input.write_all(b"secret\n").await.unwrap();
+        let mut line = [0; 7];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut line)).await.unwrap().unwrap();
+        assert_eq!(&line, b"******\n");
+        input.write_all(b"partial ").await.unwrap();
+        let mut prefix = [0; 8]; client.read_exact(&mut prefix).await.unwrap(); assert_eq!(&prefix, b"partial ");
+        tx.send(b"reply\n".to_vec()).await.unwrap();
+        tokio::task::yield_now().await;
+        input.write_all(b"secret\n").await.unwrap();
+        let mut rest = [0; 13]; tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut rest)).await.unwrap().unwrap();
+        assert_eq!(&rest, b"******\nreply\n");
+        input.shutdown().await.unwrap(); task.await.unwrap();
+    }
     #[tokio::test]
     async fn relay_untrusted_json_has_no_carriage_returns() {
         let input = concat!(
@@ -249,7 +392,7 @@ mod tests {
         let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
         let (_tx, rx) = watch::channel(false); let trusted = Arc::new(AtomicBool::new(false)); let flag = trusted.clone();
         let audits = Arc::new(Mutex::new(Vec::new())); let seen = audits.clone();
-        let task = tokio::spawn(async move { relay_filtered(std::path::Path::new("/bin/cat"), &[], read, write, rx, &serde_json::json!(1), Arc::new(move || flag.load(Ordering::SeqCst)), Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned)))).await });
+        let task = tokio::spawn(async move { relay_filtered(std::path::Path::new("/bin/cat"), &[], read, write, rx, &serde_json::json!(1), Arc::new(move || flag.load(Ordering::SeqCst)), Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned))), Vec::new()).await });
         let (reader, mut writer) = tokio::io::split(client); let mut reader = BufReader::new(reader); let mut line = String::new();
         reader.read_line(&mut line).await.unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true); line.clear();
         writer.write_all(br#"{"jsonrpc":"2.0","id":7,"method":"tools/"#).await.unwrap();
@@ -286,7 +429,7 @@ mod tests {
             relay_filtered(
                 std::path::Path::new("/bin/cat"), &[], read, write, rx,
                 &serde_json::json!(1), Arc::new(|| false),
-                Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned))),
+                Arc::new(move |name| seen.lock().unwrap().push(name.map(str::to_owned))), Vec::new(),
             ).await
         });
         let (reader, mut writer) = tokio::io::split(client);
@@ -313,7 +456,7 @@ mod tests {
         let (client, core) = tokio::io::duplex(8192); let (read, write) = tokio::io::split(core);
         let (_tx, rx) = watch::channel(false);
         let args = vec!["-c".into(), "printf '%*s' 16384 ''; sleep 0.2; printf '%*s\\n' 16384 ''; cat".into()];
-        let task = tokio::spawn(async move { relay_filtered(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1), Arc::new(|| false), Arc::new(|_| {})).await });
+        let task = tokio::spawn(async move { relay_filtered(std::path::Path::new("/bin/sh"), &args, read, write, rx, &serde_json::json!(1), Arc::new(|| false), Arc::new(|_| {}), Vec::new()).await });
         let (reader, mut writer) = tokio::io::split(client); let mut reader = BufReader::new(reader); let mut line = String::new();
         reader.read_line(&mut line).await.unwrap(); assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["ok"], true);
         let mut prefix = vec![0; 16384]; reader.read_exact(&mut prefix).await.unwrap(); assert!(prefix.iter().all(|b| *b == b' '));
