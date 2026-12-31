@@ -12,13 +12,15 @@ pub fn set(zone: Tz) { *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = zon
 
 pub fn server_zone() -> Option<Tz> { server_zone_at(Path::new("/")) }
 fn server_zone_at(root: &Path) -> Option<Tz> {
-    if let Some(zone) = fs::read_to_string(root.join("etc/timezone")).ok()
-        .and_then(|s| s.lines().next().and_then(|line| parse(line).ok())) { return Some(zone); }
-    let target = fs::read_link(root.join("etc/localtime")).ok()?;
-    let components: Vec<_> = target.components().collect();
-    let index = components.iter().rposition(|c| c.as_os_str() == "zoneinfo")?;
-    let name = components[index + 1..].iter().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>()?.join("/");
-    parse(&name).ok()
+    let localtime = || {
+        let target = fs::read_link(root.join("etc/localtime")).ok()?;
+        let components: Vec<_> = target.components().collect();
+        let index = components.iter().rposition(|c| c.as_os_str() == "zoneinfo")?;
+        let name = components[index + 1..].iter().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>()?.join("/");
+        parse(&name).ok()
+    };
+    localtime().or_else(|| fs::read_to_string(root.join("etc/timezone")).ok()
+        .and_then(|s| s.lines().next().and_then(|line| parse(line).ok())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,9 +81,13 @@ mod tests {
     fn time_zone_server_symlink_fallback() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap(); fs::create_dir(tmp.path().join("etc")).unwrap();
-        fs::write(tmp.path().join("etc/timezone"), "invalid\n").unwrap();
+        fs::write(tmp.path().join("etc/timezone"), "America/Mexico_City\n").unwrap();
         symlink("/usr/share/zoneinfo/Europe/Madrid", tmp.path().join("etc/localtime")).unwrap();
         assert_eq!(server_zone_at(tmp.path()), Some(chrono_tz::Europe::Madrid));
+        let fallback = tempfile::tempdir().unwrap();
+        fs::create_dir(fallback.path().join("etc")).unwrap();
+        fs::write(fallback.path().join("etc/timezone"), "America/Mexico_City\n").unwrap();
+        assert_eq!(server_zone_at(fallback.path()), Some(chrono_tz::America::Mexico_City));
     }
     #[test]
     fn time_zone_system_footers() {
