@@ -38,6 +38,10 @@ fn resolve_at(state_dir: &Path, root: &Path) -> (Tz, Source) {
             Some(None) => {},
             None => return super::settings::location_zone_cache(state_dir)
                 .and_then(|(_, zone)| zone).map(|zone| (zone, Source::Location))
+                .or_else(|| server_zone_at(root).filter(|zone| {
+                    let name = zone.name();
+                    !name.starts_with("Etc/") && !matches!(name, "UTC" | "UCT" | "Zulu" | "Universal" | "GMT")
+                }).map(|zone| (zone, Source::Server)))
                 .unwrap_or((chrono_tz::Europe::Madrid, Source::Default)),
         }
     }
@@ -89,13 +93,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::create_dir(root.join("etc")).unwrap();
-        fs::write(root.join("etc/timezone"), "UTC\n").unwrap();
+        fs::write(root.join("etc/timezone"), "America/Mexico_City\n").unwrap();
         super::super::settings::set_location(root, "Ejemplo").unwrap();
-        assert_eq!(resolve_at(root, root), (chrono_tz::Europe::Madrid, Source::Default));
+        assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Server));
+        for name in ["UTC", "Etc/UTC", "UCT", "Zulu", "Universal", "GMT", "Etc/GMT+5"] {
+            fs::write(root.join("etc/timezone"), name).unwrap();
+            assert_eq!(resolve_at(root, root), (chrono_tz::Europe::Madrid, Source::Default), "{name}");
+        }
+        fs::write(root.join("etc/timezone"), "UTC\n").unwrap();
         super::super::settings::set_location_zone(root, "Ejemplo", chrono_tz::America::Mexico_City).unwrap();
         assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
         super::super::settings::set_location(root, "Otro Ejemplo").unwrap();
         assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
+        fs::write(root.join("etc/timezone"), "Europe/Lisbon\n").unwrap();
+        assert_eq!(resolve_at(root, root), (chrono_tz::America::Mexico_City, Source::Location));
+        fs::write(root.join("etc/timezone"), "UTC\n").unwrap();
         super::super::settings::set_location_zone(root, "Otro Ejemplo", None).unwrap();
         assert_eq!(super::super::settings::cached_location_answer(root), Some(None));
         assert_eq!(resolve_at(root, root), (chrono_tz::UTC, Source::Server));

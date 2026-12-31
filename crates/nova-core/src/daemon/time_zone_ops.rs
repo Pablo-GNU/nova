@@ -34,8 +34,10 @@ pub(crate) fn apply(shared: &super::serve::Shared, turns: &crate::services::turn
     }
     if changed { turns.request_settings_restart(); }
     wake.notify_one();
-    let source = match source { time_zone::Source::Manual => "manual", time_zone::Source::Location => "location", time_zone::Source::Server => "server", time_zone::Source::Default => "default" };
-    eprintln!("time zone changed: {old} -> {zone} ({source})");
+    if changed {
+        let source = match source { time_zone::Source::Manual => "manual", time_zone::Source::Location => "location", time_zone::Source::Server => "server", time_zone::Source::Default => "default" };
+        eprintln!("time zone changed: {old} -> {zone} ({source})");
+    } else { eprintln!("time zone: tasks recalculated"); }
     true
 }
 
@@ -67,7 +69,9 @@ where F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result
             let settings = t.settings(); let _lock = settings.lock.lock().unwrap_or_else(|e| e.into_inner());
             let location = crate::services::settings::get_location(&d).ok().flatten();
             let cached = crate::services::settings::cached_location_answer(&d);
-            apply_and_announce(&s, &t, &w, &d, None);
+            if location.is_none() || cached.is_some() || settings.zone_recalculation_pending.load(std::sync::atomic::Ordering::SeqCst) {
+                apply_and_announce(&s, &t, &w, &d, None);
+            }
             (location, cached)
         }).await;
         let Ok((location, cached)) = snapshot else { break };
