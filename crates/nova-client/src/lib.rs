@@ -371,9 +371,15 @@ impl Handler {
                 .await.map_err(|e| (ErrorCode::Internal, e.to_string()))
                 .and_then(|result| result).map(|message| vec![message])
         } else if sessions::is_session(&envelope.message) {
-            if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
+            if generation.is_some_and(|generation| generation != self.desktop_generation()) {
+                eprintln!("session request dropped: the connection changed before it started");
+                return;
+            }
             let result = sessions::dispatch(envelope.message).await.map(|message| vec![message]);
-            if generation.is_some_and(|generation| generation != self.desktop_generation()) { return; }
+            if generation.is_some_and(|generation| generation != self.desktop_generation()) {
+                eprintln!("session reply dropped: the connection changed while it ran");
+                return;
+            }
             result
         } else {
             self.dispatch(&reference, envelope.message).await

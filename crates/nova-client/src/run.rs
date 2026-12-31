@@ -88,7 +88,7 @@ enum DeferralKind { Dispatch, Desktop, Command, Transfer, Sessions, Child, Queue
 struct ScreenDeferral {
     since: Option<tokio::time::Instant>,
     reason: Option<(DeferralKind, tokio::time::Instant)>,
-    logged: bool,
+    logged: u8,
 }
 
 impl ScreenDeferral {
@@ -96,8 +96,9 @@ impl ScreenDeferral {
         let Some(kind) = kind else { *self = Self::default(); return (false, None) };
         let since = *self.since.get_or_insert(now);
         if self.reason.is_none_or(|(old, _)| old != kind) { self.reason = Some((kind, now)); }
-        let log = if !self.logged && now.duration_since(since) >= Duration::from_secs(10) {
-            self.logged = true;
+        let bit = 1u8 << (kind as u8);
+        let log = if self.logged & bit == 0 && now.duration_since(since) >= Duration::from_secs(10) {
+            self.logged |= bit;
             Some(match kind {
                 DeferralKind::Dispatch => "desktop: screen change waits for dispatch",
                 DeferralKind::Desktop => "desktop: screen change waits for desktop",
@@ -745,6 +746,7 @@ where
                     let (force, log) = deferral.observe(now, reason, session_screen_wait);
                     if let Some(log) = log { eprintln!("{log}"); }
                     if rate_ready && pending.is_none() && rx.is_empty() && (reason.is_none() || force) {
+                        if force { eprintln!("desktop: reconnecting to announce the screen; an agent session request is still running"); }
                         last_screen_reconnect = Some(now);
                         screen_reconnect = true;
                         break;
@@ -1048,7 +1050,9 @@ mod tests {
         assert_eq!(deferral.observe(now + Duration::from_secs(10), Some(DeferralKind::Sessions), limit), (false, Some("desktop: screen change waits for sessions")));
         assert_eq!(deferral.observe(now + Duration::from_secs(59), Some(DeferralKind::Sessions), limit), (false, None));
         assert_eq!(deferral.observe(now + limit, Some(DeferralKind::Sessions), limit), (true, None));
-        assert_eq!(deferral.observe(now + limit * 2, Some(DeferralKind::Command), limit), (false, None));
+        assert_eq!(deferral.observe(now + limit * 2, Some(DeferralKind::Command), limit), (false, Some("desktop: screen change waits for command")));
+        assert_eq!(deferral.observe(now + limit * 3, Some(DeferralKind::Child), limit), (false, Some("desktop: screen change waits for child")));
+        assert_eq!(deferral.observe(now + limit * 4, Some(DeferralKind::Sessions), limit), (false, None));
         assert_eq!(deferral.observe(now + limit * 5, Some(DeferralKind::Command), limit), (false, None));
         deferral.observe(now + limit * 6, None, limit);
         assert_eq!(deferral.observe(now + limit * 7, Some(DeferralKind::Sessions), limit), (false, None));
@@ -1227,8 +1231,9 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn session_dispatch_is_classified_separately() {
+    #[tokio::test]
+    async fn session_dispatch_is_classified_separately() {
+        let _test_guard = crate::sessions::REPLAY_TEST_LOCK.lock().await;
         let (tx, _) = mpsc::channel(8);
         let handler = Handler::with_desktop_backend("node", tx, Box::new(crate::desktop::Fake::default()));
         let ticket = DispatchTicket::for_message(&handler, &Message::SessionList(nova_proto::SessionList {}));
